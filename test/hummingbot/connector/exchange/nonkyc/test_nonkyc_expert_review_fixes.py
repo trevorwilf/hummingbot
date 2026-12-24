@@ -216,6 +216,7 @@ class TestWsAuthTimeout(unittest.TestCase):
             NonkycAPIUserStreamDataSource,
         )
         from hummingbot.connector.exchange.nonkyc.nonkyc_auth import NonkycAuth
+        from hummingbot.connector.exchange.nonkyc.nonkyc_web_utils import RequestGate
 
         mock_auth = MagicMock(spec=NonkycAuth)
         mock_auth.generate_ws_authentication_message.return_value = {
@@ -227,7 +228,7 @@ class TestWsAuthTimeout(unittest.TestCase):
         data_source = NonkycAPIUserStreamDataSource(
             auth=mock_auth,
             trading_pairs=["BTC-USDT"],
-            connector=MagicMock(),
+            connector=MagicMock(_request_gate=RequestGate()),  # HB-5.2c: the login passes the gate
             api_factory=MagicMock(),
         )
         # Custom fake WS that blocks forever — avoids AsyncMock RuntimeWarning

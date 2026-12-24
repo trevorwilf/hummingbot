@@ -693,7 +693,7 @@ class NonkycExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests)
                 "quantity": str(order.amount),
                 "price": str(order.price),
                 "executedQuantity": "0",
-                "reportType": "canceled",
+                "reportType": "cancelled",
                 "createdAt": 1640000000000,
                 "updatedAt": 1640000000000,
             },
@@ -750,7 +750,7 @@ class NonkycExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests)
             "status": status,
             "isActive": status in ("Active", "Partly Filled"),
             "createdAt": 1640000000000,
-            "updatedAt": 1640000000000,
+            "updatedAt": 1640000005000,
             "trades": trades,
         }
 
@@ -779,6 +779,6 @@ class NonkycExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests)
             "totalWithFee": str(price * quantity + fee),
             "alternateFeeAsset": None,
             "alternateFee": None,
-            "createdAt": 1771130292620,
-            "updatedAt": 1771130292620,
+            "createdAt": 1771130292620,  # the time of the trade
+            "updatedAt": 1771130299000,
         }

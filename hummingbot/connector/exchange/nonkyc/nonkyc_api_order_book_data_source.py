@@ -263,12 +263,7 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
             return
 
         last_seq = self._last_sequence.get(trading_pair, 0)
-        # NKC-3: purge stale entries (<= last_seq, e.g. left behind by a snapshot that advanced
-        # the sequence) BEFORE the emptiness check, so a buffer holding only stale entries is
-        # cleared and its timeout timer disarmed instead of jamming forever.
-        stale_seqs = [seq for seq in buffer if seq <= last_seq]
-        for seq in stale_seqs:
-            buffer.pop(seq, None)
+        self._purge_reorder_buffer(trading_pair)
         applied = 0
         while last_seq + 1 in buffer:
             next_seq = last_seq + 1
@@ -287,7 +282,15 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
                 f"sequence now at {last_seq}"
             )
 
-        # If buffer is now empty, clear timer
+        self._purge_reorder_buffer(trading_pair)
+
+    def _purge_reorder_buffer(self, trading_pair: str):
+        """NKC-3: drops the waiting updates that the book has already, e.g. because of a snapshot that advanced the
+        sequence. If none is left the timer is disarmed, too. The buffer would stay jammed forever otherwise."""
+        last_seq = self._last_sequence.get(trading_pair, 0)
+        buffer = self._reorder_buffer.get(trading_pair, {})
+        for seq in [seq for seq in buffer if seq <= last_seq]:
+            del buffer[seq]
         if not buffer:
             self._reorder_buffer.pop(trading_pair, None)
             self._reorder_timer_start.pop(trading_pair, None)
@@ -397,6 +400,7 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
             # Set the sequence from the WS snapshot — this is the correct number space
             self._last_sequence[trading_pair] = sequence
             self._awaiting_first_update.add(trading_pair)
+            self._purge_reorder_buffer(trading_pair)  # the next update may skip numbers only if none is waiting
 
             snapshot_msg: OrderBookMessage = NonkycOrderBook.snapshot_message_from_exchange(
                 params, time.time(), metadata={"trading_pair": trading_pair})

@@ -58,12 +58,17 @@ class RequestGate(RESTPreProcessorBase, RESTPostProcessorBase):
     Holds requests back while the exchange asks for a pause (upgrade/NONKYC_CONTRACT.md, "Limits"). It sees every request
     before it is sent, and every answer.
 
-    After HTTP 429 with `Retry-After` the requests wait that long. A creation does not: its price would be old by then, so
-    it fails as not sent. The network check does not wait either, because the connector stops when it gets no answer.
+    After HTTP 429 with `Retry-After` the requests wait that long.
 
-    After code 1034, on REST or at the login, the API key is blocked. For five minutes nothing that needs the key is sent
-    but cancellations, and one request per minute for the status of an order. Public requests do not name the key.
+    After code 1034, on REST or at the login, the API key is blocked. For five minutes nothing is sent but cancellations,
+    and one request per minute for the status of an order. Other requests that need the key fail as not sent, public ones
+    wait until the five minutes are over.
+
+    Three requests never wait, they fail as not sent. The price of a creation would be old after the wait. The offset of
+    the clock is measured by how long the request for the time takes. The network check must have an answer soon.
     """
+
+    _NEVER_SENT_LATE = (CONSTANTS.CREATE_ORDER_PATH_URL, CONSTANTS.SERVER_TIME_PATH_URL, CONSTANTS.PING_PATH_URL)
 
     def __init__(self, clock: Callable[[], float] = time.monotonic):
         self._clock = clock
@@ -84,6 +89,11 @@ class RequestGate(RESTPreProcessorBase, RESTPostProcessorBase):
         return self.seconds_key_blocked > 0
 
     @property
+    def is_closed(self) -> bool:
+        """True while the exchange asks for a pause of either kind."""
+        return self._seconds_paused > 0 or self.is_key_blocked
+
+    @property
     def may_ask_for_an_order(self) -> bool:
         return not self.is_key_blocked or self._clock() >= self._next_status_request
 
@@ -98,15 +108,21 @@ class RequestGate(RESTPreProcessorBase, RESTPostProcessorBase):
             f"status of an order.")
 
     async def pre_process(self, request: RESTRequest) -> RESTRequest:
-        while self._seconds_paused > 0 and request.throttler_limit_id != CONSTANTS.PING_PATH_URL:
-            if request.throttler_limit_id == CONSTANTS.CREATE_ORDER_PATH_URL:
-                raise RequestNotSentError("The order was not sent: the exchange has asked to wait (HTTP 429).")
-            await asyncio.sleep(self._seconds_paused)
+        while (seconds := self._seconds_to_wait(request)) > 0:
+            if request.throttler_limit_id in self._NEVER_SENT_LATE:
+                reason = "HTTP 429" if self._seconds_paused > 0 else f"code {CONSTANTS.KEY_BLOCKED_ERROR_CODE}"
+                raise RequestNotSentError(
+                    f"{request.throttler_limit_id} was not requested: the exchange has asked for a pause ({reason}).")
+            await asyncio.sleep(seconds)
         if request.is_auth_required and self.is_key_blocked and not self._is_sent_with_a_blocked_key(request):
             raise RequestNotSentError(
                 f"{request.throttler_limit_id} was not requested: the exchange has blocked the API key for a while "
                 f"(code {CONSTANTS.KEY_BLOCKED_ERROR_CODE}).")
         return request
+
+    def _seconds_to_wait(self, request: RESTRequest) -> float:
+        # A request that needs the blocked key does not wait for its end, see pre_process.
+        return max(self._seconds_paused, 0.0 if request.is_auth_required else self.seconds_key_blocked)
 
     def _is_sent_with_a_blocked_key(self, request: RESTRequest) -> bool:
         if request.throttler_limit_id == CONSTANTS.ORDER_WITH_TRADES_PATH_URL and self.may_ask_for_an_order:
@@ -161,6 +177,7 @@ def build_api_factory(
     time_provider = time_provider or (lambda: get_current_server_time(
         throttler=throttler,
         domain=domain,
+        request_gate=request_gate,
     ))
     api_factory = WebAssistantsFactory(
         throttler=throttler,
@@ -173,8 +190,10 @@ def build_api_factory(
     return api_factory
 
 
-def build_api_factory_without_time_synchronizer_pre_processor(throttler: AsyncThrottler) -> WebAssistantsFactory:
-    api_factory = WebAssistantsFactory(throttler=throttler)
+def build_api_factory_without_time_synchronizer_pre_processor(
+        throttler: AsyncThrottler, request_gate: Optional[RequestGate] = None) -> WebAssistantsFactory:
+    gates = [] if request_gate is None else [request_gate]
+    api_factory = WebAssistantsFactory(throttler=throttler, rest_pre_processors=gates, rest_post_processors=gates)
     return api_factory
 
 
@@ -185,9 +204,11 @@ def create_throttler() -> AsyncThrottler:
 async def get_current_server_time(
         throttler: Optional[AsyncThrottler] = None,
         domain: str = CONSTANTS.DEFAULT_DOMAIN,
+        request_gate: Optional[RequestGate] = None,
 ) -> float:
     throttler = throttler or create_throttler()
-    api_factory = build_api_factory_without_time_synchronizer_pre_processor(throttler=throttler)
+    api_factory = build_api_factory_without_time_synchronizer_pre_processor(
+        throttler=throttler, request_gate=request_gate)
     rest_assistant = await api_factory.get_rest_assistant()
     response = await rest_assistant.execute_request(
         url=public_rest_url(path_url=CONSTANTS.SERVER_TIME_PATH_URL),

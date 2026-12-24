@@ -924,6 +924,23 @@ class NonkycAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
 
         self.assertEqual([100, 101, 102, 103, 104, 105], accepted)
 
+    async def test_updates_that_a_snapshot_has_already_do_not_wait_any_longer(self):
+        # Only the number 103 waits, and the snapshot has it. So the next update is the first one and may skip numbers.
+        mock_ws = AsyncMock(spec=WSAssistant)
+        self.data_source._ws_assistant = mock_ws
+        accepted = await self._receive(
+            self._make_snapshot_message(100), self._make_diff_message(101), self._make_diff_message(103))
+        self.assertEqual([100, 101], accepted)
+        self.data_source._reorder_timer_start[self.trading_pair] = time.time() - 3.0
+
+        accepted = await self._receive(
+            self._make_snapshot_message(104), self._make_diff_message(108), self._make_diff_message(109))
+
+        self.assertEqual([104, 108, 109], accepted)
+        self.assertNotIn(self.trading_pair, self.data_source._reorder_buffer)
+        self.assertNotIn(self.trading_pair, self.data_source._reorder_timer_start)
+        mock_ws.send.assert_not_called()
+
     async def test_an_interruption_ends_the_wait_for_the_first_update(self):
         await self._receive(self._make_snapshot_message(100))
 

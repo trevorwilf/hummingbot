@@ -45,10 +45,11 @@ class TestLocalBalancePreAdjust(IsolatedAsyncioWrapperTestCase):
         exchange.estimate_fee_pct = MagicMock(return_value=0.0)
         exchange.logger = MagicMock(return_value=MagicMock())
 
-        # Bind the real method to our mock
+        # Bind the real method to our mock, and the one that calculates what the order holds
         exchange._place_order_and_process_update = NonkycExchange._place_order_and_process_update.__get__(
             exchange, NonkycExchange
         )
+        exchange._new_creation_hold = NonkycExchange._new_creation_hold.__get__(exchange, NonkycExchange)
         return exchange
 
     def _make_order(self, trading_pair, trade_type, amount, price=Decimal("0")):
@@ -500,10 +501,11 @@ class TestBuyPreAdjustIncludesFee(IsolatedAsyncioWrapperTestCase):
         exchange.logger = MagicMock(return_value=MagicMock())
         exchange.estimate_fee_pct = MagicMock(return_value=0.0)
 
-        # Bind the real method to our mock
+        # Bind the real method to our mock, and the one that calculates what the order holds
         exchange._place_order_and_process_update = NonkycExchange._place_order_and_process_update.__get__(
             exchange, NonkycExchange
         )
+        exchange._new_creation_hold = NonkycExchange._new_creation_hold.__get__(exchange, NonkycExchange)
         return exchange
 
     def _make_order(self, trading_pair, trade_type, amount, price=Decimal("0")):

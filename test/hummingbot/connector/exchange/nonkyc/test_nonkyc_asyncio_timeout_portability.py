@@ -20,6 +20,7 @@ import hummingbot.connector.exchange.nonkyc.nonkyc_api_user_stream_data_source a
 import hummingbot.connector.exchange.nonkyc.nonkyc_exchange as exchange_module
 from hummingbot.connector.exchange.nonkyc.nonkyc_api_user_stream_data_source import NonkycAPIUserStreamDataSource
 from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
+from hummingbot.connector.exchange.nonkyc.nonkyc_web_utils import RequestGate
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 
@@ -117,7 +118,7 @@ class TestWsAuthTimeoutRetry(unittest.TestCase):
         data_source = NonkycAPIUserStreamDataSource(
             auth=auth,
             trading_pairs=["BTC-USDT"],
-            connector=MagicMock(),
+            connector=MagicMock(_request_gate=RequestGate()),  # HB-5.2c: the login passes the gate
             api_factory=MagicMock(),
         )
         data_source._sleep = AsyncMock()  # skip the real backoff sleeps

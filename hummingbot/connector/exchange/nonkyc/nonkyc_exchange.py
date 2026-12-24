@@ -47,6 +47,7 @@ class _TradeHistoryWalk:
     watermark: float  # where the watermark goes once the walk is complete
     skip: int = 0
     is_complete: bool = False
+    names_every_order: bool = True  # False once a row does not say which order it belongs to
 
 
 @dataclass
@@ -56,7 +57,7 @@ class _Misses:
     count: int = 0
     first: float = 0.0  # when the first of them began
     not_before: float = 0.0  # none counts before this time
-    trades_read: bool = False  # whether a bulk poll was complete since the first of them
+    trades_read: bool = False  # whether the last complete bulk poll since the first of them has named every order
 
 
 @dataclass
@@ -662,6 +663,14 @@ class NonkycExchange(ExchangePyBase):
 
     def _is_request_exception_related_to_time_synchronizer(self, request_exception: Exception):
         error_description = str(request_exception).lower()
+        # True sends the request a second time, and a creation is sent only once. What the text of its answer says about
+        # the clock holds back no other order either. The error that RESTAssistant raises for an answer names the HTTP
+        # status and the request. One without a status comes from the connection (a TimeoutError is an OSError too) and
+        # can be that of a creation.
+        is_without_answer = (isinstance(request_exception, (aiohttp.ClientError, OSError))
+                             and "http status is" not in error_description)
+        if is_without_answer or CONSTANTS.CREATE_ORDER_PATH_URL in error_description:
+            return False
         # A request TIMEOUT is a latency problem, not a clock/nonce problem. The exclusion is
         # checked FIRST: "timeout"/"timed out" contain the substring "time" and previously
         # triggered the 2s private-REST nonce cooldown plus a time-sync retry on every REST
@@ -676,14 +685,6 @@ class NonkycExchange(ExchangePyBase):
         )
         if is_time_related:
             self._on_nonce_error_detected()
-            # True sends the request a second time, and a creation is sent only once. Only an answer can complain about
-            # the clock, and the error that RESTAssistant raises for one names its HTTP status and the request. An error
-            # without a status comes from the connection (a TimeoutError is an OSError too). It does not name the
-            # request, so no request is repeated for it.
-            is_without_answer = (isinstance(request_exception, (aiohttp.ClientError, OSError))
-                                 and "http status is" not in error_description)
-            if is_without_answer or CONSTANTS.CREATE_ORDER_PATH_URL in error_description:
-                return False
         return is_time_related
 
     def _is_order_not_found_during_status_update_error(self, status_update_exception: Exception) -> bool:
@@ -763,10 +764,13 @@ class NonkycExchange(ExchangePyBase):
                            trade_type: TradeType,
                            order_type: OrderType,
                            price: Decimal,
+                           creation_hold: Optional[_CreationHold] = None,
                            **kwargs) -> Tuple[str, float]:
         """
         Creates the order. Raises if it was not sent or if the exchange has rejected it. If nobody can say whether the
         exchange has it, the order is kept with the exchange id "UNKNOWN" and looked up by its client order id.
+
+        :param creation_hold: what the order holds of the balance, see _place_order_and_process_update
         """
         amount_str = f"{amount:f}"
         type_str = NonkycExchange.nonkyc_order_type(order_type)
@@ -782,9 +786,10 @@ class NonkycExchange(ExchangePyBase):
             price_str = f"{price:f}"
             api_params["price"] = price_str
 
-        t_start = time.monotonic()
-        hold = self._new_creation_hold(trading_pair, trade_type, amount, price)
+        hold = creation_hold or self._new_creation_hold(trading_pair, trade_type, amount, price)
         self._creations_in_progress[order_id] = hold
+        self._save_unanswered_creation(order_id)
+        t_start = time.monotonic()
         try:
             order_result = await self._api_post(
                 path_url=CONSTANTS.CREATE_ORDER_PATH_URL,
@@ -843,6 +848,23 @@ class NonkycExchange(ExchangePyBase):
         except Exception:
             pass
         return o_id, transact_time
+
+    def _save_unanswered_creation(self, order_id: str):
+        """The recorder saves the state of the connector when an order was created, and that is known only when the
+        creation is answered. A restart before that must find the order too, so the state is saved before it is sent."""
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        recorder = MarketsRecorder._shared_instance
+        if recorder is None or self not in recorder._markets:
+            return
+        try:
+            with recorder.sql_manager.get_new_session() as session:
+                with session.begin():
+                    recorder.save_market_states(recorder.config_file_path, self, session=session)
+        except Exception as error:
+            self.logger().warning(
+                f"Order {order_id} could not be saved before it is sent. A restart before its creation is answered "
+                f"would forget it: {error!r}")
 
     @staticmethod
     def _is_creation_outcome_unknown(error: Exception) -> bool:
@@ -944,7 +966,9 @@ class NonkycExchange(ExchangePyBase):
                 raise Exception(
                     f"Order creation blocked: balance settling in progress "
                     f"(elapsed={elapsed:.1f}s). Waiting for REST balance sync after reconnect.")
-        exchange_order_id = await super()._place_order_and_process_update(order, **kwargs)
+        # Calculated once and before the order is sent: the rates of the account can change until it is answered.
+        hold = self._new_creation_hold(order.trading_pair, order.trade_type, order.amount, order.price)
+        exchange_order_id = await super()._place_order_and_process_update(order, creation_hold=hold, **kwargs)
         if order.current_state in self._FINAL_ORDER_STATES:
             return exchange_order_id  # it has ended before its creation was answered, so there is nothing to hold
 
@@ -985,22 +1009,11 @@ class NonkycExchange(ExchangePyBase):
             else:
                 # Buy order: exchange holds quote asset (amount * price + fee)
                 current = self._account_available_balances.get(quote_asset, Decimal("0"))
-                notional = order.amount * order.price
-                # Include estimated quote-side fee in hold amount.
-                # Use taker fee (conservative — covers both maker and taker fills).
-                fee_pct = Decimal("0")
-                if self._trading_fees:
-                    fee_pct = self._trading_fees.get("taker_fee", Decimal("0"))
-                if fee_pct == Decimal("0"):
-                    # Fallback to estimate
-                    fee_pct = Decimal(str(self.estimate_fee_pct(is_maker=False)))
-                fee_amount = notional * fee_pct
-                hold_amount = notional + fee_amount
-                adjusted = max(Decimal("0"), current - hold_amount)
+                adjusted = max(Decimal("0"), current - hold.amount)
                 if adjusted != current:
                     self.logger().debug(
                         f"Local balance pre-adjust: BUY {quote_asset} "
-                        f"notional={notional} fee={fee_amount} total_hold={hold_amount}, "
+                        f"notional={order.amount * order.price} total_hold={hold.amount}, "
                         f"available {current} -> {adjusted} (pending WS confirmation)"
                     )
                     self._account_available_balances[quote_asset] = adjusted
@@ -1020,14 +1033,16 @@ class NonkycExchange(ExchangePyBase):
 
     def _new_creation_hold(
             self, trading_pair: str, trade_type: TradeType, amount: Decimal, price: Optional[Decimal]) -> _CreationHold:
-        """What the exchange reserves for an order, as in the first hold of _place_order_and_process_update: for a
-        purchase with the taker fee. A market buy has no price and gets no hold (NKC-6)."""
+        """What the exchange reserves for an order: for a purchase with the taker fee, which covers both maker and taker
+        fills. A market buy has no price and gets no hold (NKC-6)."""
         base_asset, quote_asset = split_hb_trading_pair(trading_pair)
         if trade_type is TradeType.SELL:
             return _CreationHold(base_asset, amount)
         if price is None or price.is_nan():
             return _CreationHold(quote_asset, Decimal("0"))
-        fee_pct = self._trading_fees.get("taker_fee") or Decimal(str(self.estimate_fee_pct(is_maker=False)))
+        fee_pct = self._trading_fees.get("taker_fee")
+        if fee_pct is None:  # a rate of zero is a rate, too
+            fee_pct = Decimal(str(self.estimate_fee_pct(is_maker=False)))
         return _CreationHold(quote_asset, amount * price * (1 + fee_pct))
 
     def _less_creation_holds(self, asset: str, available: Decimal, request: Optional[int] = None) -> Decimal:
@@ -1066,10 +1081,10 @@ class NonkycExchange(ExchangePyBase):
             self._oldest_usable_balance_request = request
 
     def _classify_order_error(self, exception: Exception) -> Tuple[str, str]:
-        """The error counter and the name for an error of a creation. A lost connection also starts the pause that
-        _place_order_and_process_update makes before the next order."""
+        """The error counter and the name for an error of a creation, for the log. A lost connection also starts the
+        pause that _place_order_and_process_update makes before the next order. The text of an answer never does."""
         error_str = str(exception).lower()
-        if "serverdisconnectederror" in error_str or "server disconnected" in error_str:
+        if isinstance(exception, aiohttp.ServerDisconnectedError):
             self._last_server_disconnect_time = time.time()
             return "rest_5xx", "Server disconnected"
         if "insufficient" in error_str or "20001" in str(exception):
@@ -1535,6 +1550,28 @@ class NonkycExchange(ExchangePyBase):
         for trading_rule in trading_rules_list:
             self._trading_rules[trading_rule.trading_pair] = trading_rule
 
+    def _get_poll_interval(self, timestamp: float) -> float:
+        # A live user stream makes the polls rare. The minute of the one status request while the API key is blocked
+        # would then end just after such a poll, and the request would wait for the next one.
+        return self.SHORT_POLL_INTERVAL if self._request_gate.is_key_blocked else super()._get_poll_interval(timestamp)
+
+    async def _update_time_synchronizer(self, pass_on_non_cancelled_error: bool = False):
+        if self._request_gate.is_closed:
+            return  # the last known offset stays
+        # A request that fails raises nothing here: the synchronizer logs the error and keeps the last known offset.
+        await self._time_synchronizer.update_server_time_offset_with_time_provider(
+            time_provider=web_utils.get_current_server_time(
+                throttler=self._throttler, domain=self.domain, request_gate=self._request_gate))
+
+    async def _make_network_check_request(self):
+        try:
+            await super()._make_network_check_request()
+        except Exception:
+            # An exchange that asks for a pause has just answered. The connector would be stopped otherwise, and with it
+            # the status requests and the user stream.
+            if not self._request_gate.is_closed:
+                raise
+
     async def _status_polling_loop_fetch_updates(self):
         if self._request_gate.is_key_blocked:
             await self._update_orders()  # nothing else is sent then
@@ -1900,6 +1937,7 @@ class NonkycExchange(ExchangePyBase):
                     return False
                 except Exception as row_error:
                     self._set_trade_row_aside(trade, row_error)
+                    walk.names_every_order = walk.names_every_order and self._names_an_order(trade)
             # The id of an order can have been put in doubt since this poll began (see _doubt_exchange_order_id).
             self._hold_watermark(walk, [order for order in self._order_tracker.all_fillable_orders.values()
                                         if order.exchange_order_id == self.UNKNOWN_EXCHANGE_ORDER_ID])
@@ -1908,7 +1946,7 @@ class NonkycExchange(ExchangePyBase):
                 self._last_fills_poll_timestamp = poll_timestamp if math.isfinite(poll_timestamp) else 0.0
                 self._fill_recovery_pending = False
                 for misses in self._misses.values():
-                    misses.trades_read = True
+                    misses.trades_read = walk.names_every_order
                 return True
 
         self._fill_walk = walk
@@ -1990,9 +2028,6 @@ class NonkycExchange(ExchangePyBase):
         poll pair -- and dedupes by trade id so each trade is processed exactly once. This eliminates both the
         cross-pair fill leak and the duplicate-fill re-insert. Raises if the row cannot be used.
         """
-        trade_id = self._read_id(trade, "id")
-        if self._is_trade_processed(trade_id):
-            return
         exchange_order_id = self._read_id(trade, "orderid")
         if exchange_order_id not in order_by_exchange_id_map and exchange_order_id not in self._exchange_order_ids:
             return  # not an order of this bot: the account can be shared
@@ -2001,7 +2036,12 @@ class NonkycExchange(ExchangePyBase):
         # order after 30 seconds, and an order can get its exchange id while the pages are read.
         tracked_order = self._order_tracker.all_fillable_orders_by_exchange_order_id.get(exchange_order_id)
         if tracked_order is not None:
-            self._misses.pop(tracked_order.client_order_id, None)  # also if the row turns out to be unusable
+            # The row shows that the exchange has the order, also if nothing is new in it or it cannot be used.
+            self._misses.pop(tracked_order.client_order_id, None)
+        trade_id = self._read_id(trade, "id")
+        if self._is_trade_processed(trade_id):
+            return
+        if tracked_order is not None:
             # Fill for a currently-tracked order. The ORDER (not the poll pair) is
             # authoritative for the trading pair.
             self._order_tracker.process_trade_update(self._trade_update_from_row(trade, tracked_order, resolved_pair))
@@ -2096,6 +2136,22 @@ class NonkycExchange(ExchangePyBase):
             raise ValueError(f"its {field} is {value!r}")
         return str(value)
 
+    @staticmethod
+    def _read_text(data: Dict[str, Any], field: str) -> str:
+        """Returns the text in a field of an answer. Raises if there is none."""
+        value = data[field]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"its {field} is {value!r}")
+        return value
+
+    @classmethod
+    def _names_an_order(cls, trade: Any) -> bool:
+        """False if a row of the account trades does not say whose trade it is. It can be the trade of any order then."""
+        try:
+            return bool(cls._read_id(trade, "orderid"))
+        except (KeyError, TypeError, ValueError):
+            return False
+
     async def _check_names_order(self, order: InFlightOrder, order_data: Dict[str, Any]):
         """
         Raises if an answer or message that was taken for this order names another one, or none. It must not be used in
@@ -2181,7 +2237,7 @@ class NonkycExchange(ExchangePyBase):
             "orderid": report.get("id"),
             "price": report.get("tradePrice"),
             "quantity": report.get("tradeQuantity"),
-            "timestamp": report.get("updatedAt"),
+            "timestamp": report.get("updatedAt"),  # nobody has seen yet in which form `tradeTime` comes
         }
         try:
             return self._trade_update_from_row(trade, order, resolved_pair=None, source_channel="ws")
@@ -2350,6 +2406,7 @@ class NonkycExchange(ExchangePyBase):
                 raise ValueError(f"its status is {order_data['status']!r}, its trades are {order_data['trades']!r}")
             self._read_number(order_data, "executedQuantity")
             self._read_number(order_data, "updatedAt")
+            self._read_text(order_data["market"], "symbol")
         except Exception as error:
             if not self._is_order_not_found_during_status_update_error(status_update_exception=error):
                 self._misses.pop(order.client_order_id, None)  # only answers in a row count that do not find the order
@@ -2364,6 +2421,8 @@ class NonkycExchange(ExchangePyBase):
                 trade = {**row, "orderid": order_data["id"], "timestamp": row["createdAt"]}
                 if self._read_id(trade, "id") in trade_updates:
                     continue
+                for field in ("side", "triggeredBy"):  # maker or taker
+                    self._read_text(trade, field)
                 unapplied_quantity = sum(
                     (update.fill_base_amount for trade_id, update in trade_updates.items()
                      if trade_id not in order.order_fills), Decimal("0"))
@@ -2426,16 +2485,17 @@ class NonkycExchange(ExchangePyBase):
         exchange_order_id = str(exchange_order_id)
         if not exchange_order_id or exchange_order_id == self.UNKNOWN_EXCHANGE_ORDER_ID:
             return
-        if tracked_order.exchange_order_id is None:
+        known_id = tracked_order.exchange_order_id
+        if known_id in self._NO_EXCHANGE_ORDER_ID:
             tracked_order.update_exchange_order_id(exchange_order_id)
-        elif tracked_order.exchange_order_id == self.UNKNOWN_EXCHANGE_ORDER_ID:
-            tracked_order.update_exchange_order_id(exchange_order_id)
-            # The recorder tells the connector about an order when it is created, and this one was created without its
-            # id. A trade that comes after the tracker has forgotten the order would look like one of somebody else.
-            self._exchange_order_ids[exchange_order_id] = tracked_order.client_order_id
-            self.logger().info(
-                f"Repaired exchange order id for {tracked_order.client_order_id}: "
-                f"{self.UNKNOWN_EXCHANGE_ORDER_ID} -> {exchange_order_id}")
+            if known_id is not None:
+                # The recorder tells the connector about an order when it is created, and this one was created without
+                # its id. A trade that comes after the tracker has forgotten the order would look like one of somebody
+                # else.
+                self._exchange_order_ids[exchange_order_id] = tracked_order.client_order_id
+                self.logger().info(
+                    f"Repaired exchange order id for {tracked_order.client_order_id}: "
+                    f"{known_id!r} -> {exchange_order_id}")
         self._settle_creation_holds()
 
     def _doubt_exchange_order_id(self, order: InFlightOrder, other_id: str):
@@ -2632,15 +2692,22 @@ class NonkycExchange(ExchangePyBase):
         if not isinstance(entries, list):
             raise IOError(f"the answer of {CONSTANTS.ACCOUNT_ORDERS_PATH_URL} is not a list but {type(entries).__name__}")
         is_complete = len(entries) < CONSTANTS.ACCOUNT_ORDERS_LIMIT
+        active_order, other_entries = None, []
         for entry in entries:
             try:
                 has_client_order_id = entry["userProvidedId"] not in (None, "")
                 if (self._read_id(entry, "id") == order.exchange_order_id
                         or has_client_order_id and self._read_id(entry, "userProvidedId") == order.client_order_id):
-                    return entry
+                    active_order = active_order or entry
+                else:
+                    other_entries.append(entry)
             except (KeyError, TypeError, ValueError) as reason:
                 self.logger().debug(f"An entry of the active orders cannot be read ({reason!r}): {entry}")
                 is_complete = False
+        # The list can also show another order that was not found before. The caller judges the entry of this one.
+        await self._note_reported_executions(other_entries)
+        if active_order is not None:
+            return active_order
         if not is_complete:
             raise ValueError("the list of active orders may be incomplete")
         return None

@@ -342,6 +342,7 @@ class TestMarketBuyPreAdjust(_Base):
         exchange.logger = MagicMock(return_value=MagicMock())
         exchange._place_order_and_process_update = (
             NonkycExchange._place_order_and_process_update.__get__(exchange, NonkycExchange))
+        exchange._new_creation_hold = NonkycExchange._new_creation_hold.__get__(exchange, NonkycExchange)
         return exchange
 
     def _market_buy_order(self, price):

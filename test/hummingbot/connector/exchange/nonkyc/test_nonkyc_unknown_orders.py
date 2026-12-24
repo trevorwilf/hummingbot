@@ -8,6 +8,7 @@ import json
 from collections import deque
 from decimal import Decimal
 from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_fill_recovery import (
+    NOW,
     PAIR,
     SYMBOL,
     _FakeNonkyc,
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
+from sqlalchemy.exc import OperationalError
 
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS, nonkyc_web_utils as web_utils
@@ -27,8 +29,9 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.event.event_logger import EventLogger
 from hummingbot.core.event.events import MarketEvent
+from hummingbot.model.order import Order
 
-UNKNOWN = NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID
+UNKNOWN =NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID
 STATE_KEY = NonkycExchange._PROCESSED_TRADE_IDS_STATE_KEY
 HOLD_KEY = NonkycExchange._CREATION_HOLD_STATE_KEY
 
@@ -247,6 +250,32 @@ class TestCreation(_UnknownOrdersTestCase):
         self.assert_failed_once("c-2")
         self.assertIn("c-1", self.ex.in_flight_orders)
 
+    def answer_through_the_real_request(self, *answers):
+        """The creations go through the request method of the connector here, which looks at the errors, too."""
+        del self.ex._api_post
+        self.ex._update_time_synchronizer = AsyncMock()
+        assistant = SimpleNamespace(execute_request=AsyncMock(side_effect=answers))
+        self.ex._web_assistants_factory = MagicMock()
+        self.ex._web_assistants_factory.get_rest_assistant = AsyncMock(return_value=assistant)
+        return assistant
+
+    async def test_the_text_of_a_refusal_does_not_hold_back_the_next_order(self):
+        for text in ("Server disconnected", "ServerDisconnectedError", "Invalid nonce", "Your timestamp is too old",
+                     "Check the time of your clock"):
+            for refusal in (http_error(400, error_answer(10001, text)), error_answer(10001, text)):
+                with self.subTest(refusal=refusal):
+                    self.start_over()
+                    assistant = self.answer_through_the_real_request(refusal, {"id": "EX-2", "createdAt": 1})
+
+                    await self.create(None)
+                    self.assert_failed_once()
+                    self.assertEqual(0, self.ex._last_server_disconnect_time)
+                    self.assertEqual(0, self.ex._nonce_error_cooldown_until)
+
+                    await self.create(None, client_id="c-2")
+                    self.assertEqual(2, assistant.execute_request.await_count)
+                    self.assertEqual("EX-2", self.ex.in_flight_orders["c-2"].exchange_order_id)
+
     async def test_a_creation_is_sent_only_once(self):
         # An error that mentions the time counts as a wrong clock. Other requests are sent again then, a creation never.
         for error, is_kept in (
@@ -260,16 +289,13 @@ class TestCreation(_UnknownOrdersTestCase):
                 (http_error(401, "Invalid nonce"), False)):
             with self.subTest(error=error):
                 self.start_over()
-                del self.ex._api_post
-                self.ex._update_time_synchronizer = AsyncMock()
-                assistant = SimpleNamespace(execute_request=AsyncMock(side_effect=error))
-                self.ex._web_assistants_factory = MagicMock()
-                self.ex._web_assistants_factory.get_rest_assistant = AsyncMock(return_value=assistant)
+                assistant = self.answer_through_the_real_request(error, error)
 
                 await self.create(None)
 
                 self.assertEqual(1, assistant.execute_request.await_count)
                 self.assertEqual(is_kept, "c-1" in self.ex.in_flight_orders)
+                self.assertEqual(0, self.ex._nonce_error_cooldown_until)
 
     async def test_an_answer_without_a_time_does_not_lose_the_id(self):
         for changes in ({}, {"createdAt": None}, {"createdAt": "yesterday"}):
@@ -359,6 +385,32 @@ class TestTheHoldOfAnUnknownCreation(_UnknownOrdersTestCase):
         self.assertEqual({}, self.ex._trading_fees)
         await self.look()
         self.assert_available("899.7")
+
+    async def test_the_rates_change_before_the_creation_is_answered(self):
+        self.ex._trading_fees = {"maker_fee": Decimal("0.001"), "taker_fee": Decimal("0.003")}
+        pending = asyncio.get_running_loop().create_future()
+        creation = asyncio.ensure_future(self.create(pending))
+        await self.let_the_tracker_finish()
+        self.ex._trading_fees = {"maker_fee": Decimal("0.004"), "taker_fee": Decimal("0.005")}
+        pending.set_exception(asyncio.TimeoutError())
+        await creation
+
+        self.assert_available("899.7")
+        self.ex._pre_adjusted_assets.clear()
+        await self.look()
+        self.assert_available("899.7")
+
+    async def test_a_taker_rate_of_zero_is_a_rate(self):
+        self.assertGreater(self.ex.estimate_fee_pct(is_maker=False), 0)  # the default, if no rate is known
+        self.ex._trading_fees = {"maker_fee": Decimal("0"), "taker_fee": Decimal("0")}
+        await self.create_unknown()
+        self.assert_available("900")
+        await self.look()
+        self.assert_available("900")
+
+        self.start_connector(self.ex.tracking_states)
+        await self.look()
+        self.assert_available("900")
 
     async def test_it_is_saved_while_the_creation_is_not_answered(self):
         self.ex._trading_fees = {"maker_fee": Decimal("0.001"), "taker_fee": Decimal("0.003")}
@@ -513,8 +565,8 @@ class TestTheHoldOfAnUnknownCreation(_UnknownOrdersTestCase):
         self.assert_available("899.85")
 
     async def test_it_outlives_a_restart(self):
-        # The state is one of a build that does not save the hold.
-        for exchange_id in (UNKNOWN, None):
+        # The state is one of a build that does not save the hold. The fork took an empty id as it came.
+        for exchange_id in (UNKNOWN, None, ""):
             with self.subTest(exchange_id=exchange_id):
                 self.start_over()
                 self.track(exchange_id=exchange_id, amount="10")
@@ -523,6 +575,14 @@ class TestTheHoldOfAnUnknownCreation(_UnknownOrdersTestCase):
                 self.start_connector(states)
                 await self.look()
                 self.assert_held_back()
+
+                # The order is live after all.
+                self.set_order_status("Active", "0")
+                self.exchange.balances["USDT"] = ("899.85", "100.15")
+                await self.look(after=120)
+                self.assertEqual("EX-1", self.ex.in_flight_orders["c-1"].exchange_order_id)
+                self.assertEqual({}, self.ex._creation_holds)
+                self.assert_available("899.85")
 
     async def test_a_sale_holds_the_base_asset(self):
         self.exchange.balances["XMR"] = ("50", "0")
@@ -559,7 +619,7 @@ class TestAnUnknownCreation(_UnknownOrdersTestCase):
 
     async def test_it_is_live_and_fills_before_it_is_found(self):
         order = await self.create(asyncio.TimeoutError())
-        self.exchange.trades += [self.row("t-1", quantity="4"), self.row("t-2", quantity="6", fee="0.07")]
+        self.exchange.trades += [self.row("t-1", quantity="4"), self.row("t-2", quantity="6", fee="0.07", age=-5)]
         self.set_order_status("Filled", "10")
 
         await self.look(after=20)
@@ -569,8 +629,10 @@ class TestAnUnknownCreation(_UnknownOrdersTestCase):
         self.assertEqual(Decimal("10"), self.completed.event_log[0].base_asset_amount)
         self.assertEqual([], self.failed.event_log)
         self.assertEqual(1, len(self.exchange.creations))
+        # Each fill has the time of its own trade, not the one of the order, of the request or of the last change.
+        self.assertAlmostEqual(self.now - 20, order.order_fills["t-1"].fill_timestamp, places=2)
         fill = order.order_fills["t-2"]
-        self.assertAlmostEqual(self.now - 20, fill.fill_timestamp, places=2)
+        self.assertAlmostEqual(self.now - 15, fill.fill_timestamp, places=2)
         self.assertEqual([("USDT", Decimal("0.07"))], [(fee.token, fee.amount) for fee in fill.fee.flat_fees])
 
     async def test_it_never_arrived(self):
@@ -733,15 +795,82 @@ class TestAnUnknownCreation(_UnknownOrdersTestCase):
         self.exchange.trades.append(self.row("t-1", quantity="4"))
         self.set_order_status("Active", "4")
         await self.look()  # it comes with the order
+        self.advance(5)
         await self.receive(self.report("Active", "4", trade_id="t-1", quantity="4"))  # then as a report
         await self.look(after=120)  # and then in the trades of the account
         self.assert_recorded_once(["t-1"])
         self.assertEqual(Decimal("4"), order.executed_amount_base)
+        self.assertAlmostEqual(NOW, order.order_fills["t-1"].fill_timestamp, places=2)
 
         self.start_connector(self.ex.tracking_states)
         await self.look(after=120)
         self.assertEqual([], self.recorded())
-        self.assertEqual(Decimal("4"), self.ex.in_flight_orders["c-1"].executed_amount_base)
+        order = self.ex.in_flight_orders["c-1"]
+        self.assertEqual(Decimal("4"), order.executed_amount_base)
+        self.assertAlmostEqual(NOW, order.order_fills["t-1"].fill_timestamp, places=2)
+
+    async def test_its_fill_comes_as_a_report_first(self):
+        order = await self.create(asyncio.TimeoutError())
+        self.exchange.trades.append(self.row("t-1", quantity="4", age=-3))
+        self.set_order_status("Active", "4")
+        self.advance(5)
+        await self.receive(self.report("Active", "4", trade_id="t-1", quantity="4"))
+        for _ in range(2):  # then it comes with the order and in the trades of the account
+            # `updatedAt` of the report is the time of the fill, see upgrade/NONKYC_CONTRACT.md about `tradeTime`.
+            self.assertAlmostEqual(NOW + 5, order.order_fills["t-1"].fill_timestamp, places=2)
+            self.assert_recorded_once(["t-1"])
+            await self.look(after=120)
+
+    async def test_the_recorder_has_it_before_it_is_sent(self):
+        # The bot stops while the creation is not answered. Nothing but the database of the recorder is left then.
+        self.create_database()
+        self.start_recorder()
+        self.ex._trading_fees = {"maker_fee": Decimal("0.001"), "taker_fee": Decimal("0.003")}
+        creation = asyncio.ensure_future(self.create(asyncio.get_running_loop().create_future()))
+        await self.let_the_tracker_finish()
+        self.assertEqual(1, len(self.exchange.creations))
+        self.assertEqual([], self.created.event_log)
+        creation.cancel()
+        await asyncio.gather(creation, return_exceptions=True)
+
+        self.start_connector()
+        del self.ex._update_balances  # here it is the real one
+        self.ex._balance_recheck_in_progress = True
+        self.start_recorder()
+        self.recorder.restore_market_states("fills.yml", self.ex)
+        order = self.ex.in_flight_orders["c-1"]
+        await self.look()
+        self.assert_kept()
+        self.assertEqual(Decimal("899.7"), self.ex.get_available_balance("USDT"))
+
+        self.set_order_status("Active", "0")
+        await self.look(after=10)
+        self.assert_kept()
+        self.assertEqual("EX-1", order.exchange_order_id)
+        self.assertEqual(1, len(self.exchange.creations))
+        self.assertEqual(1, len(self.created.event_log))
+        with self.sql.get_new_session() as session:
+            row = session.query(Order).one()
+            self.assertEqual(("c-1", "EX-1"), (row.id, row.exchange_order_id))
+
+    async def test_it_is_sent_also_if_the_recorder_cannot_save_it(self):
+        self.create_database()
+        self.start_recorder()
+        save_market_states = self.recorder.save_market_states
+
+        def fail_before_the_creation(*args, **kwargs):
+            if not self.exchange.creations:
+                raise OperationalError("INSERT", {}, Exception("database is locked"))
+            save_market_states(*args, **kwargs)
+
+        with patch.object(self.recorder, "save_market_states", fail_before_the_creation), \
+                self.assertLogs(self.ex.logger(), level="WARNING") as logs:
+            order = await self.create({"id": "EX-1", "createdAt": 1})
+
+        self.assertEqual(1, sum("could not be saved before it is sent" in line for line in logs.output))
+        self.assertEqual(1, len(self.exchange.creations))
+        self.assert_kept()
+        self.assertEqual("EX-1", order.exchange_order_id)
 
 
 class TestOrderNotFound(_UnknownOrdersTestCase):
@@ -982,6 +1111,61 @@ class TestOrderNotFound(_UnknownOrdersTestCase):
         await self.look(after=150)
         self.assert_recorded_once(["t-1"])
         self.assertEqual(1, len(self.completed.event_log))
+
+    async def test_a_trade_without_a_readable_id_shows_the_order_too(self):
+        for changes in ({"id": None}, {"id": ""}, {"id": ["t-1"]}, {}):
+            with self.subTest(changes=changes):
+                self.start_over()
+                self.track(amount="10")
+                await self.look(after=300)
+                await self.look(after=150)
+                self.assertEqual(2, self.misses())
+
+                trade = self.row("t-1", quantity="4")
+                del trade["id"]
+                self.exchange.trades.append({**trade, **changes})
+                await self.look(after=150)
+                self.assert_kept()
+                self.assertEqual(1, self.misses())  # the count has started over with the status request after that
+
+    async def test_a_trade_that_does_not_name_its_order_can_be_one_of_this_order(self):
+        # So nobody can say that the trades of the account do not show the order.
+        for changes in ({"orderid": None}, {"orderid": ""}, {"orderid": ["EX-1"]}, {}):
+            with self.subTest(changes=changes):
+                self.start_over()
+                await self.create(asyncio.TimeoutError())
+                await self.look(after=300)
+                trade = self.row("t-1", quantity="4")
+                del trade["orderid"]
+                self.exchange.trades.append({**trade, **changes})
+                await self.look(after=150, times=5)
+                self.assert_kept()
+                self.assertEqual(6, self.misses())
+
+                self.exchange.trades.clear()
+                await self.look(after=150)
+                self.assert_failed_once()
+
+    async def test_the_list_that_is_asked_for_one_order_shows_another_one(self):
+        # Neither order is found. The list has the second one, but only when it is asked for because of the first.
+        self.track(amount="10")
+        self.track("c-2", "EX-2", amount="10")
+        await self.look(after=300)
+        await self.look(after=150)
+        self.assertEqual((2, 2), (self.misses("c-1"), self.misses("c-2")))
+
+        lists = deque([[self.entry("c-2", "EX-2")], []])
+
+        async def next_list():
+            self.exchange.active_orders = lists.popleft()
+
+        self.exchange.before_list_answer = next_list
+        await self.look(after=150)
+
+        self.assertEqual(0, len(lists))
+        self.assert_failed_once("c-1")
+        self.assertIn("c-2", self.ex.in_flight_orders)
+        self.assertEqual(1, self.misses("c-2"))  # its count has started over
 
     async def test_a_partial_fill_between_two_misses_keeps_it(self):
         order = self.track(amount="10")

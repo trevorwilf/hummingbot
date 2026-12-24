@@ -87,9 +87,10 @@ class _FakeNonkyc:
     @staticmethod
     def trade_of_order(row):
         """A row of /account/trades as /getorderwithtrades has it: without `orderid` and `market`, and `timestamp` is
-        called `createdAt`."""
+        called `createdAt`. The other time is far off here, so that a fill with that one is noticed."""
         trade = {field: value for field, value in row.items() if field not in ("orderid", "market", "timestamp")}
-        return {**trade, "totalWithFee": "10.02", "createdAt": row["timestamp"], "updatedAt": row["timestamp"]}
+        updated_at = int((NOW + 30 * DAY) * 1e3)
+        return {**trade, "totalWithFee": "10.02", "createdAt": row["timestamp"], "updatedAt": updated_at}
 
     async def _account_trades(self, params):
         self.trade_requests.append(params)
@@ -140,6 +141,19 @@ class _FillRecoveryTestCase(IsolatedAsyncioWrapperTestCase):
         self.ex.add_listener(MarketEvent.OrderCancelled, self.cancelled)
         if saved_states is not None:
             self.ex.restore_tracking_states(json.loads(json.dumps(saved_states)))
+
+    def create_database(self):
+        """An empty database in memory, for the tests with the real recorder."""
+        engine = create_engine("sqlite:///:memory:")
+        HummingbotBase.metadata.create_all(engine)
+        self.addCleanup(engine.dispose)
+        self.sql = SimpleNamespace(get_new_session=lambda: Session(bind=engine))
+
+    def start_recorder(self):
+        self.recorder = MarketsRecorder(
+            sql=self.sql, markets=[self.ex], config_file_path="fills.yml", strategy_name="fills",
+            market_data_collection=MarketDataCollectionConfigMap(market_data_collection_enabled=False))
+        self.recorder.start()
 
     def advance(self, seconds):
         self.now += seconds
@@ -220,12 +234,14 @@ class _FillRecoveryTestCase(IsolatedAsyncioWrapperTestCase):
     def report(self, status, executed, trade_id=None, quantity="1", client_id="c-1", exchange_id="EX-1"):
         params = {
             "id": exchange_id, "userProvidedId": client_id, "symbol": SYMBOL, "side": "buy", "status": status,
-            "quantity": "10", "price": "10", "executedQuantity": executed, "reportType": "canceled",
-            "updatedAt": int(self.now * 1e3),
+            "quantity": "10", "price": "10", "executedQuantity": executed,
+            "reportType": "cancelled" if status == "Cancelled" else "update", "updatedAt": int(self.now * 1e3),
         }
         if trade_id is not None:
+            # `tradeTime` is published, but nobody has seen its form (upgrade/NONKYC_CONTRACT.md). It is not used, and it
+            # differs from `updatedAt` here so that a change of that is noticed.
             params.update({"reportType": "trade", "tradeId": trade_id, "tradeQuantity": quantity, "tradePrice": "10",
-                           "tradeFee": "0.02", "triggeredBy": "sell"})
+                           "tradeFee": "0.02", "triggeredBy": "sell", "tradeTime": int((self.now - 3) * 1e3)})
         return {"method": "report", "params": params}
 
     def recorded(self):
@@ -448,7 +464,8 @@ class TestFailures(_FillRecoveryTestCase):
         cases = [(field, value) for field, values in (
             ("id", (missing, None, "", [])),
             ("userProvidedId", ("c-2",)),
-            ("market", ({"id": "m-2", "symbol": "DASH/USDT"},)),
+            ("market", ({"id": "m-2", "symbol": "DASH/USDT"}, missing, None, {}, [], SYMBOL, {"id": "m-1"},
+                        {"id": "m-1", "symbol": None}, {"id": "m-1", "symbol": ""}, {"id": "m-1", "symbol": [SYMBOL]})),
             ("status", (missing, None, 7, ["Filled"])),
             ("executedQuantity", (missing, None, "", "abc", "NaN", True, [])),
             ("updatedAt", (missing, None, "never")),
@@ -485,6 +502,36 @@ class TestFailures(_FillRecoveryTestCase):
                     await self.status_cycle()
                     self.assert_recorded_once(["t-1"])
                     self.assertEqual("EX-1", order.exchange_order_id)
+                    self.assertEqual(1, len(self.completed.event_log))
+
+    async def test_a_trade_of_an_order_that_does_not_say_who_was_the_taker(self):
+        # The answer about the order has a good trade too, which is recorded. The other one holds back the end of the
+        # order until a later answer has it complete.
+        missing = object()
+        for field in ("side", "triggeredBy"):
+            for value in (missing, None, "", " ", 7, True, ["buy"]):
+                with self.subTest(field=field, value=value):
+                    self.exchange = _FakeNonkyc()
+                    self.start_connector()
+                    order = self.track(amount="10")
+                    self.set_order_status("Filled", "10")
+                    good, complete = self.row("t-1", quantity="4"), self.row("t-2", quantity="6")
+                    bad = {**complete, field: value}
+                    if value is missing:
+                        del bad[field]
+                    self.answer_the_next_order_request_with_trades(good, bad)
+
+                    await self.status_cycle()
+                    self.assert_recorded_once(["t-1"])
+                    self.assertFalse(self.ex._is_trade_processed("t-2"))
+                    self.assertTrue(order.is_open)
+
+                    self.exchange.trades += [good, complete]
+                    self.advance(120)
+                    self.exchange.next_answers.append(IOError("boom"))  # so the trade can come only with the order
+                    await self.status_cycle()
+                    self.assert_recorded_once(["t-1", "t-2"])
+                    self.assertFalse(order.order_fills["t-2"].is_taker)
                     self.assertEqual(1, len(self.completed.event_log))
 
     async def test_a_time_that_is_too_large_on_a_full_page(self):
@@ -869,17 +916,8 @@ class TestWhichOrderIsMeant(_FillRecoveryTestCase):
 class TestRecordedFills(_FillRecoveryTestCase):
     """With the real recorder and a database in memory. The connector knows a finished order only from there."""
 
-    def start_recorder(self):
-        self.recorder = MarketsRecorder(
-            sql=self.sql, markets=[self.ex], config_file_path="fills.yml", strategy_name="fills",
-            market_data_collection=MarketDataCollectionConfigMap(market_data_collection_enabled=False))
-        self.recorder.start()
-
     def start_with_an_empty_database(self):
-        engine = create_engine("sqlite:///:memory:")
-        HummingbotBase.metadata.create_all(engine)
-        self.addCleanup(engine.dispose)
-        self.sql = SimpleNamespace(get_new_session=lambda: Session(bind=engine))
+        self.create_database()
         self.exchange = _FakeNonkyc()
         self.start_connector()
         self.start_recorder()

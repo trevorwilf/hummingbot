@@ -244,6 +244,59 @@ class NonkycAPIUserStreamDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.assertFalse(gate.is_key_blocked)
         self.assertTrue(self.is_logged("INFO", "The API key is blocked. The next login is tried in 295 seconds."))
 
+    # HB-5.2c: the answer to a cancellation can say at any moment that the key is blocked. Nothing more is sent then. The
+    # error ends the connection, and the next one waits for the end of the pause (see above).
+
+    def _block_the_key(self, *_):
+        self.connector._request_gate.block_key()
+
+    async def test_no_login_if_the_key_is_blocked_while_connecting(self):
+        mock_ws = AsyncMock(spec=WSAssistant)
+        mock_ws.connect.side_effect = lambda **_: self._block_the_key()
+        self.data_source._api_factory = MagicMock()
+        self.data_source._api_factory.get_ws_assistant = AsyncMock(return_value=mock_ws)
+
+        with self.assertRaises(web_utils.RequestNotSentError):
+            await self.data_source._connected_websocket_assistant()
+
+        self.assertEqual(1, mock_ws.connect.await_count)
+        self.assertEqual(0, mock_ws.send.await_count)
+
+    async def test_no_second_login_if_the_key_is_blocked_after_the_first(self):
+        mock_ws = AsyncMock(spec=WSAssistant)
+
+        async def no_answer():
+            for message in ():
+                yield message
+
+        mock_ws.iter_messages.side_effect = no_answer
+        self.data_source._sleep = AsyncMock(side_effect=self._block_the_key)
+
+        with self.assertRaises(web_utils.RequestNotSentError):
+            await self.data_source._authenticate_ws_connection(mock_ws)
+
+        self.assertEqual(1, self.data_source._sleep.await_count)
+        self.assertEqual(1, mock_ws.send.await_count)
+
+    async def test_no_subscription_once_the_key_is_blocked(self):
+        sent_messages = []
+        mock_ws = self._ack_capable_ws(sent_messages)
+
+        async def block_and_acknowledge():
+            self._block_the_key()
+            yield MagicMock(data={"id": sent_messages[-1]["id"], "jsonrpc": "2.0", "result": []})
+
+        mock_ws.iter_messages.return_value = block_and_acknowledge()
+        with self.assertRaises(web_utils.RequestNotSentError):
+            await self.data_source._subscribe_channels(mock_ws)
+        # The exchange has not refused the balances, so they are not given up.
+        self.assertEqual([CONSTANTS.WS_METHOD_SUBSCRIBE_USER_ORDERS], [message["method"] for message in sent_messages])
+        self.assertFalse(self.is_logged("WARNING", "UNAVAILABLE"))
+
+        with self.assertRaises(web_utils.RequestNotSentError):
+            await self.data_source._subscribe_channels(mock_ws)
+        self.assertEqual(1, len(sent_messages))
+
     async def test_another_error_at_the_login_does_not_pause_the_connector(self):
         """HB-5.2c: only the code counts. The text of an error is not read."""
         for error in ({"code": 1002, "message": "1034"}, {"code": 1029, "message": "Too many attempts"},

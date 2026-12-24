@@ -116,7 +116,10 @@ class TestServerDisconnectBackoff(_BaseHardeningTest):
         self.assertEqual(self.exchange._SERVER_DISCONNECT_BACKOFF, 10.0)
 
     def test_disconnect_recorded_in_on_order_failure(self):
-        """ServerDisconnectedError in _on_order_failure should record timestamp."""
+        """ServerDisconnectedError in _on_order_failure should record timestamp. HB-5.2c: the type of the error decides.
+        The text can also be that of an answer of the exchange, and no text of an answer holds the next order back."""
+        from aiohttp import ServerDisconnectedError
+
         from hummingbot.core.data_type.common import OrderType, TradeType
         before = self.exchange._last_server_disconnect_time
         self.exchange._on_order_failure(
@@ -126,7 +129,7 @@ class TestServerDisconnectBackoff(_BaseHardeningTest):
             trade_type=TradeType.BUY,
             order_type=OrderType.LIMIT,
             price=Decimal("50000"),
-            exception=Exception("ServerDisconnectedError: connection lost"),
+            exception=ServerDisconnectedError(),
         )
         self._run_queued_order_update()
         self.assertGreater(self.exchange._last_server_disconnect_time, before)

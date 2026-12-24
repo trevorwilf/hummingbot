@@ -1,7 +1,8 @@
 """HB-5.2c: the pauses that NonKYC asks for (upgrade/NONKYC_CONTRACT.md, "Limits").
 
 After HTTP 429 the requests wait as long as `Retry-After` says. After code 1034 the API key is blocked: for five minutes
-nothing that needs it is sent but cancellations, and one request per minute for the status of an order.
+nothing is sent but cancellations, and one request per minute for the status of an order. A creation, the network check
+and the request for the time of the exchange never wait: they are not sent in either pause.
 """
 import asyncio
 import json
@@ -25,9 +26,13 @@ from bidict import bidict
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS, nonkyc_web_utils as web_utils
 from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
 from hummingbot.connector.time_synchronizer import TimeSynchronizer
+from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
 
 BALANCES = CONSTANTS.USER_BALANCES_PATH_URL
+INFO = CONSTANTS.PING_PATH_URL
+SERVER_TIME = CONSTANTS.SERVER_TIME_PATH_URL
+TICKERS = CONSTANTS.TICKER_BOOK_PATH_URL
 CREATE = CONSTANTS.CREATE_ORDER_PATH_URL
 CANCEL = CONSTANTS.CANCEL_ORDER_PATH_URL
 ONE_ORDER = CONSTANTS.ORDER_WITH_TRADES_PATH_URL
@@ -86,10 +91,11 @@ class TestRequestGate(IsolatedAsyncioWrapperTestCase):
         no_wait = patch.object(web_utils, "asyncio", SimpleNamespace(sleep=sleep))
         no_wait.start()
         self.addCleanup(no_wait.stop)
-        time_synchronizer = TimeSynchronizer()
-        time_synchronizer.add_time_offset_ms_sample(0)
+        self.time_synchronizer = TimeSynchronizer()
+        self.time_synchronizer.add_time_offset_ms_sample(0)
         self.factory = web_utils.build_api_factory(
-            time_synchronizer=time_synchronizer, auth=SimpleNamespace(rest_authenticate=sign), request_gate=self.gate)
+            time_synchronizer=self.time_synchronizer, auth=SimpleNamespace(rest_authenticate=sign),
+            request_gate=self.gate)
 
     async def request(self, path=BALANCES):
         """Sends a request through the whole chain. The answer comes from aioresponses."""
@@ -148,15 +154,45 @@ class TestRequestGate(IsolatedAsyncioWrapperTestCase):
     async def test_what_waits_after_429(self):
         await self.receive(429, retry_after="30")
 
-        # The price of an order would be old after the wait. Without an answer to the network check the connector stops.
+        # The price of an order would be old after the wait, the clock would be measured wrong, and the network check
+        # needs an answer soon.
         self.assertFalse(await self.passes(CREATE))
-        self.assertTrue(await self.passes(CONSTANTS.PING_PATH_URL, is_auth_required=False))
+        for path in (INFO, SERVER_TIME):
+            self.assertFalse(await self.passes(path, is_auth_required=False), path)
         self.assertEqual([], self.sleeps)
 
         self.assertTrue(await self.passes(CANCEL))
         self.assertEqual([30], self.sleeps)
         self.assertTrue(await self.passes(CREATE))
+        for path in (INFO, SERVER_TIME, TICKERS):
+            self.assertTrue(await self.passes(path, is_auth_required=False), path)
         self.assertEqual([30], self.sleeps)
+
+        await self.receive(429, retry_after="10")
+        self.assertTrue(await self.passes(TICKERS, is_auth_required=False))
+        self.assertEqual([30, 10], self.sleeps)
+
+    async def test_a_429_for_the_time_of_the_exchange_counts_too(self):
+        # The request for the time has its own chain. The connector sends it in every polling cycle, and before its first
+        # request.
+        self.time_synchronizer.clear_time_offset_ms_samples()
+        time_url = web_utils.public_rest_url(SERVER_TIME)
+        with aioresponses() as mock_api:
+            mock_api.get(time_url, status=429, headers={"Retry-After": "7"}, payload=error_answer(429))
+            mock_api.get(web_utils.private_rest_url(BALANCES), payload=[])
+            mock_api.get(time_url, payload={"serverTime": 1_790_000_000_000})
+
+            with self.assertLogs(web_utils.__name__, level="WARNING") as logs:
+                await self.request()
+            self.assertEqual(1, len(logs.output))
+            self.assertEqual([7], self.sleeps)
+
+            await self.receive(429, retry_after="5")
+            with self.assertRaises(web_utils.RequestNotSentError):
+                await web_utils.get_current_server_time(request_gate=self.gate)
+            self.now += 5
+            self.assertEqual(1_790_000_000_000, await web_utils.get_current_server_time(request_gate=self.gate))
+            self.assertEqual([7], self.sleeps)
 
     async def test_the_longest_wait_counts(self):
         await self.receive(429, retry_after="30")
@@ -192,8 +228,8 @@ class TestRequestGate(IsolatedAsyncioWrapperTestCase):
                      CONSTANTS.TRADING_FEES_PATH_URL):
             self.assertFalse(await self.passes(path), path)
         self.assertTrue(await self.passes(CONSTANTS.CANCEL_ALL_ORDERS_PATH_URL))
-        for path in (CONSTANTS.PING_PATH_URL, CONSTANTS.SERVER_TIME_PATH_URL, CONSTANTS.TICKER_BOOK_PATH_URL):
-            self.assertTrue(await self.passes(path, is_auth_required=False), path)
+        for path in (INFO, SERVER_TIME):
+            self.assertFalse(await self.passes(path, is_auth_required=False), path)
 
         asked_at = []
         for second in range(0, 300, 5):
@@ -208,7 +244,21 @@ class TestRequestGate(IsolatedAsyncioWrapperTestCase):
         self.now = 1300.0
         for path in (BALANCES, CREATE, ONE_ORDER, ONE_ORDER):
             self.assertTrue(await self.passes(path), path)
+        for path in (INFO, SERVER_TIME, TICKERS):
+            self.assertTrue(await self.passes(path, is_auth_required=False), path)
         self.assertEqual([], self.sleeps)
+
+    async def test_a_public_request_waits_until_the_key_is_free(self):
+        self.gate.block_key()
+        self.now += 100
+        self.assertTrue(await self.passes(TICKERS, is_auth_required=False))
+        self.assertEqual([200], self.sleeps)
+
+        # While it waits, the answer to a cancellation starts the five minutes again.
+        self.gate.block_key()
+        self.answers_while_waiting.append({"status": 400, "answer": error_answer(1034)})
+        self.assertTrue(await self.passes(TICKERS, is_auth_required=False))
+        self.assertEqual([200, 300, 300], self.sleeps)
 
     async def test_every_code_1034_starts_the_five_minutes_again(self):
         self.gate.block_key()
@@ -274,6 +324,28 @@ class TestTheConnector(_UnknownOrdersTestCase):
         self.assertEqual({CONSTANTS.ACCOUNT_TRADES_PATH_URL, f"{ONE_ORDER}/EX-1", f"{ONE_ORDER}/EX-2"},
                          {path for _, path in self.sent})
         self.assertEqual(1, self.ex._update_balances.await_count)
+
+    async def test_the_polling_loop_keeps_to_the_minute(self):
+        # The stream has just brought a message, so the loop looks for something to do only every two minutes otherwise.
+        self.track(amount="10")
+        self.set_order_status("Active", "0")
+        self.ex._user_stream_tracker = SimpleNamespace(last_recv_time=self.now + 3600)
+        self.assertEqual(self.ex.LONG_POLL_INTERVAL, self.ex._get_poll_interval(self.now))
+        self.ex.tick(self.now)
+        self.ex._request_gate.block_key()
+
+        polling = asyncio.ensure_future(self.ex._status_polling_loop())
+        for _ in range(299):
+            await self.let_the_tracker_finish()
+            self.advance(1)
+            self.ex.tick(self.now)
+        await self.let_the_tracker_finish()
+        polling.cancel()
+        await asyncio.gather(polling, return_exceptions=True)
+
+        self.assertEqual([(second, f"{ONE_ORDER}/EX-1") for second in (60, 120, 180, 240)], self.sent)
+        self.advance(1)
+        self.assertEqual(self.ex.LONG_POLL_INTERVAL, self.ex._get_poll_interval(self.now))
 
     async def test_the_status_request_finds_the_end_of_an_order(self):
         self.track(amount="10")
@@ -341,10 +413,65 @@ class TestTheConnector(_UnknownOrdersTestCase):
 
 class TestTheGateIsInPlace(IsolatedAsyncioWrapperTestCase):
 
+    def setUp(self):
+        super().setUp()
+        self.now = 1000.0
+        self.ex = NonkycExchange(
+            nonkyc_api_key="k", nonkyc_api_secret="s", trading_pairs=[PAIR], trading_required=False)
+        self.ex._set_trading_pair_symbol_map(bidict({SYMBOL: PAIR}))
+        self.ex._time_synchronizer.add_time_offset_ms_sample(0)
+        self.ex._request_gate._clock = lambda: self.now
+
+    @staticmethod
+    def count_requests(mock_api):
+        return sum(len(calls) for calls in mock_api.requests.values())
+
+    async def test_a_pause_is_no_lost_connection(self):
+        # The connector would be stopped otherwise. The exchange can be reached: it has just asked for the pause.
+        url = web_utils.public_rest_url(INFO)
+        with aioresponses() as mock_api:
+            mock_api.get(url, status=429, headers={"Retry-After": "30"}, payload=error_answer(429))
+            for _ in range(2):
+                self.assertEqual(NetworkStatus.CONNECTED, await self.ex.check_network())
+            self.assertEqual(1, self.count_requests(mock_api))
+
+            self.now += 30
+            self.ex._request_gate.block_key()
+            self.assertEqual(NetworkStatus.CONNECTED, await self.ex.check_network())
+            self.assertEqual(1, self.count_requests(mock_api))
+
+            # Without a pause an error is an error.
+            self.now += 300
+            for status in (429, 500):
+                mock_api.get(url, status=status)
+                self.assertEqual(NetworkStatus.NOT_CONNECTED, await self.ex.check_network())
+            mock_api.get(url, payload={})
+            self.assertEqual(NetworkStatus.CONNECTED, await self.ex.check_network())
+            self.assertEqual(4, self.count_requests(mock_api))
+
+    async def test_the_polling_loop_does_not_ask_for_the_time_in_a_pause(self):
+        url = web_utils.public_rest_url(SERVER_TIME)
+        offsets = self.ex._time_synchronizer._time_offset_ms
+        with aioresponses() as mock_api:
+            mock_api.get(url, status=429, headers={"Retry-After": "30"}, payload=error_answer(429))
+            for _ in range(2):
+                await self.ex._update_time_synchronizer()
+            self.assertEqual(1, self.count_requests(mock_api))
+
+            self.now += 30
+            self.ex._request_gate.block_key()
+            await self.ex._update_time_synchronizer()
+            self.assertEqual(1, self.count_requests(mock_api))
+            self.assertEqual([0], list(offsets))  # the last known one stays
+
+            self.now += 300
+            mock_api.get(url, payload={"serverTime": 1_790_000_000_000})
+            await self.ex._update_time_synchronizer()
+            self.assertEqual(2, self.count_requests(mock_api))
+            self.assertEqual(2, len(offsets))
+
     async def test_an_answer_with_code_1034_blocks_the_key_of_the_connector(self):
-        ex = NonkycExchange(nonkyc_api_key="k", nonkyc_api_secret="s", trading_pairs=[PAIR], trading_required=False)
-        ex._set_trading_pair_symbol_map(bidict({SYMBOL: PAIR}))
-        ex._time_synchronizer.add_time_offset_ms_sample(0)
+        ex = self.ex
         with aioresponses() as mock_api, self.assertLogs(web_utils.__name__, level="ERROR") as logs:
             mock_api.post(web_utils.private_rest_url(CREATE), status=400, payload=error_answer(1034))
             mock_api.post(web_utils.private_rest_url(CANCEL), payload={"success": True, "id": "EX-1"})

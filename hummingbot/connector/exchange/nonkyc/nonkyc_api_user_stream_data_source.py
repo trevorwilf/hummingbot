@@ -53,6 +53,14 @@ class NonkycAPIUserStreamDataSource(UserStreamTrackerDataSource):
         await self._authenticate_ws_connection(ws)
         return ws
 
+    async def _send_with_key(self, ws: WSAssistant, request: WSJSONRequest):
+        """Sends a request that needs the API key. The answer to a cancellation can say at any time that the key is
+        blocked. Nothing is sent then: the connection is given up, and the next one waits for the end of the pause."""
+        if self._connector._request_gate.is_key_blocked:
+            raise web_utils.RequestNotSentError(
+                f"{request.payload.get('method')} was not sent: the exchange has blocked the API key for a while.")
+        await ws.send(request)
+
     async def _subscribe_channels(self, websocket_assistant: WSAssistant):
         """
         Subscribes to user order reports and balance updates.
@@ -64,7 +72,7 @@ class NonkycAPIUserStreamDataSource(UserStreamTrackerDataSource):
             "params": {},
             "id": subscribe_request_id
         })
-        await websocket_assistant.send(subscribe_user_orders_request)
+        await self._send_with_key(websocket_assistant, subscribe_user_orders_request)
         # NKC-2: the subscription used to be fire-and-forget — a rejected subscribeReports
         # meant no real-time order/fill events with zero diagnostics. Validate the ack the
         # same way login is validated; a raise here propagates to the base listen loop,
@@ -86,11 +94,13 @@ class NonkycAPIUserStreamDataSource(UserStreamTrackerDataSource):
                     "params": {},
                     "id": self._next_ws_id()
                 })
-                await websocket_assistant.send(subscribe_user_balance_request)
+                await self._send_with_key(websocket_assistant, subscribe_user_balance_request)
                 self.logger().info(
                     "NonKYC private balance WebSocket: subscription REQUESTED "
                     "(will confirm on first balance event, REST polling active as fallback)"
                 )
+            except web_utils.RequestNotSentError:
+                raise  # the exchange has not refused it, so the next connection asks for it again
             except Exception as e:
                 self.logger().warning(
                     f"NonKYC private balance WebSocket: UNAVAILABLE (subscription request failed: {e}). "
@@ -162,7 +172,7 @@ class NonkycAPIUserStreamDataSource(UserStreamTrackerDataSource):
                 auth_payload = self._auth.generate_ws_authentication_message()
                 auth_request_id = auth_payload.get("id")  # Currently 99
                 auth_message: WSJSONRequest = WSJSONRequest(payload=auth_payload)
-                await ws.send(auth_message)
+                await self._send_with_key(ws, auth_message)
 
                 # Wait for auth response with hard timeout on silent sockets.
                 # async_timeout (not asyncio.timeout): asyncio.timeout needs Python >= 3.11
@@ -195,7 +205,7 @@ class NonkycAPIUserStreamDataSource(UserStreamTrackerDataSource):
                     raise asyncio.TimeoutError(
                         f"WS auth response not received within {base_timeout * attempt}s")
 
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, web_utils.RequestNotSentError):
                 raise
             except Exception as e:
                 # Auth explicitly failed (wrong credentials) — don't retry
