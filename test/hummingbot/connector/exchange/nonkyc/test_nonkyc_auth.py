@@ -2,21 +2,22 @@ import asyncio
 import hashlib
 import hmac
 import json
-from unittest import TestCase
+from test.isolated_asyncio_wrapper_test_case import LocalTestEventLoopWrapperTestCase
 from unittest.mock import MagicMock
 
 from hummingbot.connector.exchange.nonkyc.nonkyc_auth import NonkycAuth
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
 
 
-class NonkycAuthTests(TestCase):
+class NonkycAuthTests(LocalTestEventLoopWrapperTestCase):
 
     def setUp(self) -> None:
+        super().setUp()
         self._api_key = "testApiKey"
         self._secret = "testSecret"
 
     def async_run_with_timeout(self, coroutine, timeout: float = 1):
-        ret = asyncio.get_event_loop().run_until_complete(asyncio.wait_for(coroutine, timeout))
+        ret = self.local_event_loop.run_until_complete(asyncio.wait_for(coroutine, timeout))
         return ret
 
     def _generate_signature(self, data: str) -> str:

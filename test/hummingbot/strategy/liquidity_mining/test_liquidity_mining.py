@@ -1,5 +1,6 @@
 import unittest.mock
 from decimal import Decimal
+from test.isolated_asyncio_wrapper_test_case import LocalTestEventLoopWrapperTestCase
 from typing import Dict, List, Optional
 
 import pandas as pd
@@ -20,7 +21,7 @@ from hummingbot.strategy.liquidity_mining.liquidity_mining import LiquidityMinin
 from hummingbot.strategy.market_trading_pair_tuple import MarketTradingPairTuple
 
 
-class LiquidityMiningTest(unittest.TestCase):
+class LiquidityMiningTest(LocalTestEventLoopWrapperTestCase):
     start: pd.Timestamp = pd.Timestamp("2019-01-01", tz="UTC")
     end: pd.Timestamp = pd.Timestamp("2019-01-01 01:00:00", tz="UTC")
     start_timestamp: float = start.timestamp()
@@ -76,6 +77,7 @@ class LiquidityMiningTest(unittest.TestCase):
         return market, market_infos
 
     def setUp(self) -> None:
+        super().setUp()
         self.clock_tick_size = 1
         self.clock: Clock = Clock(ClockMode.BACKTEST, self.clock_tick_size, self.start_timestamp, self.end_timestamp)
 

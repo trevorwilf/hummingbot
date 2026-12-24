@@ -84,15 +84,19 @@ class LighterPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpetual
     # ── Factory ────────────────────────────────────────────────────────────────
 
     def create_exchange_instance(self):
-        return LighterPerpetualDerivative(
-            lighter_perpetual_l1_address="0xtest",
-            lighter_perpetual_api_key_index=1,
-            lighter_perpetual_api_public_key="0xpub",
-            lighter_perpetual_api_private_key="0xpriv",
-            trading_pairs=[self.trading_pair],
-            trading_required=True,
-            domain=self.domain,
-        )
+        # The tests also run without the optional package lighter-sdk.
+        with patch(
+            "hummingbot.connector.derivative.lighter_perpetual.lighter_perpetual_derivative.load_signer_client_class"
+        ):
+            return LighterPerpetualDerivative(
+                lighter_perpetual_l1_address="0xtest",
+                lighter_perpetual_api_key_index=1,
+                lighter_perpetual_api_public_key="0xpub",
+                lighter_perpetual_api_private_key="0xpriv",
+                trading_pairs=[self.trading_pair],
+                trading_required=True,
+                domain=self.domain,
+            )
 
     def exchange_symbol_for_tokens(self, base_token: str, quote_token: str) -> str:
         return base_token

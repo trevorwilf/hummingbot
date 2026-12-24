@@ -2,8 +2,6 @@ import asyncio
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
-from lighter import SignerClient
-
 from hummingbot.connector.constants import s_decimal_NaN
 from hummingbot.connector.derivative.lighter_perpetual import (
     lighter_perpetual_constants as CONSTANTS,
@@ -32,6 +30,7 @@ from hummingbot.connector.derivative.lighter_perpetual.lighter_perpetual_user_st
 from hummingbot.connector.derivative.position import Position
 from hummingbot.connector.perpetual_derivative_py_base import PerpetualDerivativePyBase
 from hummingbot.connector.trading_rule import TradingRule
+from hummingbot.connector.utilities.lighter_sdk import load_signer_client_class
 from hummingbot.connector.utils import get_new_numeric_client_order_id
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, TradeType
@@ -64,6 +63,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
         trading_required: bool = True,
         domain: str = CONSTANTS.DOMAIN,
     ):
+        self._signer_client_class = load_signer_client_class()
         self._l1_address = lighter_perpetual_l1_address
         self._account_index = None
         self._api_key_index = (
@@ -653,7 +653,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
             )
         client = None
         try:
-            client = SignerClient(
+            client = self._signer_client_class(
                 url=web_utils.public_rest_url(domain=self._domain),
                 account_index=self._account_index,
                 api_private_keys={self._api_key_index: self._api_private_key},

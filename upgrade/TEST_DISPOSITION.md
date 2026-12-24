@@ -560,6 +560,26 @@ New tests: `test/stack_files/test_owner_scripts.py` runs the three scripts whole
 
 What no test here can prove: that a real Docker builds the image. The stand-in only shows what the scripts ask for.
 
+### Changed by the brief's HB-6.4, tests that stand alone and the new package versions
+
+None of these tests was quarantined. Some failed when only a few files were run, because they relied on what an earlier
+test had left. Only their set-up changed: every name, class and assertion is the same, and so is the program.
+
+| File below `test/hummingbot/` | What was changed |
+|---|---|
+| `connector/exchange/mexc/test_mexc_auth.py`, `connector/exchange/nonkyc/test_nonkyc_auth.py`, `connector/exchange/nonkyc/test_nonkyc_phase7a.py`, `core/api_throttler/test_async_throttler.py`, `strategy/liquidity_mining/test_liquidity_mining.py` | Each test has an event loop of its own (`LocalTestEventLoopWrapperTestCase`). |
+| `connector/exchange/nonkyc/test_nonkyc_phase6.py` | The same. The price list that is kept for 30 seconds is also emptied before and after each test. |
+| `strategy/avellaneda_market_making/test_avellaneda_market_making.py` | The trading window of `test_calculate_reservation_price_and_optimal_spread_timeframe_constrained` ends at midnight, because the strategy refuses one that goes past it. |
+| `persistence/test_pg_integration.py` | All model classes are loaded before the tables are created. The gate has no PostgreSQL and skips these tests. |
+| `connector/exchange/lighter/test_lighter_exchange.py`, `connector/derivative/lighter_perpetual/test_lighter_perpetual_derivative.py` | The connector is created without the package lighter-sdk, which is optional now. |
+
+`test/conftest.py` is new. It adapts aioresponses to aiohttp 3.14 and does nothing with an older aiohttp.
+
+New tests: `client/test_lighter_is_optional.py`, `model/test_sql_connection_manager.py` and
+`test_a_long_answer_is_read_whole` in `core/web_assistant/connections/test_rest_connection.py`, all below
+`test/hummingbot/`; two tests of the version limits in `test/upgrade/test_dependency_lists.py`; one of the Dockerfile in
+`test/stack_files/test_owner_scripts.py`.
+
 ## HB-7, after the switch: open findings in executors the ladders do not use
 
 The owner has not used the grid, DCA, TWAP, XEMM or arbitrage executors, but might in the future. These findings of the last

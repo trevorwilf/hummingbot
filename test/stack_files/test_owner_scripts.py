@@ -398,6 +398,12 @@ class TestBuild(unittest.TestCase):
         for stage in ("builder", "release"):
             self.assertIn(f"FROM {pinned} AS {stage}\nENV CONDA_PLUGINS_USE_SHARDED_REPODATA=0\n", used)
 
+    def test_the_release_stage_installs_the_security_updates_first(self):
+        release = source_tree()["Dockerfile"].decode("utf-8").split(" AS release\n")[1]
+        commands = [command.strip() for command in run_instructions(release)[0][len("RUN "):].split("&&")]
+        self.assertEqual(["apt-get update", "apt-get upgrade -y"], commands[:2])
+        self.assertTrue(commands[2].startswith("apt-get install "), commands[2])
+
     def test_the_image_keeps_the_driver_and_the_dependency_checks(self):
         stand_ins = StandIns(self)
         self.assertEqual(0, build_image(stand_ins).returncode)

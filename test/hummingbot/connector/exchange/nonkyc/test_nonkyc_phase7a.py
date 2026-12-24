@@ -5,7 +5,7 @@ import hmac
 import json
 import unittest
 from decimal import Decimal
-from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
+from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase, LocalTestEventLoopWrapperTestCase
 from unittest.mock import MagicMock
 
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS
@@ -16,10 +16,11 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
 
 
-class TestPhase7APostAuth(unittest.TestCase):
+class TestPhase7APostAuth(LocalTestEventLoopWrapperTestCase):
     """7A-1: POST auth body canonicalization."""
 
     def setUp(self):
+        super().setUp()
         self._api_key = "testApiKey"
         self._secret = "testSecret"
         self._mock_time = MagicMock()
@@ -27,7 +28,7 @@ class TestPhase7APostAuth(unittest.TestCase):
         self.auth = NonkycAuth(self._api_key, self._secret, self._mock_time)
 
     def _run(self, coro):
-        return asyncio.get_event_loop().run_until_complete(asyncio.wait_for(coro, 1))
+        return self.local_event_loop.run_until_complete(asyncio.wait_for(coro, 1))
 
     def test_post_body_is_minified(self):
         """After rest_authenticate, request.data must have no spaces."""
@@ -70,10 +71,11 @@ class TestPhase7APostAuth(unittest.TestCase):
             self.assertEqual(body[key], parsed[key])
 
 
-class TestPhase7AGetAuth(unittest.TestCase):
+class TestPhase7AGetAuth(LocalTestEventLoopWrapperTestCase):
     """7A-2: GET auth param sorting."""
 
     def setUp(self):
+        super().setUp()
         self._api_key = "testApiKey"
         self._secret = "testSecret"
         self._mock_time = MagicMock()
@@ -81,7 +83,7 @@ class TestPhase7AGetAuth(unittest.TestCase):
         self.auth = NonkycAuth(self._api_key, self._secret, self._mock_time)
 
     def _run(self, coro):
-        return asyncio.get_event_loop().run_until_complete(asyncio.wait_for(coro, 1))
+        return self.local_event_loop.run_until_complete(asyncio.wait_for(coro, 1))
 
     def test_param_order_canonicalized_in_signature(self):
         """Params are sorted alphabetically before signing for canonical form.

@@ -59,8 +59,9 @@ ENV BUILD_DATE=${BUILD_DATE}
 
 ENV INSTALLATION_TYPE=docker
 
-# Install system dependencies
+# Install the pending security updates of the distribution, then the system dependencies
 RUN apt-get update && \
+    apt-get upgrade -y && \
     apt-get install -y sudo libusb-1.0 && \
     rm -rf /var/lib/apt/lists/*
 

@@ -25,7 +25,7 @@ Owner decisions referred to below:
 | `.gitignore` | 2 | Both hunks: fork entries, then upstream entries. |
 | `Makefile` | 1 | Fork side. The fork's `test` target selects by marker; upstream's only change in the hunk (dropping the `remote_iface` ignore) is already true of the fork side. |
 | `pyproject.toml` | 1 | Fork's three pytest markers, plus upstream's `timeout = 120`. Upstream's `timeout_method = "signal"` is left out: it needs SIGALRM, which Windows lacks. |
-| `setup/environment.yml` | 1 | Upstream's pip list (injective 1.14, decibel, aptos, solders, lighter) with the fork's comment and a single `aiomqtt>=2.0.0` line. |
+| `setup/environment.yml` | 1 | Upstream's pip list (injective 1.14, decibel, aptos, solders, lighter) with the fork's comment and a single `aiomqtt>=2.0.0` line. HB-6.4 raised the limits of six packages with known weaknesses and made lighter-sdk an optional extra in `setup.py`; `test/upgrade/test_dependency_lists.py` pins both. |
 
 ## Retired controllers (audited in HB-1.2)
 

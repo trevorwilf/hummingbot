@@ -17,8 +17,10 @@ dependencies:
   - pytest-asyncio>=0.16.0
   - pytest-timeout>=2.1.0
   - setuptools==80.8.0
+  - jaraco.context>=6.1.0
+  - wheel>=0.46.2
   ### Packages used within HB and helping reduce the footprint of pip-installed packages
-  - aiohttp>=3.8.5,<3.14  # aiohttp 3.14 requires a stream_writer arg that aioresponses 0.7.8 doesn't pass, breaking HTTP-mocked tests
+  - aiohttp>=3.14.4  # older ones have known weaknesses; test/conftest.py adapts aioresponses to aiohttp 3.14
   - asyncssh>=2.13.2
   - aioprocessing>=2.0.1
   - aioresponses>=0.7.4
@@ -28,7 +30,7 @@ dependencies:
   - bip-utils
   - brotli-python>=1.2.0  # aiohttp>=3.13.3 calls Decompressor.process(data, max_length); Brotli<1.2.0 takes only one arg
   - cachetools>=5.3.1
-  - cryptography>=41.0.2
+  - cryptography>=48.0.1
   - eth-account>=0.13.0
 #  - injective-py==1.12.*
   - libta-lib>=0.6.4
@@ -44,6 +46,7 @@ dependencies:
   - ptpython>3.0.25
   - pydantic>=2
   - pyjwt>=2.3.0
+  - pyopenssl>=26.5
   - pyperclip>=1.8.2
   - requests>=2.31.0
   - ruamel.yaml>=0.2.5
@@ -59,8 +62,7 @@ dependencies:
   - tqdm>=4.67.1
   - typer>=0.9.0
   - ujson>=5.7.0
-  # This needs to be restricted to <2.0 - tests fail otherwise
-  - urllib3>=1.26.15,<2.0
+  - urllib3>=2.8.0,<3
   - web3
   - xrpl-py==4.4.0
   - yaml>=0.2.5
@@ -74,4 +76,3 @@ dependencies:
     - decibel-python-sdk==0.2.1
     - aptos-sdk>=0.8.0
     - solders>=0.19.0
-    - lighter-sdk==1.1.2

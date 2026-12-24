@@ -3,7 +3,9 @@ PostgreSQL integration tests. Skipped unless HBOT_TEST_PG_URL is set.
 Run with:
     HBOT_TEST_PG_URL="postgresql+psycopg2://hbot:pass@localhost/hbot_test" python -m pytest test/hummingbot/persistence/test_pg_integration.py -v
 """
+import importlib
 import os
+import pkgutil
 import time
 import unittest
 import uuid
@@ -20,9 +22,12 @@ class TestPgIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from sqlalchemy import create_engine
-        from hummingbot.model import HummingbotBase
+        from hummingbot import model
+        # A table is known, and can be created, only after the module of its class has been loaded.
+        for module in pkgutil.iter_modules(model.__path__):
+            importlib.import_module(f"{model.__name__}.{module.name}")
         cls.engine = create_engine(PG_TEST_URL)
-        HummingbotBase.metadata.create_all(cls.engine)
+        model.HummingbotBase.metadata.create_all(cls.engine)
 
     @classmethod
     def tearDownClass(cls):

@@ -3,8 +3,8 @@ import logging
 import math
 import sys
 import time
-import unittest
 from decimal import Decimal
+from test.isolated_asyncio_wrapper_test_case import LocalTestEventLoopWrapperTestCase
 from typing import Dict, List
 from unittest.mock import patch
 
@@ -23,11 +23,10 @@ TEST_WEIGHTED_TASK_2_ID = "/weighted_task_2"
 logging.basicConfig(level=METRICS_LOG_LEVEL)
 
 
-class AsyncThrottlerUnitTests(unittest.TestCase):
+class AsyncThrottlerUnitTests(LocalTestEventLoopWrapperTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
-        cls.ev_loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
 
         cls.rate_limits: List[RateLimit] = [
             RateLimit(limit_id=TEST_POOL_ID, limit=1, time_interval=5.0),
@@ -46,6 +45,7 @@ class AsyncThrottlerUnitTests(unittest.TestCase):
 
     def setUp(self) -> None:
         super().setUp()
+        self.ev_loop: asyncio.AbstractEventLoop = self.local_event_loop
         self.throttler = AsyncThrottler(rate_limits=self.rate_limits)
         self._req_counters: Dict[str, int] = {limit.limit_id: 0 for limit in self.rate_limits}
         self.client_config_map = ClientConfigAdapter(ClientConfigMap())

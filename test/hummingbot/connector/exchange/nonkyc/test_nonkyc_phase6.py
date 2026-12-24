@@ -3,11 +3,11 @@ Phase 6 unit tests: Rate oracle source registration.
 
 Tests NonkycRateSource implementation and RATE_ORACLE_SOURCES registration.
 """
-import asyncio
 import json
 import re
 import unittest
 from decimal import Decimal
+from test.isolated_asyncio_wrapper_test_case import LocalTestEventLoopWrapperTestCase
 from typing import Awaitable
 from unittest.mock import AsyncMock, patch
 
@@ -19,11 +19,19 @@ from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.rate_oracle.rate_oracle import RATE_ORACLE_SOURCES
 
 
-class TestPhase6RateOracle(unittest.TestCase):
+class TestPhase6RateOracle(LocalTestEventLoopWrapperTestCase):
     """Tests for NonKYC rate oracle source."""
 
+    def setUp(self):
+        super().setUp()
+        # The price list is kept for 30 seconds under the address of its source. A new source can get the address of
+        # an old one, and with it the prices of an earlier test.
+        from hummingbot.core.rate_oracle.sources.nonkyc_rate_source import NonkycRateSource
+        NonkycRateSource.get_prices.cache_clear()
+        self.addCleanup(NonkycRateSource.get_prices.cache_clear)
+
     def async_run(self, coro: Awaitable):
-        return asyncio.get_event_loop().run_until_complete(coro)
+        return self.local_event_loop.run_until_complete(coro)
 
     # -- Test 1: NonKYC registered in RATE_ORACLE_SOURCES --
 

@@ -699,15 +699,28 @@ class AvellanedaMarketMakingUnitTests(unittest.TestCase):
         self.assertAlmostEqual(118.45210662343376, alpha, 3)
         self.assertAlmostEqual(3.3468695409821243, kappa, 3)
 
+    @staticmethod
+    def daily_window_around(moment: datetime.datetime) -> DailyBetweenTimesModel:
+        """From half an hour before to half an hour after, but within the day: a window past midnight is refused."""
+        half_an_hour = datetime.timedelta(minutes=30)
+        start = max(moment - half_an_hour, moment.replace(hour=0, minute=0, second=0, microsecond=0))
+        end = min(moment + half_an_hour, moment.replace(hour=23, minute=59, second=59, microsecond=0))
+        return DailyBetweenTimesModel(start_time=start.strftime("%H:%M:%S"), end_time=end.strftime("%H:%M:%S"))
+
+    def test_the_daily_window_of_these_tests_never_passes_midnight(self):
+        # The clock of the strategy starts at midnight UTC, so a machine in that zone needs the first case.
+        for clock_time in ("00:00:00", "00:10:00", "12:00:00", "23:45:00", "23:59:59"):
+            with self.subTest(clock_time=clock_time):
+                moment = datetime.datetime.fromisoformat(f"2019-01-01T{clock_time}")
+                window = self.daily_window_around(moment)
+                self.assertLessEqual(window.start_time, moment.time())
+                self.assertLessEqual(moment.time(), window.end_time)
+
     def test_calculate_reservation_price_and_optimal_spread_timeframe_constrained(self):
         # Init params
-        start_time = (
-            datetime.datetime.fromtimestamp(self.strategy.current_timestamp) - datetime.timedelta(minutes=30)
-        ).time().strftime("%H:%M:%S")
-        end_time = (
-            datetime.datetime.fromtimestamp(self.strategy.current_timestamp) + datetime.timedelta(minutes=30)
-        ).time().strftime("%H:%M:%S")
-        self.config_map.execution_timeframe_mode = DailyBetweenTimesModel(start_time=start_time, end_time=end_time)
+        self.config_map.execution_timeframe_mode = self.daily_window_around(
+            datetime.datetime.fromtimestamp(self.strategy.current_timestamp)
+        )
 
         # Simulate low volatility
         self.simulate_low_volatility(self.strategy)

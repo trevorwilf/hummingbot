@@ -269,7 +269,11 @@ class LighterExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests
     # Exchange construction & helpers
     # ----------------------------------------------------------------------------------
     def create_exchange_instance(self):
-        with patch.object(LighterExchange, "_create_signer_client", return_value=MockSignerClient()):
+        # The tests also run without the optional package lighter-sdk.
+        with (
+            patch("hummingbot.connector.exchange.lighter.lighter_exchange.load_signer_client_class"),
+            patch.object(LighterExchange, "_create_signer_client", return_value=MockSignerClient()),
+        ):
             exchange = LighterExchange(
                 lighter_l1_address=self.l1_address,
                 lighter_account_index=self.account_index,

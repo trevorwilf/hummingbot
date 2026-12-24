@@ -41,7 +41,7 @@ def main():
         ],
     }
     install_requires = [
-        "aiohttp>=3.8.5",
+        "aiohttp>=3.14.4",
         "aiomqtt>=2.0.0",
         "asyncssh>=2.13.2",
         "aioprocessing>=2.0.1",
@@ -54,7 +54,7 @@ def main():
         "bip-utils",
         "Brotli>=1.2.0",
         "cachetools>=5.3.1",
-        "cryptography>=41.0.2",
+        "cryptography>=48.0.1",
         "decibel-python-sdk==0.2.1",
         "eth-account>=0.13.0",
         "injective-py>=1.13",
@@ -83,7 +83,7 @@ def main():
         "tqdm>=4.67.1",
         "typer>=0.9.0",
         "ujson>=5.7.0",
-        "urllib3>=1.26.15,<2.0",
+        "urllib3>=2.8.0,<3",
         "web3",
         # Cap below 5.0.0: xrpl-py 5.0.0 (2026-06-03) is a breaking major bump that
         # removed require_kwargs_on_init from xrpl.models.utils, which xrpl_utils.py
@@ -91,7 +91,6 @@ def main():
         # hummingbot-api container) resolve 5.0.0 and crash on connector-settings load.
         "xrpl-py>=4.4.0,<5.0.0",
         "PyYaml>=0.2.5",
-        "lighter-sdk==1.1.2"
     ]
 
     # --- 1. Define Flags (But don't pass them to Cython yet) ---
@@ -166,6 +165,9 @@ def main():
         packages=packages,
         package_data=package_data,
         install_requires=install_requires,
+        # Only the connectors for the exchange Lighter use lighter-sdk. It has a compiled library with known
+        # weaknesses, and it requires a urllib3 below 2.1.0, which is older than the one above.
+        extras_require={"lighter": ["lighter-sdk==1.1.2"]},
         ext_modules=extensions,  # <--- Use the list we modified
         include_dirs=[
             np.get_include()

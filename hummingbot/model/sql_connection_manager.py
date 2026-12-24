@@ -110,6 +110,9 @@ class SQLConnectionManager(TransactionBase):
 
                         if target_tname is None or not fk_name:
                             continue
+                        # Another program, such as Hummingbot API, can have its tables in the same database.
+                        if target_tname not in self._metadata.tables:
+                            continue
 
                         fk_constraint = ForeignKeyConstraint((), (), name=fk_name)
                         Table(target_tname, MetaData(), fk_constraint)

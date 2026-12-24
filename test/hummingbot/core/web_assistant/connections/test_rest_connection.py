@@ -35,3 +35,14 @@ class RESTConnectionTest(IsolatedAsyncioWrapperTestCase):
 
         self.assertEqual(resp, j)
         await (client_session.close())
+
+    @aioresponses()
+    async def test_a_long_answer_is_read_whole(self, mocked_api):
+        # Above 64 KiB aiohttp pauses the connection. From aiohttp 3.14 on, that needs what test/conftest.py adds.
+        url = "https://www.test.com/url"
+        resp = {"text": "x" * 300_000}
+        mocked_api.get(url, body=json.dumps(resp).encode())
+
+        async with aiohttp.ClientSession() as client_session:
+            ret = await RESTConnection(client_session).call(RESTRequest(method=RESTMethod.GET, url=url))
+            self.assertEqual(resp, await ret.json())

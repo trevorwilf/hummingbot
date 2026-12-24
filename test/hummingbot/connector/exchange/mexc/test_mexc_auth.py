@@ -3,7 +3,7 @@ import hashlib
 import hmac
 import json
 from copy import copy
-from unittest import TestCase
+from test.isolated_asyncio_wrapper_test_case import LocalTestEventLoopWrapperTestCase
 from unittest.mock import MagicMock
 
 from typing_extensions import Awaitable
@@ -12,14 +12,15 @@ from hummingbot.connector.exchange.mexc.mexc_auth import MexcAuth
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
 
 
-class MexcAuthTests(TestCase):
+class MexcAuthTests(LocalTestEventLoopWrapperTestCase):
 
     def setUp(self) -> None:
+        super().setUp()
         self._api_key = "testApiKey"
         self._secret = "testSecret"
 
     def async_run_with_timeout(self, coroutine: Awaitable, timeout: float = 1):
-        ret = asyncio.get_event_loop().run_until_complete(asyncio.wait_for(coroutine, timeout))
+        ret = self.local_event_loop.run_until_complete(asyncio.wait_for(coroutine, timeout))
         return ret
 
     def test_rest_authenticate_get(self):

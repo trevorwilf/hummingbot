@@ -23,6 +23,7 @@ from hummingbot.connector.exchange.lighter.lighter_api_utils import (
 from hummingbot.connector.exchange.lighter.lighter_auth import LighterAuth
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.trading_rule import TradingRule
+from hummingbot.connector.utilities.lighter_sdk import load_signer_client_class
 from hummingbot.connector.utils import get_new_numeric_client_order_id
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, TradeType
@@ -55,6 +56,7 @@ class LighterExchange(ExchangePyBase):
         trading_required: bool = True,
         domain: str = CONSTANTS.DOMAIN,
     ):
+        self._signer_client_class = load_signer_client_class()
         self._l1_address = lighter_l1_address
         self._account_index = int(lighter_account_index) if lighter_account_index not in (None, "") else None
         self._api_key_index = int(lighter_api_key_index) if lighter_api_key_index not in (None, "") else None
@@ -512,13 +514,7 @@ class LighterExchange(ExchangePyBase):
             raise ValueError(
                 "Lighter trading requires an L1 address or account index, plus API key index and API private key."
             )
-        try:
-            from lighter import SignerClient
-        except ModuleNotFoundError as exc:
-            raise ModuleNotFoundError(
-                "The lighter-sdk package is required to use the Lighter connector."
-            ) from exc
-        return SignerClient(
+        return self._signer_client_class(
             url=web_utils.public_rest_url(domain=self._domain),
             account_index=self._account_index,
             api_private_keys={self._api_key_index: self._api_private_key},
