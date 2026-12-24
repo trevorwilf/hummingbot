@@ -18,10 +18,12 @@ import shlex
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.parse import urlsplit
 
 import yaml
@@ -507,6 +509,11 @@ def _resolve_node():
 
 NODE = _resolve_node()
 
+# Windows gives a process killed by a native fault an NTSTATUS error code as its exit
+# code. Those start here (0xC0000005 access violation, 0xC0000409 fail-fast).
+NATIVE_CRASH_EXIT = 0xC0000000
+PROBE_ATTEMPTS = 3
+
 
 def gateway_probe_js():
     """The `node -e` program the gateway healthcheck actually runs."""
@@ -867,9 +874,14 @@ class TestGatewayProbeBehaviour(unittest.TestCase):
         import os
 
         env = dict(os.environ, GATEWAY_PASSPHRASE=self.PASSPHRASE)
-        result = subprocess.run(
-            [NODE, "-e", probe], capture_output=True, text=True, timeout=60, env=env
-        )
+        for _ in range(PROBE_ATTEMPTS):
+            result = subprocess.run(
+                [NODE, "-e", probe], capture_output=True, text=True, timeout=60, env=env
+            )
+            # On Windows Node itself crashes about once in a thousand runs, before it
+            # contacts the server. Only that is run again: 0 and 1 are the probe's answers.
+            if sys.platform != "win32" or result.returncode < NATIVE_CRASH_EXIT:
+                break
         return result.returncode
 
     # ---- the experiments ----
@@ -927,6 +939,52 @@ class TestGatewayProbeBehaviour(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             certs, _cert, _key, _ca = self._build_cert_set(tmp)
             self.assertEqual(1, self._run_probe(_closed_port(), certs))
+
+
+class TestGatewayProbeRerunRule(unittest.TestCase):
+    """A crash of Node on Windows is run again, at most twice more; an answer never is.
+
+    Only the process call and the platform name are stand-ins. The rule under test is
+    the one inside TestGatewayProbeBehaviour._run_probe.
+    """
+
+    FAIL_FAST = 0xC0000409  # 3221226505, the crash seen in the gate's environment
+
+    def _run_probe(self, platform, exit_codes):
+        """Feed `exit_codes` to the helper one per run; return (its result, runs used)."""
+        processes = [subprocess.CompletedProcess([], code, "", "") for code in exit_codes]
+        with mock.patch.object(sys, "platform", platform), mock.patch.object(
+            subprocess, "run", side_effect=processes
+        ) as run:
+            result = TestGatewayProbeBehaviour("_run_probe")._run_probe(15888, "certs")
+        return result, run.call_count
+
+    def test_windows_crash_is_run_again_until_the_probe_answers(self):
+        for exit_codes, expected in (
+            ([self.FAIL_FAST, 0], (0, 2)),
+            ([self.FAIL_FAST, 1, 0], (1, 2)),
+            ([self.FAIL_FAST, self.FAIL_FAST, 0], (0, 3)),
+            ([NATIVE_CRASH_EXIT, 1], (1, 2)),
+        ):
+            with self.subTest(exit_codes=exit_codes):
+                self.assertEqual(expected, self._run_probe("win32", exit_codes))
+
+    def test_windows_crash_on_every_try_still_fails(self):
+        # The fourth run would answer 0; it must never happen. The crash code that comes
+        # back is neither 0 nor 1, so every experiment above fails on it.
+        exit_codes = [self.FAIL_FAST, self.FAIL_FAST, self.FAIL_FAST, 0]
+        self.assertEqual((self.FAIL_FAST, 3), self._run_probe("win32", exit_codes))
+
+    def test_answers_and_ordinary_exit_codes_are_never_run_again(self):
+        for platform in ("win32", "linux"):
+            for code, other in ((0, 1), (1, 0), (2, 0), (NATIVE_CRASH_EXIT - 1, 0)):
+                with self.subTest(platform=platform, code=code):
+                    self.assertEqual((code, 1), self._run_probe(platform, [code, other]))
+
+    def test_nothing_is_run_again_on_another_platform(self):
+        for code in (self.FAIL_FAST, -6):
+            with self.subTest(code=code):
+                self.assertEqual((code, 1), self._run_probe("linux", [code, 0]))
 
 
 def _closed_port():

@@ -46,7 +46,6 @@ def main():
         "asyncssh>=2.13.2",
         "aioprocessing>=2.0.1",
         "aioresponses>=0.7.4",
-        "aiomqtt>=2.0.0",
         "aiounittest>=1.4.2",
         "aptos-sdk>=0.8.0",
         "async-timeout>=4.0.2,<5",

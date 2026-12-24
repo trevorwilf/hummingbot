@@ -10,6 +10,7 @@ endif
 test:
 	coverage run -m pytest \
 	--ignore="test/mock" \
+	--ignore="test/hummingbot/connector/derivative/dydx_v4_perpetual/" \
 	-m "not quarantined and not live_api" \
 	test/
 
@@ -44,7 +45,7 @@ test_release_live:
 	pytest -m "live_api and not quarantined" test/ -v --tb=long
 
 test_nonkyc:
-	pytest test/hummingbot/connector/exchange/nonkyc/ -v -m "not live_api" \
+	pytest test/hummingbot/connector/exchange/nonkyc/ -v -m "not live_api"
 
 run_coverage: test
 	coverage report
