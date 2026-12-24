@@ -373,12 +373,45 @@ class TradeUpdateTests(TestCase):
             percent_token="USDT",
             flat_fees=[TokenAmount(token="GBP", amount=Decimal("10"))],
         )
-        # GBP -> HBOT has no rate; _get_exchange_rate returns 0
+        # The rate source answers 0 for GBP -> HBOT
+        rate_source = MagicMock()
+        rate_source.get_pair_rate.return_value = Decimal("0")
         result = fee.fee_amount_in_token(
             trading_pair="HBOT-USDT",
             price=Decimal("100"),
             order_amount=Decimal("1"),
             token="HBOT",
+            rate_source=rate_source,
         )
+        rate_source.get_pair_rate.assert_called_once_with("GBP-HBOT")
         # Should return 0 (fee skipped), not raise
         self.assertEqual(Decimal("0"), result)
+
+    def test_flat_fee_without_a_conversion_rate_raises(self):
+        """No rate is not a rate of zero: the caller must learn that the fee is not known."""
+        fee = DeductedFromReturnsTradeFee(flat_fees=[TokenAmount(token="GBP", amount=Decimal("10"))])
+        rate_source = MagicMock()
+        rate_source.get_pair_rate.return_value = None
+        with self.assertRaises(ValueError):
+            fee.fee_amount_in_token(
+                trading_pair="HBOT-USDT",
+                price=Decimal("100"),
+                order_amount=Decimal("1"),
+                token="HBOT",
+                rate_source=rate_source,
+            )
+
+    def test_percent_fee_conversion_zero_rate_uses_trade_price(self):
+        """A rate of zero must not divide the fee: the trade price takes its place."""
+        fee = DeductedFromReturnsTradeFee(percent=Decimal("0.01"))
+        rate_source = MagicMock()
+        rate_source.get_pair_rate.return_value = Decimal("0")
+        result = fee.fee_amount_in_token(
+            trading_pair="HBOT-USDT",
+            price=Decimal("100"),
+            order_amount=Decimal("2"),
+            token="HBOT",
+            rate_source=rate_source,
+        )
+        # 2 USDT / 100 = 0.02 HBOT
+        self.assertEqual(Decimal("0.02"), result)

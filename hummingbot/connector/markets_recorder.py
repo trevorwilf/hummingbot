@@ -19,6 +19,7 @@ from hummingbot.client.config.client_config_map import MarketDataCollectionConfi
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.utils import TradeFillOrderDetails
 from hummingbot.core.data_type.common import PriceType
+from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.event.event_forwarder import SourceInfoEventForwarder
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
@@ -69,6 +70,8 @@ class MarketsRecorder:
         MarketEvent.SellOrderCompleted: "completed",
         MarketEvent.OrderExpired: "expired",
     }
+    # TradeFill.trade_fee_in_quote is stored as a 64-bit count of millionths. A larger value cannot be written.
+    _MAX_FEE_IN_QUOTE = Decimal(2 ** 63 - 1) / 10 ** 6
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -477,6 +480,44 @@ class MarketsRecorder:
             return None
         return exchange_order_id if isinstance(exchange_order_id, str) and exchange_order_id else None
 
+    def _fee_in_quote(self,
+                      trade_fee: TradeFeeBase,
+                      trading_pair: str,
+                      price: Decimal,
+                      amount: Decimal) -> Optional[Decimal]:
+        """
+        Returns the fee expressed in the quote asset, or None when it cannot be converted. None is stored as
+        "unavailable" and is not the same as zero, which means that no fee was charged. A conversion that fails
+        never raises here, so it cannot stop the record from being written.
+        """
+        try:
+            _, quote_asset = trading_pair.split("-")
+            fee_in_quote = trade_fee.fee_amount_in_token(
+                trading_pair=trading_pair,
+                price=price,
+                order_amount=amount,
+                token=quote_asset,
+            )
+            if fee_in_quote.is_finite() and abs(fee_in_quote) <= self._MAX_FEE_IN_QUOTE:
+                return fee_in_quote
+            reason = f"the result is {fee_in_quote}"
+        except Exception as e:
+            reason = e
+        if trade_fee.percent == 0 and all(flat_fee.amount == 0 for flat_fee in trade_fee.flat_fees):
+            return Decimal("0")  # Nothing was charged. That is known without a rate.
+        self.logger().error(f"Error calculating fee in quote for {trading_pair}: {reason}. "
+                            f"It will be stored in the DB as unavailable.")
+        return None
+
+    @staticmethod
+    def _seconds_to_ms(timestamp: Optional[float]) -> Optional[int]:
+        """Returns None for a time that is missing or cannot be read."""
+        try:
+            timestamp_ms = int(float(timestamp) * 1e3)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return timestamp_ms if timestamp_ms > 0 else None
+
     def _did_create_order(self,
                           event_tag: int,
                           market: ConnectorBase,
@@ -615,16 +656,7 @@ class MarketsRecorder:
                                                             status=event_type.name,
                                                             exchange_order_id=exchange_order_id,
                                                             bot_run_id=self._bot_run_id)
-                    try:
-                        fee_in_quote = evt.trade_fee.fee_amount_in_token(
-                            trading_pair=evt.trading_pair,
-                            price=evt.price,
-                            order_amount=evt.amount,
-                            token=quote_asset
-                        )
-                    except Exception as e:
-                        self.logger().error(f"Error calculating fee in quote: {e}, will be stored in the DB as 0.")
-                        fee_in_quote = 0
+                    fee_in_quote = self._fee_in_quote(evt.trade_fee, evt.trading_pair, evt.price, evt.amount)
                     trade_fill_record: TradeFill = TradeFill(
                         config_file_path=self.config_file_path,
                         strategy=self.strategy_name,
@@ -654,7 +686,7 @@ class MarketsRecorder:
                         if tracked_order is not None:
                             trade_update = tracked_order.order_fills.get(evt.exchange_trade_id)
                             if trade_update is not None:
-                                trade_fill_record.exchange_timestamp_ms = getattr(trade_update, 'received_timestamp_ms', None) or int(trade_update.fill_timestamp * 1e3)
+                                trade_fill_record.exchange_timestamp_ms = self._seconds_to_ms(trade_update.fill_timestamp)
                                 trade_fill_record.received_timestamp_ms = getattr(trade_update, 'received_timestamp_ms', None) or int(time.time() * 1e3)
                                 trade_fill_record.liquidity_role = "taker" if trade_update.is_taker else "maker"
                             # Prefer source_channel from TradeUpdate if available, else fall back to fill_sources
@@ -929,19 +961,7 @@ class MarketsRecorder:
         trading_pair = getattr(evt, 'trading_pair', None)
         mid_price = Decimal(str(getattr(evt, 'mid_price', 0) or 0))
         base_amount = Decimal(str(getattr(evt, 'base_amount', 0) or 0))
-        fee_in_quote = Decimal("0")
-        if trading_pair:
-            _, quote_asset = trading_pair.split("-")
-            try:
-                fee_in_quote = evt.trade_fee.fee_amount_in_token(
-                    trading_pair=trading_pair,
-                    price=mid_price,
-                    order_amount=base_amount,
-                    token=quote_asset,
-                )
-            except Exception as e:
-                self.logger().error(f"Error calculating fee in quote for LP position: {e}, will be stored as 0.")
-                fee_in_quote = Decimal("0")
+        fee_in_quote = self._fee_in_quote(evt.trade_fee, trading_pair, mid_price, base_amount)
 
         with self._sql_manager.get_new_session() as session:
             with session.begin():
@@ -951,7 +971,7 @@ class MarketsRecorder:
                     tx_hash=evt.exchange_order_id,
                     token_id=getattr(evt, 'token_id', 0) or 0,
                     trade_fee=evt.trade_fee.to_json(),
-                    trade_fee_in_quote=float(fee_in_quote),
+                    trade_fee_in_quote=float(fee_in_quote) if fee_in_quote is not None else None,
                     # P&L tracking fields
                     config_file_path=self._config_file_path,
                     market=connector.display_name,

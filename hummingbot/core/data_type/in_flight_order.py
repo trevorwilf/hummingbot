@@ -74,6 +74,7 @@ class TradeUpdate(NamedTuple):
             fill_base_amount=Decimal(data["fill_base_amount"]),
             fill_quote_amount=Decimal(data["fill_quote_amount"]),
             fee=TradeFeeBase.from_json(data["fee"]),
+            is_taker=data.get("is_taker", True),  # older records lack the key: they read as taker fills, as before
             received_timestamp_ms=data.get("received_timestamp_ms"),
             source_channel=data.get("source_channel"),
         )

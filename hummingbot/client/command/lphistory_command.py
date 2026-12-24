@@ -131,6 +131,10 @@ class LPHistoryCommand:
             for u in updates:
                 # Parse timestamp (stored in milliseconds)
                 ts = datetime.fromtimestamp(u.timestamp / 1000).strftime('%Y-%m-%d %H:%M:%S')
+                if u.trade_fee_in_quote is None:  # the fee could not be converted, which is not a fee of zero
+                    tx_fee = "n/a"
+                else:
+                    tx_fee = f"{u.trade_fee_in_quote:.6f}" if u.trade_fee_in_quote else "-"
                 data.append({
                     "Time": ts,
                     "Action": u.order_action or "",
@@ -140,7 +144,7 @@ class LPHistoryCommand:
                     "Quote Amt": f"{u.quote_amount:.4f}" if u.quote_amount else "0",
                     "Base Fee": f"{u.base_fee:.6f}" if u.base_fee else "-",
                     "Quote Fee": f"{u.quote_fee:.6f}" if u.quote_fee else "-",
-                    "Tx Fee": f"{u.trade_fee_in_quote:.6f}" if u.trade_fee_in_quote else "-",
+                    "Tx Fee": tx_fee,
                 })
             df = pd.DataFrame(data)
             lines.extend(["", "  LP Position Updates:"] +
@@ -246,6 +250,8 @@ class LPHistoryCommand:
         # Calculate total transaction fees (from both ADD and REMOVE operations)
         total_tx_fees = sum(Decimal(str(u.trade_fee_in_quote or 0)) for u in opens)
         total_tx_fees += sum(Decimal(str(u.trade_fee_in_quote or 0)) for u in closes)
+        # A fee that could not be converted is stored as None. The totals leave it out, so the report says so.
+        unavailable_tx_fees = sum(1 for u in opens + closes if u.trade_fee_in_quote is None)
 
         # Calculate values using stored mid_price from each transaction (for accurate realized P&L)
         # Each ADD valued at its mid_price, each REMOVE valued at its mid_price
@@ -324,6 +330,11 @@ class LPHistoryCommand:
         perf_df = pd.DataFrame(data=perf_data)
         lines.extend(["", "  Performance:"] +
                      ["    " + line for line in perf_df.to_string(index=False, header=False).split("\n")])
+
+        # Note about fees that are missing from the totals
+        if unavailable_tx_fees > 0:
+            lines.append(f"\n  Note: {unavailable_tx_fees} transaction fee(s) could not be converted to {quote}. "
+                         f"Transaction fees, Net P&L and Return % do not include them.")
 
         # Note about open positions
         if open_position_count > 0:

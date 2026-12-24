@@ -38,20 +38,19 @@ upstream v2.18.0, and the staged merge. A test that fails on the merge is:
 
 ## Quarantined tests by phase
 
-The label HB-1.3 in this file and in `test/upgrade_quarantine.txt` is one behind the task brief: the brief clears the
-fee conversion in HB-1.4. The 46 tests first listed here as HB-1.1 were cleared by the brief's HB-1.2, and the 34
-first listed as HB-1.2 by the brief's HB-1.3; see "Cleared tests" below.
+Batch HB-1 has cleared all of its entries. This file first labelled them one behind the task brief: the 46 tests listed
+as HB-1.1 were cleared by the brief's HB-1.2, the 34 listed as HB-1.2 by the brief's HB-1.3, and the one listed as
+HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 | Phase | Clears | Pre-existing at fork tip | Fails in upstream alone | New in the merge | Total |
 |---|---|---|---|---|---|
-| HB-1.3 | Fee conversion and fill recording | 0 | 0 | 1 | 1 |
 | HB-2.1 | Rate lookup contract | 0 | 0 | 4 | 4 |
 | HB-2.2 | OrderExecutor resolution and retries | 0 | 0 | 6 | 6 |
 | HB-2.3 | OrderExecutor accounting | 0 | 0 | 2 | 2 |
 | HB-3.1 | PositionExecutor | 0 | 0 | 5 | 5 |
 | HB-3.2 | Grid, DCA, XEMM, arbitrage, simulator | 0 | 0 | 4 | 4 |
 | HB-3.3 | Orchestrator and strategy base | 0 | 0 | 3 | 3 |
-| **All** | | 0 | 0 | 25 | 25 |
+| **All** | | 0 | 0 | 24 | 24 |
 
 ## Not run by the gate at all
 
@@ -68,7 +67,6 @@ first listed as HB-1.2 by the brief's HB-1.3; see "Cleared tests" below.
 - 99 tests that passed at the fork tip are absent from the staged merge. All are accounted for: 50 were removed or renamed by upstream, 25 cover the AscendEx candle feed that upstream deleted, and 24 are the retired `pmm_mister` tests moved to `patches/unapplied/`.
 - HB-3.3, position profit and fees: the fork subtracts `cum_fees_quote` from a position's realized profit in the performance report, because `PositionHold` accumulates realized profit gross of fees. Upstream reports the same number without the deduction, under a comment that says it is already net. The staged merge keeps the fork's deduction, so upstream's `test_lp_volume_survives_position_hold_archival_and_reload` fails by exactly the fee. Establish which is right from `_process_order` and the stored amounts before changing either; do not drop the deduction just to make that test pass.
 - HB-3.1: upstream now rejects a zero stop loss, take profit or trailing stop when the config is built. The fork's controllers lift a zero barrier to a floor afterwards. Decide where the floor belongs so that a zero can neither be traded with nor stop a controller from starting.
-- HB-1.3: a flat fee whose conversion rate is missing raises in the merged lookup. The invariant is that such a fee is recorded as unavailable, never as zero, and that recording the fill does not fail.
 - HB-2.2: the tests in `TestShutdownWithAnIndeterminateOrder` describe upstream's executor-level forced stop, which owner decision D2 removes. They are to be rewritten to the owner's rule at the orchestrator level, not satisfied.
 - HB-2.1: the cross-exchange market making strategy checks once, in `tick`, that both conversion rates exist before it starts to trade. The sizing and hedging methods that run afterwards use the rate without a check, so a rate that later becomes unavailable raises a `TypeError` there. That is left to the phase that handles the rate lookup callers.
 
@@ -188,13 +186,19 @@ still collected.
 | `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStateOnFail::test_failed_create_preserves_rebalance_side` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: Lists differ: [] != [CreateExecutorAction(controller_id='test-[692 chars]one)] |
 | `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStateOnFail::test_intent_and_clamp_consumed_on_executor_observation` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for LPExecutorConfig |
 
-## Full list
+### Cleared by the brief's HB-1.4, fee conversion and fill recording (1)
 
-### HB-1.3 Fee conversion and fill recording
+The test is about a rate of zero, but it relied on the lookup answering zero for a pair it does not know. The merged
+lookup raises there, as the brief wants, and the recorder stores such a fee as unavailable. The test now gives the
+conversion a rate source that answers zero, and its assertion is unchanged. A companion test,
+`test_flat_fee_without_a_conversion_rate_raises`, covers the missing rate. What the recorder stores in each case is
+tested in `test/upgrade/test_fill_recording.py`.
 
 | Test | Class | Why | First line of the failure |
 |---|---|---|---|
 | `test/hummingbot/core/data_type/test_trade_fee.py::TradeUpdateTests::test_flat_fee_conversion_zero_rate_no_exception` | new in the merge | A flat fee with no conversion rate: zero (fork) against an error (merged lookup). | ValueError: Could not find the exchange rate for GBP-HBOT using the rate source gate_io rate oracle (please ve |
+
+## Full list
 
 ### HB-2.1 Rate lookup contract
 

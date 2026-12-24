@@ -383,6 +383,8 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(1, len(trade_fills))
         self.assertEqual(self.config_file_path, trade_fills[0].config_file_path)
         self.assertEqual(fill_event.order_id, trade_fills[0].order_id)
+        self.assertIsNone(trade_fills[0].trade_fee_in_quote)
+        self.assertEqual({"test": "test"}, trade_fills[0].trade_fee)
 
     def test_create_order_and_completed(self):
         recorder = MarketsRecorder(
