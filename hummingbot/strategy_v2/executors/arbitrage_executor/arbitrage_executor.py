@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from decimal import Decimal
-from typing import Dict, Union
+from typing import Dict, List, Set, Union
 
 from hummingbot.connector.utils import split_hb_trading_pair
 from hummingbot.core.data_type.common import OrderType, TradeType
@@ -47,6 +47,10 @@ class ArbitrageExecutor(ExecutorBase):
         # Order tracking
         self._buy_order: TrackedOrder = TrackedOrder()
         self._sell_order: TrackedOrder = TrackedOrder()
+        # Failed orders that another one has replaced. They can have filled a part of their leg.
+        self._replaced_buy_orders: List[TrackedOrder] = []
+        self._replaced_sell_orders: List[TrackedOrder] = []
+        self._failed_order_ids: Set[str] = set()
 
         self._last_buy_price = Decimal("1")
         self._last_sell_price = Decimal("1")
@@ -102,11 +106,15 @@ class ArbitrageExecutor(ExecutorBase):
 
     def get_net_pnl_quote(self) -> Decimal:
         if self.close_type == CloseType.COMPLETED:
-            sell_quote_amount = self.sell_order.order.executed_amount_base * self.sell_order.average_executed_price
-            buy_quote_amount = self.buy_order.order.executed_amount_base * self.buy_order.average_executed_price
+            sell_quote_amount = self._executed_quote([self.sell_order, *self._replaced_sell_orders])
+            buy_quote_amount = self._executed_quote([self.buy_order, *self._replaced_buy_orders])
             return sell_quote_amount - buy_quote_amount - self.cum_fees_quote
         else:
             return Decimal("0")
+
+    @staticmethod
+    def _executed_quote(orders: List[TrackedOrder]) -> Decimal:
+        return sum(order.order.executed_amount_base * order.average_executed_price for order in orders if order.order)
 
     def get_net_pnl_pct(self) -> Decimal:
         if self.is_closed:
@@ -118,7 +126,8 @@ class ArbitrageExecutor(ExecutorBase):
             return Decimal("0")
 
     def get_cum_fees_quote(self) -> Decimal:
-        return self.buy_order.cum_fees_quote + self.sell_order.cum_fees_quote
+        return self.buy_order.cum_fees_quote + self.sell_order.cum_fees_quote + sum(
+            order.cum_fees_quote for order in self._replaced_buy_orders + self._replaced_sell_orders)
 
     @property
     def buy_order(self) -> TrackedOrder:
@@ -151,11 +160,52 @@ class ArbitrageExecutor(ExecutorBase):
             except Exception as e:
                 self.logger().error(f"Error calculating profitability: {e}")
         elif self.status == RunnableStatus.SHUTTING_DOWN:
-            if self._cumulative_failures > self._max_retries:
-                self.close_type = CloseType.FAILED
-                self.stop()
-            else:
-                self.check_order_status()
+            self._settle_orders()
+            self.check_order_status()
+            if not self.is_closed and self._cumulative_failures > self._max_retries:
+                self._end_past_retry_limit()
+
+    def _settle_orders(self):
+        """
+        Look up the orders whose creation event was missed, and the lost orders that the connector has dropped, which
+        it does without an event. An order that is lost, or whose state is unknown, is kept, and not replaced.
+        """
+        for leg, connector_name in ((self.buy_order, self.buying_market.connector_name),
+                                    (self.sell_order, self.selling_market.connector_name)):
+            if self._order_tracker_of(connector_name) is None or leg.order_id in self._failed_order_ids:
+                continue
+            self._attach_order(leg, connector_name=connector_name)
+            if self._is_finished(leg, connector_name) and leg.order.is_failure and not leg.is_filled:
+                self._replace_failed_order(leg)
+            elif self._is_lost(leg.order_id, connector_name) and not leg.is_filled:
+                self._repeat_warning(
+                    f"Executor {self.config.id}: {connector_name} has lost order {leg.order_id}, which can still fill. "
+                    f"Keeping it, without a replacement, until the connector says what became of it or the bot stops.")
+
+    def _end_past_retry_limit(self):
+        """
+        FAILED means that nothing has filled and nothing can fill any more. Otherwise the executor places no more
+        orders, and stays until the bot stops: a position on two markets cannot be handed over as a held one.
+        """
+        legs = ((self.buy_order, self.buying_market.connector_name),
+                (self.sell_order, self.selling_market.connector_name))
+        can_fill = any(leg.order_id is not None and leg.order_id not in self._failed_order_ids
+                       and not self._is_finished(leg, connector_name) for leg, connector_name in legs)
+        bought = self._executed_amount([self.buy_order, *self._replaced_buy_orders])
+        sold = self._executed_amount([self.sell_order, *self._replaced_sell_orders])
+        if can_fill or bought > Decimal("0") or sold > Decimal("0"):
+            self._repeat_warning(
+                f"Executor {self.config.id}: max retries ({self._max_retries}) exceeded, but it has bought {bought} on "
+                f"{self.buying_market.connector_name} and sold {sold} on {self.selling_market.connector_name}"
+                f"{', and an order can still fill' if can_fill else ''}. It places no more orders. Check the position "
+                f"on both exchanges.")
+        else:
+            self.close_type = CloseType.FAILED
+            self.stop()
+
+    @staticmethod
+    def _executed_amount(orders: List[TrackedOrder]) -> Decimal:
+        return sum((order.executed_amount_base for order in orders), Decimal("0"))
 
     def early_stop(self, keep_position: bool = False):
         self.close_type = CloseType.POSITION_HOLD if keep_position else CloseType.EARLY_STOP
@@ -181,7 +231,7 @@ class ArbitrageExecutor(ExecutorBase):
             trading_pair=self.buying_market.trading_pair,
             order_type=OrderType.MARKET,
             side=TradeType.BUY,
-            amount=self.order_amount,
+            amount=self.order_amount - self._executed_amount(self._replaced_buy_orders),
             price=self._last_buy_price,
         )
 
@@ -192,7 +242,7 @@ class ArbitrageExecutor(ExecutorBase):
             trading_pair=self.selling_market.trading_pair,
             order_type=OrderType.MARKET,
             side=TradeType.SELL,
-            amount=self.order_amount,
+            amount=self.order_amount - self._executed_amount(self._replaced_sell_orders),
             price=self._last_sell_price,
         )
 
@@ -296,17 +346,35 @@ class ArbitrageExecutor(ExecutorBase):
             self.sell_order.order = self.get_in_flight_order(self.selling_market.connector_name, event.order_id)
 
     def process_order_failed_event(self, _, market, event: MarketOrderFailureEvent):
+        for leg, connector_name in ((self.buy_order, self.buying_market.connector_name),
+                                    (self.sell_order, self.selling_market.connector_name)):
+            if leg.order_id != event.order_id:
+                continue
+            self._attach_order(leg, is_last_chance=True, connector_name=connector_name)
+            # An order the connector has only lost sight of can still fill: another one would trade the leg twice. It
+            # is kept until the connector drops it (see _settle_orders).
+            if not leg.is_filled and not self._is_lost(event.order_id, connector_name):
+                self._replace_failed_order(leg)
+            return
+
+    def _replace_failed_order(self, leg: TrackedOrder):
+        """Nothing more of the order can fill. Another one takes its place, for what is left of the leg."""
         # Increment BEFORE the gate: the event handler used to re-place unconditionally
         # and only the control loop (later) checked the ceiling, so a burst of failure
         # events could re-fire past max_retries at stale prices.
-        if self.buy_order.order_id == event.order_id:
-            self._cumulative_failures += 1
-            if self._cumulative_failures <= self._max_retries:
-                self.place_buy_arbitrage_order()
-        elif self.sell_order.order_id == event.order_id:
-            self._cumulative_failures += 1
-            if self._cumulative_failures <= self._max_retries:
-                self.place_sell_arbitrage_order()
+        self._cumulative_failures += 1
+        self._failed_order_ids.add(leg.order_id)
+        if self._cumulative_failures > self._max_retries:
+            return
+        failed_order = TrackedOrder(leg.order_id)
+        failed_order.order = leg.order
+        leg.order = None
+        if leg is self.buy_order:
+            self._replaced_buy_orders.append(failed_order)
+            self.place_buy_arbitrage_order()
+        else:
+            self._replaced_sell_orders.append(failed_order)
+            self.place_sell_arbitrage_order()
 
     def get_custom_info(self) -> Dict:
         return {

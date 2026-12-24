@@ -109,6 +109,9 @@ class XEMMExecutor(ExecutorBase):
             self.stop()
 
     async def control_task(self):
+        both_filled = all(order and order.is_filled for order in (self.maker_order, self.taker_order))
+        if self._is_past_retry_limit and not both_filled:
+            return  # no more orders; evaluate_max_retries ends the executor, or says why it waits
         if self.status == RunnableStatus.RUNNING:
             prices_ok = await self.update_prices_and_tx_costs()
             if not prices_ok:
@@ -116,6 +119,38 @@ class XEMMExecutor(ExecutorBase):
             await self.control_maker_order()
         elif self.status == RunnableStatus.SHUTTING_DOWN:
             await self.control_shutdown_process()
+
+    @property
+    def _is_past_retry_limit(self) -> bool:
+        return self._current_retries > self._max_retries
+
+    def _owns_order_or_fill(self) -> bool:
+        """Whether an order of either leg can still fill, or has filled. A lost order has not failed for certain."""
+        failed_ids = {order.order_id for order in self.failed_orders}
+        if any(order and order.order_id not in failed_ids for order in (self.maker_order, self.taker_order)):
+            return True
+        for failed_order in self.failed_orders:
+            for connector_name in (self.maker_connector, self.taker_connector):
+                order = failed_order.order or self._find_in_tracker(failed_order.order_id, connector_name)
+                if self._is_lost(failed_order.order_id, connector_name) or (
+                        order is not None and order.executed_amount_base > Decimal("0")):
+                    return True
+        return False
+
+    def evaluate_max_retries(self):
+        """
+        FAILED means that nothing has filled and nothing can fill any more. Otherwise the executor places no more
+        orders, and stays until the bot stops: a position on two markets cannot be handed over as a held one.
+        """
+        if self.is_closed or not self._is_past_retry_limit:
+            return
+        if not self._owns_order_or_fill():
+            super().evaluate_max_retries()
+            return
+        self._repeat_warning(
+            f"Executor {self.config.id}: max retries ({self._max_retries}) exceeded, but one of its orders on "
+            f"{self.maker_connector} or {self.taker_connector} has filled or can still fill. It places no more orders, "
+            f"and the position it has may be open. Check it on both exchanges.")
 
     async def control_maker_order(self):
         if self.maker_order is None:
@@ -301,7 +336,8 @@ class XEMMExecutor(ExecutorBase):
         elif self.taker_order and self.taker_order.order_id == event.order_id:
             self.failed_orders.append(self.taker_order)
             self._current_retries += 1
-            self.place_taker_order()
+            if not self._is_past_retry_limit:
+                self.place_taker_order()
 
     def get_custom_info(self) -> Dict:
         # Since we can't make this method async, we'll skip the profitability calculation

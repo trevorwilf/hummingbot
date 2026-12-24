@@ -89,10 +89,83 @@ the executor keeps such an order and repeats its warning. The bounded wait and f
 |---|---|---|
 | `.../position_executor/position_executor.py` | 3 | 1: fork's five state attributes kept, retry counters dropped (now in the base class). 2: fork's `evaluate_max_retries` override kept (`>=` and the structured failure log). 3: both barrier rules: the fork's eligibility test on the amount to close with its partial-fill log, and upstream's return after each barrier control once the executor is no longer RUNNING. Audited in HB-3.1: hunks 1 and 3 stand. The override of hunk 2 keeps `>=` and the log, but it stops only while RUNNING, waits for every order that can still fill, and holds what has filled. |
 | `.../grid_executor/grid_executor.py` | 1 | Fork's guarded grid-level generation, `start` guard and suspended-barrier warning kept; retry counters dropped. |
-| `.../grid_executor/data_types.py` | 1 | Both validators kept: the fork's `validate_grid_geometry` and upstream's `validate_grid`. The fork's two limit-price side checks now apply only when `limit_price > 0`, because upstream treats 0 as "no limit". Provisional. |
+| `.../grid_executor/data_types.py` | 1 | Both validators kept: the fork's `validate_grid_geometry` and upstream's `validate_grid`. The fork's two limit-price side checks now apply only when `limit_price > 0`, because upstream treats 0 as "no limit". |
 | `.../dca_executor/dca_executor.py` | 1 | Fork's amount validation and suspended-barrier warning kept; retry counters dropped. |
 | `.../xemm_executor/xemm_executor.py` | 1 | Fork's warning timestamp kept; retry counters dropped. |
 | `.../executors_simulator/position_executor_simulator.py` | 1 | Fork side (comment only; both sides charge fees on both legs). |
+
+### Audit of HB-3.2
+
+The audit read the staged files, the table above and `upgrade/PRESERVATION_MANIFEST.md`. It had no access to the Git
+history, so "changed by" comes from those two records and from the comments in the code, not from a new comparison with
+both parents. The verdict is about the staged file. "Changed in HB-3.2" says what this phase did about it.
+
+`hummingbot/strategy_v2/executors/grid_executor/grid_executor.py`
+
+| Changed by | What | Staged file | Verdict |
+|---|---|---|---|
+| Fork (2dad9460c) | Levels are generated last and guarded, and `start` ignores an executor that failed while it was created. | Kept | Right. |
+| Fork (2dad9460c) | Barriers are suspended, with a warning, while there is no price. | Kept | Right. |
+| Upstream | The retry counters moved to `ExecutorBase`; the configuration validates itself. | Upstream | Right. |
+| Upstream | The base loop calls `evaluate_max_retries()` after every turn. | The grid had no version of its own. | **Defect of the merge.** The grid ended as FAILED with filled levels and live orders. Changed in HB-3.2. |
+| Both, before the merge | A cancelled or failed order was forgotten with what it had filled. A hold had only one order of each level. | Unchanged | **A filled amount was lost, or closed twice.** Changed in HB-3.2. |
+
+`hummingbot/strategy_v2/executors/grid_executor/data_types.py`
+
+| Changed by | What | Staged file | Verdict |
+|---|---|---|---|
+| Fork (9f847942b) | `validate_grid_geometry`: finite prices, start above zero, start below end, limit on the losing side. | Kept, with the limit checks only above zero | The check for finite prices is needed, because upstream's checks compare the prices. The others were plain copies of upstream's. Removed in HB-3.2. |
+| Upstream | `validate_grid`: the same range and side, and all the other fields. | Kept | Right. The only version now. |
+| Both | A limit price of zero. The fork rejected it for a SELL grid. | Zero means "no limit" for both sides | Right. `GridExecutor.limit_price_condition` skips a limit of zero for both sides, so configuration and executor agree. `TestZeroLimitPriceOfAGrid` proves it. |
+
+`hummingbot/strategy_v2/executors/dca_executor/dca_executor.py`
+
+| Changed by | What | Staged file | Verdict |
+|---|---|---|---|
+| Fork (2dad9460c) | All state exists before the check of the amounts can fail. Barriers are suspended while there is no price. | Kept | Right. |
+| Upstream | The retry counters moved to `ExecutorBase`; the configuration validates itself. | Upstream | Right. |
+| Both, before the merge | Its own `evaluate_max_retries` (`>=`) ended it as FAILED. | Kept | **Defect.** It ignored live orders and fills, and since the merge it also runs while the executor shuts down. `>=` stays. Changed in HB-3.2. |
+| Both, before the merge | A failed order left its list with what it had filled, and the next order took its level from the length of that list. | Unchanged | **A filled amount was lost, and a level could be bought twice.** Changed in HB-3.2. |
+
+`hummingbot/strategy_v2/executors/xemm_executor/xemm_executor.py`
+
+| Changed by | What | Staged file | Verdict |
+|---|---|---|---|
+| Fork (97aa74428) | No maker order for a target price that makes no sense, with a warning at most every 30 seconds. A shutdown with a missing leg does not raise. | Kept | Right. |
+| Upstream | The retry counters moved to `ExecutorBase`; the configuration validates itself. | Upstream | Right. |
+| Upstream | The base loop calls `evaluate_max_retries()` after every turn. | XEMM had no version of its own. | **Defect of the merge.** It ended as FAILED with a filled maker order that was not hedged. Changed in HB-3.2. The rest of the file belongs to HB-3.2b. |
+
+`hummingbot/strategy_v2/executors/arbitrage_executor/arbitrage_executor.py`
+
+| Changed by | What | Staged file | Verdict |
+|---|---|---|---|
+| Fork (97aa74428) | A failure is counted before the next order is placed, so a burst of failures cannot pass the limit. | Kept, reading `_max_retries` | Right. The two reads of the removed `max_retries` were corrected at staging, and the two tests that still read it in HB-3.2. |
+| Upstream | The retry limit moved to `ExecutorBase`. | Upstream | Right. The executor counts in `_cumulative_failures` and never in `_current_retries`, so the evaluation of the base loop never ends it. |
+| Both, before the merge | Past the limit it ended as FAILED at once. A failed order was replaced for the whole amount, also when it was only lost or had filled partly. | Unchanged | **A filled leg was dropped, and a leg could be traded twice.** Changed in HB-3.2. |
+
+`hummingbot/strategy_v2/backtesting/executors_simulator/position_executor_simulator.py`
+
+| Changed by | What | Staged file | Verdict |
+|---|---|---|---|
+| Both | The fee of both legs. | `2 * trade_cost`, once | Right. |
+| Fork (85363be9d) | No KeyError when the trailing stop never triggers. | Kept | Right. |
+| Staged file | A stop loss fills at the stop price, or at the open of a bar that opens beyond it. | Applied once: it replaces the result of the bar and is not added to it. | Right. 1 ETH bought at 100, a stop of 5 % and a fee of 0.1 % give -5.2, fees of 0.2 and a volume of 200. The SELL side gives the same. No change. |
+
+The retry evaluation, for every executor of this phase and `twap_executor.py`:
+
+| Executor | Before HB-3.2 | Now |
+|---|---|---|
+| Grid | Base version: FAILED, whatever it held | Its own: `ExecutorBase._end_at_retry_limit` |
+| DCA | Own version: FAILED, whatever it held | `ExecutorBase._end_at_retry_limit` |
+| TWAP | Own version: FAILED, whatever it held | `ExecutorBase._end_at_retry_limit` |
+| XEMM | Base version: FAILED, whatever it held | FAILED only if it owns no order and no fill. Otherwise it stays, and places no more orders. |
+| Arbitrage | Own counter, checked in `control_task`: FAILED, whatever it held | The same rule as XEMM, in `_end_past_retry_limit` |
+
+`_end_at_retry_limit` cancels every order that can still fill, and waits for it in SHUTTING_DOWN. After that, what has
+filled ends as POSITION_HOLD, and FAILED means that nothing has filled. XEMM and arbitrage cannot end as POSITION_HOLD,
+because a held position has one connector and one pair. `upgrade/TEST_DISPOSITION.md` lists what HB-3.3 has to do about that.
+
+The limits differ, as they did before: DCA stops at `>=`, the others at `>`.
 
 ## Orchestrator and strategy base (audited in HB-3.3; owner decision D2)
 

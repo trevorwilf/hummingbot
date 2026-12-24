@@ -263,22 +263,38 @@ class ExecutorBase(RunnableBase):
 
     def _collect_held_position_orders(self) -> List[Dict]:
         """
-        Synchronous snapshot of every fill that still represents exchange exposure.
+        Synchronous snapshot of every order that executed anything, each once: what the
+        executor traded, however it ends.
 
-        Subclasses override this to report their fills from state they already hold —
-        no awaiting, no extra control-loop ticks — so that a forced stop at the
-        shutdown deadline can convert whatever executed into a position hold. The
-        default returns the orders a normal shutdown already accumulated.
+        There is no awaiting and no extra control-loop tick, so that a forced stop at the
+        shutdown deadline can convert whatever executed into a position hold. An order counts
+        in any state, because after a forced stop nothing records the fills of an open one any
+        more. Only what it executed counts: the tracker can call an order filled without having
+        a fill of it. An executor reports its orders with _orders_with_fills.
         """
-        return list(self._held_position_orders)
+        held = list(self._held_position_orders)
+        seen = {order.get("client_order_id") for order in held}
+        for tracked in self._orders_with_fills:
+            if tracked.executed_amount_base > Decimal("0") and tracked.order_id not in seen:
+                seen.add(tracked.order_id)
+                held.append(self._order_json_safe(tracked))
+        return held
+
+    def _stop_and_hold_fills(self):
+        """Stop. If anything has filled, the executor ends as a held position that carries all of it."""
+        self._held_position_orders = self._collect_held_position_orders()
+        if self._held_position_orders:
+            self.close_type = CloseType.POSITION_HOLD
+        self.stop()
 
     def _attach_missed_orders(self):
         """
         Get the connector's order for every order whose creation event was missed (see
         _find_in_tracker), so that a forced stop can cancel it and record what it executed. No
-        later poll does that. The default does nothing.
+        later poll does that.
         """
-        pass
+        for tracked in self._current_orders:
+            self._attach_order(tracked, is_last_chance=True)
 
     def _cancel_outstanding_orders(self):
         """
@@ -325,6 +341,19 @@ class ExecutorBase(RunnableBase):
         if self._current_retries > self._max_retries:
             self.close_type = CloseType.FAILED
             self.stop()
+
+    def _end_at_retry_limit(self):
+        """
+        End a running executor that has used up its retries. FAILED means that nothing has filled and nothing can
+        fill any more, so an order that still can is cancelled first, and the shutdown waits for it. What has filled
+        ends as a held position. An executor that uses this overrides _current_orders and _orders_with_fills.
+        """
+        self.close_type = CloseType.FAILED
+        if self._has_unfinished_orders:
+            self._cancel_outstanding_orders()
+            self._status = RunnableStatus.SHUTTING_DOWN
+        else:
+            self._stop_and_hold_fills()
 
     async def validate_sufficient_balance(self):
         """
@@ -381,16 +410,24 @@ class ExecutorBase(RunnableBase):
         """
         return self.connectors[connector_name]._order_tracker.fetch_order(client_order_id=order_id)
 
-    # --- What the executors that trade one pair on one connector share about their orders ---
+    # --- What the executors share about their orders ---
     #
     # The connector decides when an order is finished. The executor only reads its tracker and
     # waits (owner decision D2), and never changes the tracker or an order that belongs to it.
+    #
+    # An executor that trades on two markets has no connector of its own in its configuration, and
+    # names the one of the order in each call.
 
     @property
     def _connector_order_tracker(self) -> Optional[ClientOrderTracker]:
-        return getattr(self.connectors.get(self.config.connector_name), "_order_tracker", None)
+        return self._order_tracker_of(self.config.connector_name)
 
-    def _find_in_tracker(self, order_id: str) -> Optional[InFlightOrder]:
+    def _order_tracker_of(self, connector_name: Optional[str]) -> Optional[ClientOrderTracker]:
+        if connector_name is None:
+            return self._connector_order_tracker
+        return getattr(self.connectors.get(connector_name), "_order_tracker", None)
+
+    def _find_in_tracker(self, order_id: str, connector_name: Optional[str] = None) -> Optional[InFlightOrder]:
         """
         The connector's order with this ID, or None. It can be active, closed a short time ago, or
         lost: a lost order is only among the lost orders. This reads the tracker and changes nothing.
@@ -398,10 +435,50 @@ class ExecutorBase(RunnableBase):
         It reads all of them once. A closed order expires after a while, and fetch_order, which reads
         the tracker twice, raises an error when that happens in between.
         """
-        tracker = self._connector_order_tracker
+        tracker = self._order_tracker_of(connector_name)
         return None if tracker is None else tracker.all_fillable_orders.get(order_id)
 
-    def _is_lost(self, order_id: str) -> bool:
+    def _attach_order(self, tracked: TrackedOrder, is_last_chance: bool = False, connector_name: Optional[str] = None):
+        """
+        Get the connector's order if the creation event was missed, so that its fills are seen and it can be cancelled.
+        An order the connector does not find stays: that does not prove that it has ended. One the exchange has not
+        confirmed is left for later, as its creation event would do. The connector may not be able to cancel it yet,
+        and counts an attempt that fails as an order that was not found.
+
+        :param tracked: One of the orders of this executor.
+        :param is_last_chance: Take an order that is not confirmed as well. It can have a fill already.
+        :param connector_name: The connector of the order, if the configuration does not name a single one.
+        """
+        if tracked.order is not None:
+            return
+        order = self._find_in_tracker(tracked.order_id, connector_name)
+        if order is not None and (is_last_chance or order.current_state != OrderState.PENDING_CREATE):
+            tracked.order = order
+
+    @property
+    def _current_orders(self) -> List[TrackedOrder]:
+        """The orders whose end the executor has not dealt with yet. An executor that waits for them overrides this."""
+        return []
+
+    @property
+    def _has_unfinished_orders(self) -> bool:
+        return any(not self._is_finished(tracked) for tracked in self._current_orders)
+
+    def _warn_about_unknown_orders(self):
+        """Say which orders are kept although the connector does not follow them, or has lost them."""
+        tracker = self._connector_order_tracker
+        if tracker is None:
+            return
+        active = tracker.active_orders
+        unknown = [tracked.order_id for tracked in self._current_orders
+                   if tracked.order_id not in active and not self._is_finished(tracked)]
+        if unknown:
+            self._repeat_warning(
+                f"Executor {self.config.id} ({self.config.trading_pair} on {self.config.connector_name}): the connector "
+                f"has not said whether these orders are still live: {', '.join(unknown)}. Keeping them, without a "
+                f"replacement, until the connector does or the bot stops.")
+
+    def _is_lost(self, order_id: str, connector_name: Optional[str] = None) -> bool:
         """
         Whether the connector reported the order as failed only because it could not find it.
 
@@ -410,12 +487,12 @@ class ExecutorBase(RunnableBase):
         polling it until the exchange has answered. The event is sent just before the order
         joins the lost orders; at that moment only the number of misses tells.
         """
-        tracker = self._connector_order_tracker
+        tracker = self._order_tracker_of(connector_name)
         return tracker is not None and (
             order_id in tracker.lost_orders or
             tracker._order_not_found_records.get(order_id, 0) > tracker.lost_order_count_limit)
 
-    def _is_finished(self, tracked: TrackedOrder) -> bool:
+    def _is_finished(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> bool:
         """
         Whether nothing more of the order can fill. InFlightOrder.is_filled does not say so: it
         also answers yes, in any state, for an order that is only nearly complete. A final
@@ -425,9 +502,21 @@ class ExecutorBase(RunnableBase):
         if tracked.order is None:
             return False
         return self._is_order_complete(tracked) or (
-            not self._is_lost(tracked.order_id)
+            not self._is_lost(tracked.order_id, connector_name)
             and tracked.order.current_state in (
                 OrderState.CANCELED, OrderState.FILLED, OrderState.COMPLETED, OrderState.FAILED))
+
+    def _filled_base(self, tracked: TrackedOrder) -> Decimal:
+        """
+        What of the order no other order may open or close again. It is the whole order once the exchange calls it
+        filled, also if a fill of it has not been reported.
+        """
+        executed = self._executed_base(tracked)
+        order = tracked.order
+        if order is not None and order.current_state in (OrderState.FILLED, OrderState.COMPLETED) \
+                and not self._is_lost(tracked.order_id):
+            return max(order.amount, executed)
+        return executed
 
     def _is_order_complete(self, tracked: TrackedOrder) -> bool:
         return self._is_complete(tracked.order.amount, self._executed_base(tracked))
@@ -486,13 +575,15 @@ class ExecutorBase(RunnableBase):
             pass
         if record is None:
             side = order.trade_type if order is not None else self.config.side
+            # The configuration of an executor that places several orders has no amount of its own.
+            amount = getattr(self.config, "amount", None) or (order.amount if order is not None else None)
             record = {
                 "client_order_id": tracked.order_id,
                 "exchange_order_id": None,
                 "trading_pair": self.config.trading_pair,
                 "trade_type": side.name,
                 "price": str(self._config_price),
-                "amount": str(self.config.amount),
+                "amount": str(amount),
                 "executed_amount_base": str(tracked.executed_amount_base),
                 "executed_amount_quote": str(tracked.executed_amount_quote),
             }
@@ -666,7 +757,7 @@ class ExecutorBase(RunnableBase):
                 order_type=event.order_type,
                 trade_type=side,
                 price=event.price,
-                amount=self.config.amount,
+                amount=getattr(self.config, "amount", event.amount),
                 creation_timestamp=event.timestamp,
                 initial_state=OrderState.PARTIALLY_FILLED,
                 leverage=self.config.leverage,

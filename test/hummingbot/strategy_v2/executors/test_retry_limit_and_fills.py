@@ -1,0 +1,786 @@
+"""Grid, DCA, TWAP, XEMM and arbitrage never end as FAILED while an order of theirs can fill, or has filled.
+
+ExecutorBase.control_loop asks every executor after every turn whether its retries are used up. FAILED says that
+nothing was traded, so each test here brings an executor to that limit, or to its end, with an order or a fill that it
+owns. It then asks what was placed, how the executor ended, and which fills its record has.
+
+The executors have a real order tracker and real events, only the exchange is missing. Two retries are allowed.
+"""
+from decimal import Decimal
+from test.hummingbot.strategy_v2.executors.order_executor.test_terminal_exposure import (
+    MANY_POLLS,
+    ExecutorOnAConnectorTestCase,
+)
+from test.hummingbot.strategy_v2.executors.position_executor.test_orders_and_exposure import (
+    PositionOnAConnectorTestCase,
+)
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from hummingbot.connector.exchange_py_base import ExchangePyBase
+from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.rate_oracle.rate_oracle import RateOracle
+from hummingbot.strategy_v2.executors.arbitrage_executor.arbitrage_executor import ArbitrageExecutor
+from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
+from hummingbot.strategy_v2.executors.data_types import ConnectorPair
+from hummingbot.strategy_v2.executors.dca_executor.data_types import DCAExecutorConfig, DCAMode
+from hummingbot.strategy_v2.executors.dca_executor.dca_executor import DCAExecutor
+from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecutorConfig
+from hummingbot.strategy_v2.executors.grid_executor.grid_executor import GridExecutor
+from hummingbot.strategy_v2.executors.position_executor.data_types import TripleBarrierConfig
+from hummingbot.strategy_v2.executors.twap_executor.data_types import TWAPExecutorConfig, TWAPMode
+from hummingbot.strategy_v2.executors.twap_executor.twap_executor import TWAPExecutor
+from hummingbot.strategy_v2.executors.xemm_executor.data_types import XEMMExecutorConfig
+from hummingbot.strategy_v2.executors.xemm_executor.xemm_executor import XEMMExecutor
+from hummingbot.strategy_v2.models.base import RunnableStatus
+from hummingbot.strategy_v2.models.executors import CloseType
+
+
+def a_grid_config(**overrides) -> GridExecutorConfig:
+    """A grid of one level, which buys 1 ETH at 100 and sells it at 102."""
+    fields = dict(
+        id="test-grid",
+        timestamp=1000.0,
+        connector_name="binance",
+        trading_pair="ETH-USDT",
+        side=TradeType.BUY,
+        start_price=Decimal("90"),
+        end_price=Decimal("110"),
+        limit_price=Decimal("0"),
+        total_amount_quote=Decimal("100"),
+        min_order_amount_quote=Decimal("50"),
+        triple_barrier_config=TripleBarrierConfig(
+            take_profit=Decimal("0.02"), open_order_type=OrderType.LIMIT, take_profit_order_type=OrderType.LIMIT),
+    )
+    fields.update(overrides)
+    return GridExecutorConfig(**fields)
+
+
+class OtherExecutorsTestCase(PositionOnAConnectorTestCase):
+    def setUp(self):
+        super().setUp()
+        no_sleep = MagicMock(sleep=AsyncMock())
+        self.start_patch(patch.object(GridExecutor, "_sleep", new_callable=AsyncMock))
+        self.start_patch(patch("hummingbot.strategy_v2.executors.dca_executor.dca_executor.asyncio", no_sleep))
+        self.start_patch(patch("hummingbot.strategy_v2.executors.twap_executor.twap_executor.asyncio", no_sleep))
+
+    def start_patch(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def running(executor):
+        executor._status = RunnableStatus.RUNNING
+        executor.register_events()
+        return executor
+
+    def a_grid(self, **config) -> GridExecutor:
+        return self.running(GridExecutor(self.strategy, a_grid_config(**config), update_interval=0, max_retries=2))
+
+    def a_dca(self, amounts=("100",), prices=("100",)) -> DCAExecutor:
+        return self.running(DCAExecutor(self.strategy, DCAExecutorConfig(
+            id="test-dca", timestamp=1000.0, connector_name="binance", trading_pair="ETH-USDT", side=TradeType.BUY,
+            amounts_quote=[Decimal(amount) for amount in amounts], prices=[Decimal(price) for price in prices],
+            mode=DCAMode.MAKER), update_interval=0, max_retries=2))
+
+    def a_twap(self) -> TWAPExecutor:
+        """Buys for 100 USDT now, and for 100 USDT after 100 seconds."""
+        return self.running(TWAPExecutor(self.strategy, TWAPExecutorConfig(
+            id="test-twap", timestamp=1000.0, connector_name="binance", trading_pair="ETH-USDT", side=TradeType.BUY,
+            total_amount_quote=Decimal("200"), total_duration=100, order_interval=100, mode=TWAPMode.TAKER),
+            update_interval=0, max_retries=2))
+
+    def assert_is_waiting(self, executor):
+        self.assertEqual(RunnableStatus.SHUTTING_DOWN, executor.status)
+
+
+class OneMarketTests:
+    """What grid, DCA and TWAP have in common. Each of them buys 1 ETH at 100 first. The classes below run these."""
+
+    async def an_executor_with_an_order(self):
+        executor = self.create()
+        await self.poll(executor)
+        self.assert_placed()
+        return executor
+
+    async def test_the_limit_with_an_order_that_has_filled_partly(self):
+        """It is cancelled, and the executor waits for the answer. What had filled by then is held."""
+        executor = await self.an_executor_with_an_order()
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "0.4")
+        executor._current_retries = 3
+
+        await self.poll(executor, MANY_POLLS)
+
+        self.assert_is_waiting(executor)
+        self.assertGreater(self.strategy.cancel.call_count, 0)
+        self.fill("OID-BUY-1", "0.1", trade="MORE")
+        await self.update("OID-BUY-1", OrderState.CANCELED)
+        await self.poll(executor)
+        self.assert_placed()
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "0.5")])
+        position = self.position_of(executor)
+        self.assertEqual(Decimal("0.5"), position.net_amount_base)
+        self.assertEqual(Decimal("50"), position.volume_traded_quote)
+        self.assertEqual(Decimal("0.08"), position.cum_fees_quote)
+
+    async def test_the_limit_with_a_filled_order(self):
+        executor = await self.an_executor_with_an_order()
+        await self.complete("OID-BUY-1")
+        executor._current_retries = 3
+
+        executor.evaluate_max_retries()
+
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "1")])
+
+    async def test_the_limit_with_an_order_that_has_not_filled(self):
+        """Only once the order is known to have ended is it true that nothing was traded."""
+        executor = await self.an_executor_with_an_order()
+        await self.open("OID-BUY-1")
+        executor._current_retries = 3
+
+        await self.poll(executor, MANY_POLLS)
+
+        self.assert_is_waiting(executor)
+        await self.update("OID-BUY-1", OrderState.CANCELED)
+        await self.poll(executor)
+        self.assert_placed()
+        self.assert_ended(executor, CloseType.FAILED)
+
+    async def test_a_lost_order_is_not_replaced_until_the_connector_drops_it(self):
+        executor = await self.an_executor_with_an_order()
+        await self.open("OID-BUY-1")
+        await self.lose("OID-BUY-1")
+
+        await self.poll(executor, 10)
+
+        self.assert_placed()
+        self.assertEqual(RunnableStatus.RUNNING, executor.status)
+        await self.drop("OID-BUY-1")
+        await self.poll(executor)
+        self.assert_placed(OID_BUY_2="1")
+
+    async def test_a_lost_order_that_fills_is_the_position(self):
+        executor = await self.an_executor_with_an_order()
+        await self.open("OID-BUY-1")
+        await self.lose("OID-BUY-1")
+        self.fill("OID-BUY-1", "1")
+
+        executor.early_stop(keep_position=True)
+        await self.poll(executor)
+
+        self.assert_placed()
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "1")])
+
+    async def test_a_stop_that_keeps_the_position_waits_for_the_cancel(self):
+        executor = await self.an_executor_with_an_order()
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "0.4")
+
+        executor.early_stop(keep_position=True)
+        await self.poll(executor, 3)
+
+        self.assert_is_waiting(executor)
+        await self.update("OID-BUY-1", OrderState.CANCELED)
+        await self.poll(executor)
+        self.assert_placed()
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "0.4")])
+
+        executor.early_stop()
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "0.4")])
+
+    async def test_a_forced_stop_finds_an_order_whose_messages_were_missed(self):
+        executor = await self.an_executor_with_an_order()
+        executor.unregister_events()
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "0.4")
+        executor.register_events()
+        self.assertIsNone(executor._current_orders[0].order)
+
+        executor.force_stop_with_position_hold()
+
+        self.assertEqual(1, self.strategy.cancel.call_count)
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "0.4")])
+
+
+class TestGridOnOneMarket(OneMarketTests, OtherExecutorsTestCase):
+    create = OtherExecutorsTestCase.a_grid
+
+
+class TestDCAOnOneMarket(OneMarketTests, OtherExecutorsTestCase):
+    create = OtherExecutorsTestCase.a_dca
+
+
+class TestTWAPOnOneMarket(OneMarketTests, OtherExecutorsTestCase):
+    create = OtherExecutorsTestCase.a_twap
+
+
+class TestGrid(OtherExecutorsTestCase):
+    async def a_filled_level(self, **config) -> GridExecutor:
+        executor = self.a_grid(**config)
+        await self.poll(executor)
+        await self.complete("OID-BUY-1")
+        return executor
+
+    async def test_a_close_order_that_is_still_open_outlasts_the_limit(self):
+        executor = await self.a_filled_level()
+        executor.early_stop()
+        for order_id in ("OID-SELL-2", "OID-SELL-3"):
+            await self.poll(executor)
+            await self.reject(order_id)
+        await self.poll(executor)
+        await self.open("OID-SELL-4")
+
+        await self.poll(executor, MANY_POLLS)
+
+        self.assertGreater(executor._current_retries, executor._max_retries)
+        self.assert_is_waiting(executor)
+        await self.complete("OID-SELL-4")
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="1", OID_SELL_4="1")
+        self.assert_ended(executor, CloseType.EARLY_STOP)
+
+    async def test_the_filled_level_is_held_when_every_close_order_was_rejected(self):
+        executor = await self.a_filled_level()
+        executor.early_stop()
+        for order_id in ("OID-SELL-2", "OID-SELL-3", "OID-SELL-4"):
+            await self.poll(executor)
+            await self.reject(order_id)
+
+        await self.poll(executor)
+
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="1", OID_SELL_4="1")
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "1")])
+
+    async def test_the_limit_with_a_filled_level_and_its_take_profit_order(self):
+        executor = await self.a_filled_level()
+        executor._current_retries = 3
+        await self.poll(executor)
+        self.assert_is_waiting(executor)
+        await self.open("OID-SELL-2")
+        self.fill("OID-SELL-2", "0.3")
+        await self.poll(executor)
+        self.strategy.cancel.assert_called_once_with(
+            connector_name="binance", trading_pair="ETH-USDT", order_id="OID-SELL-2")
+        await self.update("OID-SELL-2", OrderState.CANCELED)
+
+        await self.poll(executor)
+
+        self.assert_placed(OID_SELL_2="1")
+        self.assert_ended(
+            executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "1"), ("OID-SELL-2", "0.3")])
+        self.assertEqual(Decimal("0.7"), self.position_of(executor).net_amount_base)
+
+    async def test_the_next_take_profit_order_is_only_for_the_rest(self):
+        executor = await self.a_filled_level()
+        await self.poll(executor)
+        await self.open("OID-SELL-2")
+        self.price = Decimal("102")
+        self.fill("OID-SELL-2", "0.4")
+        await self.update("OID-SELL-2", OrderState.CANCELED)
+
+        await self.poll(executor, 3)
+
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="0.6")
+        await self.complete("OID-SELL-3")
+        self.price = Decimal("100")
+        await self.poll(executor)
+        # The level is free again, and what it has earned is 2 without the fees of three orders.
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="0.6", OID_BUY_4="1")
+        self.assertAlmostEqual(Decimal("1.88"), executor.realized_pnl_quote, places=9)
+        self.assertEqual(Decimal("0"), executor.position_size_base)
+
+    async def test_an_open_order_cancelled_after_a_partial_fill_is_the_position_of_its_level(self):
+        executor = self.a_grid()
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "0.4")
+        await self.update("OID-BUY-1", OrderState.CANCELED)
+
+        await self.poll(executor, 3)
+
+        self.assert_placed(OID_SELL_2="0.4")
+        await self.complete("OID-SELL-2")
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="0.4", OID_BUY_3="1")
+
+    async def test_a_late_fill_of_a_cancelled_order_is_closed_with_the_grid(self):
+        executor = self.a_grid()
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        await self.update("OID-BUY-1", OrderState.CANCELED)
+        await self.poll(executor)
+        await self.open("OID-BUY-2")
+        self.fill_from_history("OID-BUY-1", Decimal("0.4"))
+        self.fill_from_history("OID-BUY-1", Decimal("0.4"))  # the same trade once more
+
+        executor.early_stop()
+        await self.update("OID-BUY-2", OrderState.CANCELED)
+        await self.poll(executor)
+
+        self.assert_placed(OID_BUY_2="1", OID_SELL_3="0.4")
+        await self.complete("OID-SELL-3")
+        await self.poll(executor)
+        self.assert_ended(executor, CloseType.EARLY_STOP)
+        self.assertEqual(
+            ["OID-BUY-1", "OID-SELL-3"], [order["client_order_id"] for order in executor._filled_orders])
+
+    async def test_a_held_position_has_the_completed_rounds_as_well(self):
+        """The orchestrator reports the volume and the fees of a held position, and not those of its executor."""
+        executor = await self.a_filled_level()
+        await self.poll(executor)
+        await self.complete("OID-SELL-2")
+        await self.poll(executor)
+        await self.complete("OID-BUY-3")
+
+        executor.early_stop(keep_position=True)
+        await self.poll(executor)
+
+        self.assert_placed(OID_SELL_2="1", OID_BUY_3="1")
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[
+            ("OID-BUY-1", "1"), ("OID-SELL-2", "1"), ("OID-BUY-3", "1")])
+        position = self.position_of(executor)
+        self.assertEqual(Decimal("1"), position.net_amount_base)
+        self.assertEqual(Decimal("300"), position.volume_traded_quote)
+        self.assertEqual(Decimal("0.12"), position.cum_fees_quote)
+        self.assertEqual(Decimal("100"), executor.get_custom_info()["held_position_value"])
+
+    async def test_a_fill_is_closed_while_there_is_no_price(self):
+        executor = await self.a_filled_level()
+        self.price = Decimal("NaN")
+        executor.early_stop()
+        await self.poll(executor)
+        await self.open("OID-SELL-2")
+        self.fill("OID-SELL-2", "1", price=Decimal("95"))
+        await self.update("OID-SELL-2", OrderState.FILLED)
+
+        await self.poll(executor)
+
+        self.assert_placed(OID_SELL_2="1")
+        self.assert_ended(executor, CloseType.EARLY_STOP)
+        self.assertAlmostEqual(Decimal("-5.08"), executor.net_pnl_quote, places=9)
+
+    async def test_a_rest_below_the_quantity_step_is_not_a_position(self):
+        executor = self.a_grid()
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "0.40005")
+        await self.update("OID-BUY-1", OrderState.CANCELED)
+        executor.early_stop()
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="0.40005")
+        self.placed["OID-SELL-2"] = Decimal("0.4")  # what the connector makes of it
+        await self.complete("OID-SELL-2")
+
+        await self.poll(executor)
+
+        self.assert_ended(executor, CloseType.EARLY_STOP)
+
+    async def test_a_fee_taken_from_the_bought_amount_is_not_sold(self):
+        """0.04 of the ETH that was bought went to the exchange, so 0.96 is all there is to sell."""
+        executor = self.a_grid(deduct_base_fees=True)
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        ExecutorOnAConnectorTestCase.fill(self, "OID-BUY-1", Decimal("1"), fee_token="ETH")
+        await self.update("OID-BUY-1", OrderState.FILLED)
+        await self.poll(executor)
+        await self.open("OID-SELL-2")
+
+        executor.early_stop()
+        await self.update("OID-SELL-2", OrderState.CANCELED)
+        await self.poll(executor)
+
+        self.assert_placed(OID_SELL_2="0.96", OID_SELL_3="0.96")
+        await self.complete("OID-SELL-3")
+        await self.poll(executor)
+        self.assert_ended(executor, CloseType.EARLY_STOP)
+
+
+class TestZeroLimitPriceOfAGrid(OtherExecutorsTestCase):
+    """0 means that the grid has no limit price, for both sides, in its configuration and in the executor."""
+
+    def is_stopped_at(self, price, **config) -> bool:
+        self.price = Decimal("100")
+        executor = self.a_grid(**config)
+        self.price = Decimal(price)
+        self.assertTrue(executor.update_metrics())
+        is_limit_reached = executor.limit_price_condition()
+        self.assertEqual(is_limit_reached, executor.control_triple_barrier())
+        self.assertEqual(CloseType.STOP_LOSS if is_limit_reached else None, executor.close_type)
+        return is_limit_reached
+
+    def test_zero_never_stops_the_grid(self):
+        self.assertFalse(self.is_stopped_at("0.01", side=TradeType.BUY, limit_price=Decimal("0")))
+        self.assertFalse(self.is_stopped_at("1000000", side=TradeType.SELL, limit_price=Decimal("0")))
+
+    def test_any_other_limit_does(self):
+        for side, limit_price, before, reached in (
+                (TradeType.BUY, "80", "81", "79"), (TradeType.SELL, "120", "119", "121")):
+            with self.subTest(side):
+                config = dict(side=side, limit_price=Decimal(limit_price))
+                self.assertFalse(self.is_stopped_at(before, **config))
+                self.assertTrue(self.is_stopped_at(limit_price, **config))
+                self.assertTrue(self.is_stopped_at(reached, **config))
+
+    def test_a_limit_that_makes_no_sense_is_rejected(self):
+        """Inside the range, on its winning side, below zero, or not a number."""
+        for side, limit_prices in (
+                (TradeType.BUY, ("95", "120", "-1", "NaN", "Infinity")),
+                (TradeType.SELL, ("105", "80", "-1", "NaN", "Infinity"))):
+            for limit_price in limit_prices:
+                with self.subTest(side, limit_price=limit_price):
+                    with self.assertRaises(ValueError):
+                        a_grid_config(side=side, limit_price=Decimal(limit_price))
+
+
+class TestDCA(OtherExecutorsTestCase):
+    """The first level buys 1 ETH at 100, and the second one, if there is one, 2 ETH at 90."""
+
+    TWO_LEVELS = dict(amounts=("100", "180"), prices=("100", "90"))
+
+    async def test_a_failed_order_is_placed_again_for_its_own_level(self):
+        executor = self.a_dca(**self.TWO_LEVELS)
+        await self.poll(executor, 2)
+        await self.open("OID-BUY-2")
+        await self.reject("OID-BUY-1")
+
+        await self.poll(executor, 3)
+
+        self.assert_placed(OID_BUY_2="2", OID_BUY_3="1")
+
+    async def test_a_failed_order_that_has_filled_partly_keeps_its_level(self):
+        executor = self.a_dca(**self.TWO_LEVELS)
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "0.4")
+        await self.update("OID-BUY-1", OrderState.FAILED)
+
+        await self.poll(executor, 3)
+
+        self.assert_placed(OID_BUY_2="2")
+        self.assertEqual(Decimal("0.4"), executor.open_filled_amount)
+
+    async def test_failures_with_nothing_filled(self):
+        executor = self.a_dca()
+        for order_id in ("OID-BUY-1", "OID-BUY-2"):
+            await self.poll(executor)
+            await self.reject(order_id)
+
+        await self.poll(executor)
+
+        self.assert_placed(OID_BUY_2="1")
+        self.assert_ended(executor, CloseType.FAILED)
+
+    async def test_failures_while_the_order_of_another_level_has_filled_partly(self):
+        executor = self.a_dca(**self.TWO_LEVELS)
+        await self.poll(executor, 2)
+        await self.open("OID-BUY-2")
+        self.fill("OID-BUY-2", "0.6")
+        await self.reject("OID-BUY-1")
+        await self.poll(executor)
+        await self.reject("OID-BUY-3")
+
+        await self.poll(executor, MANY_POLLS)
+
+        self.assert_is_waiting(executor)
+        await self.update("OID-BUY-2", OrderState.CANCELED)
+        await self.poll(executor)
+        self.assert_placed(OID_BUY_2="2", OID_BUY_3="1")
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-2", "0.6")])
+
+    async def test_what_a_failed_close_order_has_closed_is_not_closed_again(self):
+        executor = self.a_dca()
+        await self.poll(executor)
+        await self.complete("OID-BUY-1")
+        executor.early_stop()
+        await self.open("OID-SELL-2")
+        self.fill("OID-SELL-2", "0.3")
+        await self.update("OID-SELL-2", OrderState.FAILED)
+
+        await self.poll(executor)
+
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="0.7")
+        await self.complete("OID-SELL-3")
+        await self.poll(executor)
+        self.assert_ended(executor, CloseType.EARLY_STOP)
+
+    async def test_a_second_stop_places_no_second_close_order(self):
+        executor = self.a_dca()
+        await self.poll(executor)
+        await self.complete("OID-BUY-1")
+        executor.early_stop()
+
+        executor.early_stop()
+        await self.poll(executor, 3)
+
+        self.assert_placed(OID_SELL_2="1")
+        await self.complete("OID-SELL-2")
+        await self.poll(executor)
+        self.assert_ended(executor, CloseType.EARLY_STOP)
+
+    async def test_a_lost_close_order_is_not_replaced_until_the_connector_drops_it(self):
+        executor = self.a_dca()
+        await self.poll(executor)
+        await self.complete("OID-BUY-1")
+        executor.early_stop()
+        await self.open("OID-SELL-2")
+        await self.lose("OID-SELL-2")
+
+        await self.poll(executor, MANY_POLLS)
+
+        self.assert_placed(OID_SELL_2="1")
+        self.assert_is_waiting(executor)
+        await self.drop("OID-SELL-2")
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="1")
+        await self.complete("OID-SELL-3")
+        await self.poll(executor)
+        self.assert_ended(executor, CloseType.EARLY_STOP)
+
+
+class TestTWAP(OtherExecutorsTestCase):
+    async def test_the_last_order_has_to_fill_before_the_executor_is_complete(self):
+        """An order that was only just placed is not in the connector yet. It used to count as filled."""
+        executor = self.a_twap()
+        await self.poll(executor)
+        await self.complete("OID-BUY-1")
+        self.strategy.current_timestamp = 1100.0
+        await self.poll(executor)
+        self.assert_placed(OID_BUY_2="1")
+        self.assertEqual(RunnableStatus.RUNNING, executor.status)
+
+        await self.complete("OID-BUY-2")
+        await self.poll(executor)
+
+        self.assert_ended(executor, CloseType.COMPLETED)
+        self.assertEqual(Decimal("200"), executor.filled_amount_quote)
+        self.assertEqual(Decimal("0.08"), executor.cum_fees_quote)
+
+    async def test_what_a_failed_order_has_filled_is_not_bought_again(self):
+        """160 USDT are left for two orders."""
+        executor = self.a_twap()
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "0.4")
+        await self.update("OID-BUY-1", OrderState.FAILED)
+
+        await self.poll(executor)
+
+        self.assert_placed(OID_BUY_2="0.8")
+        self.assertEqual(Decimal("40"), executor.filled_amount_quote)
+
+    async def test_failures_with_nothing_filled(self):
+        executor = self.a_twap()
+        for order_id in ("OID-BUY-1", "OID-BUY-2", "OID-BUY-3"):
+            await self.poll(executor)
+            await self.reject(order_id)
+
+        await self.poll(executor)
+
+        self.assert_placed(OID_BUY_2="1", OID_BUY_3="1")
+        self.assert_ended(executor, CloseType.FAILED)
+
+    async def test_failures_while_an_earlier_order_has_filled_partly(self):
+        executor = self.a_twap()
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "0.4")
+        self.strategy.current_timestamp = 1100.0
+        for order_id in ("OID-BUY-2", "OID-BUY-3", "OID-BUY-4"):
+            await self.poll(executor)
+            await self.reject(order_id)
+
+        await self.poll(executor, MANY_POLLS)
+
+        self.assert_is_waiting(executor)
+        await self.update("OID-BUY-1", OrderState.CANCELED)
+        await self.poll(executor)
+        self.assertEqual(["OID-BUY-1", "OID-BUY-2", "OID-BUY-3", "OID-BUY-4"], list(self.placed))
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "0.4")])
+
+
+class TwoMarketsTestCase(OtherExecutorsTestCase):
+    """Buys on Binance and sells on KuCoin. An executor of this kind cannot hand over what it holds."""
+
+    def setUp(self):
+        super().setUp()
+        self.start_patch(patch.object(RateOracle, "_shared_instance", MagicMock()))
+        self.markets = {}
+        for name in ("binance", "kucoin"):
+            self.connect(ExchangePyBase)
+            self.connector.supported_order_types = MagicMock(return_value=[OrderType.LIMIT, OrderType.MARKET])
+            self.connector.get_quote_price = AsyncMock(return_value=Decimal("100"))
+            self.markets[name] = (self.connector, self.tracker, self.events)
+        self.strategy.connectors = {name: connector for name, (connector, _, _) in self.markets.items()}
+        self.pairs = dict(
+            buying_market=ConnectorPair(connector_name="binance", trading_pair="ETH-USDT"),
+            selling_market=ConnectorPair(connector_name="kucoin", trading_pair="ETH-USDT"),
+        )
+
+    def at(self, name):
+        """What the test says from now on happens to an order at this exchange."""
+        self.connector, self.tracker, self.events = self.markets[name]
+
+
+class TestXEMM(TwoMarketsTestCase):
+    def an_xemm(self) -> XEMMExecutor:
+        self.start_patch(patch.object(XEMMExecutor, "update_tx_costs", new_callable=AsyncMock))
+        executor = XEMMExecutor(self.strategy, XEMMExecutorConfig(
+            id="test-xemm", timestamp=1000.0, maker_side=TradeType.BUY, order_amount=Decimal("1"),
+            min_profitability=Decimal("0.01"), target_profitability=Decimal("0.015"),
+            max_profitability=Decimal("0.02"), **self.pairs), update_interval=0, max_retries=2)
+        executor._tx_cost_pct = Decimal("0.001")
+        return self.running(executor)
+
+    async def an_xemm_with_a_filled_maker_order(self) -> XEMMExecutor:
+        executor = self.an_xemm()
+        await self.poll(executor)
+        self.at("binance")
+        await self.complete("OID-BUY-1")
+        self.assert_placed(OID_SELL_2="1")
+        self.at("kucoin")
+        return executor
+
+    async def test_maker_orders_that_are_all_rejected(self):
+        executor = self.an_xemm()
+        self.at("binance")
+        for order_id in ("OID-BUY-1", "OID-BUY-2", "OID-BUY-3"):
+            await self.poll(executor)
+            await self.reject(order_id)
+
+        await self.poll(executor)
+
+        self.assert_placed(OID_BUY_2="1", OID_BUY_3="1")
+        self.assert_ended(executor, CloseType.FAILED)
+
+    async def test_a_filled_maker_order_whose_hedge_fails_is_not_a_failure(self):
+        executor = await self.an_xemm_with_a_filled_maker_order()
+        for order_id in ("OID-SELL-2", "OID-SELL-3", "OID-SELL-4"):
+            await self.reject(order_id)
+
+        await self.poll(executor, MANY_POLLS)
+
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="1", OID_SELL_4="1")
+        self.assert_is_waiting(executor)
+        self.assertIsNone(executor.close_type)
+
+    async def test_a_lost_hedge_at_the_limit_that_fills_after_all(self):
+        executor = await self.an_xemm_with_a_filled_maker_order()
+        await self.reject("OID-SELL-2")
+        await self.reject("OID-SELL-3")
+        await self.open("OID-SELL-4")
+        await self.lose("OID-SELL-4")
+        await self.poll(executor, 3)
+        self.assert_is_waiting(executor)
+
+        self.fill("OID-SELL-4", "1")
+        await self.poll(executor)
+
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="1", OID_SELL_4="1")
+        self.assertEqual(RunnableStatus.TERMINATED, executor.status)
+        self.assertIsNone(executor.close_type)
+        self.assertEqual(Decimal("0.08"), executor.cum_fees_quote)
+
+
+class TestArbitrage(TwoMarketsTestCase):
+    async def an_arbitrage(self) -> ArbitrageExecutor:
+        """Both legs of 10 ETH are placed."""
+        executor = self.running(ArbitrageExecutor(self.strategy, ArbitrageExecutorConfig(
+            id="test-arbitrage", timestamp=1000.0, order_amount=Decimal("10"), min_profitability=Decimal("0.01"),
+            **self.pairs), update_interval=0, max_retries=2))
+        await executor.execute_arbitrage()
+        self.assert_orders("OID-BUY-1", "OID-SELL-2")
+        return executor
+
+    def assert_orders(self, *order_ids):
+        self.assertEqual(list(order_ids), list(self.placed))
+
+    async def reject_every_buy_order(self):
+        self.at("binance")
+        for order_id in ("OID-BUY-1", "OID-BUY-3", "OID-BUY-4"):
+            await self.reject(order_id)
+
+    async def test_one_leg_that_has_filled_is_not_a_failure(self):
+        executor = await self.an_arbitrage()
+        self.at("kucoin")
+        await self.complete("OID-SELL-2")
+        await self.reject_every_buy_order()
+
+        await self.poll(executor, MANY_POLLS)
+
+        self.assert_orders("OID-BUY-1", "OID-SELL-2", "OID-BUY-3", "OID-BUY-4")
+        self.assert_is_waiting(executor)
+        self.assertIsNone(executor.close_type)
+
+    async def test_one_leg_that_can_still_fill_is_not_a_failure_until_it_has_ended(self):
+        executor = await self.an_arbitrage()
+        self.at("kucoin")
+        await self.open("OID-SELL-2")
+        await self.reject_every_buy_order()
+        await self.poll(executor, MANY_POLLS)
+        self.assert_is_waiting(executor)
+
+        self.at("kucoin")
+        await self.update("OID-SELL-2", OrderState.CANCELED)
+        await self.poll(executor)
+
+        self.assert_orders("OID-BUY-1", "OID-SELL-2", "OID-BUY-3", "OID-BUY-4")
+        self.assert_ended(executor, CloseType.FAILED)
+
+    async def test_what_a_failed_order_has_filled_is_not_bought_again(self):
+        executor = await self.an_arbitrage()
+        self.at("kucoin")
+        await self.complete("OID-SELL-2")
+        self.at("binance")
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "4")
+        await self.update("OID-BUY-1", OrderState.FAILED)
+
+        self.assertEqual(Decimal("6"), self.placed["OID-BUY-3"])
+        await self.complete("OID-BUY-3")
+        await self.poll(executor)
+
+        self.assert_orders("OID-BUY-1", "OID-SELL-2", "OID-BUY-3")
+        self.assert_ended(executor, CloseType.COMPLETED)
+        self.assertEqual(Decimal("0.12"), executor.cum_fees_quote)
+        self.assertEqual(Decimal("-0.12"), executor.net_pnl_quote)
+
+    async def test_a_lost_leg_is_kept_and_can_still_complete_the_trade(self):
+        executor = await self.an_arbitrage()
+        self.at("kucoin")
+        await self.complete("OID-SELL-2")
+        self.at("binance")
+        await self.open("OID-BUY-1")
+        await self.lose("OID-BUY-1")
+        await self.poll(executor, MANY_POLLS)
+        self.assert_is_waiting(executor)
+
+        self.fill("OID-BUY-1", "10")
+        await self.poll(executor)
+
+        self.assert_orders("OID-BUY-1", "OID-SELL-2")
+        self.assert_ended(executor, CloseType.COMPLETED)
+
+    async def test_a_lost_leg_is_replaced_once_the_connector_drops_it(self):
+        executor = await self.an_arbitrage()
+        self.at("binance")
+        await self.open("OID-BUY-1")
+        await self.lose("OID-BUY-1")
+        await self.drop("OID-BUY-1")
+
+        await self.poll(executor, 3)
+
+        self.assert_orders("OID-BUY-1", "OID-SELL-2", "OID-BUY-3")
+
+    async def test_a_leg_whose_creation_event_was_missed_completes_the_trade(self):
+        executor = await self.an_arbitrage()
+        self.at("binance")
+        await self.open_unannounced("OID-BUY-1")
+        await self.complete("OID-BUY-1")
+        self.assertIsNone(executor.buy_order.order)
+        self.at("kucoin")
+        await self.complete("OID-SELL-2")
+
+        await self.poll(executor)
+
+        self.assert_ended(executor, CloseType.COMPLETED)

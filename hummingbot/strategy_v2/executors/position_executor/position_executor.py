@@ -620,13 +620,6 @@ class PositionExecutor(ExecutorBase):
         except Exception:
             pass
 
-    def _stop_and_hold_fills(self):
-        """Stop. If anything has filled, the executor ends as a held position that carries all of it."""
-        self._held_position_orders = self._collect_held_position_orders()
-        if self._held_position_orders:
-            self.close_type = CloseType.POSITION_HOLD
-        self.stop()
-
     async def on_start(self):
         """
         This method is responsible for starting the executor and validating if the position is expired. The base method
@@ -1167,20 +1160,6 @@ class PositionExecutor(ExecutorBase):
         self.close_type = CloseType.POSITION_HOLD if keep_position else CloseType.EARLY_STOP
         self._status = RunnableStatus.SHUTTING_DOWN
 
-    def _collect_held_position_orders(self) -> List[Dict]:
-        """Every order that executed anything, each once: what the executor traded, however it ends.
-
-        An order counts in any state. After a forced stop nothing records the fills of an open one any more. Only what
-        it executed counts: the tracker can call an order filled without having a fill of it.
-        """
-        held = list(self._held_position_orders)
-        seen = {order.get("client_order_id") for order in held}
-        for tracked in self._orders_with_fills:
-            if tracked.executed_amount_base > Decimal("0") and tracked.order_id not in seen:
-                seen.add(tracked.order_id)
-                held.append(self._order_json_safe(tracked))
-        return held
-
     @property
     def _all_orders(self) -> List[TrackedOrder]:
         """Every order of this executor, also those that have ended."""
@@ -1205,24 +1184,13 @@ class PositionExecutor(ExecutorBase):
         if in_flight_order is not None:
             tracked.order = in_flight_order
 
-    def _attach_order(self, tracked: TrackedOrder, is_last_chance: bool = False):
-        """
-        Get the connector's order if the creation event was missed, so that its fills are seen and it can be cancelled.
-        An order the connector does not find stays: that does not prove that it has ended. One the exchange has not
-        confirmed is left for later, as its creation event would do. The connector may not be able to cancel it yet,
-        and counts an attempt that fails as an order that was not found.
-
-        :param tracked: One of the orders of this executor.
-        :param is_last_chance: Take an order that is not confirmed as well. It can have a fill already.
-        """
+    def _attach_order(self, tracked: TrackedOrder, is_last_chance: bool = False, connector_name: Optional[str] = None):
+        """Get the connector's order if the creation event was missed, and note whether the connector has lost it."""
         if tracked.order is not None:
             return
-        order = self._find_in_tracker(tracked.order_id)
-        if order is None or (order.current_state == OrderState.PENDING_CREATE and not is_last_chance):
-            return
-        if tracked.order_id in self._connector_order_tracker.lost_orders:
+        super()._attach_order(tracked, is_last_chance, connector_name)
+        if tracked.order is not None and tracked.order_id in self._connector_order_tracker.lost_orders:
             self._lost_order_ids.add(tracked.order_id)
-        tracked.order = order
 
     def _attach_missed_orders(self):
         for tracked in self._all_orders:

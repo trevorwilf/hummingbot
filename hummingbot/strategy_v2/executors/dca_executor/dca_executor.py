@@ -1,8 +1,7 @@
 import asyncio
 import logging
-import math
 from decimal import Decimal
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
@@ -47,7 +46,10 @@ class DCAExecutor(ExecutorBase):
         # construction executor still answers status/get_custom_info queries.
         self._open_orders: List[TrackedOrder] = []
         self._close_orders: List[TrackedOrder] = []  # for now will be just one order but we can have multiple
+        # Orders that ended without a fill. An order that ended partly filled stays in its list above.
         self._failed_orders: List[TrackedOrder] = []
+        self._ended_order_ids: Set[str] = set()
+        self._order_levels: Dict[str, int] = {}  # the level each open order was placed for
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
 
         # used to track the total amount filled that is updated by the event in case that the InFlightOrder is
@@ -81,6 +83,23 @@ class DCAExecutor(ExecutorBase):
         return self._close_orders
 
     @property
+    def _current_orders(self) -> List[TrackedOrder]:
+        return [order for order in self._open_orders + self._close_orders
+                if order.order_id not in self._ended_order_ids]
+
+    @property
+    def _orders_with_fills(self) -> List[TrackedOrder]:
+        return self._with_all_fills(self._open_orders + self._close_orders + self._failed_orders)
+
+    def _with_all_fills(self, orders: List[TrackedOrder]) -> List[TrackedOrder]:
+        return [self._with_event_fills(order) for order in orders]
+
+    def _position_amounts(self) -> Tuple[Decimal, Decimal]:
+        """How much has been opened and how much has been closed, also if a fill of a filled order is still missing."""
+        return (sum((self._filled_base(order) for order in self._open_orders), Decimal("0")),
+                sum((self._filled_base(order) for order in self._close_orders), Decimal("0")))
+
+    @property
     def open_order_type(self) -> OrderType:
         return OrderType.LIMIT if self.config.mode == DCAMode.MAKER else OrderType.MARKET
 
@@ -90,7 +109,7 @@ class DCAExecutor(ExecutorBase):
 
     @property
     def open_filled_amount(self) -> Decimal:
-        return sum([order.executed_amount_base for order in self.active_open_orders])
+        return sum([self._executed_base(order) for order in self.active_open_orders])
 
     @property
     def open_filled_amount_quote(self) -> Decimal:
@@ -98,7 +117,7 @@ class DCAExecutor(ExecutorBase):
 
     @property
     def close_filled_amount(self) -> Decimal:
-        return sum([order.executed_amount_base for order in self.active_close_orders])
+        return sum([self._executed_base(order) for order in self.active_close_orders])
 
     @property
     def close_filled_amount_quote(self) -> Decimal:
@@ -163,14 +182,18 @@ class DCAExecutor(ExecutorBase):
         market price, otherwise it will return the average price of the closed orders
         """
         if self.status == RunnableStatus.TERMINATED and len(self._close_orders) > 0:
-            # for now we will consider just one close order, in the future we can have multiple close orders
+            closed_amount = self.close_filled_amount
+            if closed_amount > Decimal("0"):
+                return sum(order.average_executed_price * order.executed_amount_base
+                           for order in self._with_all_fills(self._close_orders)) / closed_amount
             return self._close_orders[0].average_executed_price
         else:
             return self.current_market_price
 
     @property
     def current_position_average_price(self) -> Decimal:
-        return sum([order.average_executed_price * order.executed_amount_base for order in self._open_orders]) / \
+        return sum([order.average_executed_price * order.executed_amount_base
+                    for order in self._with_all_fills(self._open_orders)]) / \
             self.open_filled_amount if self._open_orders and self.open_filled_amount > Decimal("0") else Decimal("0")
 
     @property
@@ -222,7 +245,7 @@ class DCAExecutor(ExecutorBase):
         """
         This method is responsible for calculating the cumulative fees in quote asset
         """
-        all_orders = self._open_orders + self._close_orders
+        all_orders = self._with_all_fills(self._open_orders + self._close_orders)
         return sum([order.cum_fees_quote for order in all_orders])
 
     async def on_start(self):
@@ -235,7 +258,7 @@ class DCAExecutor(ExecutorBase):
         """
         This method is responsible for checking if all orders are completed
         """
-        return all([order.is_done for order in self._open_orders]) and len(self._open_orders) == self.n_levels
+        return all([order.is_done for order in self._open_orders]) and self._next_level is None
 
     async def validate_sufficient_balance(self):
         """
@@ -274,18 +297,39 @@ class DCAExecutor(ExecutorBase):
         """
         This task is responsible for creating and closing position executors
         """
+        self._settle_orders()
+        self.evaluate_max_retries()  # before another order is placed
         if self.status == RunnableStatus.RUNNING:
             self.control_open_order_process()
             self.control_barriers()
         elif self.status == RunnableStatus.SHUTTING_DOWN:
             await self.control_shutdown_process()
 
+    def _settle_orders(self):
+        """
+        Look up the orders whose creation event was missed, and the lost orders that the connector has dropped, which
+        it does without an event. An order that is lost, or whose state is unknown, is kept, and not replaced.
+        """
+        if self.is_closed or self._connector_order_tracker is None:
+            return
+        for tracked in self._current_orders:
+            self._attach_order(tracked)
+            if self._is_finished(tracked) and tracked.order.is_failure and not tracked.is_filled:
+                self._end_failed_order(tracked)
+        self._warn_about_unknown_orders()
+
+    @property
+    def _next_level(self) -> Optional[int]:
+        """The first level without an order, or None. A failed order can leave a gap before the orders that are out."""
+        levels = {self._order_levels.get(order.order_id, index) for index, order in enumerate(self._open_orders)}
+        return next((level for level in range(self.n_levels) if level not in levels), None)
+
     def control_open_order_process(self):
         """
         This method is responsible for controlling the opening process
         """
-        next_level = len(self._open_orders)
-        if next_level < self.n_levels:
+        next_level = self._next_level
+        if next_level is not None:
             close_price = self.get_price(connector_name=self.config.connector_name,
                                          trading_pair=self.config.trading_pair)
             order_price = self.config.prices[next_level]
@@ -303,6 +347,7 @@ class DCAExecutor(ExecutorBase):
                                     side=self.config.side, amount=amount, price=price,
                                     position_action=PositionAction.OPEN)
         if order_id:
+            self._order_levels[order_id] = level
             self._open_orders.append(TrackedOrder(order_id=order_id))
 
     def control_barriers(self):
@@ -393,30 +438,18 @@ class DCAExecutor(ExecutorBase):
 
     def early_stop(self, keep_position: bool = False):
         """
-        This method allows strategy to stop the executor early.
+        This method allows strategy to stop the executor early. A position that is kept is held once no order can fill
+        any more (see control_shutdown_process). A stop that arrives after the executor has ended changes nothing, and
+        one that arrives while it shuts down does not place a second close order.
         """
-        if keep_position:
-            self.close_type = CloseType.POSITION_HOLD
+        if self.is_closed:
+            return
+        self.close_type = CloseType.POSITION_HOLD if keep_position else CloseType.EARLY_STOP
+        if keep_position or self.status == RunnableStatus.SHUTTING_DOWN:
             self.cancel_open_orders()
-            self.stop()
+            self._status = RunnableStatus.SHUTTING_DOWN
         else:
-            self.close_type = CloseType.EARLY_STOP
             self.place_close_order_and_cancel_open_orders()
-
-    def _collect_held_position_orders(self) -> List[Dict]:
-        """Snapshot residual exposure for a forced stop at the shutdown deadline.
-
-        Every open- and close-side fill is reported; the position store nets them by
-        side, so a partially-closed DCA resolves to its remaining exposure.
-        """
-        held = list(self._held_position_orders)
-        seen = {order.get("client_order_id") for order in held}
-        for tracked in self._open_orders + self._close_orders:
-            if (tracked.order and tracked.executed_amount_base > Decimal("0")
-                    and tracked.order.client_order_id not in seen):
-                seen.add(tracked.order.client_order_id)
-                held.append(tracked.order.to_json())
-        return held
 
     def place_close_order_and_cancel_open_orders(self, price: Decimal = Decimal("NaN")):
         """
@@ -433,9 +466,10 @@ class DCAExecutor(ExecutorBase):
         self.stop()
 
     def place_close_order(self, price):
-        delta_amount_to_close = self.open_filled_amount - self.close_filled_amount
+        opened, closed = self._position_amounts()
+        delta_amount_to_close = opened - closed
         min_order_size = self.connectors[self.config.connector_name].trading_rules[self.config.trading_pair].min_order_size
-        if delta_amount_to_close >= min_order_size:
+        if delta_amount_to_close > Decimal("0") and delta_amount_to_close >= min_order_size:
             order_id = self.place_order(
                 connector_name=self.config.connector_name,
                 trading_pair=self.config.trading_pair,
@@ -479,28 +513,43 @@ class DCAExecutor(ExecutorBase):
 
     async def control_shutdown_process(self):
         """
-        This method is responsible for shutting down the process, ensuring that all orders are completed.
+        This method is responsible for shutting down the process, ensuring that all orders are completed. It waits until
+        no order can fill any more, and closes what is open then. What stays open ends as a held position: because that
+        was asked for, because the retries are used up, or because the exchange does not take an order for it. FAILED
+        means that nothing is left.
         """
-        if math.isclose(self.open_filled_amount, self.close_filled_amount):
-            self.close_execution_by(self.close_type)
-        elif len(self.active_close_orders) > 0:
-            connector = self.connectors[self.config.connector_name]
-            await connector._update_orders_with_error_handler(
-                orders=[order.order for order in self.active_close_orders if order.order],
-                error_handler=connector._handle_update_error_for_active_order
-            )
-            for order in self.active_close_orders:
-                self.update_tracked_orders_with_order_id(order.order_id)
-                if order.order and order.order.is_done and order.executed_amount_base == Decimal("0"):
-                    self.logger().error(
-                        f"Close order {order.order_id} is done, might be an error with this update. Cancelling the order and placing it again.")
-                    self._strategy.cancel(connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
-                                          order_id=order.order_id)
-                    self._close_orders.remove(order)
-                    self._failed_orders.append(order)
+        if self._has_unfinished_orders:
+            self.cancel_open_orders()
+            close_orders = [order.order for order in self.active_close_orders
+                            if order.is_open and not self._is_finished(order)]
+            if close_orders:
+                connector = self.connectors[self.config.connector_name]
+                await connector._update_orders_with_error_handler(
+                    orders=close_orders,
+                    error_handler=connector._handle_update_error_for_active_order
+                )
+            await asyncio.sleep(5.0)
+            return
+        opened, closed = self._position_amounts()
+        min_order_size = self.get_trading_rules(self.config.connector_name, self.config.trading_pair).min_order_size
+        if self._is_complete(opened, closed) and self._is_complete(closed, opened):
+            self.close_execution_by(
+                CloseType.EARLY_STOP if self.close_type == CloseType.POSITION_HOLD else self.close_type)
+        elif self.close_type == CloseType.POSITION_HOLD:
+            self._stop_and_hold_fills()
+        elif self._current_retries >= self._max_retries:
+            self.close_type = CloseType.FAILED
+            self.logger().error("Max retries reached. Stopping DCA executor, and holding what has filled. The position "
+                                "may remain open on the exchange.")
+            self._stop_and_hold_fills()
+        elif opened - closed < min_order_size:
+            self.logger().warning(
+                f"Executor {self.config.id} ({self.config.trading_pair}): opened {opened} and closed {closed}. The "
+                f"exchange takes no close order for the difference, so it is held.")
+            self._stop_and_hold_fills()
         else:
             self.logger().info(
-                f"Open amount: {self.open_filled_amount}, Close amount: {self.close_filled_amount}, Back up filled amount {self._total_executed_amount_backup}")
+                f"Open amount: {opened}, Close amount: {closed}, Back up filled amount {self._total_executed_amount_backup}")
             self.place_close_order_and_cancel_open_orders()
             self._current_retries += 1
         await asyncio.sleep(5.0)
@@ -529,39 +578,64 @@ class DCAExecutor(ExecutorBase):
                                    event: MarketOrderFailureEvent):
         """
         This method is responsible for processing the order failed event. Here we will add the InFlightOrder to the
-        failed orders list.
+        failed orders list. An order the connector has only lost sight of has not failed: it can still fill, so it is
+        kept and not replaced until the connector drops it (see _settle_orders).
         """
-        open_order = next((order for order in self._open_orders if order.order_id == event.order_id), None)
-        if open_order:
-            self._failed_orders.append(open_order)
-            self._open_orders.remove(open_order)
-            self._current_retries += 1
-            self.logger().error(f"Order {event.order_id} failed.")
-        close_order = next((order for order in self._close_orders if order.order_id == event.order_id), None)
-        if close_order:
-            self._failed_orders.append(close_order)
-            self._close_orders.remove(close_order)
-            self.logger().error(f"Order {event.order_id} failed.")
-            self._current_retries += 1
+        tracked = next((order for order in self._current_orders if order.order_id == event.order_id), None)
+        if tracked is None:
+            return
+        self._attach_order(tracked, is_last_chance=True)
+        if not self._is_lost(event.order_id):
+            self._end_failed_order(tracked)
+
+    def _end_failed_order(self, tracked: TrackedOrder):
+        """
+        Nothing more of the order can fill. If a part of it has, it keeps its place among the orders that make up the
+        position, and the level of an open order gets no other one.
+        """
+        self._ended_order_ids.add(tracked.order_id)
+        if self._filled_base(tracked) == Decimal("0"):
+            orders = self._open_orders if tracked in self._open_orders else self._close_orders
+            orders.remove(tracked)
+            self._failed_orders.append(tracked)
+        self._current_retries += 1
+        self.logger().error(f"Order {tracked.order_id} failed.")
 
     def evaluate_max_retries(self):
         """
         This method is responsible for evaluating the max retries. If the max retries is reached, the executor will be
-        stopped.
+        stopped. While it shuts down, control_shutdown_process applies the limit instead, once no order can fill any
+        more.
         """
-        if self._current_retries >= self._max_retries:
-            self.close_execution_by(CloseType.FAILED)
+        if self._current_retries >= self._max_retries and self.status != RunnableStatus.SHUTTING_DOWN \
+                and not self.is_closed:
             self.logger().error("Max retries reached. Stopping DCA executor.")
+            self._end_at_retry_limit()
 
     def process_order_filled_event(self, event_tag: int, market: ConnectorBase, event: OrderFilledEvent):
         """
         This method is responsible for processing the order filled event. Here we will update the value of
         _total_executed_amount_backup, that can be used if the InFlightOrder
-        is not available.
+        is not available. The order can have the fill already, or only the event reports it, also for an order that has
+        failed. That one is a part of the position then, like any other.
         """
         if event.order_id in [order.order_id for order in self._open_orders]:
             self._total_executed_amount_backup += event.amount
         self.update_tracked_orders_with_order_id(event.order_id)
+        tracked = next((order for order in self._open_orders + self._close_orders + self._failed_orders
+                        if order.order_id == event.order_id), None)
+        if tracked is None:
+            return
+        if event.order_id in self._order_levels:
+            orders, side, position_action = self._open_orders, self.config.side, PositionAction.OPEN
+        else:
+            side = TradeType.SELL if self.config.side == TradeType.BUY else TradeType.BUY
+            orders, position_action = self._close_orders, PositionAction.CLOSE
+        self._keep_event_fill(event, tracked, side, position_action)
+        if tracked in self._failed_orders and self._filled_base(tracked) > Decimal("0"):
+            self._failed_orders.remove(tracked)
+            orders.append(tracked)
+        self._convert_new_fees(event.order_id)
 
     def get_custom_info(self) -> Dict:
         return {

@@ -69,7 +69,7 @@ class TestArbitrageRetryCeiling(IsolatedAsyncioWrapperTestCase, LoggerMixinForTe
 
     def test_failure_events_stop_replacing_at_the_ceiling(self):
         self.executor._status = RunnableStatus.SHUTTING_DOWN
-        max_retries = self.executor.max_retries
+        max_retries = self.executor._max_retries  # upstream moved the limit into ExecutorBase
 
         with patch.object(ArbitrageExecutor, "place_buy_arbitrage_order") as place_mock:
             # Keep the failed order id stable so every event matches the buy leg.
@@ -84,7 +84,7 @@ class TestArbitrageRetryCeiling(IsolatedAsyncioWrapperTestCase, LoggerMixinForTe
 
     async def test_control_loop_still_terminates_failed_past_ceiling(self):
         self.executor._status = RunnableStatus.SHUTTING_DOWN
-        self.executor._cumulative_failures = self.executor.max_retries + 1
+        self.executor._cumulative_failures = self.executor._max_retries + 1
         await self.executor.control_task()
         from hummingbot.strategy_v2.models.executors import CloseType
         self.assertEqual(CloseType.FAILED, self.executor.close_type)

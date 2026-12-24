@@ -44,9 +44,8 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 | Phase | Clears | Pre-existing at fork tip | Fails in upstream alone | New in the merge | Total |
 |---|---|---|---|---|---|
-| HB-3.2 | Grid, DCA, XEMM, arbitrage, simulator | 0 | 0 | 4 | 4 |
 | HB-3.3 | Orchestrator and strategy base | 0 | 0 | 3 | 3 |
-| **All** | | 0 | 0 | 7 | 7 |
+| **All** | | 0 | 0 | 3 | 3 |
 
 ## Not run by the gate at all
 
@@ -92,8 +91,15 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - However often a report is made, volume, fees and total profit are the same. How the total is divided into realized and unrealized profit can depend on the order in which the fills became known, for example when a late fill follows a sale.
   - Known weakness: a fill that is reported after the executor was stored, which is 300 seconds after its end at the earliest, or after the bot stopped, reaches no position. The recorder still stores the fill itself. HB-5 reduces this in the NonKYC connector, which will not finish an order while fills are missing. Also left as it is: `store_executor` still accepts an executor of another type that is shutting down.
 - The profit of a running order executor (HB-2.3): `net_pnl_quote` was always zero, so the fees and the price change of its fills appeared only once it had ended. It is now the value of the fills at the mid price less their cost and the known fees, and zero again once a position has them. `is_trading` stays False as before, because the controllers refresh and stop only executors that are not trading.
-- HB-3.2 and HB-3.3, a fee that has no conversion rate (since HB-3.1 the held orders of the position executor follow the same rule as those of the order executor): `InFlightOrder.cumulative_fee_paid` logs the error and returns the part it could convert, which is zero for a single such fee. The recorder stores such a fee as unavailable. Since HB-2.3 the order executor names no `cum_fees_quote` in `custom_info` then, and its held order has no `cumulative_fee_paid_quote` but the part it could convert, as `known_fee_paid_quote`, with a warning. It converts the fee of each fill once, by the rule of the recorder and at the same moment, when the fill is reported: neither a later rate nor the time of a report changes anything, and a fee that had no rate then stays unavailable. Each charge of a fee is converted on its own, so one without a rate does not hide the others. The other executors still store the part as if it were the whole. The fee total of a position, of a report and the public `cum_fees_quote` of every executor must be a number, so there only the known part counts.
-- HB-3.2, the forced stop of the other executors: `dca_executor.py`, `twap_executor.py` and `grid_executor.py` record only orders they have the connector's order of. If the messages of an order were missed, what it executed is missing from the held position. HB-3.1b closed this for the position and the order executor only; the lookup `ExecutorBase._find_in_tracker` and the hook `_attach_missed_orders` are there for the others.
+- HB-3.2 and HB-3.3, a fee that has no conversion rate (since HB-3.1 the held orders of the position executor follow the same rule as those of the order executor): `InFlightOrder.cumulative_fee_paid` logs the error and returns the part it could convert, which is zero for a single such fee. The recorder stores such a fee as unavailable. Since HB-2.3 the order executor names no `cum_fees_quote` in `custom_info` then, and its held order has no `cumulative_fee_paid_quote` but the part it could convert, as `known_fee_paid_quote`, with a warning. It converts the fee of each fill once, by the rule of the recorder and at the same moment, when the fill is reported: neither a later rate nor the time of a report changes anything, and a fee that had no rate then stays unavailable. Each charge of a fee is converted on its own, so one without a rate does not hide the others. Since HB-3.2 the held orders of grid, DCA and TWAP follow the same rule. What the liquidity executor stores was not changed or checked. The fee total of a position, of a report and the public `cum_fees_quote` of every executor must be a number, so there only the known part counts.
+- What HB-3.2 settled for grid, DCA, TWAP, XEMM and arbitrage. The audit of each file is in `upgrade/RESOLUTION_RULES.md`:
+  - The rules for a lost order below hold for all five. They use the helpers of `ExecutorBase`, and there is no second version of them. What the executors share moved there from the position executor: ending at the retry limit (`_end_at_retry_limit`), ending as a held position (`_stop_and_hold_fills`), and the list of the orders that executed anything (`_collect_held_position_orders`). An executor names its orders with `_current_orders` and `_orders_with_fills`.
+  - Grid, DCA and TWAP at the retry limit: an order that can still fill is cancelled, and the executor waits for the answer. What has filled ends as a held position, and FAILED means that nothing has filled. While an executor shuts down, the limit counts only when no order can fill any more.
+  - XEMM and arbitrage trade on two markets, and a held position has one connector and one pair, so they cannot hand over what they hold. Past the limit they place no more orders. If something has filled or can still fill, they stay, with a warning every 30 seconds, until the hedge completes or the bot stops. Before, they ended as FAILED with one leg open.
+  - A forced stop of grid, DCA and TWAP looks up every order whose messages were missed, as HB-3.1b did for the position executor.
+  - A held grid also has the orders of its completed rounds, because the orchestrator takes the volume, the fees and the profit of a held executor only from its position.
+  - What a failed or cancelled order had filled still counts. The next order of a TWAP slot, of an arbitrage leg, or to close a grid or a DCA is only for the rest. A DCA level or a grid level whose open order ended partly filled gets no second one.
+- HB-3.3, a bot-level stop of XEMM and arbitrage: `force_stop_with_position_hold` cancels nothing for them, finds no order to hold, and ends them as FAILED, also with one leg filled. `PositionHold` and the orchestrator read `config.connector_name`, `config.trading_pair` and `config.side`, which these two configurations do not have, so a hold with orders would raise an error there. Recording their fills needs a position for each market, which belongs to `executor_orchestrator.py`. For the same reason `early_stop(keep_position=True)` must not be used on them yet.
 - HB-3.2b, the XEMM executor when a rate is missing: `get_tx_cost_in_asset` still answers zero for a network fee it cannot convert, so a trade can look cheaper than it is. HB-2.1 left it alone on the operator's instruction, because a correct answer also needs the executor to keep an order it is cancelling. HB-3.2b does both.
 
 - A lost order (HB-2.2): when the order tracker gives up looking for an order it reports a failure (or a completion, if the order is nearly complete) but keeps it among its lost orders. Later it drops the order without an event and without the reason: cancelled, filled, or once more not found. The connector decides and the order executor waits: while the order is among the lost orders, the executor keeps it, places no replacement and counts no failure. When the connector has dropped it from there, that is the final answer: the executor takes the amounts filled so far, counts one failed attempt and goes on. The executor only reads the tracker and never changes it.
@@ -120,6 +126,25 @@ merge, and the brief does not name them.
 - A take profit limit order that was made smaller because the balance is short is compared with the whole amount left to close. If more than 1% is missing, it is cancelled and placed again at the same size, over and over, until the balance is there.
 - A close or take profit order that was made smaller because the balance is short counts as closing the whole position if the rest is still too small for an order of its own when the executor ends (`_note_provisional_close`, `open_and_close_volume_match`). That rest is in no held position, unless the retries are used up: then it is held. The rule covers a fee that was taken from the bought amount without being reported. If such a fee is large enough to trade, the executor tries to close it, the exchange rejects that order, and the executor ends as a held position that has the fee as an amount.
 - `_place_close_order_now` compares the mid price without a check when the amount is large enough to trade. When the price is not a number, it raises an error, the control loop logs it and tries again on the next tick, and no retry is counted. An amount below the minimum order size needs no price and is held at once.
+
+### Known weaknesses of grid, DCA, TWAP, XEMM and arbitrage, left as they are
+
+HB-3.2 found these under `hummingbot/strategy_v2/executors/`. They were there before the merge, and the brief does not
+name them. The rest of the XEMM executor belongs to HB-3.2b.
+
+- All five: a fill that is reported after the executor has ended reaches no position. An order that the exchange calls filled, but whose trades were never reported, is not ordered again, and the held position has only the amounts that are known of it.
+- `grid_executor.py`, a rejected order: while the grid is running, a rejected order is placed again on the next tick and not counted as a retry. An exchange that refuses every order gets one per tick.
+- `grid_executor.py`, a small rest: a level whose rest is too small for an order of its own is not used again until the grid closes.
+- `grid_executor.py`, `on_start`: if the balance check stops the grid, a barrier that is already reached sets it back to SHUTTING_DOWN. It then ends with the close type of the barrier instead of INSUFFICIENT_BALANCE.
+- `grid_executor.py` and `dca_executor.py`, a fee from the bought amount: the market order that closes the position is not reduced to the balance. If the exchange took its fee from the bought amount, it can reject that order. The retries run out then, and the position is held. The grid subtracts the fee if `deduct_base_fees` is set.
+- `controllers/generic/grid_strike.py` and `controllers/generic/multi_grid_strike.py`: their own checks take a limit price of zero for a BUY grid and reject it for a SELL grid. The executor accepts it for both sides.
+- `twap_executor.py`, a maker order that is refreshed: the next one is placed before the cancel is confirmed. If the old one fills in between, more is bought than was asked for. The fill is recorded.
+- `twap_executor.py`, a slot whose order the exchange cancels: it gets no other order, and the executor stays RUNNING until it is stopped.
+- `twap_executor.py`, slots that are due in the same tick: they do not count each other's amount. The amount of an order that is partly filled counts as executed and once more as open, so the next slot is smaller than it should be.
+- `twap_executor.py`, `early_stop`: an executor that is stopped early without keeping its position ends as COMPLETED. It sells nothing, and what it has bought is in no held position.
+- `xemm_executor.py` and `arbitrage_executor.py`, `early_stop`: it ends the executor at once. XEMM cancels only its open maker order and arbitrage cancels nothing, so an order can still fill afterwards.
+- `arbitrage_executor.py`, a leg that the exchange cancels: it is not placed again, so the executor stays SHUTTING_DOWN, with the other leg open, until the bot stops.
+- `arbitrage_executor.py`, `get_net_pnl_pct`: it divides the profit by the amount that the last buy order bought, in the base asset.
 
 ### Known weaknesses around a missing rate, left as they are
 
@@ -362,9 +387,22 @@ Tests that were not quarantined and changed as well. None of them asserts less t
 | `test/hummingbot/strategy_v2/executors/position_executor/test_position_executor.py::TestPositionExecutor::test_take_profit_limit_order_uses_close_action_in_hedge` | new in the merge | Position executor barrier and close rules after the merge. | TypeError: '<' not supported between instances of 'decimal.Decimal' and 'MagicMock' |
 | `test/hummingbot/strategy_v2/executors/position_executor/test_position_executor.py::TestPositionExecutor::test_take_profit_limit_order_uses_open_action_in_oneway` | new in the merge | Position executor barrier and close rules after the merge. | TypeError: '<' not supported between instances of 'decimal.Decimal' and 'MagicMock' |
 
-## Full list
+### Cleared by the brief's HB-3.2, grid, DCA, XEMM, arbitrage and the simulator (4)
 
-### HB-3.2 Grid, DCA, XEMM, arbitrage, simulator
+- The two backtesting tests build the table of finished trades by hand. Upstream's summary also adds up the fees, so the
+  table has the column `cum_fees_quote` now, and both tests check the total. No earlier assertion changed.
+- The two arbitrage tests read the limit as `_max_retries`, because upstream moved it into `ExecutorBase`. Their
+  assertions are the same.
+
+One test that was not quarantined changed as well: `test_force_stop_mid_drain_holds_filled_levels` in
+`test_grid_executor.py`. It replaced the levels of the grid by mocks and expected the filled open order of one level and
+the close order of another. For a level with a close order, the hold left out what the level had bought and took the
+close order even if it had not filled, so the position it handed over was wrong. The test now uses real levels and orders
+and expects every order that executed something. The name is kept, and the docstring gives the reason.
+
+New tests: `test/hummingbot/strategy_v2/executors/test_retry_limit_and_fills.py` runs the five executors on a real order
+tracker, and proves that a grid limit price of zero means "no limit" for both sides.
+`test_a_stopped_trade_pays_the_fee_of_both_legs_once_and_the_stop_once` checks the simulator with numbers.
 
 | Test | Class | Why | First line of the failure |
 |---|---|---|---|
@@ -372,6 +410,8 @@ Tests that were not quarantined and changed as well. None of them asserts less t
 | `test/hummingbot/strategy_v2/backtesting/test_backtesting_engine_base.py::TestSummarizeResults::test_known_metrics_path` | new in the merge | Backtesting summary field added on one side only. | KeyError: 'cum_fees_quote' |
 | `test/hummingbot/strategy_v2/executors/test_xemm_arb_hardening.py::TestArbitrageRetryCeiling::test_control_loop_still_terminates_failed_past_ceiling` | new in the merge | Grid, DCA, XEMM, arbitrage or simulator behaviour after the merge. | AttributeError: 'ArbitrageExecutor' object has no attribute 'max_retries'. Did you mean: '_max_retries'? |
 | `test/hummingbot/strategy_v2/executors/test_xemm_arb_hardening.py::TestArbitrageRetryCeiling::test_failure_events_stop_replacing_at_the_ceiling` | new in the merge | Grid, DCA, XEMM, arbitrage or simulator behaviour after the merge. | AttributeError: 'ArbitrageExecutor' object has no attribute 'max_retries'. Did you mean: '_max_retries'? |
+
+## Full list
 
 ### HB-3.3 Orchestrator and strategy base
 

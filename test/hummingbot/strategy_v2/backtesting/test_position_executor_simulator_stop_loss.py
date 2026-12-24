@@ -98,6 +98,24 @@ def test_stop_loss_reports_the_stop_price_as_the_close_price(side, high, low, cl
     assert _final(simulation).custom_info["close_price"] == pytest.approx(expected_exit)
 
 
+@pytest.mark.parametrize("side, high, low, close", [
+    (TradeType.BUY, [100.0, 100.5, 101.5, 102.0], [100.0, 99.5, 90.0, 100.5], [100.0, 100.0, 101.0, 101.5]),
+    (TradeType.SELL, [100.0, 100.5, 110.0, 99.5], [100.0, 99.5, 98.5, 98.0], [100.0, 100.0, 99.0, 98.5]),
+])
+def test_a_stopped_trade_pays_the_fee_of_both_legs_once_and_the_stop_once(side, high, low, close):
+    """
+    1 ETH at 100 with a stop of 5 % and a fee of 0.1 %: the stop costs 5, and each of the two legs of 100 costs 0.1.
+    With one leg the result would be -5.1, with the stop applied twice about -10.2.
+    """
+    simulation = _simulate(side, open_=[100.0, 100.0, 100.0, 100.0], high=high, low=low, close=close)
+
+    info = _final(simulation)
+    assert info.net_pnl_quote == pytest.approx(Decimal("-5.2"))
+    assert info.net_pnl_pct == pytest.approx(Decimal("-0.052"))
+    assert info.cum_fees_quote == pytest.approx(Decimal("0.2"))
+    assert info.filled_amount_quote == pytest.approx(Decimal("200"))
+
+
 def test_close_price_is_the_bar_close_without_a_stop_loss():
     simulation = _simulate(TradeType.BUY, open_=[100.0, 100.0, 100.0, 100.0], high=[100.0, 101.0, 102.0, 103.0],
                            low=[100.0, 99.0, 98.0, 97.0], close=[100.0, 100.5, 101.0, 102.0])

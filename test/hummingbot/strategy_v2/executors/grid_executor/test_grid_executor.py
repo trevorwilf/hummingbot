@@ -133,6 +133,10 @@ class TestGridExecutorBugFixes(IsolatedAsyncioWrapperTestCase, LoggerMixinForTes
         control_shutdown_process only moves fills into _held_position_orders after
         open and close liquidity have drained; the shutdown-deadline fallback must
         collect the same fills synchronously instead of losing them.
+
+        The levels are real ones since HB-3.2. For a level with a close order the hold used to
+        have only that one, so it lost what the level had opened, and it took the close order
+        even without a fill. Now it has every order that executed anything: open-2 as well.
         """
         trading_rules = TradingRule(trading_pair="ETH-USDT", min_order_size=Decimal("0.001"),
                                     min_base_amount_increment=Decimal("0.001"),
@@ -159,26 +163,30 @@ class TestGridExecutorBugFixes(IsolatedAsyncioWrapperTestCase, LoggerMixinForTes
         executor = GridExecutor(self.strategy, config)
         executor.early_stop(keep_position=True)  # POSITION_HOLD chosen, drain in progress
 
-        filled_open = MagicMock()
-        filled_open.order.to_json.return_value = {"client_order_id": "open-1", "trade_type": "BUY"}
-        level_open_filled = MagicMock()
-        level_open_filled.active_open_order = filled_open
-        pending_close = MagicMock()
-        pending_close.order.to_json.return_value = {"client_order_id": "close-1", "trade_type": "SELL"}
-        level_close_placed = MagicMock()
-        level_close_placed.active_close_order = pending_close
-        executor.levels_by_state = {
-            GridLevelStates.OPEN_ORDER_PLACED: [],
-            GridLevelStates.OPEN_ORDER_FILLED: [level_open_filled],
-            GridLevelStates.CLOSE_ORDER_PLACED: [level_close_placed],
-        }
+        def an_order(order_id, side, state, executed):
+            tracked = TrackedOrder(order_id)
+            tracked.order = InFlightOrder(
+                client_order_id=order_id, trading_pair="ETH-USDT", order_type=OrderType.LIMIT, trade_type=side,
+                amount=Decimal("0.1"), price=Decimal("100"), creation_timestamp=1640001112.0, initial_state=state)
+            tracked.order.executed_amount_base = Decimal(executed)
+            tracked.order.executed_amount_quote = Decimal(executed) * 100
+            return tracked
+
+        level_open_filled, level_close_placed = executor.grid_levels[:2]
+        level_open_filled.active_open_order = an_order("open-1", TradeType.BUY, OrderState.FILLED, "0.1")
+        level_close_placed.active_open_order = an_order("open-2", TradeType.BUY, OrderState.FILLED, "0.1")
+        level_close_placed.active_close_order = an_order(
+            "close-1", TradeType.SELL, OrderState.PARTIALLY_FILLED, "0.04")
+        executor.update_grid_levels()
+        self.assertEqual([level_open_filled], executor.levels_by_state[GridLevelStates.OPEN_ORDER_FILLED])
+        self.assertEqual([level_close_placed], executor.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED])
 
         executor.force_stop_with_position_hold()
 
         self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
         self.assertEqual(RunnableStatus.TERMINATED, executor.status)
         held_ids = {order["client_order_id"] for order in executor._held_position_orders}
-        self.assertEqual({"open-1", "close-1"}, held_ids)
+        self.assertEqual({"open-1", "open-2", "close-1"}, held_ids)
 
 
 class TestGridExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):

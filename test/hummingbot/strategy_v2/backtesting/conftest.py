@@ -54,8 +54,12 @@ def sample_features_df():
 
 @pytest.fixture
 def mock_executor_info_list():
-    """Build a list of mock ExecutorInfo-like objects for summarize_results testing."""
+    """
+    Build a list of mock ExecutorInfo-like objects for summarize_results testing. The summary reads the fees since
+    the merge with upstream v2.18.0. They differ from trade to trade, and add up to 1.5.
+    """
     infos = []
+    fees = [Decimal("0.1"), Decimal("0.2"), Decimal("0.3"), Decimal("0.4"), Decimal("0.5")]
     # 3 winning trades, 2 losing trades
     pnls = [Decimal("10.0"), Decimal("5.0"), Decimal("15.0"), Decimal("-8.0"), Decimal("-3.0")]
     sides = [TradeType.BUY, TradeType.SELL, TradeType.BUY, TradeType.BUY, TradeType.SELL]
@@ -70,6 +74,7 @@ def mock_executor_info_list():
         info.to_dict.return_value = {
             "net_pnl_quote": float(pnl),
             "filled_amount_quote": float(Decimal("100.0")),
+            "cum_fees_quote": float(fees[i]),
             "timestamp": 1000000 + i * 60,
             "close_type": CloseType.TAKE_PROFIT if pnl > 0 else CloseType.STOP_LOSS,
             "side": side,

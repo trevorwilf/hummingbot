@@ -10,6 +10,7 @@ from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
     MarketOrderFailureEvent,
+    OrderFilledEvent,
     SellOrderCompletedEvent,
     SellOrderCreatedEvent,
 )
@@ -104,7 +105,32 @@ class TWAPExecutor(ExecutorBase):
             self.logger().error("Not enough budget to open position.")
             self.stop()
 
+    @property
+    def _current_orders(self) -> List[TrackedOrder]:
+        """The orders of the plan, and those that were cancelled to be placed again."""
+        return [order for order in self._order_plan.values() if order] + self._refreshed_orders
+
+    @property
+    def _orders_with_fills(self) -> List[TrackedOrder]:
+        return [self._with_event_fills(order) for order in self._current_orders + self._failed_orders]
+
+    def _settle_orders(self):
+        """
+        Look up the orders whose creation event was missed, and the lost orders that the connector has dropped, which
+        it does without an event. An order that is lost, or whose state is unknown, is kept, and not replaced.
+        """
+        if self.is_closed or self._connector_order_tracker is None:
+            return
+        for tracked in self._current_orders:
+            self._attach_order(tracked)
+            if self._is_finished(tracked) and tracked.order.is_failure and not tracked.is_filled \
+                    and tracked not in self._refreshed_orders:
+                self._end_failed_order(tracked)
+        self._warn_about_unknown_orders()
+
     async def control_task(self):
+        self._settle_orders()
+        self.evaluate_max_retries()  # before another order is placed
         if self.status == RunnableStatus.RUNNING:
             self.evaluate_create_order()
             self.evaluate_refresh_orders()
@@ -138,8 +164,12 @@ class TWAPExecutor(ExecutorBase):
             return False
 
     def evaluate_max_retries(self):
-        if self._current_retries > self._max_retries:
-            self.close_execution_by(CloseType.FAILED)
+        """
+        While the executor shuts down it places no more orders, and evaluate_all_orders_closed waits for those it has.
+        """
+        if self._current_retries > self._max_retries and self.status != RunnableStatus.SHUTTING_DOWN \
+                and not self.is_closed:
+            self._end_at_retry_limit()
 
     def create_order(self, timestamp):
         price = self.get_price(self.config.connector_name, self.config.trading_pair, PriceType.MidPrice)
@@ -149,7 +179,7 @@ class TWAPExecutor(ExecutorBase):
                 f"({price}) — skipping this TWAP slice, will retry next tick.")
             return
         total_executed_amount = self.get_total_executed_amount_quote()
-        open_orders_open_amount = sum([order.order.amount * order.order.price for order in self._order_plan.values() if order and order.order and not order.is_done])
+        open_orders_open_amount = sum([order.order.amount * order.order.price for order in self._order_plan.values() if order and order.order and not self._is_finished(order)])
         orders_amount_quote_left = self.config.total_amount_quote - total_executed_amount - open_orders_open_amount
         number_or_orders_left = self.config.number_of_orders - len([order for order in self._order_plan.values() if order])
         amount = (orders_amount_quote_left / number_or_orders_left) / price
@@ -189,17 +219,38 @@ class TWAPExecutor(ExecutorBase):
                                    event: MarketOrderFailureEvent):
         """
         This method is responsible for processing the order failed event. Here we will check if the order id is one of
-        the order plan and if it is we will move the order to the failed collection and retry with a new order.
+        the order plan and if it is we will move the order to the failed collection and retry with a new order. An
+        order the connector has only lost sight of has not failed: it can still fill, so it is kept and not replaced
+        until the connector drops it (see _settle_orders).
         """
         all_orders = self._order_plan.values()
         active_order = next((order for order in all_orders if order and order.order_id == event.order_id), None)
         if active_order:
-            self._failed_orders.append(active_order)
-            # Reset ONLY the failed slot for a retry — every other scheduled/placed/
-            # filled slot (and its fill accounting) must be preserved.
-            self._order_plan = {timestamp: (None if order is active_order else order)
-                                for timestamp, order in self._order_plan.items()}
-            self._current_retries += 1
+            self._attach_order(active_order, is_last_chance=True)
+            if not self._is_lost(event.order_id):
+                self._end_failed_order(active_order)
+
+    def _end_failed_order(self, tracked: TrackedOrder):
+        """Nothing more of the order can fill. What it has filled still counts, so the next order is for the rest."""
+        self._failed_orders.append(tracked)
+        # Reset ONLY the failed slot for a retry — every other scheduled/placed/
+        # filled slot (and its fill accounting) must be preserved.
+        self._order_plan = {timestamp: (None if order is tracked else order)
+                            for timestamp, order in self._order_plan.items()}
+        self._current_retries += 1
+
+    def process_order_filled_event(self,
+                                   event_tag: int,
+                                   market: ConnectorBase,
+                                   event: OrderFilledEvent):
+        """
+        This method is responsible for processing the order filled event. The order can have the fill already, or only
+        the event reports it, also for an order that has failed or was cancelled.
+        """
+        tracked = next((order for order in self._current_orders + self._failed_orders
+                        if order.order_id == event.order_id), None)
+        self._keep_event_fill(event, tracked, self.config.side, PositionAction.OPEN)
+        self._convert_new_fees(event.order_id)
 
     def update_tracked_orders_with_order_id(self, order_id: str):
         all_orders = self._order_plan.values()
@@ -225,49 +276,43 @@ class TWAPExecutor(ExecutorBase):
 
     def evaluate_all_orders_completed(self):
         if self.evaluate_all_orders_created():
-            if all([order.order.is_filled for order in self._order_plan.values() if order and order.order]):
+            # An order that was just placed has no in-flight order yet, and is not filled.
+            if all([order.is_filled for order in self._order_plan.values()]):
                 self._status = RunnableStatus.SHUTTING_DOWN
 
     def evaluate_all_orders_created(self):
         return all([order for order in self._order_plan.values()])
 
     async def evaluate_all_orders_closed(self):
-        refreshed_orders_done = all([order.is_done for order in self._refreshed_orders])
-        failed_orders_done = all([order.is_done for order in self._failed_orders])
-        if refreshed_orders_done and failed_orders_done:
+        """
+        End once no order can fill any more. What has filled is held if that was asked for, or if the retries were used
+        up: FAILED means that nothing has filled.
+        """
+        if self._has_unfinished_orders:
+            self.cancel_open_orders()
+            await asyncio.sleep(5)
+        elif self.close_type in (CloseType.POSITION_HOLD, CloseType.FAILED):
+            if self.close_type == CloseType.POSITION_HOLD:
+                self.close_type = CloseType.EARLY_STOP
+            self._stop_and_hold_fills()
+        else:
             self.close_execution_by(CloseType.COMPLETED)
             self._status = RunnableStatus.TERMINATED
-        else:
-            self._current_retries += 1
-            await asyncio.sleep(5)
 
     def cancel_open_orders(self):
-        for order in self._order_plan.values():
-            if order and order.order and order.order.is_open:
+        for order in self._current_orders:
+            if order.is_open:
                 self._strategy.cancel(self.config.connector_name, self.config.trading_pair, order.order_id)
 
     def early_stop(self, keep_position: bool = False):
+        """A stop that arrives after the executor has ended changes nothing: its control loop is gone."""
+        if self.is_closed:
+            return
         self.close_type = CloseType.POSITION_HOLD if keep_position else CloseType.EARLY_STOP
         self.close_timestamp = self._strategy.current_timestamp
         self.cancel_open_orders()
         self._status = RunnableStatus.SHUTTING_DOWN
         self.logger().info("Executor stopped early.")
-
-    def _collect_held_position_orders(self) -> List[Dict]:
-        """Snapshot residual exposure for a forced stop at the shutdown deadline.
-
-        Every tracked order with an executed amount — planned, refreshed, or failed —
-        still represents exposure on the exchange.
-        """
-        held = list(self._held_position_orders)
-        seen = {order.get("client_order_id") for order in held}
-        candidates = list(self._order_plan.values()) + self._refreshed_orders + self._failed_orders
-        for tracked in candidates:
-            if (tracked and tracked.order and tracked.executed_amount_base > Decimal("0")
-                    and tracked.order.client_order_id not in seen):
-                seen.add(tracked.order.client_order_id)
-                held.append(tracked.order.to_json())
-        return held
 
     @property
     def filled_amount_quote(self) -> Decimal:
@@ -301,7 +346,7 @@ class TWAPExecutor(ExecutorBase):
         """
         This method is responsible for calculating the cumulative fees in quote asset
         """
-        return sum([order.cum_fees_quote for order in self._order_plan.values() if order])
+        return sum([order.cum_fees_quote for order in self._orders_with_fills])
 
     def get_net_pnl_quote(self) -> Decimal:
         """
@@ -323,13 +368,14 @@ class TWAPExecutor(ExecutorBase):
         total_executed_amount = self.get_total_executed_amount()
         if total_executed_amount == Decimal("0"):
             return Decimal("0")
-        return sum([order.average_executed_price * order.executed_amount_base for order in self._order_plan.values() if order]) / total_executed_amount
+        return sum([order.average_executed_price * order.executed_amount_base
+                    for order in self._orders_with_fills]) / total_executed_amount
 
     def get_total_executed_amount(self) -> Decimal:
         """
         Get the total executed amount of the orders.
         """
-        return sum([order.executed_amount_base for order in self._order_plan.values() if order])
+        return sum([order.executed_amount_base for order in self._orders_with_fills])
 
     def get_total_executed_amount_quote(self) -> Decimal:
         """

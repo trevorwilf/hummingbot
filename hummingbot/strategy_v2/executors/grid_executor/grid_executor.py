@@ -2,7 +2,7 @@ import asyncio
 import logging
 import math
 from decimal import Decimal
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
@@ -57,6 +57,9 @@ class GridExecutor(ExecutorBase):
         self.grid_levels = []
         self.levels_by_state = {state: [] for state in GridLevelStates}
         self._close_order: Optional[TrackedOrder] = None
+        # Orders that have ended and no longer belong to a level (see _end_order). A fill can still be reported for one.
+        self._ended_open_orders: List[TrackedOrder] = []
+        self._ended_close_orders: List[TrackedOrder] = []
         self._filled_orders = []
         self._failed_orders = []
         self._canceled_orders = []
@@ -276,12 +279,85 @@ class GridExecutor(ExecutorBase):
         """
         return self._status in [RunnableStatus.RUNNING, RunnableStatus.NOT_STARTED, RunnableStatus.SHUTTING_DOWN]
 
+    @property
+    def _current_orders(self) -> List[TrackedOrder]:
+        """The orders of the levels and the market close order, without the open orders that ended partly filled."""
+        orders = []
+        for level in self.grid_levels:
+            if not level.open_order_ended:
+                orders.append(level.active_open_order)
+            orders.append(level.active_close_order)
+        orders.append(self._close_order)
+        return [order for order in orders if order]
+
+    @property
+    def _open_orders(self) -> List[TrackedOrder]:
+        """Every order that opened a position, apart from those of the completed rounds."""
+        return [level.active_open_order for level in self.grid_levels if level.active_open_order] + \
+            self._ended_open_orders
+
+    @property
+    def _close_orders(self) -> List[TrackedOrder]:
+        """Every order that closed a position, apart from those of the completed rounds."""
+        orders = [order for level in self.grid_levels for order in [*level.ended_close_orders, level.active_close_order]]
+        return [order for order in [*orders, *self._ended_close_orders, self._close_order] if order]
+
+    @property
+    def _orders_with_fills(self) -> List[TrackedOrder]:
+        return [self._with_event_fills(order) for order in self._open_orders + self._close_orders]
+
+    def evaluate_max_retries(self):
+        """
+        While the grid shuts down, control_shutdown_process applies the limit instead, once no order can fill any more.
+        """
+        if self._current_retries > self._max_retries and self.status != RunnableStatus.SHUTTING_DOWN \
+                and not self.is_closed:
+            self._end_at_retry_limit()
+
+    def _end_order(self, tracked: TrackedOrder):
+        """
+        Nothing more of the order can fill, so another one can take its place. What it has filled stays: a part of an
+        open order is the position of its level, and the next close order leaves out what this one has closed.
+        """
+        for level in self.grid_levels:
+            if tracked is level.active_open_order:
+                self.max_open_creation_timestamp = 0
+                if self._filled_base(tracked) > Decimal("0"):
+                    level.open_order_ended = True
+                else:
+                    level.reset_open_order()
+                    self._ended_open_orders.append(tracked)
+            elif tracked is level.active_close_order:
+                self.max_close_creation_timestamp = 0
+                level.ended_close_orders.append(tracked)
+                level.reset_close_order()
+        if tracked is self._close_order:
+            self._ended_close_orders.append(tracked)
+            self._close_order = None
+
+    def _settle_orders(self):
+        """
+        Look up the orders whose creation event was missed, and deal with those that have ended although no event said
+        so. The connector drops a lost order without one. An order that is lost, or whose state is unknown, is kept,
+        and not replaced.
+        """
+        if self.is_closed or self._connector_order_tracker is None:
+            return
+        for tracked in self._current_orders:
+            self._attach_order(tracked)
+            if self._is_finished(tracked) and not tracked.is_filled:
+                ended_ids = self._canceled_orders if tracked.order.is_cancelled else self._failed_orders
+                ended_ids.append(tracked.order_id)
+                self._end_order(tracked)
+        self._warn_about_unknown_orders()
+
     async def control_task(self):
         """
         This method is responsible for controlling the task based on the status of the executor.
 
         :return: None
         """
+        self._settle_orders()
         self.update_grid_levels()
         metrics_ok = self.update_metrics()
         if self.status == RunnableStatus.RUNNING:
@@ -313,116 +389,149 @@ class GridExecutor(ExecutorBase):
 
     def early_stop(self, keep_position: bool = False):
         """
-        This method allows strategy to stop the executor early.
+        This method allows strategy to stop the executor early. A stop that arrives after the executor has ended changes
+        nothing: its control loop is gone, so it would stay SHUTTING_DOWN.
 
         :return: None
         """
+        if self.is_closed:
+            return
         self.cancel_open_orders()
         self._status = RunnableStatus.SHUTTING_DOWN
         self.close_type = CloseType.POSITION_HOLD if keep_position else CloseType.EARLY_STOP
 
     def _collect_held_position_orders(self) -> List[Dict]:
-        """Snapshot residual exposure for a forced stop at the shutdown deadline.
-
-        Mirrors the POSITION_HOLD branch of control_shutdown_process without waiting
-        for open/close liquidity to drain: levels whose open order filled but whose
-        close order has not completed are the net exposure still on the exchange.
         """
-        held = list(self._held_position_orders)
-        seen = {order.get("client_order_id") for order in held}
-        for state in (GridLevelStates.OPEN_ORDER_FILLED, GridLevelStates.CLOSE_ORDER_PLACED):
-            for level in self.levels_by_state.get(state, []):
-                tracked = (level.active_open_order if state == GridLevelStates.OPEN_ORDER_FILLED
-                           else level.active_close_order)
-                if tracked and tracked.order:
-                    order_json = tracked.order.to_json()
-                    if order_json.get("client_order_id") not in seen:
-                        seen.add(order_json.get("client_order_id"))
-                        held.append(order_json)
-        return held
+        Every order that executed anything, if a position is left. The profit, the volume and the fees of an executor
+        that ends as a held position are only reported by that position, so the completed rounds are part of it.
+        """
+        held = super()._collect_held_position_orders()
+        if not held:
+            return held
+        held_ids = {order.get("client_order_id") for order in held}
+        return [order for order in self._filled_orders if order.get("client_order_id") not in held_ids] + held
 
     def update_grid_levels(self):
         self.levels_by_state = {state: [] for state in GridLevelStates}
         for level in self.grid_levels:
             level.update_state()
+            if level.state == GridLevelStates.COMPLETE:
+                self._complete_round(level)
             self.levels_by_state[level.state].append(level)
-        completed = self.levels_by_state[GridLevelStates.COMPLETE]
-        # Get completed orders and store them in the filled orders list
-        for level in completed:
-            if level.active_open_order.order.completely_filled_event.is_set() and level.active_close_order.order.completely_filled_event.is_set():
-                open_order = level.active_open_order.order.to_json()
-                close_order = level.active_close_order.order.to_json()
-                self._filled_orders.append(open_order)
-                self._filled_orders.append(close_order)
-                self.levels_by_state[GridLevelStates.COMPLETE].remove(level)
-                level.reset_level()
-                self.levels_by_state[GridLevelStates.NOT_ACTIVE].append(level)
+
+    def _complete_round(self, level: GridLevel):
+        """
+        Store the orders of a level that has been closed, and make it available again. That waits for every fill of
+        them. If more of the open order has filled since the close order was placed, the level needs another one.
+        """
+        if not (level.open_order_ended or self._has_every_fill(level.active_open_order)) \
+                or not self._has_every_fill(level.active_close_order):
+            return
+        if self._is_rest_tradable(level):
+            level.ended_close_orders.append(level.active_close_order)
+            level.reset_close_order()
+            return
+        orders = [level.active_open_order, *level.ended_close_orders, level.active_close_order]
+        self._ended_close_orders.extend(
+            order for order in level.ended_close_orders if self._filled_base(order) == Decimal("0"))
+        self._store_filled_orders(orders)
+        level.reset_level()
+
+    def _has_every_fill(self, tracked: TrackedOrder) -> bool:
+        return tracked.order.completely_filled_event.is_set() or self._is_order_complete(tracked)
+
+    def _store_filled_orders(self, orders: List[TrackedOrder]):
+        self._filled_orders.extend(
+            self._order_json_safe(order) for order in orders if self._filled_base(order) > Decimal("0"))
+
+    def _is_rest_tradable(self, level: GridLevel) -> bool:
+        """Whether the exchange takes a close order for what is still open of a level whose open order has ended."""
+        open_order = self._with_event_fills(level.active_open_order)
+        rest = self._filled_base(open_order) - self._closed_base(level)
+        if open_order.fee_asset == self.config.trading_pair.split("-")[0]:
+            rest -= open_order.cum_fees_base
+        return (rest > Decimal("0") and rest >= self.trading_rules.min_order_size
+                and rest * level.price >= self.trading_rules.min_notional_size)
+
+    def _closed_base(self, level: GridLevel) -> Decimal:
+        """What the close orders of a level have closed."""
+        orders = [*level.ended_close_orders, level.active_close_order]
+        return sum((self._filled_base(order) for order in orders if order), Decimal("0"))
+
+    def _position_orders(self) -> Tuple[List[TrackedOrder], List[TrackedOrder]]:
+        """The orders that opened the current position, and those that have ended and closed a part of it."""
+        levels = self.levels_by_state[GridLevelStates.OPEN_ORDER_FILLED] + self.levels_by_state[
+            GridLevelStates.CLOSE_ORDER_PLACED]
+        opened = [level.active_open_order for level in levels] + self._ended_open_orders
+        closed = [order for level in levels for order in level.ended_close_orders] + self._ended_close_orders
+        if self._close_order and self._is_finished(self._close_order):
+            closed.append(self._close_order)
+        return ([self._with_event_fills(order) for order in opened if self._filled_base(order) > Decimal("0")],
+                [self._with_event_fills(order) for order in closed if self._filled_base(order) > Decimal("0")])
+
+    def _position_amounts(self) -> Tuple[Decimal, Decimal]:
+        """How much the current position has opened, without a fee that was paid from it, and how much is closed."""
+        opened, closed = self._position_orders()
+        opened_base = sum((self._filled_base(order) for order in opened), Decimal("0"))
+        if self._open_fee_in_base:
+            opened_base -= sum(order.cum_fees_base for order in opened)
+        return opened_base, sum((self._filled_base(order) for order in closed), Decimal("0"))
 
     async def control_shutdown_process(self):
         """
-        Control the shutdown process of the executor, handling held positions separately
+        Control the shutdown process of the executor. It waits until no order can fill any more, and closes what is
+        open then. What stays open ends as a held position: because that was asked for, because the retries are used
+        up, or because the exchange does not take an order for it. FAILED means that nothing is left.
         """
         self.close_timestamp = self._strategy.current_timestamp
-        open_orders_completed = self.open_liquidity_placed == Decimal("0")
-        close_orders_completed = self.close_liquidity_placed == Decimal("0")
-
-        if open_orders_completed and close_orders_completed:
-            if self.close_type == CloseType.POSITION_HOLD:
-                # Move filled orders to held positions instead of regular filled orders
-                for level in self.levels_by_state[GridLevelStates.OPEN_ORDER_FILLED]:
-                    if level.active_open_order and level.active_open_order.order:
-                        self._held_position_orders.append(level.active_open_order.order.to_json())
-                    level.reset_level()
-                for level in self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED]:
-                    if level.active_close_order and level.active_close_order.order:
-                        self._held_position_orders.append(level.active_close_order.order.to_json())
-                    level.reset_level()
-                if len(self._held_position_orders) == 0:
-                    self.close_type = CloseType.EARLY_STOP
-                self.levels_by_state = {}
-                self.stop()
-            else:
-                # Regular shutdown process for non-held positions
-                order_execution_completed = self.position_size_base == Decimal("0")
-                if order_execution_completed:
-                    for level in self.levels_by_state[GridLevelStates.OPEN_ORDER_FILLED]:
-                        if level.active_open_order and level.active_open_order.order:
-                            self._filled_orders.append(level.active_open_order.order.to_json())
-                        level.reset_level()
-                    for level in self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED]:
-                        if level.active_close_order and level.active_close_order.order:
-                            self._filled_orders.append(level.active_close_order.order.to_json())
-                        level.reset_level()
-                    if self._close_order and self._close_order.order:
-                        self._filled_orders.append(self._close_order.order.to_json())
-                        self._close_order = None
-                    self.update_realized_pnl_metrics()
-                    self.levels_by_state = {}
-                    self.stop()
-                else:
-                    await self.control_close_order()
-                    self._current_retries += 1
-        else:
+        if self._has_unfinished_orders:
             self.cancel_open_orders()
+            await self._sleep(5.0)
+            return
+        opened, closed = self._position_amounts()
+        if self._is_complete(opened, closed) and self._is_complete(closed, opened):
+            if self.close_type == CloseType.POSITION_HOLD:
+                self.close_type = CloseType.EARLY_STOP
+            self._store_filled_orders(self._open_orders + self._close_orders)
+            for level in self.grid_levels:
+                level.reset_level()
+            self._ended_open_orders = []
+            self._ended_close_orders = []
+            self._close_order = None
+            self._reset_position_metrics()  # there may be no price now to update them with
+            self.update_realized_pnl_metrics()
+            self.levels_by_state = {}
+            self.stop()
+        elif self.close_type == CloseType.POSITION_HOLD:
+            self._hold_position()
+        elif self._current_retries > self._max_retries:
+            self.close_type = CloseType.FAILED
+            self.logger().error(
+                f"Executor {self.config.id} ({self.config.trading_pair}): max retries ({self._max_retries}) exceeded "
+                f"while closing. Holding what has filled. The position may remain open on the exchange.")
+            self._hold_position()
+        elif opened - closed < self.trading_rules.min_order_size:
+            self.logger().warning(
+                f"Executor {self.config.id} ({self.config.trading_pair}): opened {opened} and closed {closed}. The "
+                f"exchange takes no close order for the difference, so it is held.")
+            self._hold_position()
+        else:
+            await self.control_close_order()
+            self._current_retries += 1
         await self._sleep(5.0)
+
+    def _hold_position(self):
+        self._stop_and_hold_fills()
+        self.levels_by_state = {}
 
     async def control_close_order(self):
         """
-        This method is responsible for controlling the close order. If the close order is filled and the open orders are
-        completed, it stops the executor. If the close order is not placed, it places the close order. If the close order
-        is not filled, it waits for the close order to be filled and requests the order information to the connector.
+        This method is responsible for placing the next close order. It is only called when nothing more of the earlier
+        orders can fill, so a close order that is still here has filled without closing the whole position.
         """
         if self._close_order:
-            in_flight_order = self.get_in_flight_order(self.config.connector_name,
-                                                       self._close_order.order_id) if not self._close_order.order else self._close_order.order
-            if in_flight_order:
-                self._close_order.order = in_flight_order
-                self.logger().info("Waiting for close order to be filled")
-            else:
-                self._failed_orders.append(self._close_order.order_id)
-                self._close_order = None
-        else:
-            self.place_close_order_and_cancel_open_orders(close_type=self.close_type)
+            self._end_order(self._close_order)
+        self.place_close_order_and_cancel_open_orders(close_type=self.close_type)
 
     def adjust_and_place_open_order(self, level: GridLevel):
         """
@@ -498,11 +607,11 @@ class GridExecutor(ExecutorBase):
             take_profit_price = self.current_close_quote * (
                 1 + self.config.safe_extra_spread) if level.side == TradeType.BUY else self.current_close_quote * (
                 1 - self.config.safe_extra_spread)
-        if level.active_open_order.fee_asset == self.config.trading_pair.split("-")[0] and self.config.deduct_base_fees:
-            amount = level.active_open_order.executed_amount_base - level.active_open_order.cum_fees_base
+        open_order = self._with_event_fills(level.active_open_order)
+        amount = self._filled_base(open_order) - self._closed_base(level)
+        if open_order.fee_asset == self.config.trading_pair.split("-")[0] and self.config.deduct_base_fees:
+            amount -= open_order.cum_fees_base
             self._open_fee_in_base = True
-        else:
-            amount = level.active_open_order.executed_amount_base
         if self.is_perpetual:
             return PerpetualOrderCandidate(
                 trading_pair=self.config.trading_pair,
@@ -575,6 +684,8 @@ class GridExecutor(ExecutorBase):
         close_orders_proposal = []
         open_orders_filled = self.levels_by_state[GridLevelStates.OPEN_ORDER_FILLED]
         for level in open_orders_filled:
+            if (level.open_order_ended or level.ended_close_orders) and not self._is_rest_tradable(level):
+                continue  # it is closed together with the grid
             if self.config.activation_bounds:
                 tp_to_mid = abs(self.get_take_profit_price(level) - self.mid_price) / self.mid_price
                 if tp_to_mid < self.config.activation_bounds:
@@ -590,7 +701,7 @@ class GridExecutor(ExecutorBase):
                                   self.levels_by_state[GridLevelStates.OPEN_ORDER_PLACED]]
             for order in open_orders_placed:
                 price = order.price
-                if price:
+                if price and order.is_open:
                     distance_pct = abs(price - self.mid_price) / self.mid_price
                     if distance_pct > self.config.activation_bounds:
                         open_orders_to_cancel.append(order.order_id)
@@ -611,7 +722,7 @@ class GridExecutor(ExecutorBase):
                                    self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED]]
             for order in close_orders_placed:
                 price = order.price
-                if price:
+                if price and order.is_open:
                     distance_to_mid = abs(price - self.mid_price) / self.mid_price
                     if distance_to_mid > self.config.activation_bounds:
                         close_orders_to_cancel.append(order.order_id)
@@ -716,12 +827,13 @@ class GridExecutor(ExecutorBase):
         :return: None
         """
         self.cancel_open_orders()
-        if self.position_size_base >= self.trading_rules.min_order_size:
+        opened, closed = self._position_amounts()
+        if opened - closed >= self.trading_rules.min_order_size:
             order_id = self.place_order(
                 connector_name=self.config.connector_name,
                 trading_pair=self.config.trading_pair,
                 order_type=OrderType.MARKET,
-                amount=self.position_size_base,
+                amount=opened - closed,
                 price=price,
                 side=self.close_order_side,
                 position_action=PositionAction.CLOSE,
@@ -733,17 +845,14 @@ class GridExecutor(ExecutorBase):
 
     def cancel_open_orders(self):
         """
-        This method is responsible for canceling the open orders.
+        This method is responsible for canceling the open orders of the levels. The connector goes on cancelling an
+        order that it has lost by itself, and cannot cancel one that it has not reported as created yet.
 
         :return: None
         """
-        open_order_placed = [level.active_open_order for level in
-                             self.levels_by_state[GridLevelStates.OPEN_ORDER_PLACED]]
-        close_order_placed = [level.active_close_order for level in
-                              self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED]]
-        for order in open_order_placed + close_order_placed:
+        for order in self._current_orders:
             # TODO: Implement cancel batch orders
-            if order:
+            if order is not self._close_order and order.is_open:
                 self._strategy.cancel(
                     connector_name=self.config.connector_name,
                     trading_pair=self.config.trading_pair,
@@ -753,10 +862,10 @@ class GridExecutor(ExecutorBase):
                 self.logger().debug(f"Executor ID: {self.config.id} - Canceling open order {order.order_id}")
 
     def get_custom_info(self) -> Dict:
-        held_position_value = sum([
-            Decimal(order["executed_amount_quote"])
+        held_position_value = abs(sum([
+            Decimal(order["executed_amount_quote"]) * (1 if order["trade_type"] == TradeType.BUY.name else -1)
             for order in self._held_position_orders
-        ])
+        ]))
 
         # Grid visualization data (shared structure with backtesting simulator)
         grid_level_prices = [float(level.price) for level in self.grid_levels]
@@ -839,11 +948,15 @@ class GridExecutor(ExecutorBase):
 
     def process_order_filled_event(self, _, market, event: OrderFilledEvent):
         """
-        This method is responsible for processing the order filled event. Here we will update the value of
-        _total_executed_amount_backup, that can be used if the InFlightOrder
-        is not available.
+        This method is responsible for processing the order filled event. The order can have the fill already, or only
+        the event reports it, also for an order that has ended.
         """
         self.update_tracked_orders_with_order_id(event.order_id)
+        for orders, side, position_action in ((self._open_orders, self.config.side, PositionAction.OPEN),
+                                              (self._close_orders, self.close_order_side, PositionAction.CLOSE)):
+            tracked = next((order for order in orders if order.order_id == event.order_id), None)
+            self._keep_event_fill(event, tracked, side, position_action)
+        self._convert_new_fees(event.order_id)
 
     def process_order_completed_event(self, _, market, event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
         """
@@ -856,44 +969,27 @@ class GridExecutor(ExecutorBase):
         """
         This method is responsible for processing the order canceled event
         """
-        self.update_grid_levels()
-        levels_open_order_placed = [level for level in self.levels_by_state[GridLevelStates.OPEN_ORDER_PLACED]]
-        levels_close_order_placed = [level for level in self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED]]
-        for level in levels_open_order_placed:
-            if event.order_id == level.active_open_order.order_id:
-                self._canceled_orders.append(level.active_open_order.order_id)
-                self.max_open_creation_timestamp = 0
-                level.reset_open_order()
-        for level in levels_close_order_placed:
-            if event.order_id == level.active_close_order.order_id:
-                self._canceled_orders.append(level.active_close_order.order_id)
-                self.max_close_creation_timestamp = 0
-                level.reset_close_order()
-        if self._close_order and event.order_id == self._close_order.order_id:
-            self._canceled_orders.append(self._close_order.order_id)
-            self._close_order = None
+        tracked = next((order for order in self._current_orders if order.order_id == event.order_id), None)
+        if tracked is None:
+            return
+        self._attach_order(tracked, is_last_chance=True)  # with the fills it had, if its creation event was missed
+        if not tracked.is_filled:
+            self._canceled_orders.append(event.order_id)
+            self._end_order(tracked)
 
     def process_order_failed_event(self, _, market, event: MarketOrderFailureEvent):
         """
         This method is responsible for processing the order failed event. Here we will add the InFlightOrder to the
-        failed orders list.
+        failed orders list. An order the connector has only lost sight of has not failed: it can still fill, so it is
+        kept and not replaced until the connector drops it (see _settle_orders).
         """
-        self.update_grid_levels()
-        levels_open_order_placed = [level for level in self.levels_by_state[GridLevelStates.OPEN_ORDER_PLACED]]
-        levels_close_order_placed = [level for level in self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED]]
-        for level in levels_open_order_placed:
-            if event.order_id == level.active_open_order.order_id:
-                self._failed_orders.append(level.active_open_order.order_id)
-                self.max_open_creation_timestamp = 0
-                level.reset_open_order()
-        for level in levels_close_order_placed:
-            if event.order_id == level.active_close_order.order_id:
-                self._failed_orders.append(level.active_close_order.order_id)
-                self.max_close_creation_timestamp = 0
-                level.reset_close_order()
-        if self._close_order and event.order_id == self._close_order.order_id:
-            self._failed_orders.append(self._close_order.order_id)
-            self._close_order = None
+        tracked = next((order for order in self._current_orders if order.order_id == event.order_id), None)
+        if tracked is None:
+            return
+        self._attach_order(tracked, is_last_chance=True)
+        if not tracked.is_filled and not self._is_lost(event.order_id):
+            self._failed_orders.append(event.order_id)
+            self._end_order(tracked)
 
     def update_position_metrics(self):
         """
@@ -901,28 +997,18 @@ class GridExecutor(ExecutorBase):
 
         :return: The unrealized pnl in quote asset.
         """
-        open_filled_levels = self.levels_by_state[GridLevelStates.OPEN_ORDER_FILLED] + self.levels_by_state[
-            GridLevelStates.CLOSE_ORDER_PLACED]
+        opened, _ = self._position_orders()
         side_multiplier = 1 if self.config.side == TradeType.BUY else -1
-        executed_amount_base = Decimal(sum([level.active_open_order.order.amount for level in open_filled_levels]))
-        if executed_amount_base == Decimal("0"):
-            self.position_size_base = Decimal("0")
-            self.position_size_quote = Decimal("0")
-            self.position_fees_quote = Decimal("0")
-            self.position_pnl_quote = Decimal("0")
-            self.position_pnl_pct = Decimal("0")
-            self.close_liquidity_placed = Decimal("0")
+        if not opened:
+            self._reset_position_metrics()
         else:
             self.position_break_even_price = sum(
-                [level.active_open_order.order.price * level.active_open_order.order.amount
-                 for level in open_filled_levels]) / executed_amount_base
-            if self._open_fee_in_base:
-                executed_amount_base -= sum([level.active_open_order.cum_fees_base for level in open_filled_levels])
-            close_order_size_base = self._close_order.executed_amount_base if self._close_order and self._close_order.is_done else Decimal(
-                "0")
-            self.position_size_base = executed_amount_base - close_order_size_base
+                [order.price * self._filled_base(order) for order in opened]) / sum(
+                [self._filled_base(order) for order in opened])
+            opened_base, closed_base = self._position_amounts()
+            self.position_size_base = opened_base - closed_base
             self.position_size_quote = self.position_size_base * self.position_break_even_price
-            self.position_fees_quote = Decimal(sum([level.active_open_order.cum_fees_quote for level in open_filled_levels]))
+            self.position_fees_quote = Decimal(sum([order.cum_fees_quote for order in opened]))
             self.position_pnl_quote = side_multiplier * ((self.mid_price - self.position_break_even_price) / self.position_break_even_price) * self.position_size_quote - self.position_fees_quote
             self.position_pnl_pct = self.position_pnl_quote / self.position_size_quote if self.position_size_quote > 0 else Decimal(
                 "0")
@@ -931,6 +1017,20 @@ class GridExecutor(ExecutorBase):
             self.open_liquidity_placed = sum([level.amount_quote for level in self.levels_by_state[GridLevelStates.OPEN_ORDER_PLACED] if level.active_open_order and level.active_open_order.executed_amount_base == Decimal("0")])
         else:
             self.open_liquidity_placed = Decimal("0")
+
+    def _reset_position_metrics(self):
+        """There is no open position."""
+        self.position_size_base = Decimal("0")
+        self.position_size_quote = Decimal("0")
+        self.position_fees_quote = Decimal("0")
+        self.position_pnl_quote = Decimal("0")
+        self.position_pnl_pct = Decimal("0")
+        self.close_liquidity_placed = Decimal("0")
+
+    @staticmethod
+    def _known_fee_quote(order: Dict) -> Decimal:
+        """The fee of a stored order, or the known part of it if the whole of it is not available."""
+        return Decimal(order.get("cumulative_fee_paid_quote", order.get("known_fee_paid_quote", 0)))
 
     def update_realized_pnl_metrics(self):
         """
@@ -947,7 +1047,7 @@ class GridExecutor(ExecutorBase):
             return
         if self._open_fee_in_base:
             self.realized_buy_size_quote = sum([
-                Decimal(order["executed_amount_quote"]) - Decimal(order["cumulative_fee_paid_quote"])
+                Decimal(order["executed_amount_quote"]) - self._known_fee_quote(order)
                 for order in regular_filled_orders if order["trade_type"] == TradeType.BUY.name
             ])
         else:
@@ -961,7 +1061,7 @@ class GridExecutor(ExecutorBase):
         ])
         self.realized_imbalance_quote = self.realized_buy_size_quote - self.realized_sell_size_quote
         self.realized_fees_quote = sum([
-            Decimal(order["cumulative_fee_paid_quote"])
+            self._known_fee_quote(order)
             for order in regular_filled_orders
         ])
         self.realized_pnl_quote = (

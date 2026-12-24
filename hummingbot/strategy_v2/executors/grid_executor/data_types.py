@@ -1,8 +1,8 @@
 from decimal import Decimal
 from enum import Enum
-from typing import Literal, Optional
+from typing import List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.strategy_v2.executors.data_types import ExecutorConfigBase
@@ -52,28 +52,13 @@ class GridExecutorConfig(ExecutorConfigBase):
     @model_validator(mode="after")
     def validate_grid_geometry(self):
         # GEN-9: grid configs bypass the orchestrator budget preflight (no `.amount`
-        # attribute), so this validator is the only gate against degenerate geometry:
-        # start=0 divides by zero at level construction, an inverted range produces a
-        # silent single-level "grid" with negative step, and a wrong-side limit_price
-        # triggers an instant limit-breach stop on every creation.
+        # attribute), so the config is the only gate against degenerate geometry. The range
+        # and the side of the limit are checked in validate_grid, which runs after this one
+        # and cannot compare a price that is not a number.
         for field_name in ("start_price", "end_price", "limit_price"):
             value = getattr(self, field_name)
             if not value.is_finite():
                 raise ValueError(f"{field_name} must be a finite number, got {value}")
-        if self.start_price <= 0:
-            raise ValueError(f"start_price must be positive, got {self.start_price}")
-        if self.start_price >= self.end_price:
-            raise ValueError(
-                f"start_price ({self.start_price}) must be below end_price ({self.end_price})")
-        # A limit_price of 0 is upstream's "no limit" sentinel; the side checks apply only to a set limit.
-        if self.limit_price > 0 and self.side == TradeType.BUY and self.limit_price >= self.start_price:
-            raise ValueError(
-                f"BUY grid limit_price ({self.limit_price}) must be below start_price "
-                f"({self.start_price}) or the limit breach triggers immediately")
-        if self.limit_price > 0 and self.side == TradeType.SELL and self.limit_price <= self.end_price:
-            raise ValueError(
-                f"SELL grid limit_price ({self.limit_price}) must be above end_price "
-                f"({self.end_price}) or the limit breach triggers immediately")
         return self
 
     @model_validator(mode="after")
@@ -87,6 +72,8 @@ class GridExecutorConfig(ExecutorConfigBase):
         require_positive("start_price", self.start_price)
         require_lower_than("start_price", self.start_price, "end_price", self.end_price)
         require_non_negative("limit_price", self.limit_price)
+        # 0 means "no limit" for both sides, here and in GridExecutor.limit_price_condition. A limit on the
+        # wrong side of the range would stop the grid as soon as it starts.
         if self.limit_price > 0:
             require_stop_price(self.side, "limit_price", self.limit_price,
                                [("start_price", self.start_price), ("end_price", self.end_price)])
@@ -120,13 +107,17 @@ class GridLevel(BaseModel):
     take_profit_order_type: OrderType
     active_open_order: Optional[TrackedOrder] = None
     active_close_order: Optional[TrackedOrder] = None
+    # The open order has ended with only a part of it filled. That part is the position of the level.
+    open_order_ended: bool = False
+    # Close orders that have ended without closing all of the level. They can have closed a part of it.
+    ended_close_orders: List[TrackedOrder] = Field(default_factory=list)
     state: GridLevelStates = GridLevelStates.NOT_ACTIVE
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def update_state(self):
         if self.active_open_order is None:
             self.state = GridLevelStates.NOT_ACTIVE
-        elif self.active_open_order.is_filled:
+        elif self.open_order_ended or self.active_open_order.is_filled:
             self.state = GridLevelStates.OPEN_ORDER_FILLED
         else:
             self.state = GridLevelStates.OPEN_ORDER_PLACED
@@ -138,6 +129,7 @@ class GridLevel(BaseModel):
 
     def reset_open_order(self):
         self.active_open_order = None
+        self.open_order_ended = False
         self.state = GridLevelStates.NOT_ACTIVE
 
     def reset_close_order(self):
@@ -147,4 +139,6 @@ class GridLevel(BaseModel):
     def reset_level(self):
         self.active_open_order = None
         self.active_close_order = None
+        self.open_order_ended = False
+        self.ended_close_orders = []
         self.state = GridLevelStates.NOT_ACTIVE

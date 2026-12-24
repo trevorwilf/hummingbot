@@ -82,10 +82,14 @@ class TestSummarizeResults:
         - win_signals = 3, loss_signals = 2
         - profit_factor = 30/11
         - accuracy = 3/5 = 0.6
+        - total_fees_quote = 0.1 + 0.2 + 0.3 + 0.4 + 0.5 = 1.5 (upstream's summary reads the fees of
+          each executor, so the test data has them now)
         """
         result = BacktestingEngineBase.summarize_results(
             mock_executor_info_list, total_amount_quote=1000
         )
+
+        assert result["total_fees_quote"] == pytest.approx(1.5, abs=1e-6)
 
         assert result["net_pnl_quote"] == pytest.approx(19.0, abs=1e-6)
         assert result["total_executors"] == 5
@@ -117,6 +121,7 @@ class TestSummarizeResults:
         """
         When all trades are profitable, profit_factor should be handled
         gracefully (no division by zero). The code returns 1 when total_loss == 0.
+        Each trade has a fee of 0.2, because upstream's summary reads the fees as well.
         """
         infos = []
         for i in range(3):
@@ -130,6 +135,7 @@ class TestSummarizeResults:
             info.to_dict.return_value = {
                 "net_pnl_quote": 10.0,
                 "filled_amount_quote": 100.0,
+                "cum_fees_quote": 0.2,
                 "timestamp": 1000000 + i * 60,
                 "close_type": info.close_type,
                 "side": info.custom_info["side"],
@@ -138,6 +144,7 @@ class TestSummarizeResults:
 
         result = BacktestingEngineBase.summarize_results(infos, total_amount_quote=1000)
         assert result["profit_factor"] == 1  # code returns 1 when total_loss == 0
+        assert result["total_fees_quote"] == pytest.approx(0.6, abs=1e-6)
 
 
 # ── Helper to construct a testable engine ──────────────────────────────────

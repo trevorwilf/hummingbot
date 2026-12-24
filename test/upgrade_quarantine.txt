@@ -2,12 +2,6 @@
 # This list may only shrink. Each entry is cleared by the phase named above it; see
 # upgrade/TEST_DISPOSITION.md for the reason. Lines starting with # are comments.
 
-# HB-3.2 Grid, DCA, XEMM, arbitrage, simulator (4)
-test/hummingbot/strategy_v2/backtesting/test_backtesting_engine_base.py::TestSummarizeResults::test_all_winning_trades_profit_factor
-test/hummingbot/strategy_v2/backtesting/test_backtesting_engine_base.py::TestSummarizeResults::test_known_metrics_path
-test/hummingbot/strategy_v2/executors/test_xemm_arb_hardening.py::TestArbitrageRetryCeiling::test_control_loop_still_terminates_failed_past_ceiling
-test/hummingbot/strategy_v2/executors/test_xemm_arb_hardening.py::TestArbitrageRetryCeiling::test_failure_events_stop_replacing_at_the_ceiling
-
 # HB-3.3 Orchestrator and strategy base (3)
 test/hummingbot/strategy_v2/executors/test_executor_lifecycle_safety.py::TestOrchestratorStopPersistence::test_stop_with_raising_executor_info_still_stores
 test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_loaded_position_realized_pnl_survives_restart
