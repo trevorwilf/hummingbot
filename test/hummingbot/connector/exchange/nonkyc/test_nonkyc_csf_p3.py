@@ -343,6 +343,9 @@ class TestMarketBuyPreAdjust(_Base):
         exchange._place_order_and_process_update = (
             NonkycExchange._place_order_and_process_update.__get__(exchange, NonkycExchange))
         exchange._new_creation_hold = NonkycExchange._new_creation_hold.__get__(exchange, NonkycExchange)
+        exchange._creations_in_progress = {}
+        exchange._missing_balances = {}
+        exchange._change_available_balance = NonkycExchange._change_available_balance.__get__(exchange, NonkycExchange)
         return exchange
 
     def _market_buy_order(self, price):

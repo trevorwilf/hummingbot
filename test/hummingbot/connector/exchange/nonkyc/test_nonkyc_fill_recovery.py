@@ -463,11 +463,19 @@ class TestFailures(_FillRecoveryTestCase):
         missing = object()
         cases = [(field, value) for field, values in (
             ("id", (missing, None, "", [])),
-            ("userProvidedId", ("c-2",)),
+            ("userProvidedId", (missing, None, "", [], "c-2")),
             ("market", ({"id": "m-2", "symbol": "DASH/USDT"}, missing, None, {}, [], SYMBOL, {"id": "m-1"},
-                        {"id": "m-1", "symbol": None}, {"id": "m-1", "symbol": ""}, {"id": "m-1", "symbol": [SYMBOL]})),
+                        {"id": "m-1", "symbol": None}, {"id": "m-1", "symbol": ""}, {"id": "m-1", "symbol": [SYMBOL]},
+                        {"symbol": SYMBOL}, {"id": None, "symbol": SYMBOL}, {"id": ["m-1"], "symbol": SYMBOL})),
+            ("side", (missing, None, "", 7)),
+            ("type", (missing, None, "", 7)),
+            ("price", (missing, None, "", "abc", True)),
+            ("quantity", (missing, None, "abc", [])),
             ("status", (missing, None, 7, ["Filled"])),
+            ("isActive", (missing, None, "false", 0)),
             ("executedQuantity", (missing, None, "", "abc", "NaN", True, [])),
+            ("remainQuantity", (missing, None, "abc", {})),
+            ("createdAt", (missing, None, "yesterday")),
             ("updatedAt", (missing, None, "never")),
             ("trades", (missing, None, {}, "text")),
         ) for value in values]
@@ -504,22 +512,48 @@ class TestFailures(_FillRecoveryTestCase):
                     self.assertEqual("EX-1", order.exchange_order_id)
                     self.assertEqual(1, len(self.completed.event_log))
 
-    async def test_a_trade_of_an_order_that_does_not_say_who_was_the_taker(self):
+    async def test_a_market_order_needs_no_price(self):
+        for price in (None, "10"):
+            with self.subTest(price=price):
+                self.exchange = _FakeNonkyc()
+                self.start_connector()
+                self.track(amount="10")
+                self.set_order_status("Filled", "10")
+                self.exchange.orders["EX-1"].update({"type": "market", "price": price})
+                self.exchange.trades.append(self.row("t-1", quantity="10"))
+                self.exchange.next_answers.append(IOError("boom"))  # so the trade can come only with the order
+                await self.status_cycle()
+                self.assert_recorded_once(["t-1"])
+                self.assertEqual(1, len(self.completed.event_log))
+
+    async def test_a_trade_of_an_order_that_cannot_be_used(self):
         # The answer about the order has a good trade too, which is recorded. The other one holds back the end of the
         # order until a later answer has it complete.
         missing = object()
-        for field in ("side", "triggeredBy"):
-            for value in (missing, None, "", " ", 7, True, ["buy"]):
+        for field, values in (
+                ("side", (missing, None, "", " ", 7, True, ["buy"])),  # it says who was the taker, with the next one
+                ("triggeredBy", (missing, None, "", " ", 7, True, ["sell"])),
+                ("price", (missing, None, "abc")),
+                ("quantity", (missing, None, "abc")),
+                ("fee", (missing, None, "", "abc")),
+                ("totalWithFee", (missing, None, "", "abc", True)),
+                ("alternateFeeAsset", (missing, 7, " ")),
+                ("alternateFee", (missing, "abc", True, [])),
+                ("createdAt", (missing, None, "never")),
+                ("updatedAt", (missing, None, "never"))):
+            for value in values:
                 with self.subTest(field=field, value=value):
                     self.exchange = _FakeNonkyc()
                     self.start_connector()
                     order = self.track(amount="10")
                     self.set_order_status("Filled", "10")
                     good, complete = self.row("t-1", quantity="4"), self.row("t-2", quantity="6")
-                    bad = {**complete, field: value}
+                    self.answer_the_next_order_request_with_trades(good, complete)
+                    bad = self.exchange.next_order_answers[0]["trades"][1]
                     if value is missing:
                         del bad[field]
-                    self.answer_the_next_order_request_with_trades(good, bad)
+                    else:
+                        bad[field] = value
 
                     await self.status_cycle()
                     self.assert_recorded_once(["t-1"])

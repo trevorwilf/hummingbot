@@ -100,16 +100,14 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
                     "params": {"symbol": symbol},
                     "id": self._next_ws_id()
                 }
-                subscribe_trade_request: WSJSONRequest = WSJSONRequest(payload=trade_payload)
-                await ws.send(subscribe_trade_request)
+                await self._send(ws, trade_payload)
 
                 ob_payload = {
                     "method": CONSTANTS.WS_METHOD_SUBSCRIBE_ORDERBOOK,
                     "params": {"symbol": symbol, "limit": CONSTANTS.ORDERBOOK_DEPTH},
                     "id": self._next_ws_id()
                 }
-                subscribe_orderbook_request: WSJSONRequest = WSJSONRequest(payload=ob_payload)
-                await ws.send(subscribe_orderbook_request)
+                await self._send(ws, ob_payload)
 
             self.logger().info("Subscribed to public order book and trade channels...")
         except asyncio.CancelledError:
@@ -121,7 +119,20 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
             )
             raise
 
+    async def _send(self, ws: WSAssistant, payload: Dict[str, Any]):
+        """While the exchange has blocked the API key, nothing but cancellations and status requests is sent. That holds
+        for this stream too, although it does not use the key. The messages that come in are used as always."""
+        if self._connector._request_gate.is_key_blocked:
+            raise web_utils.RequestNotSentError(
+                f"{payload['method']} was not sent: the exchange has blocked the API key for a while.")
+        await ws.send(WSJSONRequest(payload=payload))
+
     async def _connected_websocket_assistant(self) -> WSAssistant:
+        # Again after the wait: the answer to a cancellation can have started the pause anew meanwhile.
+        while (blocked_for := self._connector._request_gate.seconds_key_blocked) > 0:
+            self.logger().info(
+                f"The API key is blocked. The order book stream is connected in {blocked_for:.0f} seconds.")
+            await self._sleep(blocked_for)
         ws: WSAssistant = await self._api_factory.get_ws_assistant()
         await ws.connect(ws_url=CONSTANTS.WS_URL,
                          ping_timeout=CONSTANTS.WS_HEARTBEAT_TIME_INTERVAL)
@@ -231,6 +242,13 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
                 self._reorder_timer_start[trading_pair] = time.time()
             self._reorder_buffer[trading_pair][sequence] = (raw_message, time.time())
 
+            if self._connector._request_gate.is_key_blocked:
+                # The order book cannot be subscribed again now. The timer goes on, so the first update after the pause
+                # does it. Until then the buffer keeps its first updates: the missing one can still come.
+                if len(self._reorder_buffer[trading_pair]) > self.REORDER_BUFFER_MAX_SIZE:
+                    del self._reorder_buffer[trading_pair][sequence]
+                return
+
             # Check buffer size cap
             if len(self._reorder_buffer[trading_pair]) > self.REORDER_BUFFER_MAX_SIZE:
                 self.logger().warning(
@@ -333,7 +351,7 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
                 "params": {"symbol": symbol},
                 "id": self._next_ws_id()
             }
-            await self._ws_assistant.send(WSJSONRequest(payload=unsub_payload))
+            await self._send(self._ws_assistant, unsub_payload)
 
             # Brief pause to let the server process the unsubscribe
             await asyncio.sleep(0.2)
@@ -344,7 +362,7 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
                 "params": {"symbol": symbol, "limit": CONSTANTS.ORDERBOOK_DEPTH},
                 "id": self._next_ws_id()
             }
-            await self._ws_assistant.send(WSJSONRequest(payload=resub_payload))
+            await self._send(self._ws_assistant, resub_payload)
 
             self.logger().info(
                 f"Orderbook resync for {trading_pair}: WS resubscribe sent. "
@@ -358,7 +376,9 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
             self._resync_pending[trading_pair] = False
             self._resync_pending_since.pop(trading_pair, None)
 
-            if failure_count + 1 >= self.RESYNC_MAX_FAILURES:
+            # Without its subscription no further update of the pair would come, and so no next gap. The next connection
+            # waits for the end of the pause and subscribes to all pairs.
+            if failure_count + 1 >= self.RESYNC_MAX_FAILURES or isinstance(e, web_utils.RequestNotSentError):
                 self.logger().warning(
                     f"Orderbook WS resync for {trading_pair} failed "
                     f"{failure_count + 1} times: {e}. Forcing full WS reconnect."
@@ -481,14 +501,14 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
                 "params": {"symbol": symbol},
                 "id": self._next_ws_id()
             }
-            await self._ws_assistant.send(WSJSONRequest(payload=trade_payload))
+            await self._send(self._ws_assistant, trade_payload)
 
             ob_payload = {
                 "method": CONSTANTS.WS_METHOD_SUBSCRIBE_ORDERBOOK,
                 "params": {"symbol": symbol, "limit": CONSTANTS.ORDERBOOK_DEPTH},
                 "id": self._next_ws_id()
             }
-            await self._ws_assistant.send(WSJSONRequest(payload=ob_payload))
+            await self._send(self._ws_assistant, ob_payload)
 
             self.add_trading_pair(trading_pair)
             self.logger().info(f"Subscribed to {trading_pair} order book and trade channels")
@@ -496,6 +516,9 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
 
         except asyncio.CancelledError:
             raise
+        except web_utils.RequestNotSentError as reason:
+            self.logger().warning(f"Cannot subscribe to {trading_pair}: {reason}")
+            return False
         except Exception:
             self.logger().exception(f"Unexpected error subscribing to {trading_pair} channels")
             return False
@@ -524,7 +547,7 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
                 "params": {"symbol": symbol},
                 "id": self._next_ws_id()
             }
-            await self._ws_assistant.send(WSJSONRequest(payload=unsub_trades_payload))
+            await self._send(self._ws_assistant, unsub_trades_payload)
 
             # Send unsubscribe for orderbook
             unsub_ob_payload = {
@@ -532,7 +555,7 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
                 "params": {"symbol": symbol},
                 "id": self._next_ws_id()
             }
-            await self._ws_assistant.send(WSJSONRequest(payload=unsub_ob_payload))
+            await self._send(self._ws_assistant, unsub_ob_payload)
 
             # Remove from internal tracking
             self.remove_trading_pair(trading_pair)
@@ -545,6 +568,9 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
 
         except asyncio.CancelledError:
             raise
+        except web_utils.RequestNotSentError as reason:
+            self.logger().warning(f"Cannot unsubscribe from {trading_pair}: {reason}")
+            return False
         except Exception:
             self.logger().exception(
                 f"Unexpected error unsubscribing from {trading_pair} channels")

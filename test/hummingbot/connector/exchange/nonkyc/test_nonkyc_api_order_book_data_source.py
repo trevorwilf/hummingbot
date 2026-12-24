@@ -947,3 +947,110 @@ class NonkycAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         await self.data_source._on_order_stream_interruption(None)
 
         self.assertEqual(set(), self.data_source._awaiting_first_update)
+
+    # --- HB-5.2c: while the exchange has blocked the API key (code 1034) this stream sends nothing either ---
+
+    def _connect_a_stream(self) -> AsyncMock:
+        self.data_source._ws_assistant = AsyncMock(spec=WSAssistant)
+        return self.data_source._ws_assistant
+
+    def _stop_the_clock_of_the_gate(self) -> list:
+        """Returns the time, in a list so that a test can change it."""
+        now = [1000.0]
+        self.connector._request_gate._clock = lambda: now[0]
+        return now
+
+    def _block_the_key(self, *_):
+        self.connector._request_gate.block_key()
+
+    async def test_no_connection_while_the_key_is_blocked(self):
+        now = self._stop_the_clock_of_the_gate()
+        mock_ws = AsyncMock(spec=WSAssistant)
+        self.data_source._api_factory = MagicMock()
+        self.data_source._api_factory.get_ws_assistant = AsyncMock(return_value=mock_ws)
+        waits = []
+
+        async def sleep(seconds):
+            waits.append(seconds)
+            self.assertEqual(0, mock_ws.connect.await_count)
+            now[0] += seconds
+            if len(waits) == 1:
+                self._block_the_key()  # the answer to a cancellation says once more that the key is blocked
+
+        self.data_source._sleep = sleep
+        self._block_the_key()
+        now[0] += 5
+        self.assertIs(mock_ws, await self.data_source._connected_websocket_assistant())
+
+        self.assertEqual([295, 300], waits)
+        self.assertEqual(1, mock_ws.connect.await_count)
+
+    async def test_no_subscription_once_the_key_is_blocked(self):
+        mock_ws = AsyncMock(spec=WSAssistant)
+        mock_ws.send.side_effect = self._block_the_key
+
+        with self.assertRaises(web_utils.RequestNotSentError):
+            await self.data_source._subscribe_channels(mock_ws)
+
+        self.assertEqual(1, mock_ws.send.await_count)
+
+    async def test_a_gap_waits_for_the_end_of_the_pause(self):
+        now = self._stop_the_clock_of_the_gate()
+        mock_ws = self._connect_a_stream()
+        await self._receive(self._make_snapshot_message(100), self._make_diff_message(101))
+        self._block_the_key()
+
+        self.assertEqual([], await self._receive(self._make_diff_message(103)))
+        self.data_source._reorder_timer_start[self.trading_pair] = time.time() - 3.0
+        self.assertEqual([], await self._receive(*(self._make_diff_message(number) for number in range(104, 300))))
+
+        size = self.data_source.REORDER_BUFFER_MAX_SIZE
+        self.assertEqual(list(range(103, 103 + size)), list(self.data_source._reorder_buffer[self.trading_pair]))
+        mock_ws.send.assert_not_called()
+        mock_ws.disconnect.assert_not_called()
+        self.assertFalse(self.is_logged("WARNING", "ORDERBOOK"))
+
+        # The first update after the pause has the order book subscribed again.
+        now[0] += 300
+        self.assertEqual([], await self._receive(self._make_diff_message(500)))
+        self.assertEqual([CONSTANTS.WS_METHOD_UNSUBSCRIBE_ORDERBOOK, CONSTANTS.WS_METHOD_SUBSCRIBE_ORDERBOOK],
+                         [call.args[0].payload["method"] for call in mock_ws.send.await_args_list])
+        self.assertEqual(
+            [600, 605], await self._receive(self._make_snapshot_message(600), self._make_diff_message(605)))
+
+    async def test_the_missing_update_can_come_during_the_pause(self):
+        mock_ws = self._connect_a_stream()
+        await self._receive(self._make_snapshot_message(100), self._make_diff_message(101))
+        self._block_the_key()
+        self.assertEqual([], await self._receive(self._make_diff_message(103)))
+        self.data_source._reorder_timer_start[self.trading_pair] = time.time() - 3.0
+
+        accepted = await self._receive(self._make_diff_message(102), self._make_diff_message(104))
+
+        self.assertEqual([102, 103, 104], accepted)
+        self.assertNotIn(self.trading_pair, self.data_source._reorder_buffer)
+        mock_ws.send.assert_not_called()
+
+    async def test_the_key_is_blocked_between_the_two_messages_of_a_resync(self):
+        # Without its subscription the order book would stand still, and no update would show that.
+        mock_ws = self._connect_a_stream()
+        mock_ws.send.side_effect = self._block_the_key
+
+        await self.data_source._handle_sequence_gap(self.trading_pair, 100, 105)
+
+        self.assertEqual(1, mock_ws.send.await_count)
+        mock_ws.disconnect.assert_awaited_once()
+        self.assertEqual(1, self.data_source._stream_generation)
+        self.assertFalse(self.data_source._resync_pending[self.trading_pair])
+
+    async def test_no_pair_is_added_or_removed_while_the_key_is_blocked(self):
+        mock_ws = self._connect_a_stream()
+        self._block_the_key()
+
+        self.assertFalse(await self.data_source.subscribe_to_trading_pair(self.trading_pair))
+        self.assertFalse(await self.data_source.unsubscribe_from_trading_pair(self.trading_pair))
+
+        mock_ws.send.assert_not_called()
+        self.assertEqual([self.trading_pair], self.data_source._trading_pairs)
+        self.assertTrue(self.is_logged("WARNING", f"Cannot subscribe to {self.trading_pair}"))
+        self.assertTrue(self.is_logged("WARNING", f"Cannot unsubscribe from {self.trading_pair}"))

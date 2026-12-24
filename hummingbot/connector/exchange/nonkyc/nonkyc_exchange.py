@@ -34,7 +34,7 @@ from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTr
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, DeductedFromReturnsTradeFee, TokenAmount, TradeFeeBase
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
 from hummingbot.core.event.events import MarketEvent, OrderFilledEvent
-from hummingbot.core.utils.async_utils import safe_gather
+from hummingbot.core.utils.async_utils import safe_ensure_future, safe_gather
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
@@ -62,7 +62,7 @@ class _Misses:
 
 @dataclass
 class _CreationHold:
-    """What an order of unknown outcome holds of the balance, from its creation until its outcome is known."""
+    """What an order holds of the balance, from the moment it is sent until the outcome of its creation is known."""
     asset: str
     amount: Decimal  # with the fee, as it was when the order was sent
     # The number of the last balance request that was sent before the outcome was known, None until it is known.
@@ -82,6 +82,22 @@ class _NonkycOrderTracker(ClientOrderTracker):
     """An order that has ended stays ended. The answer to its creation, or to a status request that was sent before the
     end, can come later and call it open. Without this check the order would then be open for whoever holds it, and
     nobody would ask for its state any more."""
+
+    def process_order_update(self, order_update: OrderUpdate):
+        return safe_ensure_future(self._process_and_save(order_update))
+
+    async def _process_and_save(self, order_update: OrderUpdate):
+        """An order is saved before it is sent, and the recorder saves the state again only when an order was created. A
+        FAILED one that is still in the saved state would come back as a lost order after a restart, and one that ended
+        before it was created as an open order."""
+        order = self.all_updatable_orders.get(order_update.client_order_id)
+        was_created = order is not None and order.current_state != OrderState.PENDING_CREATE
+        await self._process_order_update(order_update)
+        if (order is not None and order.client_order_id not in self.all_updatable_orders
+                and (order.is_failure or not was_created)):
+            self._connector._save_tracking_states(
+                f"Order {order.client_order_id} has ended, but that could not be saved. After a restart it is asked for "
+                f"again")
 
     async def _process_order_update(self, order_update: OrderUpdate):
         final_states = (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
@@ -146,12 +162,14 @@ class NonkycExchange(ExchangePyBase):
         # The largest executed quantity the exchange has reported, by client order id. The answer that ends an order
         # need not repeat it.
         self._reported_executions: Dict[str, Decimal] = {}
-        # The orders whose creation is not answered yet, by client order id, with what they hold if its outcome stays
-        # unknown. The exchange may not even have the request.
+        # The holds of the orders whose creation is not answered yet, by client order id. The exchange may not even have
+        # the request.
         self._creations_in_progress: Dict[str, _CreationHold] = {}
         # The holds of the orders whose creation has ended without saying whether the exchange has them, by client order
-        # id. They are taken off the balance answers, see _less_creation_holds.
+        # id. Both kinds are taken off the balance answers, see _less_creation_holds.
         self._creation_holds: Dict[str, _CreationHold] = {}
+        # What is missing of a balance that the holds have brought to zero, by asset, see _change_available_balance.
+        self._missing_balances: Dict[str, Decimal] = {}
         # How many balance requests were sent. The number of a request says what its answer can know.
         self._balance_requests: int = 0
         # The request whose answer has ended such a hold last. An earlier one that is answered after it is ignored.
@@ -313,7 +331,7 @@ class NonkycExchange(ExchangePyBase):
         processed = list(self._processed_trade_ids.keys())
         if self._last_trades_poll_nonkyc_timestamp > 0:
             processed.insert(0, f"{self._FILLS_WATERMARK_STATE_PREFIX}{self._last_trades_poll_nonkyc_timestamp}")
-        for order_id, hold in {**self._creations_in_progress, **self._creation_holds}.items():
+        for order_id, hold in self._all_creation_holds.items():
             if order_id in states:
                 states[order_id][self._CREATION_HOLD_STATE_KEY] = [hold.asset, str(hold.amount)]
         states[self._PROCESSED_TRADE_IDS_STATE_KEY] = processed
@@ -662,15 +680,14 @@ class NonkycExchange(ExchangePyBase):
         return pairs_prices
 
     def _is_request_exception_related_to_time_synchronizer(self, request_exception: Exception):
-        error_description = str(request_exception).lower()
-        # True sends the request a second time, and a creation is sent only once. What the text of its answer says about
-        # the clock holds back no other order either. The error that RESTAssistant raises for an answer names the HTTP
-        # status and the request. One without a status comes from the connection (a TimeoutError is an OSError too) and
-        # can be that of a creation.
-        is_without_answer = (isinstance(request_exception, (aiohttp.ClientError, OSError))
-                             and "http status is" not in error_description)
-        if is_without_answer or CONSTANTS.CREATE_ORDER_PATH_URL in error_description:
+        # True sends the request a second time and holds back the next order for a moment. No error of a request does so:
+        # a creation is sent only once, the answer that comes before the second one would be hidden from the count of the
+        # misses, and what the exchange writes about the clock is a text, which is not read. RESTAssistant raises an
+        # IOError (an OSError) for an answer, and aiohttp one of these for a lost connection. The clock is measured
+        # before every polling cycle, so a wrong one does not last.
+        if isinstance(request_exception, (aiohttp.ClientError, OSError)):
             return False
+        error_description = str(request_exception).lower()
         # A request TIMEOUT is a latency problem, not a clock/nonce problem. The exclusion is
         # checked FIRST: "timeout"/"timed out" contain the substring "time" and previously
         # triggered the 2s private-REST nonce cooldown plus a time-sync retry on every REST
@@ -764,13 +781,10 @@ class NonkycExchange(ExchangePyBase):
                            trade_type: TradeType,
                            order_type: OrderType,
                            price: Decimal,
-                           creation_hold: Optional[_CreationHold] = None,
                            **kwargs) -> Tuple[str, float]:
         """
         Creates the order. Raises if it was not sent or if the exchange has rejected it. If nobody can say whether the
         exchange has it, the order is kept with the exchange id "UNKNOWN" and looked up by its client order id.
-
-        :param creation_hold: what the order holds of the balance, see _place_order_and_process_update
         """
         amount_str = f"{amount:f}"
         type_str = NonkycExchange.nonkyc_order_type(order_type)
@@ -786,9 +800,12 @@ class NonkycExchange(ExchangePyBase):
             price_str = f"{price:f}"
             api_params["price"] = price_str
 
-        hold = creation_hold or self._new_creation_hold(trading_pair, trade_type, amount, price)
-        self._creations_in_progress[order_id] = hold
-        self._save_unanswered_creation(order_id)
+        hold = (self._creations_in_progress.get(order_id)
+                or self._new_creation_hold(trading_pair, trade_type, amount, price))
+        # A restart before the creation is answered must find the order. What ends it saves the state again.
+        self._save_tracking_states(
+            f"Order {order_id} could not be saved before it is sent. A restart before its creation is answered would "
+            f"forget it")
         t_start = time.monotonic()
         try:
             order_result = await self._api_post(
@@ -800,8 +817,6 @@ class NonkycExchange(ExchangePyBase):
             if not self._is_creation_outcome_unknown(e):
                 raise
             return self._keep_order_of_unknown_outcome(order_id, hold, e)
-        finally:
-            self._creations_in_progress.pop(order_id, None)
         t_elapsed = (time.monotonic() - t_start) * 1000
         self._record_api_latency("createorder", t_elapsed)
         if self._is_rejection(order_result):
@@ -849,9 +864,9 @@ class NonkycExchange(ExchangePyBase):
             pass
         return o_id, transact_time
 
-    def _save_unanswered_creation(self, order_id: str):
-        """The recorder saves the state of the connector when an order was created, and that is known only when the
-        creation is answered. A restart before that must find the order too, so the state is saved before it is sent."""
+    def _save_tracking_states(self, consequence_of_failure: str):
+        """Has the recorder save the state of the connector now. By itself it does so only when an order was created, and
+        when one that was created has filled or ends."""
         from hummingbot.connector.markets_recorder import MarketsRecorder
 
         recorder = MarketsRecorder._shared_instance
@@ -862,9 +877,7 @@ class NonkycExchange(ExchangePyBase):
                 with session.begin():
                     recorder.save_market_states(recorder.config_file_path, self, session=session)
         except Exception as error:
-            self.logger().warning(
-                f"Order {order_id} could not be saved before it is sent. A restart before its creation is answered "
-                f"would forget it: {error!r}")
+            self.logger().warning(f"{consequence_of_failure}: {error!r}")
 
     @staticmethod
     def _is_creation_outcome_unknown(error: Exception) -> bool:
@@ -925,11 +938,10 @@ class NonkycExchange(ExchangePyBase):
 
     async def _place_order_and_process_update(self, order: InFlightOrder, **kwargs) -> str:
         """
-        Override to locally pre-adjust available balance immediately after order
-        placement succeeds, closing the ~1s race window before the WS balanceUpdate
-        arrives. All controllers reading available_balances will see the adjusted
-        value immediately. The WS balanceUpdate overwrites with the real exchange
-        value when it arrives.
+        Takes what the order holds off the available balance from the moment it is sent, so that all controllers see it at
+        once. If the exchange refuses the order, or if it was not sent, the funds are given back. Otherwise the next
+        balance of the exchange replaces the value. If nobody can say whether the exchange has the order, its hold stays
+        until that is known, see _less_creation_holds.
         """
         # Nonce cooldown gate
         if time.time() < self._nonce_error_cooldown_until:
@@ -966,75 +978,50 @@ class NonkycExchange(ExchangePyBase):
                 raise Exception(
                     f"Order creation blocked: balance settling in progress "
                     f"(elapsed={elapsed:.1f}s). Waiting for REST balance sync after reconnect.")
-        # Calculated once and before the order is sent: the rates of the account can change until it is answered.
+        # Taken off the balance before the order is sent, and not only once it is answered: another order would count on
+        # the same funds meanwhile. Calculated once, because the rates of the account can change until the answer comes.
+        order_id = order.client_order_id
         hold = self._new_creation_hold(order.trading_pair, order.trade_type, order.amount, order.price)
-        exchange_order_id = await super()._place_order_and_process_update(order, creation_hold=hold, **kwargs)
-        if order.current_state in self._FINAL_ORDER_STATES:
-            return exchange_order_id  # it has ended before its creation was answered, so there is nothing to hold
-
-        # If we reach here, the exchange accepted the order and is holding collateral, or may be doing so.
-        # Locally mirror that hold so other strategies/controllers see it immediately.
+        self._creations_in_progress[order_id] = hold
+        previous = self._account_available_balances.get(hold.asset, Decimal("0"))
+        self._change_available_balance(hold.asset, -hold.amount)
+        adjusted = self._account_available_balances.get(hold.asset, Decimal("0"))
+        if adjusted != previous:
+            self.logger().debug(
+                f"Local balance pre-adjust: {order.trade_type.name} {order_id} holds {hold.amount} {hold.asset}, "
+                f"available {previous} -> {adjusted}")
+            self._emit_structured_event("local_balance_pre_adjust_applied", {
+                "side": order.trade_type.name,
+                "asset": hold.asset,
+                "previous": str(previous),
+                "adjusted": str(adjusted),
+                "order_id": order_id,
+            })
+        is_held = False
         try:
-            base_asset, quote_asset = order.trading_pair.split("-")
-
-            if order.trade_type == TradeType.SELL:
-                # Sell order: exchange holds base asset
-                current = self._account_available_balances.get(base_asset, Decimal("0"))
-                adjusted = max(Decimal("0"), current - order.amount)
-                if adjusted != current:
-                    self.logger().debug(
-                        f"Local balance pre-adjust: SELL {order.amount} {base_asset}, "
-                        f"available {current} -> {adjusted} (pending WS confirmation)"
-                    )
-                    self._account_available_balances[base_asset] = adjusted
-                    self._pre_adjusted_assets[base_asset] = time.time()
-                    self._emit_structured_event("local_balance_pre_adjust_applied", {
-                        "side": "SELL",
-                        "asset": base_asset,
-                        "previous": str(current),
-                        "adjusted": str(adjusted),
-                        "order_id": order.client_order_id,
-                    })
-            elif order.price is None or order.price.is_nan():
-                # NKC-6: market BUY orders carry no price (None/NaN) — `amount * price` raised into
-                # the non-fatal except on EVERY market buy, so no local hold was ever recorded.
-                # Without a price there is nothing sound to hold locally; skip quietly and let the
-                # WS balanceUpdate / REST poll report the real hold.
-                # NOTE: NonKYC market-buy quantity semantics (base vs quote denomination) are
-                # UNVERIFIED against the live API — confirm before any strategy uses MARKET buys.
-                self.logger().debug(
-                    f"Skipping local balance pre-adjust for {order.client_order_id}: "
-                    f"no valid order price (market order)."
-                )
-            else:
-                # Buy order: exchange holds quote asset (amount * price + fee)
-                current = self._account_available_balances.get(quote_asset, Decimal("0"))
-                adjusted = max(Decimal("0"), current - hold.amount)
-                if adjusted != current:
-                    self.logger().debug(
-                        f"Local balance pre-adjust: BUY {quote_asset} "
-                        f"notional={order.amount * order.price} total_hold={hold.amount}, "
-                        f"available {current} -> {adjusted} (pending WS confirmation)"
-                    )
-                    self._account_available_balances[quote_asset] = adjusted
-                    self._pre_adjusted_assets[quote_asset] = time.time()
-                    self._emit_structured_event("local_balance_pre_adjust_applied", {
-                        "side": "BUY",
-                        "asset": quote_asset,
-                        "previous": str(current),
-                        "adjusted": str(adjusted),
-                        "order_id": order.client_order_id,
-                    })
-        except Exception as e:
-            # Never let balance bookkeeping break order flow
-            self.logger().warning(f"Local balance pre-adjust failed (non-fatal): {repr(e)}")
-
-        return exchange_order_id
+            exchange_order_id = await super()._place_order_and_process_update(order, **kwargs)
+            # The exchange holds the funds now, or may be doing so. An order that has ended before its creation was
+            # answered holds nothing.
+            is_held = order.current_state not in self._FINAL_ORDER_STATES
+            return exchange_order_id
+        except asyncio.CancelledError:
+            # The order can have been sent, so nobody can say whether the exchange has it.
+            is_held = order.current_state not in self._FINAL_ORDER_STATES
+            if is_held and order.exchange_order_id in self._NO_EXCHANGE_ORDER_ID:
+                self._look_for_created_order(order_id, hold)
+            raise
+        finally:
+            self._creations_in_progress.pop(order_id, None)
+            if not is_held:
+                self._change_available_balance(hold.asset, hold.amount)
+            elif hold.amount > 0:
+                self._pre_adjusted_assets[hold.asset] = time.time()  # a balance asked for before may not have the hold
 
     def _new_creation_hold(
             self, trading_pair: str, trade_type: TradeType, amount: Decimal, price: Optional[Decimal]) -> _CreationHold:
         """What the exchange reserves for an order: for a purchase with the taker fee, which covers both maker and taker
-        fills. A market buy has no price and gets no hold (NKC-6)."""
+        fills. A market buy has no price and gets no hold (NKC-6): nobody has verified whether its amount is in the base
+        or in the quote asset, so there is nothing sound to hold until the exchange reports it."""
         base_asset, quote_asset = split_hb_trading_pair(trading_pair)
         if trade_type is TradeType.SELL:
             return _CreationHold(base_asset, amount)
@@ -1045,40 +1032,57 @@ class NonkycExchange(ExchangePyBase):
             fee_pct = Decimal(str(self.estimate_fee_pct(is_maker=False)))
         return _CreationHold(quote_asset, amount * price * (1 + fee_pct))
 
+    def _change_available_balance(self, asset: str, change: Decimal):
+        """Takes what an order holds off the available balance, or gives it back. The balance is never shown below zero.
+        What is missing then is remembered, so that no more is given back than was taken."""
+        available = self._account_available_balances.get(asset, Decimal("0"))
+        exact = change + (available if available > 0 else -self._missing_balances.get(asset, Decimal("0")))
+        self._missing_balances[asset] = max(Decimal("0"), -exact)
+        if max(Decimal("0"), exact) != available:
+            self._account_available_balances[asset] = max(Decimal("0"), exact)
+
+    @property
+    def _all_creation_holds(self) -> Dict[str, _CreationHold]:
+        """The holds of the orders whose creation is not answered yet, or has an unknown outcome, by client order id."""
+        return {**self._creations_in_progress, **self._creation_holds}
+
     def _less_creation_holds(self, asset: str, available: Decimal, request: Optional[int] = None) -> Decimal:
         """
-        What a balance answer calls available, less the holds of the orders whose creation has an unknown outcome. The
-        exchange can still be working on such an order, and its answer does not have the hold then.
+        What a balance answer calls available, less the holds of the orders whose creation is not answered yet or has an
+        unknown outcome. The exchange can still be working on such an order, and its answer does not have the hold then.
 
         :param request: the number of the balance request that is answered, None for a message of the stream. Nobody can
             say from when the balance in a message is.
         """
         self._settle_creation_holds()
         # If the outcome was known when this balance was asked for, it has what the exchange holds.
-        held = sum((hold.amount for hold in self._creation_holds.values() if hold.asset == asset
+        held = sum((hold.amount for hold in self._all_creation_holds.values() if hold.asset == asset
                     and (request is None or hold.settled_at is None or request <= hold.settled_at)), Decimal("0"))
+        self._missing_balances[asset] = max(Decimal("0"), held - available)
         return max(Decimal("0"), available - held) if held > 0 else available
 
     def _settle_creation_holds(self, ended_order_id: Optional[str] = None):
         """Notes for which of these holds the outcome is known now: the exchange has named the order, so its own balance
         has the hold, or the order has ended. A balance answer that is still on its way can be from before that. So the
-        hold stays until a balance request is answered that was sent later, and such a request is made at once."""
+        hold stays until a balance request is answered that was sent later. Such a request is made at once, unless the
+        creation is not answered yet: its answer is the normal end of the hold."""
         orders = self._order_tracker.all_updatable_orders
-        for order_id, hold in self._creation_holds.items():
+        for order_id, hold in self._all_creation_holds.items():
             order = orders.get(order_id)
             if hold.settled_at is None and (
                     order is None or order_id == ended_order_id
                     or order.exchange_order_id not in self._NO_EXCHANGE_ORDER_ID):
                 hold.settled_at = self._balance_requests
-                self._poll_notifier.set()
+                if order_id in self._creation_holds:
+                    self._poll_notifier.set()
 
     def _end_creation_holds(self, request: int):
         """Ends the settled holds once the answer to a later balance request has been used."""
-        ended = [order_id for order_id, hold in self._creation_holds.items()
-                 if hold.settled_at is not None and request > hold.settled_at]
-        for order_id in ended:
-            del self._creation_holds[order_id]
-            self._oldest_usable_balance_request = request
+        for order_id, hold in self._all_creation_holds.items():
+            if hold.settled_at is not None and request > hold.settled_at:
+                self._creation_holds.pop(order_id, None)
+                hold.amount = Decimal("0")  # nothing is left to give back when the creation is answered later
+                self._oldest_usable_balance_request = request
 
     def _classify_order_error(self, exception: Exception) -> Tuple[str, str]:
         """The error counter and the name for an error of a creation, for the log. A lost connection also starts the
@@ -1672,6 +1676,7 @@ class NonkycExchange(ExchangePyBase):
 
                 if event_type == "report":
                     message_params = event_message.get('params', {})
+                    self._order_shown_by(message_params)  # also if the report cannot be used for anything else
                     reportType = message_params.get('reportType')
                     client_order_id = message_params.get("userProvidedId")
                     named_order = self._order_tracker.all_fillable_orders.get(client_order_id)
@@ -1824,6 +1829,8 @@ class NonkycExchange(ExchangePyBase):
                     active_orders = event_message.get("result") or event_message.get("params") or []
                     if not isinstance(active_orders, list):
                         active_orders = []
+                    for order_data in active_orders:  # before the others: an entry that cannot be read ends the next loop
+                        self._order_shown_by(order_data)
                     for order_data in active_orders:
                         client_order_id = str(order_data.get("userProvidedId", ""))
                         tracked_order = self._order_tracker.all_updatable_orders.get(client_order_id)
@@ -2337,17 +2344,32 @@ class NonkycExchange(ExchangePyBase):
     async def _note_reported_executions(self, orders: List[Any]):
         """Keeps what a list of orders says about the executed quantity of the orders of this bot. After a restart or a
         reconnect it can be the first to say that fills are missing, and the end of the order need not say it again."""
-        orders_by_client_id = self._order_tracker.all_updatable_orders
-        orders_by_exchange_id = self._order_tracker.all_updatable_orders_by_exchange_order_id
         for order_data in orders:
+            order = self._order_shown_by(order_data)
+            if order is None:
+                continue
             try:
-                order = (orders_by_client_id.get(order_data.get("userProvidedId"))
-                         or orders_by_exchange_id.get(str(order_data.get("id"))))
-                if order is not None:
-                    await self._check_names_order(order, order_data)
-                    self._note_reported_execution(order, order_data)
+                await self._check_names_order(order, order_data)
+                self._note_reported_execution(order, order_data)
             except Exception as reason:
                 self.logger().debug(f"Skipping an entry of a list of orders ({reason!r}): {order_data}")
+
+    def _order_shown_by(self, order_data: Any) -> Optional[InFlightOrder]:
+        """
+        The order of this bot that a message, or an entry of a list, has one of the two ids of, None if there is none.
+        That id alone is a sign that the exchange has the order, so the requests that did not find it count no more. The
+        rest of the entry need not be readable for that, and it is not judged here.
+        """
+        for field, orders in (("userProvidedId", self._order_tracker.all_updatable_orders),
+                              ("id", self._order_tracker.all_updatable_orders_by_exchange_order_id)):
+            try:
+                order = orders.get(self._read_id(order_data, field))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if order is not None:
+                self._misses.pop(order.client_order_id, None)
+                return order
+        return None
 
     def _are_fills_missing(self, order: InFlightOrder, new_state: OrderState, order_data: Dict[str, Any]) -> bool:
         """True if the exchange calls the order finished and says, or has said before, that more of it was executed than
@@ -2401,12 +2423,7 @@ class NonkycExchange(ExchangePyBase):
             if web_utils.read_error_code(order_data) is not None:
                 raise IOError(f"The exchange has answered with an error. Error: {json.dumps(order_data)}")
             await self._check_names_order(order, order_data)
-            # All or nothing: an answer without one of these fields is not used in part.
-            if not isinstance(order_data["status"], str) or not isinstance(order_data["trades"], list):
-                raise ValueError(f"its status is {order_data['status']!r}, its trades are {order_data['trades']!r}")
-            self._read_number(order_data, "executedQuantity")
-            self._read_number(order_data, "updatedAt")
-            self._read_text(order_data["market"], "symbol")
+            self._check_order_fields(order_data)
         except Exception as error:
             if not self._is_order_not_found_during_status_update_error(status_update_exception=error):
                 self._misses.pop(order.client_order_id, None)  # only answers in a row count that do not find the order
@@ -2421,8 +2438,7 @@ class NonkycExchange(ExchangePyBase):
                 trade = {**row, "orderid": order_data["id"], "timestamp": row["createdAt"]}
                 if self._read_id(trade, "id") in trade_updates:
                     continue
-                for field in ("side", "triggeredBy"):  # maker or taker
-                    self._read_text(trade, field)
+                self._check_trade_fields(row)
                 unapplied_quantity = sum(
                     (update.fill_base_amount for trade_id, update in trade_updates.items()
                      if trade_id not in order.order_fills), Decimal("0"))
@@ -2431,6 +2447,35 @@ class NonkycExchange(ExchangePyBase):
             except Exception as row_error:
                 self._set_trade_row_aside(row, row_error)
         return order_data, list(trade_updates.values())
+
+    @classmethod
+    def _check_order_fields(cls, order_data: Dict[str, Any]):
+        """Raises if an answer about one order is without one of the published fields (upgrade/NONKYC_CONTRACT.md), or has
+        one of another type. All or nothing: such an answer is damaged, and it is not used in part."""
+        cls._read_id(order_data, "userProvidedId")
+        cls._read_id(order_data["market"], "id")
+        cls._read_text(order_data["market"], "symbol")
+        for field in ("side", "type", "status"):
+            cls._read_text(order_data, field)
+        for field in ("quantity", "executedQuantity", "remainQuantity", "createdAt", "updatedAt"):
+            cls._read_number(order_data, field)
+        if order_data["price"] is not None or order_data["type"].lower() != "market":  # a market order needs no price
+            cls._read_number(order_data, "price")
+        if not isinstance(order_data["isActive"], bool) or not isinstance(order_data["trades"], list):
+            raise ValueError(f"its isActive is {order_data['isActive']!r}, its trades are {order_data['trades']!r}")
+
+    @classmethod
+    def _check_trade_fields(cls, row: Dict[str, Any]):
+        """The same for a trade in such an answer. The fields that the row reader takes the fill from are checked there."""
+        for field in ("side", "triggeredBy"):  # maker or taker
+            cls._read_text(row, field)
+        for field in ("totalWithFee", "updatedAt"):
+            cls._read_number(row, field)
+        missing_fields = [field for field in ("fee", "alternateFeeAsset", "alternateFee") if field not in row]
+        if missing_fields:
+            raise ValueError(f"it has no {missing_fields}")
+        if row["alternateFee"] not in (None, ""):  # there is none if the fee was paid in the quote asset
+            cls._read_number(row, "alternateFee")
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         # Skip per-order fill fetching if bulk _update_order_fills_from_trades()
@@ -2704,6 +2749,7 @@ class NonkycExchange(ExchangePyBase):
             except (KeyError, TypeError, ValueError) as reason:
                 self.logger().debug(f"An entry of the active orders cannot be read ({reason!r}): {entry}")
                 is_complete = False
+                other_entries.append(entry)
         # The list can also show another order that was not found before. The caller judges the entry of this one.
         await self._note_reported_executions(other_entries)
         if active_order is not None:
@@ -2744,7 +2790,6 @@ class NonkycExchange(ExchangePyBase):
             #   'held'      = funds locked in open orders
             #   'pending'   = unconfirmed deposits/withdrawals (NOT usable for trading)
             # Total trading balance = available + held (pending excluded intentionally)
-            available_balance = self._less_creation_holds(asset_name, Decimal(balance_entry["available"]), request)
             total_balance = Decimal(balance_entry["available"]) + Decimal(balance_entry["held"])
             remote_asset_names.add(asset_name)
 
@@ -2762,6 +2807,7 @@ class NonkycExchange(ExchangePyBase):
                 self._account_balances[asset_name] = total_balance
                 continue
 
+            available_balance = self._less_creation_holds(asset_name, Decimal(balance_entry["available"]), request)
             # REST vs WS reconciliation check (LOG 10)
             ws_available = self._account_available_balances.get(asset_name)
             if ws_available is not None and ws_available != available_balance:

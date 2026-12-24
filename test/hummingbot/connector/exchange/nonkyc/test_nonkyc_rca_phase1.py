@@ -44,12 +44,15 @@ class TestLocalBalancePreAdjust(IsolatedAsyncioWrapperTestCase):
         exchange._SERVER_DISCONNECT_BACKOFF = 10.0
         exchange.estimate_fee_pct = MagicMock(return_value=0.0)
         exchange.logger = MagicMock(return_value=MagicMock())
+        exchange._creations_in_progress = {}
+        exchange._missing_balances = {}
 
-        # Bind the real method to our mock, and the one that calculates what the order holds
+        # Bind the real method to our mock, and those that calculate what the order holds and take it off the balance
         exchange._place_order_and_process_update = NonkycExchange._place_order_and_process_update.__get__(
             exchange, NonkycExchange
         )
         exchange._new_creation_hold = NonkycExchange._new_creation_hold.__get__(exchange, NonkycExchange)
+        exchange._change_available_balance = NonkycExchange._change_available_balance.__get__(exchange, NonkycExchange)
         return exchange
 
     def _make_order(self, trading_pair, trade_type, amount, price=Decimal("0")):
@@ -500,12 +503,15 @@ class TestBuyPreAdjustIncludesFee(IsolatedAsyncioWrapperTestCase):
         exchange._SERVER_DISCONNECT_BACKOFF = 10.0
         exchange.logger = MagicMock(return_value=MagicMock())
         exchange.estimate_fee_pct = MagicMock(return_value=0.0)
+        exchange._creations_in_progress = {}
+        exchange._missing_balances = {}
 
-        # Bind the real method to our mock, and the one that calculates what the order holds
+        # Bind the real method to our mock, and those that calculate what the order holds and take it off the balance
         exchange._place_order_and_process_update = NonkycExchange._place_order_and_process_update.__get__(
             exchange, NonkycExchange
         )
         exchange._new_creation_hold = NonkycExchange._new_creation_hold.__get__(exchange, NonkycExchange)
+        exchange._change_available_balance = NonkycExchange._change_available_balance.__get__(exchange, NonkycExchange)
         return exchange
 
     def _make_order(self, trading_pair, trade_type, amount, price=Decimal("0")):
