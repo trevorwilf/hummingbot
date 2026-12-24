@@ -421,6 +421,11 @@ class StrategyV2Base(StrategyPyBase):
                     self.logger().info("Startup gate: wallet seeding complete, releasing controllers for trading")
                     self._startup_gate.set()
                 executor_actions: List[ExecutorAction] = self.determine_executor_actions()
+                if not self._startup_gate.is_set():
+                    # What the strategy itself proposes waits like the controllers do, and is proposed again on the
+                    # next tick. Executors can still be stopped and stored.
+                    executor_actions = [action for action in executor_actions
+                                        if not isinstance(action, CreateExecutorAction)]
                 if executor_actions:
                     self.executor_orchestrator.execute_actions(executor_actions)
 

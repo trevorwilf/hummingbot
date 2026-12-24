@@ -20,6 +20,8 @@ from hummingbot.strategy_v2.controllers.market_making_controller_base import (
     MarketMakingControllerConfigBase,
 )
 from hummingbot.strategy_v2.executors.data_types import PositionSummary
+from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
+from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction, StoreExecutorAction
 
 
 # ---------------------------------------------------------------------------
@@ -699,6 +701,27 @@ class TestOnTickRefreshAfterSeed(IsolatedAsyncioWrapperTestCase):
         strategy.executor_orchestrator.initial_positions_created = True
         strategy.on_tick()
         self.assertTrue(strategy._startup_gate.is_set())
+
+    def test_the_strategy_creates_nothing_before_its_positions_are_known(self):
+        """Its own proposals do not pass the controllers' check of the gate, so they did not wait."""
+        strategy, _ = self._make_strategy_with_on_tick()
+        stop = StopExecutorAction(controller_id="ctrl1", executor_id="to-stop")
+        store = StoreExecutorAction(controller_id="ctrl1", executor_id="to-store")
+        create = CreateExecutorAction(controller_id="ctrl1", executor_config=PositionExecutorConfig(
+            timestamp=1000, connector_name="nonkyc", trading_pair="ARRR-USDT", side=TradeType.BUY,
+            amount=Decimal("1"), entry_price=Decimal("5")))
+        strategy.determine_executor_actions = MagicMock(return_value=[stop, store, create])
+
+        strategy.on_tick()  # the wallet has not been read
+        strategy._wallet_balances_seeded = True
+        strategy.executor_orchestrator.initial_positions_created = False
+        strategy.on_tick()
+        strategy.executor_orchestrator.initial_positions_created = True
+        strategy.on_tick()
+
+        self.assertEqual(
+            [[stop, store], [stop, store], [stop, store, create]],
+            [call.args[0] for call in strategy.executor_orchestrator.execute_actions.call_args_list])
 
     def test_tick_tries_the_initial_positions_again(self):
         """They used to be created on the first tick only, with whatever the price was."""

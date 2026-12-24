@@ -393,6 +393,28 @@ class _BrokenExecutor(_RaisingInfoExecutor):
         raise RuntimeError("boom: force_stop_with_position_hold")
 
 
+class _ExecutorWithoutId(_BrokenExecutor):
+    """It does not even say who it is, and every line that is logged about it asks for that."""
+
+    class _Config:
+        @property
+        def id(self):
+            raise RuntimeError("boom: there is no ID")
+
+    def __init__(self):
+        super().__init__()
+        self.config = self._Config()
+
+
+class _ExecutorWithoutConfig(_BrokenExecutor):
+    def __init__(self):
+        self.stop = MagicMock()
+
+    @property
+    def config(self):
+        raise RuntimeError("boom: there is no config")
+
+
 class TestOrchestratorStopPersistence(unittest.TestCase):
     @patch.object(MarketsRecorder, "get_instance")
     def setUp(self, markets_recorder: MagicMock):
@@ -416,20 +438,25 @@ class TestOrchestratorStopPersistence(unittest.TestCase):
 
     @patch.object(MarketsRecorder, "get_instance")
     def test_a_broken_executor_keeps_no_other_one_from_being_stopped_and_stored(self, markets_recorder_mock):
-        recorder = markets_recorder_mock.return_value
-        broken = _BrokenExecutor()
-        healthy = MagicMock(spec=PositionExecutor, is_closed=False, status=RunnableStatus.RUNNING)
-        healthy.config = MagicMock(id="healthy")
-        healthy.executor_info.is_done = False
-        self.orchestrator.active_executors["ctrl"] = [broken, healthy]
+        for broken_class in (_BrokenExecutor, _ExecutorWithoutId, _ExecutorWithoutConfig):
+            with self.subTest(broken_class.__name__):
+                recorder = markets_recorder_mock.return_value
+                recorder.reset_mock()
+                broken = broken_class()
+                healthy = MagicMock(spec=PositionExecutor, is_closed=False, status=RunnableStatus.RUNNING)
+                healthy.config = MagicMock(id="healthy")
+                healthy.executor_info.is_done = False
+                self.orchestrator.active_executors["ctrl"] = [broken, healthy]
 
-        asyncio.run(self.orchestrator.stop(max_executors_close_attempts=0))
+                # The healthy one does not finish either, so every step of the stop has to read both.
+                with patch("hummingbot.strategy_v2.executors.executor_orchestrator.asyncio.sleep", new=AsyncMock()):
+                    asyncio.run(self.orchestrator.stop(max_executors_close_attempts=1))
 
-        broken.stop.assert_called_once()
-        healthy.early_stop.assert_called_once()
-        healthy.force_stop_with_position_hold.assert_called_once()
-        recorder.store_or_update_executor.assert_called_once_with(healthy)
-        self.assertEqual({}, self.orchestrator.active_executors)
+                broken.stop.assert_called_once()
+                healthy.early_stop.assert_called_once()
+                healthy.force_stop_with_position_hold.assert_called_once()
+                recorder.store_or_update_executor.assert_called_once_with(healthy)
+                self.assertEqual({}, self.orchestrator.active_executors)
 
     @patch.object(ExecutorOrchestrator, "store_all_positions", MagicMock(side_effect=RuntimeError("db down")))
     @patch.object(ExecutorOrchestrator, "store_all_executors")

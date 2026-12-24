@@ -466,6 +466,22 @@ class TestExecutorOrchestrator(unittest.TestCase):
 
     @patch.object(ExecutorOrchestrator, "store_all_positions")
     @patch.object(ExecutorOrchestrator, "store_all_executors")
+    def test_stop_asks_for_the_status_when_another_read_raises(self, store_all_executors, store_all_positions):
+        """The error of the first read hid the status, and the executor was stopped a second time."""
+        async def test_async():
+            executor = self._make_unfinished_executor("mid-unwind", RunnableStatus.SHUTTING_DOWN)
+            type(executor).is_closed = PropertyMock(side_effect=RuntimeError("closed or not"))
+            self.orchestrator.active_executors["test"] = [executor]
+
+            await self.orchestrator.stop(max_executors_close_attempts=0)
+
+            executor.early_stop.assert_not_called()
+            executor.force_stop_with_position_hold.assert_called_once()
+
+        asyncio.run(test_async())
+
+    @patch.object(ExecutorOrchestrator, "store_all_positions")
+    @patch.object(ExecutorOrchestrator, "store_all_executors")
     def test_stop_force_stops_unfinished_executors_with_position_hold(self, store_all_executors, store_all_positions):
         async def test_async():
             executor = self._make_unfinished_executor()
@@ -544,6 +560,30 @@ class TestExecutorOrchestrator(unittest.TestCase):
             executor.force_stop_with_position_hold.assert_called_once()
             store_all_positions.assert_called_once()
             store_all_executors.assert_called_once()
+
+        asyncio.run(test_async())
+
+    @patch.object(ExecutorOrchestrator, "store_all_positions")
+    @patch.object(ExecutorOrchestrator, "store_all_executors")
+    def test_stop_is_bounded_when_the_event_loop_wakes_up_late(self, store_all_executors, store_all_positions):
+        """The 30 seconds were counted in sleeps of one second, however long each of them really took."""
+        async def test_async():
+            executor = self._make_unfinished_executor("endless", RunnableStatus.SHUTTING_DOWN)
+            clock = MagicMock()
+            clock.monotonic.return_value = 500.0
+
+            async def wake_up_late(delay):
+                clock.monotonic.return_value += delay + 1
+                executor.executor_info.custom_info = {"state": clock.monotonic.return_value}
+
+            self.orchestrator.active_executors["test"] = [executor]
+            with patch("hummingbot.strategy_v2.executors.executor_orchestrator.time", new=clock), \
+                    patch("hummingbot.strategy_v2.executors.executor_orchestrator.asyncio.sleep",
+                          side_effect=wake_up_late):
+                await self.orchestrator.stop(max_executors_close_attempts=1)
+
+            self.assertEqual(530.0, clock.monotonic.return_value)
+            executor.force_stop_with_position_hold.assert_called_once()
 
         asyncio.run(test_async())
 
@@ -1005,6 +1045,8 @@ class TestExecutorOrchestrator(unittest.TestCase):
         not held has its fees subtracted, too, so zero here would make a held position look better.
 
         The fee is reported once as well. The LP executor and its position both say it.
+
+        The restarted bot finds only the executors that were written, and as they were written.
         """
         recorder = recorder_mock.return_value
         lp = self._build_lp_volume_executor()
@@ -1033,12 +1075,17 @@ class TestExecutorOrchestrator(unittest.TestCase):
         self.assertEqual(held.cum_fees_quote, Decimal("0.01"))
         self.assertEqual(held.volume_traded_quote, Decimal("2"))
 
+        written = []
+        recorder.store_or_update_executor.side_effect = (
+            lambda executor: written.append(executor.executor_info.model_copy(deep=True)))
         for executor in (lp, swap):
             self.orchestrator.store_executor(StoreExecutorAction(controller_id="test", executor_id=executor.config.id))
+            self.assertNotIn(executor, self.orchestrator.active_executors["test"])
             self.assertEqual(self.orchestrator.get_all_reports()["test"]["performance"].volume_traded, Decimal("67"))
+        self.assertEqual(["lp_volume", "preparation"], [info.id for info in written])
         self.orchestrator.store_all_positions()
         saved_position = recorder.update_or_store_position.call_args.args[0]
-        recorder.get_all_executors.return_value = [lp.executor_info, swap.executor_info]
+        recorder.get_all_executors.return_value = written
         recorder.get_all_positions.return_value = [saved_position]
 
         restored = ExecutorOrchestrator(self.mock_strategy)

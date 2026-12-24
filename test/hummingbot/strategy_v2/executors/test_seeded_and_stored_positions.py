@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import PositionMode, TradeType
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.model.position import Position
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.controllers.market_making_controller_base import MarketMakingControllerConfigBase
@@ -25,9 +26,9 @@ from hummingbot.strategy_v2.models.position_config import InitialPositionConfig
 
 
 class SeededPositionTestCase(FillAccountingTestCase):
-    def seed_from_wallet(self, amount, price, side=TradeType.BUY):
+    def seed_from_wallet(self, amount, price, side=TradeType.BUY, controller_id="main", trading_pair="ETH-USDT"):
         self.orchestrator.add_wallet_position(
-            controller_id="main", connector_name="binance", trading_pair="ETH-USDT", side=side,
+            controller_id=controller_id, connector_name="binance", trading_pair=trading_pair, side=side,
             amount=Decimal(amount), entry_price=Decimal(price))
 
     def start_with(self, *initial_positions):
@@ -109,6 +110,33 @@ class TestAPositionFromTheWallet(SeededPositionTestCase):
         self.seed_from_wallet("5", "120")
         self.assert_position(TradeType.BUY, "0", "0", volume="220", fees="0.04", profit="19.96")
 
+    async def test_the_same_coins_are_seeded_once(self):
+        """Each controller reads the whole balance, so two of them were given the same coins."""
+        self.strategy.controllers = {controller_id: MagicMock() for controller_id in ("main", "second", "third")}
+        self.strategy.markets["binance"].add("ETH-BTC")
+        self.strategy.market_data_provider.get_balance.return_value = Decimal("10")
+        self.orchestrator = ExecutorOrchestrator(strategy=self.strategy)
+
+        for _ in range(2):  # the second time, the first two positions come from the database
+            self.seed_from_wallet("7", "100")
+            self.seed_from_wallet("7", "100", controller_id="second", trading_pair="ETH-BTC")
+            self.seed_from_wallet("7", "100", controller_id="third")
+
+            self.assertEqual(
+                {"main": [Decimal("7")], "second": [Decimal("3")], "third": []},
+                {controller_id: [position.net_amount_base for position in positions]
+                 for controller_id, positions in self.orchestrator.positions_held.items()})
+            await self.restart()
+
+    async def test_leaves_the_coins_of_a_position_that_still_waits_for_its_price(self):
+        self.strategy.market_data_provider.get_balance.return_value = Decimal("10")
+        self.start_with(self.an_initial_position("6"))
+
+        self.seed_from_wallet("7", "100", controller_id="second", trading_pair="ETH-BTC")
+
+        position, = self.orchestrator.positions_held["second"]
+        self.assertEqual(Decimal("4"), position.net_amount_base)
+
     async def test_is_seeded_by_the_strategy_once_there_is_a_price(self):
         """An outage at the start used to store an entry price of NaN, or to end the seeding for good."""
         controller = MagicMock(_wallet_balance_seeded=False)
@@ -186,6 +214,48 @@ class TestAPositionFromTheConfiguration(SeededPositionTestCase):
 
         self.assertTrue(self.orchestrator.initial_positions_created)
         self.assertEqual([], self.orchestrator.positions_held["main"])
+
+    async def test_in_a_market_the_strategy_does_not_have_hides_no_other_position(self):
+        """The controller started with nothing then, and could buy what it already had."""
+        nowhere = self.an_initial_position("2", connector_name="kraken")
+        self.start_with(nowhere)
+        self.seed_from_wallet("7", "100")
+        self.assert_position(TradeType.BUY, "7", "100", volume="0", fees="0", profit="0")
+        await self.restart()
+
+        self.start_with(nowhere)
+        self.assertTrue(self.orchestrator.initial_positions_created)
+        self.assert_position(TradeType.BUY, "7", "100", volume="0", fees="0", profit="0")
+
+        # An entry that can be used still replaces the saved position.
+        self.start_with(nowhere, self.an_initial_position("3"))
+        self.orchestrator.initialize_initial_positions()
+        self.assert_position(TradeType.BUY, "3", "100", volume="0", fees="0", profit="0")
+
+    async def test_two_entries_for_one_market_are_one_position(self):
+        """The sale reached the first of two positions, and at the stop the row of the second replaced its row."""
+        self.start_with(self.an_initial_position("2"), self.an_initial_position("1"))
+        self.orchestrator.initialize_initial_positions()
+        self.assert_position(TradeType.BUY, "3", "100", volume="0", fees="0", profit="0")
+
+        self.set_mid_price("110")
+        await self.trade(TradeType.SELL, "0.5", "110")
+
+        for _ in range(2):
+            self.assert_position(TradeType.BUY, "2.5", "100", volume="55", fees="0.04", profit="29.96")
+            await self.restart()
+
+    async def test_two_sides_are_one_position_only_on_a_spot_market(self):
+        self.strategy.markets["binance_perpetual"] = {"ETH-USDT"}
+        for connector_name, amounts in (("binance", ["-1"]), ("binance_perpetual", ["2", "-3"])):
+            with self.subTest(connector_name):
+                self.start_with(self.an_initial_position("2", connector_name),
+                                self.an_initial_position("3", connector_name, side=TradeType.SELL))
+                self.orchestrator.initialize_initial_positions()
+
+                self.assertEqual(
+                    list(map(Decimal, amounts)),
+                    [position.net_amount_base for position in self.orchestrator.positions_held["main"]])
 
     async def test_comes_before_the_wallet_and_the_database(self):
         self.seed_from_wallet("7", "100")
@@ -297,6 +367,12 @@ class TestHeldFills(FillAccountingTestCase):
         self.assertIn("two-markets", logger.return_value.error.call_args.args[0])
 
 
+class _ExecutorWithoutStatus(OrderExecutor):
+    @property
+    def status(self):
+        raise RuntimeError("there is no status")
+
+
 class TestABotLevelStop(FillAccountingTestCase):
     async def stop_and_get_errors(self):
         with patch.object(ExecutorOrchestrator, "logger") as logger, \
@@ -319,6 +395,59 @@ class TestABotLevelStop(FillAccountingTestCase):
         self.orchestrator = ExecutorOrchestrator(strategy=self.strategy)
         self.assertEqual(Decimal("3"), self.position().amount)
         self.assert_counted(volume="300", fees="0.08", profit="-0.08")
+
+    async def test_saves_what_a_held_executor_without_a_status_has_traded(self):
+        """The status made its report raise, and the way around that report asked for the status again."""
+        executor = await self.trade(TradeType.BUY, "1", "100")
+        executor.__class__ = _ExecutorWithoutStatus
+
+        await self.stop_and_get_errors()
+
+        self.orchestrator = ExecutorOrchestrator(strategy=self.strategy)
+        self.assertEqual(Decimal("1"), self.position().amount)
+        self.assert_counted(volume="100", fees="0.04", profit="-0.04")
+
+    async def an_open_order(self) -> OrderExecutor:
+        executor = self.an_orchestrated_executor()
+        await self.poll(executor)
+        self.track("OID-BUY-1")
+        await self.update("OID-BUY-1", OrderState.OPEN)
+        return executor
+
+    async def test_saves_the_fills_of_an_executor_whose_forced_stop_raises(self):
+        """It was only stopped then, and nothing had what it had filled."""
+        executor = await self.an_open_order()
+        self.fill("OID-BUY-1", Decimal("0.4"))
+        executor.force_stop_with_position_hold = MagicMock(side_effect=RuntimeError("broken"))
+
+        await self.stop_and_get_errors()
+
+        self.assertEqual(
+            (RunnableStatus.TERMINATED, CloseType.POSITION_HOLD), (executor.status, executor.close_type))
+        self.assert_saved(executor, ("OID-BUY-1", "0.4", "40", "0.04"))
+        self.orchestrator = ExecutorOrchestrator(strategy=self.strategy)
+        self.assertEqual(Decimal("0.4"), self.position().amount)
+        self.assert_counted(volume="40", fees="0.04", profit="-0.04")
+
+    async def test_waits_as_long_as_an_order_fills(self):
+        """The cancel is not confirmed yet, and nothing but the filled amount changes for ten seconds."""
+        executor = await self.an_open_order()
+        polls = []
+
+        async def one_poll(_):
+            await self.poll(executor)
+            polls.append(executor.status)
+            if len(polls) <= 10:
+                self.fill("OID-BUY-1", Decimal("0.05"), trade=f"T{len(polls)}")
+            elif len(polls) == 11:
+                await self.update("OID-BUY-1", OrderState.CANCELED)
+
+        with patch("hummingbot.strategy_v2.executors.executor_orchestrator.asyncio.sleep", new=one_poll):
+            await self.orchestrator.stop()  # without progress it waits for six seconds
+
+        self.orchestrator = ExecutorOrchestrator(strategy=self.strategy)
+        self.assertEqual(Decimal("0.5"), self.position().amount)
+        self.assert_counted(volume="50", fees="0.4", profit="-0.4")
 
     async def test_names_what_it_could_not_store(self):
         """There is no second try, so the log is the only place that says it."""
@@ -347,4 +476,34 @@ class TestABotLevelStop(FillAccountingTestCase):
         for _ in range(2):
             self.assert_counted(volume="100", fees="0.04", profit="-0.04")
             self.assertEqual({CloseType.POSITION_HOLD: 1}, self.performance().close_type_counts)
+            await self.restart()
+
+    async def test_a_closed_executor_that_could_not_be_written_is_counted_until_it_is(self):
+        """No position has its amounts. The reports have them from the executor, and later from its record."""
+        config = PositionExecutorConfig(
+            id="closed", timestamp=1000, connector_name="binance", trading_pair="ETH-USDT",
+            side=TradeType.BUY, amount=Decimal("1"), entry_price=Decimal("100"))
+        executor = MagicMock(config=config, is_active=False, executor_info=ExecutorInfo(
+            id=config.id, timestamp=1000, type=config.type, status=RunnableStatus.TERMINATED, config=config,
+            net_pnl_pct=Decimal("0.055"), net_pnl_quote=Decimal("5.5"), cum_fees_quote=Decimal("0.25"),
+            filled_amount_quote=Decimal("205.75"), is_active=False, is_trading=False, controller_id="main",
+            close_type=CloseType.TAKE_PROFIT, custom_info={}))
+        self.orchestrator.active_executors["main"].append(executor)
+
+        def assert_counted_once():
+            self.assert_counted(volume="205.75", fees="0.25", profit="5.5")
+            self.assertEqual(Decimal("5.5"), self.performance().realized_pnl_quote)
+            self.assertEqual({CloseType.TAKE_PROFIT: 1}, self.performance().close_type_counts)
+
+        assert_counted_once()
+        with patch.object(MarketsRecorder, "store_or_update_executor", side_effect=RuntimeError("disk full")):
+            for _ in range(2):
+                self.assert_not_stored_yet(executor)
+                assert_counted_once()
+
+        self.ask_to_store(executor)
+
+        self.assertEqual([], self.orchestrator.active_executors["main"])
+        for _ in range(3):
+            assert_counted_once()
             await self.restart()

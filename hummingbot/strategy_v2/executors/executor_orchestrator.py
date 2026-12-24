@@ -281,7 +281,7 @@ class ExecutorOrchestrator:
         self.positions_held = {}
         self.executors_ids_position_held = deque(maxlen=50)
         self.cached_performance = {}
-        self.initial_positions_by_controller = initial_positions_by_controller or {}
+        self.initial_positions_by_controller = self._prepare_initial_positions(initial_positions_by_controller or {})
         # Track (connector, pair, side) keys with executors currently shutting down.
         # Used to defer creates across cycles, not just within one batch.
         self._shutdown_in_flight_keys: Dict[tuple, float] = {}
@@ -400,6 +400,44 @@ class ExecutorOrchestrator:
         # Add to positions held
         self.positions_held[controller_id].append(position_hold)
 
+    def _prepare_initial_positions(
+            self, position_configs_by_controller: Dict[str, List[InitialPositionConfig]]
+    ) -> Dict[str, List[InitialPositionConfig]]:
+        """
+        The configured initial positions that can exist, by controller.
+
+        An entry in a market that the strategy does not have is left out: neither the performance report nor the
+        store counts such a position, and its price may never come. A controller without any other entry is not in
+        the answer, so it keeps its saved positions, or gets those from the wallet.
+
+        Several entries for one position are added up. A spot market has one position, and a perpetual market one
+        for each side. Of two, only the first would get the fills, and at the stop the row of the second would
+        replace its row.
+        """
+        prepared = {}
+        for controller_id, position_configs in position_configs_by_controller.items():
+            by_position: Dict[tuple, InitialPositionConfig] = {}
+            for position_config in position_configs:
+                connector_name, trading_pair = position_config.connector_name, position_config.trading_pair
+                if trading_pair not in self.strategy.markets.get(connector_name, set()):
+                    self.logger().warning(
+                        f"Skipping initial position for {connector_name}.{trading_pair} of controller "
+                        f"{controller_id} - not available in current strategy markets")
+                    continue
+                key = (connector_name, trading_pair, position_config.side if "_perpetual" in connector_name else None)
+                if key in by_position:
+                    net_amount = sum(entry.amount if entry.side == TradeType.BUY else -entry.amount
+                                     for entry in (by_position[key], position_config))
+                    position_config = position_config.model_copy(update={
+                        "amount": abs(net_amount), "side": TradeType.BUY if net_amount >= 0 else TradeType.SELL})
+                    self.logger().warning(
+                        f"Controller {controller_id} has more than one initial position for {trading_pair} on "
+                        f"{connector_name}. Together they are {position_config.side.name} {position_config.amount}.")
+                by_position[key] = position_config
+            if by_position:
+                prepared[controller_id] = list(by_position.values())
+        return prepared
+
     @property
     def initial_positions_created(self) -> bool:
         """Whether no configured initial position is still waiting for a price."""
@@ -431,11 +469,6 @@ class ExecutorOrchestrator:
         :return: False if there is no price yet, so that it has to be tried again.
         """
         connector_name, trading_pair = position_config.connector_name, position_config.trading_pair
-        if trading_pair not in self.strategy.markets.get(connector_name, set()):
-            # Neither the performance report nor the store counts such a position, and a price may never come.
-            self.logger().warning(f"Skipping initial position for {connector_name}.{trading_pair} of controller "
-                                  f"{controller_id} - not available in current strategy markets")
-            return True
         mid_price = self._get_market_price(connector_name, trading_pair)
         if mid_price is None:
             return False
@@ -473,7 +506,8 @@ class ExecutorOrchestrator:
 
         The wallet is only the last resort. A controller with configured initial positions keeps those, and
         one that already has a position in this market, usually reloaded from the database, keeps that one:
-        the balance includes what it says.
+        the balance includes what it says. The balance also includes what other positions hold of the same
+        asset, so only the rest of it can be seeded.
 
         :param controller_id: Controller ID to attach the position to
         :param connector_name: Exchange connector name
@@ -497,6 +531,16 @@ class ExecutorOrchestrator:
                 f"Wallet seed skipped for controller {controller_id}: it already has a position of "
                 f"{held.net_amount_base} in {trading_pair} on {connector_name}.")
             return
+        base_asset = trading_pair.split("-")[0]
+        held_already = self._held_base_amount(connector_name, base_asset)
+        if side == TradeType.BUY and held_already > Decimal("0"):
+            balance = self.strategy.market_data_provider.get_balance(connector_name, base_asset)
+            amount = min(amount, balance - held_already)
+            if amount <= Decimal("0"):
+                self.logger().info(
+                    f"Wallet seed skipped for controller {controller_id}: of the {balance} {base_asset} on "
+                    f"{connector_name}, other positions hold {held_already}.")
+                return
 
         self._seed_position(controller_id, connector_name, trading_pair, side, amount, entry_price)
         self.logger().info(
@@ -504,9 +548,42 @@ class ExecutorOrchestrator:
             f"{amount} {side.name} {trading_pair} on {connector_name} at {entry_price}"
         )
 
+    def _held_base_amount(self, connector_name: str, base_asset: str) -> Decimal:
+        """
+        What the positions of all controllers have of an asset on one exchange. A configured position that still
+        waits for its price counts as well.
+        """
+        amounts = [(position.connector_name, position.trading_pair, position.net_amount_base)
+                   for positions in self.positions_held.values() for position in positions]
+        amounts.extend((position_config.connector_name, position_config.trading_pair, position_config.amount)
+                       for _, position_config in self._pending_initial_positions
+                       if position_config.side == TradeType.BUY)
+        return sum((amount for connector, trading_pair, amount in amounts
+                    if connector == connector_name and trading_pair.split("-")[0] == base_asset and amount > 0),
+                   Decimal("0"))
+
     @staticmethod
     def _executor_id(executor) -> str:
-        return getattr(getattr(executor, "config", None), "id", "unknown")
+        """The ID for a log line. Most of these lines are about an executor that raises, so this must not."""
+        try:
+            return executor.config.id
+        except Exception:
+            return "unknown"
+
+    def _read(self, executor, name: str):
+        """What the executor says, or None if it raises. The error is logged."""
+        try:
+            return getattr(executor, name)
+        except Exception:
+            self.logger().exception(f"Error reading {name} of executor {self._executor_id(executor)}.")
+            return None
+
+    @staticmethod
+    def _trades_on_two_markets(executor) -> bool:
+        try:
+            return not hasattr(executor.config, "connector_name")
+        except Exception:
+            return False
 
     @staticmethod
     def _is_unfinished(executor) -> bool:
@@ -523,9 +600,9 @@ class ExecutorOrchestrator:
     def _executors_shutdown_signature(self) -> tuple:
         """
         Observable shutdown progress across all executors. Any change — a status or
-        close_type transition, an executor finishing, or an internal state advance the
-        executor reports through custom_info["state"] (e.g. an LP unwind moving from
-        CLOSING to SWAPPING) — counts as progress and earns the shutdown wait more time.
+        close_type transition, an executor finishing, another fill, or an internal state
+        advance the executor reports through custom_info["state"] (e.g. an LP unwind moving
+        from CLOSING to SWAPPING) — counts as progress and earns the shutdown wait more time.
         An executor that raises makes no progress; _all_executors_done logs it.
         """
         signature = []
@@ -538,6 +615,7 @@ class ExecutorOrchestrator:
                         executor.status,
                         info.is_done,
                         executor.close_type,
+                        info.filled_amount_quote,
                         str(info.custom_info.get("state")),
                     ))
                 except Exception:
@@ -559,23 +637,21 @@ class ExecutorOrchestrator:
         """
         for controller_id, executors_list in self.active_executors.items():
             for executor in executors_list:
-                try:
-                    if executor.is_closed:
-                        continue
-                    if not hasattr(executor.config, "connector_name"):
-                        self.logger().error(
-                            f"Executor {self._executor_id(executor)} for controller {controller_id} trades on two "
-                            f"markets. This stop records what it has traded in no position. Check both markets.")
-                    if executor.status == RunnableStatus.SHUTTING_DOWN:
-                        # A SHUTTING_DOWN executor already had its close_type chosen (by a
-                        # StopExecutorAction or its own logic). Calling early_stop again
-                        # would overwrite it with this type's default keep_position — e.g.
-                        # flipping an LP mid-unwind from EARLY_STOP to POSITION_HOLD, which
-                        # silently skips its close-out swap.
-                        continue
-                except Exception:
-                    # It does not say that it is stopping already, so it is told to.
-                    self.logger().exception(f"Error reading the status of executor {self._executor_id(executor)}.")
+                # Each of these is asked on its own: one that raises must not hide what the next one says.
+                if self._read(executor, "is_closed"):
+                    continue
+                if self._trades_on_two_markets(executor):
+                    self.logger().error(
+                        f"Executor {self._executor_id(executor)} for controller {controller_id} trades on two "
+                        f"markets. This stop records what it has traded in no position. Check both markets.")
+                if self._read(executor, "status") == RunnableStatus.SHUTTING_DOWN:
+                    # A SHUTTING_DOWN executor already had its close_type chosen (by a
+                    # StopExecutorAction or its own logic). Calling early_stop again
+                    # would overwrite it with this type's default keep_position — e.g.
+                    # flipping an LP mid-unwind from EARLY_STOP to POSITION_HOLD, which
+                    # silently skips its close-out swap.
+                    continue
+                # One that does not say that it is stopping already is told to.
                 try:
                     executor.early_stop()
                 except Exception:
@@ -588,10 +664,14 @@ class ExecutorOrchestrator:
         # meaning as a budget of ~2s units, but the budget now bounds *stall* time
         # rather than total time: a draining grid or a mid-swap LP keeps earning time,
         # while a hung executor still hits the deadline.
+        # The stall budget counts polls, because an executor can only make progress
+        # between them. The hard cap counts the time that has really passed: a busy event
+        # loop wakes up late, and reading the executors takes time as well.
         poll_interval = 1.0
         stall_budget = max_executors_close_attempts * 2.0
         hard_cap = max(30.0, stall_budget)
         elapsed = stalled = 0.0
+        checked_at = time.monotonic()
         last_signature = None
         while not self._all_executors_done():
             if stalled >= stall_budget or elapsed >= hard_cap:
@@ -599,8 +679,10 @@ class ExecutorOrchestrator:
             if last_signature is None:
                 last_signature = self._executors_shutdown_signature()
             await asyncio.sleep(poll_interval)
-            elapsed += poll_interval
             signature = self._executors_shutdown_signature()
+            now = time.monotonic()
+            elapsed += max(poll_interval, now - checked_at)
+            checked_at = now
             if signature != last_signature:
                 stalled = 0.0
                 last_signature = signature
@@ -623,13 +705,8 @@ class ExecutorOrchestrator:
                     executor.force_stop_with_position_hold()
                 except Exception:
                     self.logger().exception(
-                        f"Error forcing executor {self._executor_id(executor)} for controller {controller_id} to stop. "
-                        f"What it traded can be missing from the stored positions.")
-                    try:
-                        # Nothing has it any more after this, so its control loop must not place another order.
-                        executor.stop()
-                    except Exception:
-                        self.logger().exception(f"Executor {self._executor_id(executor)} is still running.")
+                        f"Error forcing executor {self._executor_id(executor)} for controller {controller_id} to stop.")
+                    self._end_with_known_fills(executor)
 
         # Convert executors that ended holding exposure into persisted position records
         # while connector prices and strategy market registrations are still available.
@@ -649,6 +726,23 @@ class ExecutorOrchestrator:
         # Clear executors and trigger garbage collection
         self.active_executors.clear()
 
+    def _end_with_known_fills(self, executor):
+        """
+        End an executor whose forced stop has raised. What it has traded is held if it can still say so, and its
+        control loop ends in any case: nothing has the executor after the stop, so it must not place another order.
+        """
+        try:
+            held_orders = executor._collect_held_position_orders()
+            executor._held_position_orders = held_orders
+            executor.close_type = CloseType.POSITION_HOLD if held_orders else CloseType.FAILED
+        except Exception:
+            self.logger().exception(
+                f"What executor {self._executor_id(executor)} traded can be missing from the stored positions.")
+        try:
+            executor.stop()
+        except Exception:
+            self.logger().exception(f"Executor {self._executor_id(executor)} is still running.")
+
     def _all_executors_done(self) -> bool:
         """
         True when every active executor reports itself done. An executor whose
@@ -664,7 +758,7 @@ class ExecutorOrchestrator:
                 except Exception:
                     self.logger().error(
                         f"Error reading executor_info for executor "
-                        f"{getattr(executor.config, 'id', 'unknown')} during stop().", exc_info=True)
+                        f"{self._executor_id(executor)} during stop().", exc_info=True)
         return all_done
 
     @staticmethod
@@ -1248,13 +1342,14 @@ class ExecutorOrchestrator:
                 raise
             if executor.close_type != CloseType.POSITION_HOLD:
                 return None
-            # It cannot calculate one of the values it reports. A position needs none of them, only the orders.
+            # It cannot say one of the values it reports. A position needs none of them, only the orders, so
+            # nothing is asked again here that is known already.
             config = executor.config
             executor_info = ExecutorInfo(
-                id=config.id, timestamp=config.timestamp, type=config.type, status=executor.status, config=config,
-                net_pnl_pct=Decimal("0"), net_pnl_quote=Decimal("0"), cum_fees_quote=Decimal("0"),
-                filled_amount_quote=Decimal("0"), is_active=False, is_trading=False, close_type=executor.close_type,
-                controller_id=config.controller_id,
+                id=config.id, timestamp=config.timestamp, type=config.type, status=RunnableStatus.TERMINATED,
+                config=config, net_pnl_pct=Decimal("0"), net_pnl_quote=Decimal("0"), cum_fees_quote=Decimal("0"),
+                filled_amount_quote=Decimal("0"), is_active=False, is_trading=False,
+                close_type=CloseType.POSITION_HOLD, controller_id=config.controller_id,
                 custom_info={"held_position_orders": executor._held_position_orders})
         if not executor_info.is_done or executor_info.close_type != CloseType.POSITION_HOLD:
             return None
