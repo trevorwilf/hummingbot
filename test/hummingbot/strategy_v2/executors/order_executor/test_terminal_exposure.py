@@ -11,6 +11,7 @@ is live or whose state is unknown. It counts every failure, places nothing after
 limit, and leaves the bounded wait for an unknown order to the bot-level stop.
 """
 import asyncio
+import copy
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from typing import Dict
@@ -209,10 +210,15 @@ class ExecutorOnAConnectorTestCase(IsolatedAsyncioWrapperTestCase):
         self.assertIn(order_id, self.tracker.lost_orders)
 
     def tracker_state(self):
-        """Every order of the tracker with all it knows of it, to see that nothing has changed it."""
-        return [
-            {order_id: order.attributes for order_id, order in orders.items()}
+        """
+        A copy of every order of the tracker with its fills, and of how often each was not found, to see
+        that nothing has changed them.
+        """
+        orders = [
+            {order_id: (order.attributes, copy.deepcopy(order.order_fills), dict(order.fill_sources))
+             for order_id, order in orders.items()}
             for orders in (self.tracker.active_orders, self.tracker.cached_orders, self.tracker.lost_orders)]
+        return orders, dict(self.tracker._order_not_found_records)
 
     @staticmethod
     def held(executor):
@@ -512,6 +518,10 @@ class TestAnOrderTheConnectorHasNotConfirmed(ExecutorOnAConnectorTestCase):
             await self.update("OID-BUY-1", OrderState.OPEN)
             self.fill("OID-BUY-1", Decimal("0.4"))
 
+        async def not_found_once(miss_messages):
+            await still_open(miss_messages)
+            await self.tracker.process_order_not_found("OID-BUY-1")
+
         async def cancelled(miss_messages):
             await still_open(miss_messages)
             await self.update("OID-BUY-1", OrderState.CANCELED)
@@ -526,7 +536,7 @@ class TestAnOrderTheConnectorHasNotConfirmed(ExecutorOnAConnectorTestCase):
             miss_messages()
             self.fill("OID-BUY-1", Decimal("0.4"))
 
-        for happens in (still_open, cancelled, lost, filled_after_its_cancel):
+        for happens in (still_open, not_found_once, cancelled, lost, filled_after_its_cancel):
             with self.subTest(happens.__name__):
                 self.connect(ExchangePyBase)
                 executor = self.a_running_executor()
@@ -547,6 +557,54 @@ class TestAnOrderTheConnectorHasNotConfirmed(ExecutorOnAConnectorTestCase):
                 self.assertEqual([("OID-BUY-1", "0.4")], self.held(executor))
                 self.assertEqual(0.04, executor._held_position_orders[0]["cumulative_fee_paid_quote"])
                 self.assertEqual(before, self.tracker_state())
+
+    async def test_a_forced_stop_finds_an_order_that_expires_while_it_looks(self):
+        """The tracker forgets a closed order after 30 seconds, and here right after it was read for the first time."""
+        class ReadOnce(dict):
+            def items(self):
+                orders = list(super().items())
+                self.clear()
+                return orders
+
+        executor = self.a_running_executor()
+        await self.poll(executor)
+        executor.unregister_events()
+        executor.stop_awaiting_late_fills()
+        self.track("OID-BUY-1")
+        await self.update("OID-BUY-1", OrderState.OPEN)
+        self.fill("OID-BUY-1", Decimal("0.4"))
+        await self.update("OID-BUY-1", OrderState.CANCELED)
+        executor.register_events()
+        self.assertIsNone(executor._order.order)
+        self.tracker._cached_orders = ReadOnce(self.tracker.cached_orders)
+
+        executor.force_stop_with_position_hold()
+
+        self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+        self.assertEqual([("OID-BUY-1", "0.4")], self.held(executor))
+
+    async def test_a_forced_stop_does_not_compare_every_closed_order_with_all_others(self):
+        """A limit chaser can leave thousands of cancelled orders, and nothing else runs during the stop."""
+        reads = []
+
+        class CountedOrder(TrackedOrder):
+            @property
+            def order_id(self):
+                reads.append(self._order_id)
+                return self._order_id
+
+        executor = self.a_running_executor()
+        closed = 200
+        for number in range(closed):
+            tracked = CountedOrder(f"OID-{number}")
+            tracked.order = an_in_flight_order(f"OID-{number}", state=OrderState.CANCELED)
+            executor._canceled_orders.append(tracked)
+        executor._canceled_orders.append(an_order_without_json("OID-LATE", Decimal("0.4")))
+
+        executor.force_stop_with_position_hold()
+
+        self.assertEqual([("OID-LATE", "0.4")], self.held(executor))
+        self.assertLess(len(reads), 5 * closed)
 
     async def test_a_completion_includes_the_fills_of_such_an_order(self):
         """The event says how much it executed. The fee is known only when every fill is."""

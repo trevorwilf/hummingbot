@@ -394,14 +394,12 @@ class ExecutorBase(RunnableBase):
         """
         The connector's order with this ID, or None. It can be active, closed a short time ago, or
         lost: a lost order is only among the lost orders. This reads the tracker and changes nothing.
+
+        It reads all of them once. A closed order expires after a while, and fetch_order, which reads
+        the tracker twice, raises an error when that happens in between.
         """
         tracker = self._connector_order_tracker
-        if tracker is None:
-            return None
-        order = self.get_in_flight_order(self.config.connector_name, order_id)
-        if order is None and order_id in tracker.lost_orders:
-            order = tracker.lost_orders[order_id]
-        return order
+        return None if tracker is None else tracker.all_fillable_orders.get(order_id)
 
     def _is_lost(self, order_id: str) -> bool:
         """

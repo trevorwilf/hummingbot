@@ -1396,9 +1396,11 @@ class PositionExecutor(ExecutorBase):
             # can still fill, or has to be closed by another order (see _settle_dropped_orders).
             self._lost_order_ids.add(event.order_id)
             return
-        if tracked.order.is_filled and tracked.order.current_state not in (OrderState.FILLED, OrderState.COMPLETED):
+        if (tracked.order.is_filled and tracked.order.current_state not in (OrderState.FILLED, OrderState.COMPLETED)
+                and self._find_in_tracker(event.order_id) is not None):
             # The tracker calls an order complete when almost all of it has filled, also if the exchange says that it
-            # has failed. Only what it executed counts then, and not its whole size.
+            # has failed. Only what it executed counts then, and not its whole size. Once the tracker has let go of the
+            # order, the completion does not come from there, and it counts like that of any other order.
             if not is_entry and not self._is_finished(tracked):
                 return  # the exchange has not said what became of it, so the rest can still fill
         else:

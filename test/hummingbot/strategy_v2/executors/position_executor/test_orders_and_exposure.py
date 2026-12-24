@@ -947,8 +947,8 @@ class TestAnExitThatIsAlmostFilled(PositionOnAConnectorTestCase):
         "close order": (CloseType.STOP_LOSS, "90", dict(take_profit=None)),
     }
 
-    async def an_exit(self, price, config, state, filled=ALMOST, is_rest_tradable=True) -> PositionExecutor:
-        """The order that closes the position has filled this much and is in this state now."""
+    async def a_placed_exit(self, price, config, is_rest_tradable=True) -> PositionExecutor:
+        """The order that closes the position is placed, and the exchange has not answered yet."""
         step = Decimal(self.REST)
         self.connect(ExchangePyBase, step=step)
         if is_rest_tradable:
@@ -957,6 +957,12 @@ class TestAnExitThatIsAlmostFilled(PositionOnAConnectorTestCase):
         executor = await self.a_position(**config)
         self.price = Decimal(price)
         await self.poll(executor)
+        self.assert_placed(OID_SELL_2="1")
+        return executor
+
+    async def an_exit(self, price, config, state, filled=ALMOST, is_rest_tradable=True) -> PositionExecutor:
+        """The order that closes the position has filled this much and is in this state now."""
+        executor = await self.a_placed_exit(price, config, is_rest_tradable)
         completed = MagicMock()
         listener = EventForwarder(completed)
         self.events.add_listener(MarketEvent.SellOrderCompleted, listener)
@@ -1024,6 +1030,27 @@ class TestAnExitThatIsAlmostFilled(PositionOnAConnectorTestCase):
                     self.assert_placed(OID_SELL_2="1")
                     self.assert_ended(executor, close_type)
 
+    async def test_one_the_connector_has_let_go_of_counts_in_full_once_it_is_reported_completed(self):
+        """The report does not come from the tracker then. It counts, as it does however much of the order is missing."""
+        for name, (close_type, price, config) in self.EXITS.items():
+            for state in (OrderState.OPEN, OrderState.CANCELED):
+                with self.subTest(name, state=state):
+                    executor = await self.a_placed_exit(price, config)
+                    await self.open("OID-SELL-2")
+                    self.fill("OID-SELL-2", self.ALMOST)
+                    if state is OrderState.CANCELED:
+                        await self.update("OID-SELL-2", state)
+                    self.tracker._in_flight_orders.clear()
+                    self.tracker._cached_orders.clear()
+                    self.assertEqual(Decimal(self.REST), executor.amount_to_close)
+
+                    self.report_completed("OID-SELL-2", base=self.ALMOST, quote="100")
+                    self.assertEqual(Decimal("0"), executor.amount_to_close)
+                    await self.poll(executor, 3)
+
+                    self.assert_placed(OID_SELL_2="1")
+                    self.assert_ended(executor, close_type)
+
 
 class TestEveryFillIsRecordedOnce(PositionOnAConnectorTestCase):
     async def test_a_forced_stop_with_partly_filled_orders(self):
@@ -1084,6 +1111,10 @@ class TestEveryFillIsRecordedOnce(PositionOnAConnectorTestCase):
             await self.open(order_id)
             self.fill(order_id, "0.3")
 
+        async def not_found_once(order_id):
+            await still_open(order_id)
+            await self.tracker.process_order_not_found(order_id)
+
         async def cancelled(order_id):
             await still_open(order_id)
             await self.update(order_id, OrderState.CANCELED)
@@ -1093,7 +1124,7 @@ class TestEveryFillIsRecordedOnce(PositionOnAConnectorTestCase):
             await self.lose(order_id)
 
         for happens, is_cancelled_by_the_stop in (
-                (not_confirmed, True), (still_open, True), (cancelled, False), (lost, False)):
+                (not_confirmed, True), (still_open, True), (not_found_once, True), (cancelled, False), (lost, False)):
             with self.subTest(happens.__name__):
                 self.connect(ExchangePyBase)
                 executor = await self.a_position()
@@ -1113,6 +1144,46 @@ class TestEveryFillIsRecordedOnce(PositionOnAConnectorTestCase):
                 self.assertEqual(Decimal("0.08"), position.cum_fees_quote)
                 self.assertEqual(before, self.tracker_state())
                 self.assertEqual(int(is_cancelled_by_the_stop), self.strategy.cancel.call_count)
+
+    async def test_a_forced_stop_finds_an_entry_and_a_close_order_whose_messages_were_missed(self):
+        """The same for the other two orders of the executor. The stop comes before the next poll."""
+        async def an_entry():
+            executor = self.a_running_executor()
+            await self.poll(executor)
+            return executor, "OID-BUY-1"
+
+        async def a_close_order():
+            executor = await self.a_position(take_profit=None)
+            self.price = Decimal("90")
+            await self.poll(executor)
+            self.assertEqual({"OID-SELL-2": OrderType.MARKET}, self.sell_order_types)
+            return executor, "OID-SELL-2"
+
+        cases = {
+            an_entry: ([("OID-BUY-1", "0.3")], "0.3", "0.04"),
+            a_close_order: ([("OID-BUY-1", "1"), ("OID-SELL-2", "0.3")], "0.7", "0.08"),
+        }
+        for place, (held, net_amount, fees) in cases.items():
+            for is_lost in (False, True):
+                with self.subTest(place.__name__, is_lost=is_lost):
+                    self.connect(ExchangePyBase)
+                    executor, order_id = await place()
+                    executor.unregister_events()
+                    await self.open(order_id)
+                    self.fill(order_id, "0.3")
+                    if is_lost:
+                        await self.lose(order_id)
+                    executor.register_events()
+                    self.assertIsNone(executor._find_order(order_id).order)
+                    before = self.tracker_state()
+
+                    executor.force_stop_with_position_hold()
+
+                    self.assert_ended(executor, CloseType.POSITION_HOLD, held=held)
+                    position = self.position_of(executor)
+                    self.assertEqual(Decimal(net_amount), position.net_amount_base)
+                    self.assertEqual(Decimal(fees), position.cum_fees_quote)
+                    self.assertEqual(before, self.tracker_state())
 
     async def test_a_forced_stop_without_a_fill_is_a_failure(self):
         executor = self.a_running_executor()
