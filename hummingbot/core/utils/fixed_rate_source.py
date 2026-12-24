@@ -1,4 +1,5 @@
 from decimal import Decimal
+from typing import Optional
 
 from hummingbot.core.rate_oracle.utils import find_rate
 
@@ -20,12 +21,12 @@ class FixedRateSource:
         """
         self._known_rates[token_pair] = rate
 
-    def get_pair_rate(self, pair: str) -> Decimal:
+    def get_pair_rate(self, pair: str) -> Optional[Decimal]:
         """
         Finds a conversion rate for a given symbol, this can be direct or indirect prices as long as it can find a route
         to achieve this.
 
         :param pair: A trading pair, e.g. BTC-USDT
-        :return A conversion rate
+        :return A finite, positive conversion rate, or ``None`` if no rate is available
         """
         return find_rate(self._known_rates, pair)

@@ -251,14 +251,17 @@ class ArbitrageExecutor(ExecutorBase):
         """
         Fetch the conversion rate between the quote assets of the buying and selling markets.
         Example: For M3M3/USDT and M3M3/SOL, fetch the SOL/USDT rate.
+        Raises ValueError when there is no rate: without one the two prices cannot be compared.
         """
         # Fetch the conversion rate from the connector
         try:
             conversion_rate = self.rate_oracle.get_pair_rate(self.quote_conversion_pair)
-            return conversion_rate
         except Exception as e:
             self.logger().error(f"Error fetching conversion rate for {self.quote_conversion_pair}: {e}")
             raise
+        if conversion_rate is None:
+            raise ValueError(f"Could not fetch conversion rate for {self.quote_conversion_pair}")
+        return conversion_rate
 
     async def get_tx_cost_in_asset(self, exchange: str, trading_pair: str, is_buy: bool, order_amount: Decimal,
                                    asset: str):

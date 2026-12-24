@@ -792,13 +792,13 @@ class MarketDataProvider:
         order_book = connector.get_order_book(trading_pair)
         return order_book.get_vwap_for_volume(is_buy, volume)
 
-    def get_rate(self, pair: str) -> Decimal:
+    def get_rate(self, pair: str) -> Optional[Decimal]:
         """
         Finds a conversion rate for a given trading pair, this can be direct or indirect prices as
         long as it can find a route to achieve this.
 
         :param pair: A trading pair, e.g. BTC-USDT
-        :return A conversion rate
+        :return A finite, positive conversion rate, or ``None`` if no rate is available
         """
         return RateOracle.get_instance().get_pair_rate(pair)
 
@@ -821,8 +821,9 @@ class MarketDataProvider:
         try:
             last_traded = await connector._get_last_traded_price(trading_pair=trading_pair)
             price = Decimal(last_traded)
-            # Return None for zero or negative prices - these are invalid
-            return price if price > Decimal("0") else None
+            # Return None for zero, negative or infinite prices - these are invalid. NaN cannot be compared:
+            # it raises here and is logged below.
+            return price if price > Decimal("0") and price.is_finite() else None
         except Exception as e:
             logging.error(
                 f"Error getting last traded price in connector "

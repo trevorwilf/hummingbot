@@ -11,10 +11,14 @@ Contract under test:
 import asyncio
 import unittest
 from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Dict, Optional
+from unittest.mock import patch
 
+from hummingbot.client.config import config_helpers
 from hummingbot.client.config.client_config_map import RATE_SOURCE_MODES, ClientConfigMap, FailoverRateSourceMode
-from hummingbot.core.rate_oracle.rate_oracle import RATE_ORACLE_SOURCES
+from hummingbot.core.rate_oracle.rate_oracle import RATE_ORACLE_SOURCES, RateOracle
 from hummingbot.core.rate_oracle.sources.failover_rate_source import DEFAULT_FAILOVER_PRIORITY, FailoverRateSource
 from hummingbot.core.rate_oracle.sources.rate_source_base import RateSourceBase
 
@@ -167,7 +171,56 @@ class TestFailoverRateSource(unittest.TestCase):
         pool.set_preferred_exchanges(["nonkyc"])         # built from RATE_ORACLE_SOURCES
         self.assertEqual(["nonkyc", "binance"], pool.pool_names)
 
+    # ------------------------------------------------------------ rate lookups through the pool
+
+    def test_a_lookup_uses_the_own_exchange_first_and_the_pool_in_order_after_it(self):
+        binance, kucoin = _FakeSource("binance"), _FakeSource("kucoin", price="200")
+        nonkyc = _FakeSource("nonkyc", price="300")
+        pool = self._pool(binance, kucoin, nonkyc, threshold=1, cooldown=0.0)
+        oracle = RateOracle(source=pool, quote_token="USDT")
+        pool.set_preferred_exchanges(["nonkyc"])
+
+        for source, expected in ((nonkyc, "300"), (binance, "100"), (kucoin, "200")):
+            self.assertEqual(Decimal(expected), asyncio.run(oracle.rate_async("BTC-USDT")))
+            source.down = True
+        # The pool raises when all of its sources are down. A lookup logs that and answers that there is no rate.
+        with self.assertLogs(RateOracle.logger(), level="WARNING") as logs:
+            self.assertIsNone(asyncio.run(oracle.rate_async("BTC-USDT")))
+        self.assertIn("All rate sources in the failover pool failed", logs.output[0])
+
+        nonkyc.down = False
+        self.assertEqual(Decimal("300"), asyncio.run(oracle.rate_async("BTC-USDT")))
+
+    def test_a_tolerated_blip_is_no_rate(self):
+        source = _FakeSource("nonkyc")
+        oracle = RateOracle(source=self._pool(source), quote_token="USDT")
+        self.assertEqual(Decimal("100"), asyncio.run(oracle.rate_async("BTC-USDT")))
+        source.down = True
+        self.assertIsNone(asyncio.run(oracle.rate_async("BTC-USDT")))
+        self.assertIsNone(asyncio.run(oracle.get_rate("BTC")))
+
     # ------------------------------------------------------------ construction & config
+
+    def test_a_saved_client_config_that_names_the_failover_source_still_loads(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "conf_client.yml"
+            path.write_text(
+                "rate_oracle_source:\n"
+                "  name: failover\n"
+                "  priority:\n"
+                "  - nonkyc\n"
+                "  - kucoin\n",
+                encoding="utf-8")
+            with patch.object(config_helpers, "CLIENT_CONFIG_PATH", path), \
+                    patch.object(RateOracle, "_shared_instance", None):
+                # Loading writes the file again, so the second pass reads what the first one saved.
+                for _ in range(2):
+                    config = config_helpers.load_client_config_map_from_file()
+                    self.assertIsInstance(config.rate_oracle_source.hb_config, FailoverRateSourceMode)
+                    source = RateOracle.get_instance().source
+                    self.assertIsInstance(source, FailoverRateSource)
+                    self.assertEqual(["nonkyc", "kucoin"], source.pool_names)
+                    RateOracle._shared_instance = None
 
     def test_default_pool_matches_requested_preference_order(self):
         pool = FailoverRateSource()

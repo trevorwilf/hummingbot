@@ -133,10 +133,12 @@ class TestFeeInQuote(FillRecordingTestCase):
         self.open_order()
 
     def assert_recorded(self, expected, fee):
+        # Taken before the fill is delivered: the recorder gets this same object and could change it.
+        expected_json = fee.to_json()
         self.receive_fill(fee)
         fill = self.recorded_fill()
         self.assertEqual(expected, fill.trade_fee_in_quote)
-        self.assertEqual(fee.to_json(), fill.trade_fee)
+        self.assertEqual(expected_json, fill.trade_fee)
 
     def assert_recorded_as_unavailable(self, fee):
         with self.assertLogs("hummingbot.connector.markets_recorder", level="ERROR") as logs:
@@ -172,16 +174,47 @@ class TestFeeInQuote(FillRecordingTestCase):
                 self.receive_fill(flat_fee("BNB", "0.001"), trade_id=trade_id)
                 self.assertIsNone(self.recorded_fill(trade_id).trade_fee_in_quote)
 
+    def saved_order(self):
+        """The order as it is saved in the same transaction as the fill, with its own totals of the fees."""
+        with self.manager.get_new_session() as session:
+            return session.query(MarketState).one().saved_state[ORDER_ID]
+
     def test_an_infinite_fee_is_null_in_the_saved_order(self):
-        # The order is saved in the same transaction as the fill, with its own total of the fees.
         self.oracle.set_price("BNB-USDT", Decimal("Infinity"))
         self.receive_fill(flat_fee("BNB", "0.001"))
         self.assertIsNone(self.recorded_fill().trade_fee_in_quote)
-        with self.manager.get_new_session() as session:
-            saved = session.query(MarketState).one().saved_state[ORDER_ID]
+        saved = self.saved_order()
         self.assertIsNone(saved["cumulative_fee_paid_quote"])
         self.assertEqual("4", saved["executed_amount_base"])
         self.assertEqual(["T1"], list(saved["order_fills"]))
+
+    def test_a_fee_of_an_infinite_amount_is_null_in_the_saved_order(self):
+        self.receive_fill(flat_fee("USDT", "Infinity"))
+        self.assertIsNone(self.recorded_fill().trade_fee_in_quote)
+        self.assertIsNone(self.saved_order()["cumulative_fee_paid_quote"])
+
+    def test_a_fee_total_with_a_part_that_cannot_be_converted_is_null_in_the_saved_order(self):
+        self.receive_fill(flat_fee("USDT", "0.02"), trade_id="T1")
+        saved = self.saved_order()
+        self.assertEqual(0.02, saved["cumulative_fee_paid_quote"])
+        self.assertEqual(0.008, saved["cumulative_fee_paid_base"])
+
+        self.receive_fill(flat_fee("BNB", "0.001"), trade_id="T2")
+        saved = self.saved_order()
+        self.assertIsNone(saved["cumulative_fee_paid_quote"])
+        self.assertIsNone(saved["cumulative_fee_paid_base"])
+        self.assertEqual("8", saved["executed_amount_base"])
+        self.assertEqual({"T1", "T2"}, set(saved["order_fills"]))
+
+        # The total is worked out again at every save, so it is complete once there is a rate.
+        self.oracle.set_price("BNB-USDT", Decimal("300"))
+        self.receive_fill(flat_fee("USDT", "0"), trade_id="T3", fill_base_amount=Decimal("1"))
+        self.assertAlmostEqual(0.32, self.saved_order()["cumulative_fee_paid_quote"])
+
+    def test_a_charge_of_zero_without_a_rate_does_not_hide_the_fee_total_of_the_saved_order(self):
+        self.receive_fill(AddedToCostTradeFee(percent=Decimal("0.001"), flat_fees=[
+            TokenAmount(token="BNB", amount=Decimal("0")), TokenAmount(token="USDT", amount=Decimal("0.02"))]))
+        self.assertAlmostEqual(0.03, self.saved_order()["cumulative_fee_paid_quote"])
 
     def test_a_fee_amount_that_cannot_be_compared_does_not_lose_the_fill(self):
         # A signaling NaN raises in every calculation and in every comparison.
@@ -192,9 +225,9 @@ class TestFeeInQuote(FillRecordingTestCase):
         self.assert_recorded_as_unavailable(flat_fee("BNB", "0.001"))
 
     def test_a_rate_of_zero_is_unavailable(self):
-        # The oracle answers zero when it inverts an infinite price.
+        # Inverting an infinite price would give zero. The oracle answers that it has no rate.
         self.oracle.set_price("USDT-BNB", Decimal("Infinity"))
-        self.assertEqual(Decimal("0"), self.oracle.get_pair_rate("BNB-USDT"))
+        self.assertIsNone(self.oracle.get_pair_rate("BNB-USDT"))
         self.assert_recorded_as_unavailable(flat_fee("BNB", "0.001"))
 
     def test_a_charge_with_a_rate_of_zero_is_not_left_out_of_the_fee(self):
@@ -205,6 +238,7 @@ class TestFeeInQuote(FillRecordingTestCase):
     def test_a_charge_of_zero_without_a_rate_does_not_hide_the_rest_of_the_fee(self):
         self.assert_recorded(Decimal("0.03"), AddedToCostTradeFee(percent=Decimal("0.001"), flat_fees=[
             TokenAmount(token="BNB", amount=Decimal("0")), TokenAmount(token="USDT", amount=Decimal("0.02"))]))
+        self.assertIn({"token": "BNB", "amount": "0"}, self.recorded_fill().trade_fee["flat_fees"])
 
     def test_a_true_zero_fee_is_zero(self):
         self.assert_recorded(Decimal("0"), AddedToCostTradeFee())
@@ -287,6 +321,21 @@ class TestFillTimesAndRole(FillRecordingTestCase):
         tracker._cached_orders.clear()
         self.assertEqual({}, tracker.all_fillable_orders)
         rebuild_fill("T2")
+
+    def test_a_rebuilt_fill_with_an_unusable_time_is_kept_and_its_exchange_time_is_unknown(self):
+        for trade_id, timestamp in (("T1", 1e16), ("T2", float("inf")), ("T3", float("nan")), ("T4", -1e16)):
+            with self.subTest(timestamp=timestamp):
+                before = int(time.time() * 1e3)
+                self.connector.trigger_event(MarketEvent.OrderFilled, OrderFilledEvent(
+                    timestamp=timestamp, order_id=ORDER_ID, trading_pair=PAIR, trade_type=TradeType.BUY,
+                    order_type=OrderType.LIMIT, price=Decimal("2.5"), amount=Decimal("4"), trade_fee=self.fee,
+                    exchange_trade_id=trade_id))
+                fill = self.recorded_fill(trade_id)
+                after = int(time.time() * 1e3)
+                self.assertIsNone(fill.exchange_timestamp_ms)
+                self.assertTrue(before <= fill.timestamp <= after)
+                self.assertTrue(before <= fill.received_timestamp_ms <= after)
+                self.assertEqual(Decimal("0.02"), fill.trade_fee_in_quote)
 
     def test_a_maker_fill_survives_a_save_and_a_load(self):
         trade_update = self.receive_fill(self.fee, is_taker=False)

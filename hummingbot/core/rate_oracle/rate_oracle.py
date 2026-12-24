@@ -2,10 +2,11 @@ import asyncio
 import logging
 import typing
 from decimal import Decimal
+from operator import truediv
 from typing import Dict, Optional
 
 import hummingbot.client.settings  # noqa
-from hummingbot.connector.utils import combine_to_hb_trading_pair, split_hb_trading_pair
+from hummingbot.connector.utils import combine_to_hb_trading_pair, split_hb_trading_pair, validate_trading_pair
 from hummingbot.core.data_type.common import PriceType
 from hummingbot.core.network_base import NetworkBase
 
@@ -32,7 +33,7 @@ from hummingbot.core.rate_oracle.sources.mexc_rate_source import MexcRateSource
 from hummingbot.core.rate_oracle.sources.nonkyc_rate_source import NonkycRateSource
 from hummingbot.core.rate_oracle.sources.pacifica_perpetual_rate_source import PacificaPerpetualRateSource
 from hummingbot.core.rate_oracle.sources.rate_source_base import RateSourceBase
-from hummingbot.core.rate_oracle.utils import find_rate
+from hummingbot.core.rate_oracle.utils import combined_rate, find_rate, usable_rate
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.logger import HummingbotLogger
 
@@ -105,7 +106,7 @@ class RateOracle(NetworkBase):
     def _get_rate_from_connectors(self, pair: str) -> Optional[Decimal]:
         """
         Iterates over registered connectors (sorted by name for determinism) and returns
-        the first positive mid price found for the requested pair, trying the reverse pair
+        the first usable mid price found for the requested pair, trying the reverse pair
         on each connector when the direct one is unavailable.
         """
         base, quote = split_hb_trading_pair(pair)
@@ -114,14 +115,25 @@ class RateOracle(NetworkBase):
             connector = self._connectors[name]
             order_books = getattr(connector, "order_books", None) or {}
             if pair in order_books:
-                rate = connector.get_price_by_type(pair, PriceType.MidPrice)
-                if rate is not None and rate > Decimal("0"):
+                rate = self._get_mid_price(connector, pair)
+                if rate is not None:
                     return rate
             if reverse_pair in order_books:
-                reverse_rate = connector.get_price_by_type(reverse_pair, PriceType.MidPrice)
-                if reverse_rate is not None and reverse_rate > Decimal("0"):
-                    return Decimal("1") / reverse_rate
+                rate = combined_rate(truediv, Decimal("1"), self._get_mid_price(connector, reverse_pair))
+                if rate is not None:
+                    return rate
         return None
+
+    def _get_mid_price(self, connector: "ConnectorBase", pair: str) -> Optional[Decimal]:
+        """
+        Returns None for a mid price that is not usable or cannot be read, so that the search goes on to the next order
+        book. An empty order book gives NaN. A pair without a trading rule raises, because the price cannot be rounded.
+        """
+        try:
+            return usable_rate(connector.get_price_by_type(pair, PriceType.MidPrice))
+        except Exception as e:
+            self.logger().debug(f"Could not read the mid price of {pair} from {connector.name}: {e!r}")
+            return None
 
     def __str__(self):
         return f"{self._source.name} rate oracle"
@@ -200,14 +212,26 @@ class RateOracle(NetworkBase):
         rate = Decimal("0") if rate is None else rate
         return amount * rate
 
-    async def get_rate(self, base_token: str) -> Decimal:
+    async def _get_source_prices(self) -> Dict[str, Decimal]:
+        """
+        Fetches the prices for a single lookup. A source that fails gives no prices, so that the lookup answers None.
+        """
+        try:
+            return await self._source.get_prices(quote_token=self._quote_token)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self.logger().warning(f"Could not fetch prices from {self._source.name} for a rate lookup: {e!r}")
+            return {}
+
+    async def get_rate(self, base_token: str) -> Optional[Decimal]:
         """
         Finds a conversion rate of a given token to a global token
 
         :param base_token: The token symbol that we want to price, e.g. BTC
-        :return A conversion rate
+        :return A finite, positive conversion rate, or ``None`` if no rate is available or the rate source fails
         """
-        prices = await self._source.get_prices(quote_token=self._quote_token)
+        prices = await self._get_source_prices()
         pair = combine_to_hb_trading_pair(base=base_token, quote=self._quote_token)
         return find_rate(prices, pair)
 
@@ -220,29 +244,26 @@ class RateOracle(NetworkBase):
         Returns ``None`` when no rate can be resolved.
 
         :param pair: A trading pair, e.g. BTC-USDT
-        :return A conversion rate, or ``None`` if no rate is available
+        :return A finite, positive conversion rate, or ``None`` if no rate is available
         """
         rate = find_rate(self._prices, pair)
-        if rate is not None and rate > Decimal("0"):
+        if rate is not None or not validate_trading_pair(pair):
             return rate
         connector_rate = self._get_rate_from_connectors(pair)
         if connector_rate is not None:
             return connector_rate
         base, quote = split_hb_trading_pair(pair)
         reverse_pair = combine_to_hb_trading_pair(base=quote, quote=base)
-        reverse_rate = find_rate(self._prices, reverse_pair)
-        if reverse_rate is not None and reverse_rate > Decimal("0"):
-            return Decimal("1") / reverse_rate
-        return None
+        return combined_rate(truediv, Decimal("1"), find_rate(self._prices, reverse_pair))
 
-    async def stored_or_live_rate(self, pair: str) -> Decimal:
+    async def stored_or_live_rate(self, pair: str) -> Optional[Decimal]:
         """
         Finds a conversion rate for a given symbol trying to use the local prices. If local prices are not initialized
             uses the async rate finder (directly from the exchange)
 
         :param pair: A trading pair, e.g. BTC-USDT
 
-        :return A conversion rate
+        :return A finite, positive conversion rate, or ``None`` if no rate is available
         """
         if self._prices:
             rate = self.get_pair_rate(pair)
@@ -251,14 +272,14 @@ class RateOracle(NetworkBase):
 
         return rate
 
-    async def rate_async(self, pair: str) -> Decimal:
+    async def rate_async(self, pair: str) -> Optional[Decimal]:
         """
         Finds a conversion rate in an async operation, it is a class method which can be used directly without having to
         start the RateOracle network.
         :param pair: A trading pair, e.g. BTC-USDT
-        :return A conversion rate
+        :return A finite, positive conversion rate, or ``None`` if no rate is available or the rate source fails
         """
-        prices = await self._source.get_prices(quote_token=self._quote_token)
+        prices = await self._get_source_prices()
         return find_rate(prices, pair)
 
     def set_price(self, pair: str, price: Decimal):

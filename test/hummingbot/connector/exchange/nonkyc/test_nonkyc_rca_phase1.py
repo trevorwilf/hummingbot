@@ -378,7 +378,7 @@ class TestLastPriceErrorLogging(IsolatedAsyncioWrapperTestCase):
                 mdp, mock_connector, "ARRR-USDT"
             )
 
-        self.assertEqual(result, Decimal(0))
+        self.assertIsNone(result)
         # Verify error was logged and contains "TimeoutError"
         mock_logging.error.assert_called_once()
         log_msg = mock_logging.error.call_args[0][0]

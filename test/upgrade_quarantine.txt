@@ -2,12 +2,6 @@
 # This list may only shrink. Each entry is cleared by the phase named above it; see
 # upgrade/TEST_DISPOSITION.md for the reason. Lines starting with # are comments.
 
-# HB-2.1 Rate lookup contract (4)
-test/hummingbot/connector/exchange/nonkyc/test_nonkyc_rca_phase1.py::TestLastPriceErrorLogging::test_last_price_error_logs_repr
-test/hummingbot/core/rate_oracle/test_utils.py::TestFindRate::test_find_rate_common_denom_zero
-test/hummingbot/core/rate_oracle/test_utils.py::TestFindRate::test_find_rate_missing
-test/hummingbot/core/rate_oracle/test_utils.py::TestFindRate::test_find_rate_reverse_zero_denominator
-
 # HB-2.2 OrderExecutor resolution and retries (6)
 test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestRetryExhaustion::test_a_filled_active_order_is_carried_into_the_hold
 test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestRetryExhaustion::test_exhausting_retries_after_a_partial_fill_holds_the_position

@@ -44,13 +44,12 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 | Phase | Clears | Pre-existing at fork tip | Fails in upstream alone | New in the merge | Total |
 |---|---|---|---|---|---|
-| HB-2.1 | Rate lookup contract | 0 | 0 | 4 | 4 |
 | HB-2.2 | OrderExecutor resolution and retries | 0 | 0 | 6 | 6 |
 | HB-2.3 | OrderExecutor accounting | 0 | 0 | 2 | 2 |
 | HB-3.1 | PositionExecutor | 0 | 0 | 5 | 5 |
 | HB-3.2 | Grid, DCA, XEMM, arbitrage, simulator | 0 | 0 | 4 | 4 |
 | HB-3.3 | Orchestrator and strategy base | 0 | 0 | 3 | 3 |
-| **All** | | 0 | 0 | 24 | 24 |
+| **All** | | 0 | 0 | 20 | 20 |
 
 ## Not run by the gate at all
 
@@ -68,7 +67,18 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 - HB-3.3, position profit and fees: the fork subtracts `cum_fees_quote` from a position's realized profit in the performance report, because `PositionHold` accumulates realized profit gross of fees. Upstream reports the same number without the deduction, under a comment that says it is already net. The staged merge keeps the fork's deduction, so upstream's `test_lp_volume_survives_position_hold_archival_and_reload` fails by exactly the fee. Establish which is right from `_process_order` and the stored amounts before changing either; do not drop the deduction just to make that test pass.
 - HB-3.1: upstream now rejects a zero stop loss, take profit or trailing stop when the config is built. The fork's controllers lift a zero barrier to a floor afterwards. Decide where the floor belongs so that a zero can neither be traded with nor stop a controller from starting.
 - HB-2.2: the tests in `TestShutdownWithAnIndeterminateOrder` describe upstream's executor-level forced stop, which owner decision D2 removes. They are to be rewritten to the owner's rule at the orchestrator level, not satisfied.
-- HB-2.1: the cross-exchange market making strategy checks once, in `tick`, that both conversion rates exist before it starts to trade. The sizing and hedging methods that run afterwards use the rate without a check, so a rate that later becomes unavailable raises a `TypeError` there. That is left to the phase that handles the rate lookup callers.
+- HB-2.3, a fee that has no conversion rate: `InFlightOrder.cumulative_fee_paid` logs the error and returns the part it could convert, which is zero for a single such fee. The executors add that number to their totals, and the held orders they store carry it. The recorder does not use it: it stores the fee of a fill, and since HB-2.1 the fee totals of a saved order, as unavailable.
+- HB-3.2b, the XEMM executor when a rate is missing: `get_tx_cost_in_asset` still answers zero for a network fee it cannot convert, so a trade can look cheaper than it is. HB-2.1 left it alone on the operator's instruction, because a correct answer also needs the executor to keep an order it is cancelling. HB-3.2b does both.
+
+### Known weaknesses around a missing rate, left as they are
+
+HB-2.1 found these while it checked every caller of the rate lookup. It did not change them.
+
+- `hummingbot/strategy_v2/executors/lp_executor/lp_executor.py`: `_get_quote_to_global_rate` and `_get_native_to_quote_rate` answer 1 when there is no rate. The second converts the network fee, so without a rate that fee is counted in the native token as if it were the quote token. Nothing calls the first. This is upstream code that the owner does not run.
+- `hummingbot/strategy/amm_arb/data_types.py`: `profit_pct` answers zero when a rate is missing, and an upstream test expects it. With a `min_profitability` of zero or less, the strategy could trade on a profit it does not know.
+- `hummingbot/strategy/cross_exchange_market_making/cross_exchange_market_making.py`: `tick` checks once that both conversion rates exist before it starts to trade. A rate that becomes unavailable later raises a `TypeError` in the methods that run afterwards: an open maker order stays in place unchecked, and a maker fill is not hedged until another fill or a failed taker order starts a hedge. With a Gateway taker, `check_if_still_profitable` and `get_gateway_quotes` also use a rate without a check. A repair has to cancel the maker order and to schedule the hedge again, which changes how the strategy trades, so it needs a phase of its own.
+- `hummingbot/strategy_v2/executors/xemm_executor/xemm_executor.py`: when the rate between the two quote assets is missing, `update_current_trade_profitability` logs the error and keeps the last profitability it calculated. An open maker order between markets with different quote assets is then not checked against a new taker price until the rate is back. The brief keeps this rate caller as it is; HB-3.2 audits the executor.
+- `RateOracle.get_value` shows a token without a rate as zero. Only the status display of the liquidity mining strategy uses it.
 
 ## Cleared tests
 
@@ -201,9 +211,15 @@ zero in the oracle, and a rate of zero from the oracle.
 |---|---|---|---|
 | `test/hummingbot/core/data_type/test_trade_fee.py::TradeUpdateTests::test_flat_fee_conversion_zero_rate_no_exception` | new in the merge | A flat fee with no conversion rate: zero (fork) against an error (merged lookup). | ValueError: Could not find the exchange rate for GBP-HBOT using the rate source gate_io rate oracle (please ve |
 
-## Full list
+### Cleared by the brief's HB-2.1, rate lookup contract (4)
 
-### HB-2.1 Rate lookup contract
+The four tests expected zero where the owner's decision D3 wants no value. They keep their names and now expect `None`.
+The contract also decides two expectations in tests that were not quarantined:
+
+- `test_rate_oracle.py::RateOracleTest::test_find_rate_skips_zero_prices` expected a stored zero back for the direct pair.
+  It now expects `None`.
+- `test/upgrade/test_fill_recording.py::TestFeeInQuote::test_a_rate_of_zero_is_unavailable` expected the oracle to answer
+  zero when it inverts an infinite price. It now expects `None`; the fee is still stored as unavailable.
 
 | Test | Class | Why | First line of the failure |
 |---|---|---|---|
@@ -211,6 +227,8 @@ zero in the oracle, and a rate of zero from the oracle.
 | `test/hummingbot/core/rate_oracle/test_utils.py::TestFindRate::test_find_rate_common_denom_zero` | new in the merge | Rate lookup contract (owner decision D3: no value, never zero). | AssertionError: Decimal('0') != None |
 | `test/hummingbot/core/rate_oracle/test_utils.py::TestFindRate::test_find_rate_missing` | new in the merge | Rate lookup contract (owner decision D3: no value, never zero). | AssertionError: Decimal('0') != None |
 | `test/hummingbot/core/rate_oracle/test_utils.py::TestFindRate::test_find_rate_reverse_zero_denominator` | new in the merge | Rate lookup contract (owner decision D3: no value, never zero). | AssertionError: Decimal('0') != None |
+
+## Full list
 
 ### HB-2.2 OrderExecutor resolution and retries
 

@@ -456,6 +456,7 @@ class MarketsRecorder:
         market_states: Optional[MarketState] = self.get_market_states(config_file_path, market, session=session)
         timestamp: int = self.db_timestamp
         saved_state = self._strict_json(market.tracking_states)
+        self._set_saved_fee_totals(saved_state)
 
         if market_states is not None:
             market_states.saved_state = saved_state
@@ -480,6 +481,34 @@ class MarketsRecorder:
         if isinstance(value, (list, tuple)):
             return [cls._strict_json(item) for item in value]
         return value
+
+    @classmethod
+    def _set_saved_fee_totals(cls, saved_state: Dict[str, Any]):
+        """
+        Writes the fee totals of the saved orders by the rule of the fill's own record: None when a fee cannot be
+        converted. An order itself answers zero, or the part it could convert, because the executors add that number up.
+        """
+        for order_state in saved_state.values():
+            # A connector can save other data next to its orders, and an order of a gateway has no totals.
+            if not isinstance(order_state, dict) or not order_state.get("order_fills"):
+                continue
+            for key, to_quote in (("cumulative_fee_paid_base", False), ("cumulative_fee_paid_quote", True)):
+                if key in order_state:
+                    order_state[key] = cls._saved_fee_total(order_state, to_quote)
+
+    @classmethod
+    def _saved_fee_total(cls, order_state: Dict[str, Any], to_quote: bool) -> Optional[float]:
+        try:
+            total = float(sum(cls._convert_fee(trade_fee=TradeFeeBase.from_json(fill["fee"]),
+                                               trading_pair=order_state["trading_pair"],
+                                               price=Decimal(fill["fill_price"]),
+                                               amount=Decimal(fill["fill_base_amount"]),
+                                               to_quote=to_quote)
+                              for fill in order_state["order_fills"].values()))
+            return total if math.isfinite(total) else None
+        except Exception:
+            # The order has logged the error, and the fill in the same transaction must not be lost.
+            return None
 
     def restore_market_states(self, config_file_path: str, market: ConnectorBase):
         with self._sql_manager.get_new_session() as session:
@@ -515,6 +544,28 @@ class MarketsRecorder:
             return None
         return exchange_order_id if isinstance(exchange_order_id, str) and exchange_order_id else None
 
+    @staticmethod
+    def _convert_fee(trade_fee: TradeFeeBase,
+                     trading_pair: str,
+                     price: Decimal,
+                     amount: Decimal,
+                     to_quote: bool) -> Decimal:
+        """Returns the fee expressed in the quote or the base asset. Raises when a charge cannot be converted."""
+        # A charge of zero is known without a rate, so a missing rate for it must not hide the other charges.
+        flat_fees = [flat_fee for flat_fee in trade_fee.flat_fees if flat_fee.amount != 0]
+        if trade_fee.percent == 0 and not flat_fees:
+            return Decimal("0")
+        if len(flat_fees) < len(trade_fee.flat_fees):
+            trade_fee = replace(trade_fee, flat_fees=flat_fees)
+        base_asset, quote_asset = trading_pair.split("-")
+        return trade_fee.fee_amount_in_token(
+            trading_pair=trading_pair,
+            price=price,
+            order_amount=amount,
+            token=quote_asset if to_quote else base_asset,
+            rate_source=_FeeRateSource(),
+        )
+
     def _fee_in_quote(self,
                       trade_fee: TradeFeeBase,
                       trading_pair: str,
@@ -529,20 +580,7 @@ class MarketsRecorder:
         :param max_fee: the largest value the column can hold. A larger fee is unavailable too.
         """
         try:
-            # A charge of zero is known without a rate, so a missing rate for it must not hide the other charges.
-            flat_fees = [flat_fee for flat_fee in trade_fee.flat_fees if flat_fee.amount != 0]
-            if trade_fee.percent == 0 and not flat_fees:
-                return Decimal("0")
-            if len(flat_fees) < len(trade_fee.flat_fees):
-                trade_fee = replace(trade_fee, flat_fees=flat_fees)
-            _, quote_asset = trading_pair.split("-")
-            fee_in_quote = trade_fee.fee_amount_in_token(
-                trading_pair=trading_pair,
-                price=price,
-                order_amount=amount,
-                token=quote_asset,
-                rate_source=_FeeRateSource(),
-            )
+            fee_in_quote = self._convert_fee(trade_fee, trading_pair, price, amount, to_quote=True)
             if fee_in_quote.is_finite() and abs(fee_in_quote) <= max_fee:
                 return fee_in_quote
             reason = f"the result is {fee_in_quote}"
@@ -670,7 +708,7 @@ class MarketsRecorder:
             return
 
         base_asset, quote_asset = evt.trading_pair.split("-")
-        timestamp: int = int(evt.timestamp * 1e3) if evt.timestamp is not None else self.db_timestamp
+        timestamp: int = self._seconds_to_ms(evt.timestamp) or self.db_timestamp
         event_type: MarketEvent = self.market_event_tag_map[event_tag]
         order_id: str = evt.order_id
         exchange_order_id = self._exchange_order_id_for_event(market, evt)

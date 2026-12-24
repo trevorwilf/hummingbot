@@ -7,6 +7,8 @@ Under test:
   >= 1) skips maker placement with a rate-limited warning instead of exploding/flipping
   the maker price; shutdown with None legs terminates instead of raising; the default
   taker hedge stays a MARKET order (no config added — DEFERRED slippage bound).
+- Arbitrage: a conversion rate that is not available stops new orders. It is never passed on
+  unchecked.
 """
 import unittest
 from decimal import Decimal
@@ -16,7 +18,9 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.event.events import MarketOrderFailureEvent
+from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.arbitrage_executor.arbitrage_executor import ArbitrageExecutor
 from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
@@ -167,6 +171,58 @@ class TestXEMMHardening(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         executor.place_taker_order()
         call = self.strategy.sell.call_args  # maker BUY -> taker SELL
         self.assertEqual(OrderType.MARKET, call.kwargs.get("order_type", call.args[3] if len(call.args) > 3 else None))
+
+
+class UnavailableRateTestCase(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
+    """Runs an executor on a rate oracle of its own, which knows no rate until a test adds one."""
+
+    def setUp(self):
+        super().setUp()
+        self.oracle = RateOracle(source=MagicMock())
+        self.start_patch(patch.object(RateOracle, "_shared_instance", self.oracle))
+        self.strategy = create_mock_strategy()
+        for connector in self.strategy.connectors.values():
+            connector.get_fee = MagicMock(return_value=AddedToCostTradeFee())
+            connector.get_quote_price = AsyncMock(return_value=Decimal("100"))
+
+    def start_patch(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class TestArbitrageConversionRate(UnavailableRateTestCase):
+    def setUp(self):
+        super().setUp()
+        self.strategy.connectors["kucoin"].get_quote_price.return_value = Decimal("110")
+        self.executor = ArbitrageExecutor(self.strategy, ArbitrageExecutorConfig(
+            timestamp=1234,
+            order_amount=Decimal("10"),
+            min_profitability=Decimal("0.01"),
+            buying_market=ConnectorPair(connector_name="binance", trading_pair="ETH-USDT"),
+            selling_market=ConnectorPair(connector_name="kucoin", trading_pair="ETH-USDC"),
+        ))
+        self.executor._status = RunnableStatus.RUNNING
+        self.set_loggers(loggers=[self.executor.logger()])
+
+    async def test_nothing_is_traded_until_the_two_prices_can_be_compared(self):
+        message = "Could not fetch conversion rate for USDC-USDT"
+        for stored_price in (None, "0", "NaN"):
+            with self.subTest(stored_price=stored_price):
+                if stored_price is not None:
+                    self.oracle.set_price("USDC-USDT", Decimal(stored_price))
+                with self.assertRaisesRegex(ValueError, message):
+                    await self.executor.get_quote_asset_conversion_rate()
+                await self.executor.control_task()
+                self.assertEqual(RunnableStatus.RUNNING, self.executor.status)
+                self.strategy.buy.assert_not_called()
+                self.strategy.sell.assert_not_called()
+        self.assertTrue(self.is_logged("ERROR", f"Error calculating profitability: {message}"))
+
+        self.oracle.set_price("USDC-USDT", Decimal("1"))
+        await self.executor.control_task()
+        self.assertEqual(RunnableStatus.SHUTTING_DOWN, self.executor.status)
+        self.strategy.buy.assert_called_once()
+        self.strategy.sell.assert_called_once()
 
 
 if __name__ == "__main__":

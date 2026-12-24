@@ -1,8 +1,9 @@
+import asyncio
 from copy import deepcopy
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from typing import Dict, Optional
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import hummingbot.core.rate_oracle.utils as rate_oracle_utils
 from hummingbot.client.config.client_config_map import ClientConfigMap
@@ -11,6 +12,7 @@ from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.data_type.common import PriceType
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.core.rate_oracle.sources.coin_gecko_rate_source import CoinGeckoRateSource
+from hummingbot.core.rate_oracle.sources.nonkyc_rate_source import NonkycRateSource
 from hummingbot.core.rate_oracle.sources.rate_source_base import RateSourceBase
 from hummingbot.core.rate_oracle.utils import find_rate
 
@@ -125,10 +127,10 @@ class RateOracleTest(IsolatedAsyncioWrapperTestCase):
         # Should return None since the only route involves dividing by zero
         self.assertIsNone(rate)
 
-        # Test case 3: direct pair has zero price - should still return it (no division involved)
+        # Test case 3: direct pair has zero price - a zero is not a rate, so there is none
         prices_with_zero_direct = {"FARTCOIN-SOL": Decimal("0")}
         rate = find_rate(prices_with_zero_direct, "FARTCOIN-SOL")
-        self.assertEqual(rate, Decimal("0"))
+        self.assertIsNone(rate)
 
     def test_rate_oracle_single_instance_rate_source_reset_after_configuration_change(self):
         config_map = ClientConfigAdapter(ClientConfigMap())
@@ -212,3 +214,138 @@ class RateOracleTest(IsolatedAsyncioWrapperTestCase):
         rate_oracle.register_connector(connector_a)
 
         self.assertEqual(Decimal("1"), rate_oracle.get_pair_rate("HBOT-USDT"))
+
+    def test_get_pair_rate_uses_the_order_book_when_the_stored_price_is_unusable(self):
+        for stored_price in ("0", "-1", "NaN", "Infinity"):
+            with self.subTest(stored_price=stored_price):
+                rate_oracle = RateOracle(source=DummyRateSource(price_dict={}))
+                rate_oracle.set_price("HBOT-USDT", Decimal(stored_price))
+                self.assertIsNone(rate_oracle.get_pair_rate("HBOT-USDT"))
+                self.assertIsNone(rate_oracle.get_pair_rate("USDT-HBOT"))
+
+                rate_oracle.register_connector(self._make_connector("binance", {"HBOT-USDT": Decimal("10.5")}))
+                self.assertEqual(Decimal("10.5"), rate_oracle.get_pair_rate("HBOT-USDT"))
+
+    def test_get_pair_rate_skips_an_order_book_without_a_usable_mid_price(self):
+        # The mid price of an empty order book is NaN.
+        for mid_price in ("NaN", "0", "Infinity"):
+            with self.subTest(mid_price=mid_price):
+                rate_oracle = RateOracle(source=DummyRateSource(price_dict={}))
+                rate_oracle.register_connector(self._make_connector("a_connector", {"HBOT-USDT": Decimal(mid_price)}))
+                self.assertIsNone(rate_oracle.get_pair_rate("HBOT-USDT"))
+                self.assertIsNone(rate_oracle.get_pair_rate("USDT-HBOT"))
+
+                rate_oracle.register_connector(self._make_connector("b_connector", {"HBOT-USDT": Decimal("2")}))
+                self.assertEqual(Decimal("2"), rate_oracle.get_pair_rate("HBOT-USDT"))
+                self.assertEqual(Decimal("0.5"), rate_oracle.get_pair_rate("USDT-HBOT"))
+
+                rate_oracle.register_connector(self._make_connector(
+                    "a_connector", {"HBOT-USDT": Decimal(mid_price), "USDT-HBOT": Decimal("0.1")}))
+                self.assertEqual(Decimal("10"), rate_oracle.get_pair_rate("HBOT-USDT"))
+
+    def test_get_pair_rate_goes_on_after_a_mid_price_that_cannot_be_read(self):
+        # The mid price is rounded by the trading rule of the pair, and a connector can have the book without the rule.
+        rate_oracle = RateOracle(source=DummyRateSource(price_dict={}))
+        failing = self._make_connector("a_connector", {"HBOT-USDT": Decimal("1"), "USDT-HBOT": Decimal("1")})
+        failing.get_price_by_type.side_effect = KeyError("HBOT-USDT")
+        rate_oracle.register_connector(failing)
+        self.assertIsNone(rate_oracle.get_pair_rate("HBOT-USDT"))
+
+        rate_oracle.register_connector(self._make_connector("b_connector", {"HBOT-USDT": Decimal("2")}))
+        self.assertEqual(Decimal("2"), rate_oracle.get_pair_rate("HBOT-USDT"))
+
+        # The reverse book of the first connector can be read and comes before the second connector.
+        failing.get_price_by_type.side_effect = lambda pair, price_type: {"USDT-HBOT": Decimal("0.1")}[pair]
+        self.assertEqual(Decimal("10"), rate_oracle.get_pair_rate("HBOT-USDT"))
+
+    def test_get_pair_rate_does_not_answer_with_an_inverted_rate_that_is_zero_or_too_large(self):
+        for reverse_price in ("1E+1100000", "1E-1100000"):
+            with self.subTest(reverse_price=reverse_price):
+                rate_oracle = RateOracle(source=DummyRateSource(price_dict={}))
+                rate_oracle.set_price("USDT-HBOT", Decimal(reverse_price))
+                self.assertIsNone(rate_oracle.get_pair_rate("HBOT-USDT"))
+
+                rate_oracle.register_connector(
+                    self._make_connector("a_connector", {"USDT-HBOT": Decimal(reverse_price)}))
+                self.assertIsNone(rate_oracle.get_pair_rate("HBOT-USDT"))
+
+                rate_oracle.register_connector(self._make_connector("b_connector", {"HBOT-USDT": Decimal("2")}))
+                self.assertEqual(Decimal("2"), rate_oracle.get_pair_rate("HBOT-USDT"))
+
+    async def test_a_token_with_a_hyphen_and_no_stored_price_has_no_rate(self):
+        # The balance command asks for the rate of every token in the wallet, whatever its symbol looks like.
+        rate_oracle = RateOracle(
+            source=DummyRateSource(price_dict={"HBOT-USDT": Decimal("10")}), quote_token="USDT")
+        rate_oracle.register_connector(self._make_connector("binance", {"HBOT-USDT": Decimal("10.5")}))
+        self.assertIsNone(await rate_oracle.get_rate("HBOT-X"))
+        self.assertIsNone(await rate_oracle.rate_async("HBOT-X-USDT"))
+        self.assertIsNone(await rate_oracle.stored_or_live_rate("HBOT-X-USDT"))
+        self.assertIsNone(rate_oracle.get_pair_rate("HBOT-X-USDT"))
+
+        rate_oracle.set_price("HBOT-X-USDT", Decimal("7"))
+        self.assertEqual(Decimal("7"), rate_oracle.get_pair_rate("HBOT-X-USDT"))
+
+    async def test_the_async_lookups_answer_none_for_an_unusable_price(self):
+        for price in ("0", "-1", "NaN", "Infinity"):
+            with self.subTest(price=price):
+                rate_oracle = RateOracle(
+                    source=DummyRateSource(price_dict={"HBOT-USDT": Decimal(price)}), quote_token="USDT")
+                self.assertIsNone(await rate_oracle.rate_async("HBOT-USDT"))
+                self.assertIsNone(await rate_oracle.get_rate("HBOT"))
+                # Without stored prices the source is asked, with them it is not.
+                self.assertIsNone(await rate_oracle.stored_or_live_rate("HBOT-USDT"))
+                rate_oracle.set_price("HBOT-USDT", Decimal(price))
+                self.assertIsNone(await rate_oracle.stored_or_live_rate("HBOT-USDT"))
+
+    async def test_a_failed_fetch_keeps_the_stored_prices_and_invents_none(self):
+        source = DummyRateSource(price_dict={})
+        source.get_prices = AsyncMock(side_effect=IOError("the source is down"))
+        rate_oracle = RateOracle(source=source)
+        rate_oracle.set_price("HBOT-USDT", Decimal("10"))
+
+        with patch.object(RateOracle, "logger") as logger_mock, \
+                patch("hummingbot.core.rate_oracle.rate_oracle.asyncio.sleep", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await rate_oracle._fetch_price_loop()
+
+        source.get_prices.assert_awaited_once()
+        logger_mock.return_value.network.assert_called_once()
+        self.assertEqual({"HBOT-USDT": Decimal("10")}, rate_oracle.prices)
+        self.assertEqual(Decimal("10"), rate_oracle.get_pair_rate("HBOT-USDT"))
+        self.assertIsNone(rate_oracle.get_pair_rate("AAVE-USDT"))
+
+    async def test_the_async_lookups_answer_none_when_the_source_raises(self):
+        source = DummyRateSource(price_dict={})
+        source.get_prices = AsyncMock(side_effect=IOError("the source is down"))
+        rate_oracle = RateOracle(source=source, quote_token="USDT")
+        lookups = {
+            "rate_async": lambda: rate_oracle.rate_async("HBOT-USDT"),
+            "get_rate": lambda: rate_oracle.get_rate("HBOT"),
+            "stored_or_live_rate": lambda: rate_oracle.stored_or_live_rate("HBOT-USDT"),
+        }
+        for name, lookup in lookups.items():
+            with self.subTest(lookup=name):
+                source.get_prices.side_effect = IOError("the source is down")
+                with self.assertLogs(RateOracle.logger(), level="WARNING") as logs:
+                    self.assertIsNone(await lookup())
+                self.assertIn("the source is down", logs.output[0])
+
+                source.get_prices.side_effect = asyncio.CancelledError
+                with self.assertRaises(asyncio.CancelledError):
+                    await lookup()
+
+    async def test_a_failed_nonkyc_fetch_gives_no_rate(self):
+        # The NonKYC source logs the error and delivers no prices.
+        NonkycRateSource.get_prices.cache_clear()
+        self.addCleanup(NonkycRateSource.get_prices.cache_clear)
+        source = NonkycRateSource()
+        source._exchange = MagicMock()
+        source._exchange.get_all_pairs_prices = AsyncMock(side_effect=IOError("the exchange is down"))
+        rate_oracle = RateOracle(source=source, quote_token="USDT")
+
+        with patch.object(NonkycRateSource, "logger") as logger_mock:
+            self.assertIsNone(await rate_oracle.rate_async("SAL-USDT"))
+            self.assertIsNone(await rate_oracle.get_rate("SAL"))
+            self.assertIsNone(await rate_oracle.stored_or_live_rate("SAL-USDT"))
+
+        logger_mock.return_value.exception.assert_called_once()

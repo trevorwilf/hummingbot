@@ -14,6 +14,8 @@ from hummingbot.connector.connector_metrics_collector import DummyMetricsCollect
 from hummingbot.connector.exchange_base import ExchangeBase
 from hummingbot.core.clock import Clock
 from hummingbot.core.data_type.common import MarketDict
+from hummingbot.core.rate_oracle.rate_oracle import RateOracle
+from hummingbot.core.rate_oracle.sources.failover_rate_source import DEFAULT_FAILOVER_PRIORITY, FailoverRateSource
 from hummingbot.core.trading_core import StrategyType, TradingCore
 from hummingbot.exceptions import InvalidScriptModule
 from hummingbot.model.trade_fill import TradeFill
@@ -279,6 +281,21 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
         # Test starting when already running
         result = await self.trading_core.start_strategy("another_script")
         self.assertFalse(result)
+
+    @patch.object(TradingCore, "_start_strategy_execution")
+    @patch.object(TradingCore, "_initialize_v2_strategy")
+    @patch.object(TradingCore, "detect_strategy_type", return_value=StrategyType.V2)
+    async def test_start_strategy_puts_the_own_exchange_first_before_the_rate_oracle_starts(self, *_):
+        source = FailoverRateSource()
+        oracle = RateOracle(source=source)
+        self.trading_core.connector_manager.connectors["nonkyc"] = self.mock_connector
+        pools_at_start = []
+
+        with patch.object(RateOracle, "_shared_instance", oracle), \
+                patch.object(oracle, "start", side_effect=lambda: pools_at_start.append(source.pool_names)):
+            self.assertTrue(await self.trading_core.start_strategy("test_script", "config.yml", "config.yml"))
+
+        self.assertEqual([["nonkyc"] + DEFAULT_FAILOVER_PRIORITY], pools_at_start)
 
     async def test_stop_strategy(self):
         """Test stopping a strategy"""

@@ -9,6 +9,7 @@ from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import PriceType
 from hummingbot.core.data_type.funding_info import FundingInfo
 from hummingbot.core.data_type.order_book_query_result import OrderBookQueryResult
+from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.data_feed.candles_feed.candles_base import CandlesBase
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.strategy.strategy_v2_base import MarketDataProvider
@@ -201,6 +202,41 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
         connector._get_last_traded_price.side_effect = Exception("Error")
         result = await self.provider._safe_get_last_traded_prices(connector, ["BTC-USDT"])
         self.assertEqual(result, {})
+
+    async def test_an_unusable_last_traded_price_is_left_out(self):
+        for price in ("0", "-1", "NaN", "Infinity"):
+            with self.subTest(price=price):
+                prices = {"BTC-USDT": Decimal(price), "ETH-USDT": Decimal("3000")}
+                connector = MagicMock()
+                connector._get_last_traded_price = AsyncMock(side_effect=lambda trading_pair: prices[trading_pair])
+                result = await self.provider._safe_get_last_traded_prices(connector, list(prices))
+                self.assertEqual({"ETH-USDT": Decimal("3000")}, result)
+
+    async def test_a_failed_price_fetch_is_no_rate_and_keeps_the_last_good_one(self):
+        connector = MagicMock()
+        connector._get_last_traded_price = AsyncMock()
+        self.provider._non_trading_connectors = {"binance": connector}
+        self.provider._rates_required.add_or_update(
+            "binance", ConnectorPair(connector_name="binance", trading_pair="BTC-USDT"))
+
+        async def update_rates_once(price):
+            connector._get_last_traded_price.side_effect = [price]
+            with patch("asyncio.sleep", side_effect=asyncio.CancelledError()):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.provider.update_rates_task()
+
+        with patch.object(RateOracle, "_shared_instance", RateOracle(source=MagicMock())):
+            for failure in (IOError("the exchange is down"), 0):
+                await update_rates_once(failure)
+                self.assertIsNone(self.provider.get_rate("BTC-USDT"))
+                self.assertIsNone(self.provider.get_rate("USDT-BTC"))
+
+            await update_rates_once(50000)
+            self.assertEqual(Decimal("50000"), self.provider.get_rate("BTC-USDT"))
+
+            for failure in (IOError("the exchange is down"), 0):
+                await update_rates_once(failure)
+                self.assertEqual(Decimal("50000"), self.provider.get_rate("BTC-USDT"))
 
     def test_remove_rate_sources(self):
         # Test removing regular connector rate sources
