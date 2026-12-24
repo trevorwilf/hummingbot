@@ -94,9 +94,11 @@ class FakeMQTTBroker:
     def _record(self, topic: str, payload: Any):
         if isinstance(payload, (bytes, bytearray)):
             payload = payload.decode('utf-8')
-        if isinstance(payload, str):
-            # The readers use a strict parser. ujson would accept a bare NaN or Infinity.
-            payload = json.loads(payload, parse_constant=_reject_constant)
+        if not isinstance(payload, str):
+            # aiomqtt refuses a dictionary too: the sender has to encode it.
+            raise TypeError(f"The payload for {topic} is a {type(payload).__name__}, not text or bytes")
+        # The readers use a strict parser. ujson would accept a bare NaN or Infinity.
+        payload = json.loads(payload, parse_constant=_reject_constant)
         logging.info(f"\nFakeMQTT publish on\n> {topic}\n     {payload}\n")
         if not self._received_msgs.get(topic):
             self._received_msgs[topic] = []

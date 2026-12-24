@@ -476,7 +476,7 @@ class MQTTMarketEventForwarder:
         elif isinstance(val, (list, tuple)):
             return [self._primitivize_event_value(v) for v in val]
         elif isinstance(val, Decimal):
-            return float(val)
+            return _make_primitive(val)  # a number that is not finite must not cost the event
         elif isinstance(val, (DeductedFromReturnsTradeFee, AddedToCostTradeFee)):
             return self._primitivize_event_value(val.to_json())
         return val

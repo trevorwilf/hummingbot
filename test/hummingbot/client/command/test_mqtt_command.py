@@ -143,3 +143,49 @@ class RemoteIfaceMQTTTests(IsolatedAsyncioWrapperTestCase):
         )
         mqtt_health_mock.side_effect = lambda: True
         await self.wait_for_logged("INFO", "MQTT Bridge connected with success.")
+
+    async def a_start_that_waits_to_retry(self) -> asyncio.Task:
+        with patch('hummingbot.remote_iface.mqtt.MQTTGateway.start', side_effect=RuntimeError(self.fake_err_msg)):
+            waiting = asyncio.ensure_future(self.hbapp.start_mqtt_async())
+            await asyncio.sleep(0)
+        self.assertTrue(self._is_logged(
+            "ERROR", f"Failed to connect MQTT Bridge: {self.fake_err_msg}. Retrying in 0.3 seconds."))
+        self.assertIsNone(self.hbapp._mqtt)
+        self.assertFalse(waiting.done())
+        return waiting
+
+    async def test_a_stop_or_a_newer_start_ends_a_start_that_has_not_connected(self):
+        """It must not open a bridge again that was stopped, nor replace the one that a newer start has opened."""
+        bridge_config = self.client_config_map.mqtt_bridge
+        self.addCleanup(setattr, bridge_config, "mqtt_autostart", bridge_config.mqtt_autostart)
+        bridge_config.mqtt_autostart = True
+        sleep_rates = patch.multiple(
+            HummingbotApplication, _mqtt_sleep_rate_autostart_retry=0.3, _mqtt_sleep_rate_connection_check=0.01)
+        sleep_rates.start()
+        self.addCleanup(sleep_rates.stop)
+
+        with self.subTest("a stop while it waits to retry"):
+            waiting = await self.a_start_that_waits_to_retry()
+            await self.hbapp.stop_mqtt_async()
+            await asyncio.wait_for(waiting, 3)
+            self.assertIsNone(self.hbapp._mqtt)
+
+        with self.subTest("a stop while it connects"):
+            with patch('hummingbot.remote_iface.mqtt.MQTTGateway.health', new=False):
+                connecting = asyncio.ensure_future(self.hbapp.start_mqtt_async())
+                await asyncio.sleep(0)
+                self.assertIsNotNone(self.hbapp._mqtt)
+                await self.hbapp.stop_mqtt_async()
+            await asyncio.wait_for(connecting, 3)
+            self.assertIsNone(self.hbapp._mqtt)
+
+        for command in (self.hbapp.restart_mqtt_async, self.hbapp.start_mqtt_async):
+            with self.subTest(command.__name__):
+                waiting = await self.a_start_that_waits_to_retry()
+                await asyncio.wait_for(command(timeout=3), 3)
+                gateway = self.hbapp._mqtt
+                self.assertTrue(gateway.health)
+                await asyncio.wait_for(waiting, 3)
+                self.assertIs(gateway, self.hbapp._mqtt)
+                self.assertTrue(gateway.health)
+                await self.hbapp.stop_mqtt_async()

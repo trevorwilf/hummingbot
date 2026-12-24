@@ -132,8 +132,7 @@ class MarketsRecorder:
                                                                                tf.exchange_trade_id,
                                                                                tf.symbol) for tf in trade_fills})
 
-            exchange_order_ids = self.get_orders_for_config_and_market(self._config_file_path, market, True, 2000)
-            market.add_exchange_order_ids_from_market_recorder({o.exchange_order_id: o.id for o in exchange_order_ids})
+            market.add_exchange_order_ids_from_market_recorder(self._exchange_order_ids_that_can_fill(market))
 
         self._create_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_create_order)
         self._fill_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_fill_order)
@@ -292,8 +291,7 @@ class MarketsRecorder:
                                                          if tf.market == market.name})
 
             # Add exchange order IDs
-            exchange_order_ids = self.get_orders_for_config_and_market(self._config_file_path, market, True, 2000)
-            market.add_exchange_order_ids_from_market_recorder({o.exchange_order_id: o.id for o in exchange_order_ids})
+            market.add_exchange_order_ids_from_market_recorder(self._exchange_order_ids_that_can_fill(market))
 
             # Add event listeners
             for event_pair in self._event_pairs:
@@ -467,6 +465,26 @@ class MarketsRecorder:
                 return query.all()
             else:
                 return query.limit(number_of_rows).all()
+
+    def _exchange_order_ids_that_can_fill(self, market: ConnectorBase, number_of_rows: int = 2000) -> Dict[str, str]:
+        """
+        Returns the client order ID of each exchange order ID that a fill can still arrive for. A connector records a
+        fill that it has missed only if it knows the order. These are the orders that changed last, because an old order
+        can have been cancelled a moment ago, and the orders that have not ended, however long ago they changed.
+        """
+        ended = [event.name for event in self._LIFECYCLE_EVENT_MAP]
+        order_ids: Dict[str, str] = {}
+        with self._sql_manager.get_new_session() as session:
+            changed_last: Query = (session
+                                   .query(Order.exchange_order_id, Order.id)
+                                   .filter(Order.config_file_path == self._config_file_path,
+                                           Order.market == market.display_name,
+                                           Order.exchange_order_id.isnot(None))
+                                   .order_by(Order.last_update_timestamp.desc()))
+            for query in (changed_last, changed_last.filter(Order.last_status.notin_(ended))):
+                for exchange_order_id, order_id in query.limit(number_of_rows).all():
+                    order_ids.setdefault(exchange_order_id, order_id)
+        return order_ids
 
     def get_trades_for_config(self, config_file_path: str, number_of_rows: Optional[int] = None) -> List[TradeFill]:
         with self._sql_manager.get_new_session() as session:

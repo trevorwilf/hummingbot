@@ -1156,9 +1156,12 @@ class RemoteIfaceMQTTTests(TestCase):
             self.assertEqual("throwaway-word", client_mock.call_args.kwargs['password'])
 
     def test_every_message_is_strict_json(self):
-        """The fake broker reads like the consumers do: a bare NaN is an error."""
+        """The fake broker reads like the consumers do: a bare NaN is an error, and so is a payload without encoding."""
         with self.assertRaises(ValueError):
             self.fake_mqtt_broker._record("some/topic", '{"value": NaN}')
+        with self.assertRaises(TypeError):
+            self.fake_mqtt_broker._record("some/topic", {"value": 1.5})
+        self.assertEqual({}, self.fake_mqtt_broker.received_msgs)
 
         self.start_mqtt()
         topic = f"hbot/{self.instance_id}/numbers"
@@ -1172,3 +1175,20 @@ class RemoteIfaceMQTTTests(TestCase):
         self.assertEqual(
             {"nan": None, "infinite": [None, None, None], "finite": 1.5, "counts": {"POSITION_HOLD": 2}},
             self.fake_mqtt_broker.received_msgs[topic][0])
+
+    def test_a_market_event_with_a_number_that_is_not_finite_is_sent(self):
+        """The event is prepared before it is serialized, and must not be lost there."""
+        self.start_mqtt()
+        topic = f"hbot/{self.instance_id}/events"
+        prices = [Decimal("sNaN"), Decimal("NaN"), Decimal("Infinity"), Decimal("100.5")]
+        for number, price in enumerate(prices):
+            self.test_market.trigger_event(MarketEvent.BuyOrderCreated, BuyOrderCreatedEvent(
+                1671819499, OrderType.LIMIT, "HBOT-USDT", Decimal("1.5"), price, f"HBOT_{number}", 1671819499.0))
+
+        self.async_run_with_timeout(
+            self.wait_until(lambda: len(self.fake_mqtt_broker.received_msgs.get(topic, [])) == len(prices)), timeout=10)
+        self.assertEqual(
+            [("BuyOrderCreated", "HBOT_0", 1.5, None), ("BuyOrderCreated", "HBOT_1", 1.5, None),
+             ("BuyOrderCreated", "HBOT_2", 1.5, None), ("BuyOrderCreated", "HBOT_3", 1.5, 100.5)],
+            [(event["type"], event["data"]["order_id"], event["data"]["amount"], event["data"]["price"])
+             for event in self.fake_mqtt_broker.received_msgs[topic]])

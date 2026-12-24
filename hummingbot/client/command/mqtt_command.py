@@ -1,7 +1,7 @@
 import asyncio
 import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.remote_iface.mqtt import MQTTGateway
@@ -16,6 +16,8 @@ SUBCOMMANDS = ['start', 'stop', 'restart']
 class MQTTCommand:
     _mqtt_sleep_rate_connection_check: float = 1.0
     _mqtt_sleep_rate_autostart_retry: float = 10.0
+    # The start that owns the bridge. A stop or a newer start takes this away from it, also while it waits to retry.
+    _mqtt_current_start: Optional[object] = None
 
     def mqtt_start(self,  # type: HummingbotApplication
                    timeout: float = 30.0
@@ -47,13 +49,14 @@ class MQTTCommand:
                                timeout: float = 30.0
                                ):
         if self._mqtt is None:
-            while True:
+            this_start = self._mqtt_current_start = object()
+            while self._mqtt_current_start is this_start:
                 try:
                     start_t = time.time()
                     self.logger().info('Connecting MQTT Bridge...')
                     self._mqtt = MQTTGateway(self)
                     self._mqtt.start()
-                    while True:
+                    while self._mqtt_current_start is this_start:
                         if time.time() - start_t > timeout:
                             raise Exception(
                                 f'Connection timed out after {timeout} seconds')
@@ -91,6 +94,7 @@ class MQTTCommand:
 
     async def stop_mqtt_async(self,  # type: HummingbotApplication
                               ):
+        self._mqtt_current_start = None
         if self._mqtt is not None:
             try:
                 self._mqtt.stop()

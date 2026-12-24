@@ -13,6 +13,7 @@ from sqlalchemy import create_engine, text
 from hummingbot.client.config.client_config_map import ClientConfigMap, MarketDataCollectionConfigMap
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
+from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.utils import TradeFillOrderDetails
@@ -22,6 +23,7 @@ from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
 from hummingbot.model.sql_connection_manager import SQLConnectionManager, SQLConnectionType
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
+from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType
 
@@ -80,27 +82,44 @@ LP_CONFIG = a_config(
 
 
 def a_saved_order(**fields):
-    """An order as InFlightOrder.to_json writes it, for a held position and for the orders that were still open."""
-    return {
+    """
+    An order as InFlightOrder.to_json writes it, for a held position and for the orders that were still open. Its one
+    fill is the fill of this order: it has the same identifiers, price and amounts.
+    """
+    order = {
         "client_order_id": "HBOT-1", "exchange_order_id": "E-1", "trading_pair": "XMR-USDT",
         "order_type": "LIMIT_MAKER", "trade_type": "BUY", "price": "150.25", "amount": "0.5",
         "executed_amount_base": "0.5", "executed_amount_quote": "75.125", "last_state": "5", "leverage": "1",
         "position": "OPEN", "creation_timestamp": 1760000001.0, "last_update_timestamp": 1760000030.5,
-        "order_fills": {"T-1": {
-            "trade_id": "T-1", "client_order_id": "HBOT-1", "exchange_order_id": "E-1", "trading_pair": "XMR-USDT",
-            "fill_timestamp": 1760000030.0, "fill_price": "150.25", "fill_base_amount": "0.5",
-            "fill_quote_amount": "75.125", "fee": FEE, "is_taker": False, "received_timestamp_ms": 1760000030100,
-            "source_channel": "ws"}},
         "cumulative_fee_paid_base": 0.0, "cumulative_fee_paid_quote": 0.01, "controller_id": "ladder",
         "executor_id": "order_executor", "level_id": "buy_0", "bot_run_id": "run-1", "fill_sources": {"T-1": "ws"},
         **fields,
     }
+    order.setdefault("order_fills", {"T-1": {
+        "trade_id": "T-1", "client_order_id": order["client_order_id"],
+        "exchange_order_id": order["exchange_order_id"], "trading_pair": order["trading_pair"],
+        "fill_timestamp": 1760000030.0, "fill_price": order["price"],
+        "fill_base_amount": order["executed_amount_base"], "fill_quote_amount": order["executed_amount_quote"],
+        "fee": FEE, "is_taker": False, "received_timestamp_ms": 1760000030100, "source_channel": "ws"}})
+    return order
 
 
 HELD_ORDER_INFO = {
     "side": 1, "level_id": "buy_0", "current_retries": 0, "max_retries": 10, "order_id": "HBOT-1",
     "order_last_update": 1760000030.5, "held_position_orders": [a_saved_order()], "filled_amount_base": "0.5",
     "filled_amount_quote": "75.125", "cum_fees_quote": "0.01",
+}
+# The ladder places plain LIMIT orders on an exchange that has no LIMIT_MAKER.
+SELL_CONFIG = {
+    **ORDER_CONFIG, "id": "sell_executor", "side": 2, "amount": "0.08", "price": "346.5",
+    "execution_strategy": "LIMIT", "level_id": "sell_0"}
+SELL_INFO = {
+    **HELD_ORDER_INFO, "side": 2, "level_id": "sell_0", "order_id": "HBOT-6", "filled_amount_base": "0.08",
+    "filled_amount_quote": "27.72",
+    "held_position_orders": [a_saved_order(
+        client_order_id="HBOT-6", exchange_order_id="E-6", order_type="LIMIT", trade_type="SELL", price="346.5",
+        amount="0.08", executed_amount_base="0.08", executed_amount_quote="27.72", executor_id="sell_executor",
+        level_id="sell_0")],
 }
 POSITION_INFO = {
     "level_id": "sell_0", "current_position_average_price": "151", "side": 2, "current_retries": 0, "max_retries": 10,
@@ -207,6 +226,19 @@ class TestRecordsOfTheFork(StoredRecordsTestCase):
             [float(value) for value in (
                 closed.net_pnl_pct, closed.net_pnl_quote, closed.cum_fees_quote, closed.filled_amount_quote)])
 
+    def test_a_sell_order_of_the_ladder(self):
+        self.insert_executor(SELL_CONFIG, SELL_INFO, close_type=10)
+
+        info, = self.a_recorder().get_executors_by_controller("ladder")
+
+        self.assert_config(SELL_CONFIG, info.config)
+        self.assertEqual(
+            (ExecutionStrategy.LIMIT, TradeType.SELL, Decimal("346.5"), Decimal("0.08"), "sell_0"),
+            (info.config.execution_strategy, info.config.side, info.config.price, info.config.amount,
+             info.config.level_id))
+        self.assertEqual(CloseType.POSITION_HOLD, info.close_type)
+        self.assertEqual(SELL_INFO, info.custom_info)
+
     def test_every_type_of_executor(self):
         chaser = {"distance": "0.001", "refresh_threshold": "0.0005"}
         configs = [
@@ -306,6 +338,45 @@ class TestRecordsOfTheFork(StoredRecordsTestCase):
             self.assertEqual(AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", Decimal("0.01"))]),
                              TradeFeeBase.from_json(row.trade_fee))
 
+    def test_the_connector_knows_every_order_that_can_still_fill(self):
+        """
+        It records a fill that it has missed only for an order it knows. Of the orders that have ended it gets the 2,000
+        that changed last. "just cancelled" is one of the oldest, and "resting" is older than all and has not ended.
+        """
+        def insert_order(name, created, changed, last_status="OrderCancelled", **columns):
+            self.insert("Order", **{**dict(
+                id=name, exchange_order_id=f"E-{name}", config_file_path=CONFIG_FILE, strategy="v2_with_controllers",
+                market="ConnectorBase", symbol="XMR-USDT", base_asset="XMR", quote_asset="USDT",
+                creation_timestamp=created, last_update_timestamp=changed, last_status=last_status,
+                order_type="LIMIT", amount=500000, price=150250000, leverage=1), **columns})
+
+        insert_order("resting", 1, 1, last_status="SellOrderCreated")
+        insert_order("just cancelled", 2, 9000)
+        insert_order("forgotten", 3, 3)
+        for number in range(1999):
+            insert_order(f"HBOT-{number}", 10 + number, 10 + number)
+        insert_order("never acknowledged", 9001, 9001, exchange_order_id=None)
+        insert_order("of another market", 9002, 9002, market="mexc")
+        insert_order("of another configuration", 9003, 9003, config_file_path="other.yml")
+        self.insert("TradeFill", config_file_path=CONFIG_FILE, strategy="v2_with_controllers", market="ConnectorBase",
+                    symbol="XMR-USDT", base_asset="XMR", quote_asset="USDT", timestamp=9000, order_id="HBOT-1998",
+                    trade_type="SELL", order_type="LIMIT", price=150250000, amount=500000, leverage=1,
+                    trade_fee=json.dumps(FEE), exchange_trade_id="T-recorded")
+
+        at_the_start, added_later = ConnectorBase(), ConnectorBase()
+        self.a_recorder(at_the_start)
+        self.a_recorder().add_market(added_later)
+
+        for connector in (at_the_start, added_later):
+            def is_new(name, trade_id="T-missed"):
+                return connector.is_confirmed_new_order_filled_event(trade_id, f"E-{name}", "XMR-USDT")
+
+            for name in ("resting", "just cancelled", "HBOT-0", "HBOT-1998"):
+                self.assertTrue(is_new(name), name)
+            for name in ("forgotten", "never acknowledged", "of another market", "of another configuration"):
+                self.assertFalse(is_new(name), name)
+            self.assertFalse(is_new("HBOT-1998", trade_id="T-recorded"))
+
     def test_the_orders_that_were_still_tracked(self):
         """One was partly filled, and one was lost: it is saved as failed, and the connector still looks for it."""
         states = {
@@ -335,8 +406,13 @@ class TestRecordsOfTheFork(StoredRecordsTestCase):
             ("ladder", "order_executor", "buy_0", "run-1", {"T-1": "ws"}),
             (order.controller_id, order.executor_id, order.level_id, order.bot_run_id, order.fill_sources))
         fill = order.order_fills["T-1"]
-        self.assertEqual((Decimal("0.5"), Decimal("150.25"), False, "ws"),
-                         (fill.fill_base_amount, fill.fill_price, fill.is_taker, fill.source_channel))
+        self.assertEqual(
+            ("T-1", "HBOT-2", "E-2", "XMR-USDT", 1760000030.0, 1760000030100, False, "ws"),
+            (fill.trade_id, fill.client_order_id, fill.exchange_order_id, fill.trading_pair, fill.fill_timestamp,
+             fill.received_timestamp_ms, fill.is_taker, fill.source_channel))
+        self.assertEqual([Decimal(value) for value in ("150.25", "0.5", "75.125")],
+                         [fill.fill_price, fill.fill_base_amount, fill.fill_quote_amount])
+        self.assertEqual(AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", Decimal("0.01"))]), fill.fee)
 
     def test_the_bot_starts_with_them(self):
         self.insert_held_and_closed()

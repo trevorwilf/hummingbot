@@ -73,7 +73,7 @@ The code is in `hummingbot/remote_iface/mqtt.py`, unless another file is named.
 
 | Part of the contract | Staged files | Verdict |
 |---|---|---|
-| Strict JSON | Every payload goes through `mqtt_serialize`: a number that is not finite becomes `null`, an enum key becomes its name. | Right. The fake broker read with `ujson`, which accepts a bare `NaN`, so no test could see one. It reads strictly now. |
+| Strict JSON | Every payload goes through `mqtt_serialize`: a number that is not finite becomes `null`, an enum key becomes its name. | Right, but the forwarder of the market events made a `float` of every `Decimal` before that, which raises an error for a signaling NaN, so the event was lost. Changed in HB-4.1: it uses the same rule. The fake broker read with `ujson`, which accepts a bare `NaN`, and took a payload that was never encoded. It reads strictly now and refuses anything but text or bytes. |
 | Reply envelope | `_wrap_response`: `header` with an empty `reply_to`, the time, `json`, `utf8` and the literal agent value, and `data` with the fields of the reply. | Right. No change. |
 | Correlation | A reply goes to the topic that its own request names in `reply_to`. Commands run in worker threads, so a slow one does not hold up the next. | Right. A test with two requests that are open at the same time proves it. |
 | Status codes | 200 and 400, from `messages.py`. A request that cannot be parsed gets a log line and no reply, as before. | Right. No change. |
@@ -81,7 +81,7 @@ The code is in `hummingbot/remote_iface/mqtt.py`, unless another file is named.
 | Synchronous stop | `_on_cmd_stop` did not pass `skip_order_cancellation` on, and a timeout was reported as one of the start command. | **Two defects from before the merge.** Changed in HB-4.1: both modes honour the flag, and the default is to cancel. The message names the stop and says that it was interrupted. |
 | Reconnecting | One loop connects again after five seconds and renews the subscriptions. What was published in between waits in a queue. | Right. A test proves both. |
 | Empty broker credentials | `_create_client` turns an empty user name or password into `None`. | Right. Every test replaced this method. One calls it now. |
-| Starting and stopping the bridge | `hummingbot/client/command/mqtt_command.py` | Right. No change. |
+| Starting and stopping the bridge | `hummingbot/client/command/mqtt_command.py`: with `mqtt_autostart`, a start that fails tries again after ten seconds, without a gateway in between. | **A defect from before the merge.** Such a start went on after `mqtt stop` and opened the bridge again, and after `mqtt restart` or `mqtt start` it replaced the gateway that had just connected. Changed in HB-4.1: a stop or a newer start ends it. |
 
 ### Stored records, audited in HB-4.1
 
@@ -92,6 +92,7 @@ schema is unchanged.
 |---|---|---|
 | Executor records | `Executors.to_executor_info` builds the configuration again, so the new rules of upstream also judge what an older build has stored. | Records of the fork load with every field unchanged, and the new fields take their defaults. **One rejected record kept the strategy from starting.** Changed in HB-4.1: `MarketsRecorder` sets it aside with a log line and loads the others. |
 | Positions, orders, fills and the orders that were still tracked | No rule is applied when they are read. | Right. No change. |
+| Exchange order IDs that a connector gets at the start | The 2,000 oldest orders of the configuration and the market. A connector records a fill that it has missed only for an order it knows. | **A defect from before the merge.** With more than 2,000 orders in the database, the newest were missing after a restart, and such a fill of one of them was not recorded. Changed in HB-4.1: the connector gets the 2,000 orders that changed last and those that have not ended. |
 | Liquidity executor records of the fork | They have no `lp_provider`, which upstream requires. | They are set aside. The owner does not run this executor. |
 
 ## Order executor (audited in HB-2.2 and HB-2.3; owner decisions D2 and D4)
