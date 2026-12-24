@@ -9,7 +9,12 @@ from bidict import bidict
 
 from hummingbot.connector.exchange.mexc.mexc_exchange import MexcExchange
 from hummingbot.core.data_type.common import TradeType
-from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, DeductedFromReturnsTradeFee, TokenAmount
+from hummingbot.core.data_type.trade_fee import (
+    AddedToCostTradeFee,
+    DeductedFromReturnsTradeFee,
+    TokenAmount,
+    TradeFeeSchema,
+)
 from hummingbot.core.event.event_logger import EventLogger
 from hummingbot.core.event.events import MarketEvent
 
@@ -79,6 +84,8 @@ class TestMexcRebuiltFillCarriesItsFee(IsolatedAsyncioWrapperTestCase):
         self.assertEqual("OID99", fill.order_id)
         self.assertEqual("30000", fill.exchange_trade_id)
         self.assertEqual(1700000000, fill.timestamp)
+        # The commission is the whole fee: a percentage on top of it would be charged as well.
+        self.assertEqual(Decimal("0"), fill.trade_fee.percent)
         return fill
 
     async def test_buy_fee_is_added_to_the_cost(self):
@@ -89,6 +96,16 @@ class TestMexcRebuiltFillCarriesItsFee(IsolatedAsyncioWrapperTestCase):
         self.assertEqual([TokenAmount("USDT", Decimal("2.5"))], fill.trade_fee.flat_fees)
         self.assertEqual(
             Decimal("2.5"), fill.trade_fee.fee_amount_in_token("BTC-USDT", fill.price, fill.amount, "USDT"))
+
+    async def test_buy_fee_follows_the_configured_fee_schema(self):
+        # Set on this connector only: the schema loader writes an override into the shared default.
+        self.exchange._trade_fee_schema = TradeFeeSchema(buy_percent_fee_deducted_from_returns=True)
+
+        fill = await self._rebuild_fill(isBuyer=True, commission="0.00005", commissionAsset="BTC")
+
+        self.assertEqual(TradeType.BUY, fill.trade_type)
+        self.assertIsInstance(fill.trade_fee, DeductedFromReturnsTradeFee)
+        self.assertEqual([TokenAmount("BTC", Decimal("0.00005"))], fill.trade_fee.flat_fees)
 
     async def test_sell_fee_in_a_third_asset_is_deducted_from_the_returns(self):
         fill = await self._rebuild_fill(isBuyer=False, commission="0.75", commissionAsset="MX")

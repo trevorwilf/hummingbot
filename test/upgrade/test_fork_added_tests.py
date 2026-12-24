@@ -4,11 +4,15 @@ A merge can drop a test without a conflict, and a test that is gone cannot fail.
 """
 
 import ast
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# SHA-256 of the test IDs in upgrade/fork_added_tests.txt, in file order, joined by LF.
+FORK_ADDED_SHA256 = "f77a5f9589813676b5cf9449d3f173530c38f396fdd5d05b218cd91461a3edbe"
 
 
 def listed_tests(name):
@@ -56,6 +60,8 @@ class TestForkAddedTests(unittest.TestCase):
         fork_added = listed_tests("fork_added_tests.txt")
         self.assertEqual(2567, len(fork_added))
         self.assertEqual(2567, len(set(fork_added)))
+        # The counts alone would miss one test exchanged for another.
+        self.assertEqual(FORK_ADDED_SHA256, hashlib.sha256("\n".join(fork_added).encode("utf-8")).hexdigest())
 
     def test_a_lost_test_and_a_retired_test_that_is_back_are_found(self):
         source = (
