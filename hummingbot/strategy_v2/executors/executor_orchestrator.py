@@ -299,6 +299,11 @@ class ExecutorOrchestrator:
         self._pending_positions_warning_ts: float = 0.0
         # When it was last logged that an executor could not be stored, by executor ID
         self._not_stored_log_ts: Dict[str, float] = {}
+        # What stop() has ended and stored, by controller ID, for store_late_fills(): the order executors and the
+        # positions, and by executor ID the orders that its row and its position have counted
+        self._stopped_executors: Dict[str, List[OrderExecutor]] = {}
+        self._stored_positions: Dict[str, List[PositionHold]] = {}
+        self._stored_orders: Dict[str, List[Dict]] = {}
         self._initialize_cached_performance()
 
     def _initialize_cached_performance(self):
@@ -747,6 +752,7 @@ class ExecutorOrchestrator:
         for executor_id, error in self._add_done_executors_to_positions():
             self.logger().error(
                 f"What executor {executor_id} traded is missing from the stored positions.", exc_info=error)
+        self._keep_for_late_fills()
         # Store all positions and executors. Each store is independently guarded so one
         # failure cannot skip the other — held inventory must survive the restart.
         try:
@@ -759,6 +765,66 @@ class ExecutorOrchestrator:
             self.logger().error("Failed to store executors during shutdown.", exc_info=True)
         # Clear executors and trigger garbage collection
         self.active_executors.clear()
+
+    def _keep_for_late_fills(self):
+        """Note what stop() is about to store, because it lets go of it then. A second stop() finds nothing to add."""
+        for controller_id, executors_list in self.active_executors.items():
+            for executor in executors_list:
+                if isinstance(executor, OrderExecutor):  # no other executor takes a fill after its end
+                    self._stopped_executors.setdefault(controller_id, []).append(executor)
+                    self._stored_orders[self._executor_id(executor)] = getattr(executor, "_held_position_orders", [])
+        self._stored_positions.update(
+            {controller_id: positions for controller_id, positions in self.positions_held.items() if positions})
+
+    def await_late_fills(self):
+        """
+        Let the order executors that stop() has ended listen for fills again. An exchange can report the last fill of an
+        order until its connector is gone. Whoever calls this also calls store_late_fills(), and
+        stop_awaiting_late_fills() in the end.
+        """
+        for executors_list in self._stopped_executors.values():
+            for executor in executors_list:
+                executor.await_late_fills()
+
+    def stop_awaiting_late_fills(self):
+        """The connectors are gone, so nothing can fill any more."""
+        for executors_list in self._stopped_executors.values():
+            for executor in executors_list:
+                self._remove_last_listener(executor)
+
+    def store_late_fills(self):
+        """
+        Store an executor that stop() has stored, and its position, once more if it has got a fill since. The rows would
+        say less than the trades otherwise, and less than the controller has booked. Without such a fill this does
+        nothing.
+        """
+        late_executors = {}
+        for controller_id, executors_list in self._stopped_executors.items():
+            # An executor makes a new list for a late fill
+            late = [executor for executor in executors_list
+                    if executor._held_position_orders is not self._stored_orders[self._executor_id(executor)]]
+            if late:
+                late_executors[controller_id] = late
+        if not late_executors:
+            return
+        self.active_executors, self.positions_held = late_executors, dict(self._stored_positions)
+        try:
+            for executor_id, error in self._add_done_executors_to_positions():
+                self.logger().error(
+                    f"What executor {executor_id} traded at last is missing from the stored positions.", exc_info=error)
+            self._stored_positions = dict(self.positions_held)
+            self.store_all_positions()
+            for controller_id, executors_list in late_executors.items():
+                for executor in executors_list:
+                    try:
+                        MarketsRecorder.get_instance().store_or_update_executor(executor)
+                        self._stored_orders[self._executor_id(executor)] = executor._held_position_orders
+                    except Exception:
+                        self.logger().error(
+                            f"Failed to store what executor {self._executor_id(executor)} for controller "
+                            f"{controller_id} traded at last.", exc_info=True)
+        finally:
+            self.active_executors, self.positions_held = {}, {}
 
     def _end_with_known_fills(self, executor):
         """
@@ -864,8 +930,9 @@ class ExecutorOrchestrator:
                     if position_summary.amount == 0 and position.side is not None:
                         side = position.side
                     # Create a Position record (a new id will only be used for new positions)
+                    row_id = position.stored_id or str(uuid.uuid4())
                     position_record = Position(
-                        id=position.stored_id or str(uuid.uuid4()),
+                        id=row_id,
                         controller_id=controller_id,
                         connector_name=position_summary.connector_name,
                         trading_pair=position_summary.trading_pair,
@@ -878,8 +945,9 @@ class ExecutorOrchestrator:
                         realized_pnl_quote=position_summary.realized_pnl_quote,
                         cum_fees_quote=position_summary.cum_fees_quote,
                     )
-                    # Store or update the position in the database
-                    MarketsRecorder.get_instance().update_or_store_position(position_record)
+                    # Store or update the position in the database. With a late fill it goes into the same row again.
+                    stored_id = MarketsRecorder.get_instance().update_or_store_position(position_record)
+                    position.stored_id = stored_id or row_id
                 except Exception:
                     self.logger().error(
                         f"Failed to store position {position.connector_name}.{position.trading_pair} "
@@ -909,13 +977,15 @@ class ExecutorOrchestrator:
         for executors_list in self.active_executors.values():
             for executor in executors_list:
                 if isinstance(executor, OrderExecutor):
-                    try:
-                        executor.stop_awaiting_late_fills()
-                    except Exception:
-                        self.logger().exception(
-                            f"Executor {self._executor_id(executor)} could not remove its last listener.")
+                    self._remove_last_listener(executor)
         # Remove the executors from the list
         self.active_executors = {}
+
+    def _remove_last_listener(self, executor: OrderExecutor):
+        try:
+            executor.stop_awaiting_late_fills()
+        except Exception:
+            self.logger().exception(f"Executor {self._executor_id(executor)} could not remove its last listener.")
 
     def execute_action(self, action: ExecutorAction):
         """

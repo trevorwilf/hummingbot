@@ -214,7 +214,8 @@ class ControllerBase(RunnableBase):
     )
     """
 
-    # Whether on_stop() books fills. The strategy then waits a moment for late ones before it calls finish().
+    # Whether on_stop() books fills. The strategy then waits a moment for late ones before it calls finish(), and calls
+    # book_late_fills() for those that come even later.
     keeps_books: bool = False
 
     def __init__(self, config: ControllerConfigBase, market_data_provider: MarketDataProvider,
@@ -265,6 +266,19 @@ class ControllerBase(RunnableBase):
         self.final_booking = {"result": "nothing_to_book", "reason": None, "unresolved_orders": unresolved_orders}
         self.on_stop()
         return self.final_booking
+
+    def book_late_fills(self, executors_info: List[ExecutorInfo],
+                        unresolved_orders: List[Dict[str, str]]) -> Dict[str, Any]:
+        """
+        Book again, because the executors report something else than they did when finish() was called. An exchange can
+        report a trade, or the end of an order, until its connector is gone. on_stop() is not called again. A controller
+        that keeps books overrides this, and it must not count anything twice.
+
+        :param executors_info: All of the executors, as finish() gets them.
+        :param unresolved_orders: The orders that can still be open now.
+        :return: The same as finish().
+        """
+        raise NotImplementedError
 
     def set_startup_gate(self, gate: asyncio.Event):
         self._startup_gate = gate

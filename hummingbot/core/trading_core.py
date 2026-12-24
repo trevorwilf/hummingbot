@@ -67,8 +67,9 @@ class StopRecord:
     # The connectors that did not say which orders they track when they were asked last, so there can be more orders
     unread_connectors: FrozenSet[str] = frozenset()
     # How each controller has booked its last fills, by controller ID. The result is "booked", "nothing_to_book", or
-    # "failed" with a reason. unresolved_orders are those that could still be open at that moment. What they have filled
-    # since then is not in the books, also if the stop has cancelled them after all.
+    # "failed" with a reason. unresolved_orders are those that could still be open when it booked last, which is again
+    # after each of the later steps in which an order has filled or ended, until the connectors are gone. What they fill
+    # after that is not in the books. unavailable_fees, if there are any, names the executors with an estimated fee.
     bookings: Dict[str, Any] = field(default_factory=dict)
     # What went wrong, by the step in which it did
     errors: Dict[str, str] = field(default_factory=dict)
@@ -213,6 +214,8 @@ class TradingCore:
 
         # The stop that is running, or the last one. None as long as nobody has stopped the bot since its start.
         self.stop_record: Optional[StopRecord] = None
+        # The strategy that this stop has ended. Its controllers still book what fills until the connectors are gone.
+        self._stopped_strategy: Optional[StrategyV2Base] = None
         self._stop_lock = asyncio.Lock()
         # The stops that are running or wait for another one
         self._stop_requests: int = 0
@@ -592,6 +595,7 @@ class TradingCore:
             return False
 
         self.stop_record = None
+        self._stopped_strategy = None
         self._start_task = asyncio.ensure_future(
             self._run_start(strategy_name, strategy_config, strategy_file_name))
         try:
@@ -798,6 +802,7 @@ class TradingCore:
                 except asyncio.CancelledError:
                     record.note(self._INTERRUPTED_STEP, "interrupted before it had finished")
                     self._note_orders_in_flight(record)
+                    self._note_bookings()  # there may be no other stop after this one
                     raise
         finally:
             self._stop_requests -= 1
@@ -835,11 +840,10 @@ class TradingCore:
         """
         # Handle V2 strategy specific cleanup first
         if self.strategy and isinstance(self.strategy, StrategyV2Base):
-            try:
-                with self._required_step("The stop hook of the strategy"):
-                    await self.strategy.on_stop()
-            finally:  # the controllers have booked by then, also if the hook is interrupted soon after
-                self._note_bookings()
+            self._stopped_strategy = self.strategy
+            with self._required_step("The stop hook of the strategy"):
+                await self.strategy.on_stop()
+            self._note_bookings()
 
         # Stop strategy if running. If its start did not finish, it can be on the clock already, so it counts as running.
         self._strategy_running = self._strategy_running or self.strategy is not None
@@ -848,14 +852,28 @@ class TradingCore:
             self.stop_record.note(
                 "Stopping the strategy", None if is_stopped else "failed, see the log", is_required=True)
 
-        return True if skip_order_cancellation else await self.cancel_outstanding_orders()
+        if skip_order_cancellation:
+            return True
+        is_nothing_left = await self.cancel_outstanding_orders()
+        self._note_bookings()  # an order that it has cancelled can have filled before
+        return is_nothing_left
 
     def _note_bookings(self):
         """
-        Put into the record how every controller has booked its last fills. One that failed is an error that the user has
-        to know, but another stop could not repair it, so the stop is complete without it.
+        Let the controllers book what has filled since they did it last, and put into the record how that went. One that
+        failed is an error that the user has to know, but another stop could not repair it, so the stop is complete
+        without it.
         """
-        bookings = getattr(self.strategy, "controller_bookings", None) or {}
+        if self._stopped_strategy is None:
+            return
+        try:
+            self._stopped_strategy.book_late_fills()
+            error = None
+        except Exception as e:
+            self.logger().error(f"The last fills could not be booked: {e}", exc_info=True)
+            error = repr(e)
+        self.stop_record.note("Booking what filled at last", error)
+        bookings = getattr(self._stopped_strategy, "controller_bookings", None) or {}
         self.stop_record.bookings = dict(bookings)
         for controller_id, booking in bookings.items():
             self.stop_record.note(
@@ -892,6 +910,7 @@ class TradingCore:
             step = f"Removing the connector {name}"
             with self._required_step(step):
                 await self._close_connector(name)
+            self._note_bookings()  # it can have reported a fill until now
             # One that is still there can still report a fill
             if step in record.failed_steps and name in self.connector_manager.connectors:
                 is_recorder_needed = True
@@ -923,6 +942,9 @@ class TradingCore:
                     self.markets_recorder = None
 
         # Clear strategy references
+        if self._stopped_strategy is not None and not self.connector_manager.connectors:
+            self._stopped_strategy.stop_awaiting_late_fills()
+            self._stopped_strategy = None
         self.strategy = None
         self.strategy_name = None
         self.strategy_config_map = None

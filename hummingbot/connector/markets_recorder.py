@@ -368,7 +368,8 @@ class MarketsRecorder:
             session.add(position)
             session.commit()
 
-    def update_or_store_position(self, position: Position):
+    def update_or_store_position(self, position: Position) -> str:
+        """Returns the id of the row, which can be another one than the position came with."""
         with self._sql_manager.get_new_session() as session:
             # A position that was loaded from a row comes back with the id of that row, on whichever side it is now
             existing_position = session.query(Position).filter(Position.id == position.id).first()
@@ -398,7 +399,9 @@ class MarketsRecorder:
                 # Insert new position
                 session.add(position)
 
+            row_id = (existing_position or position).id  # the commit would make it read the row again
             session.commit()
+            return row_id
 
     def store_controller_config(self, controller_config: ControllerConfigBase):
         with self._sql_manager.get_new_session() as session:

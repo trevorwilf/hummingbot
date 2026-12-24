@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from decimal import Decimal
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -333,6 +333,8 @@ class StrategyV2Base(StrategyPyBase):
         self._stopped_executors: Dict[str, List] = {}
         # How each controller has booked its last fills, by controller ID (see ControllerBase.finish)
         self.controller_bookings: Dict[str, Dict[str, Any]] = {}
+        # What these bookings go by, by controller ID (see _read_stopped_executors)
+        self._booked_reports: Dict[str, Tuple[List[ExecutorInfo], List[Dict[str, str]], List[str]]] = {}
         self.mqtt_enabled = False
         self._pub: Optional[ETopicPublisher] = None
 
@@ -447,17 +449,22 @@ class StrategyV2Base(StrategyPyBase):
         """
         Called when the strategy is stopped. Every step relies on the ones before it:
 
-        1. From the first moment on, no new action is carried out.
+        1. From the first moment on, no new action is carried out, and a running executor places no order.
         2. The control loop of every controller ends.
         3. The executors stop, and their orders are cancelled.
         4. Every controller gets the final information about its executors, and books what they have filled.
         5. Only then does the market data provider stop, because the booking reads the wallet and the clock with it.
 
         A stop can be interrupted before it has finished. The next one calls this again, and it does what is left.
+        An order can still fill after this, until its connector is gone (see book_late_fills).
         """
         self._is_stop_triggered = True
         if self.listen_to_executor_actions_task:
             self.listen_to_executor_actions_task.cancel()
+        # An executor that has no order at this moment would place one while the control loops of the controllers end
+        for executors in self.executor_orchestrator.active_executors.values():
+            for executor in executors:
+                executor.is_paused = True
 
         await self._end_control_loops()
 
@@ -485,10 +492,12 @@ class StrategyV2Base(StrategyPyBase):
         except Exception:  # nobody calls this again after an error, only after an interruption
             self._finish_controllers()
             raise
+        self.executor_orchestrator.await_late_fills()  # at once, so that no fill gets lost in between
         try:
             await self._wait_for_late_fills()
         finally:  # an interruption may be the end, and there is nothing left to do but to book
             self._finish_controllers()
+            self.book_late_fills()  # the rows of the executors are older than the wait
 
         self.market_data_provider.stop()
         self.executor_orchestrator.store_all_executors()
@@ -558,18 +567,9 @@ class StrategyV2Base(StrategyPyBase):
         for controller_id, controller in list(self.controllers.items()):
             if controller_id in self.controller_bookings:
                 continue
-            executors_info, unresolved_orders, errors = [], [], []
-            for executor in self._stopped_executors.get(controller_id, []):
-                try:
-                    executor._attach_missed_orders()  # it also takes note of a fill that came after the executor ended
-                    unresolved_orders.extend(self._orders_left_open(executor))
-                    executors_info.append(executor.executor_info)
-                except Exception as e:
-                    self.logger().error(
-                        f"What executor {executor.config.id} of controller {controller_id} has filled cannot be read.",
-                        exc_info=True)
-                    if controller.keeps_books:
-                        errors.append(f"executor {executor.config.id} cannot be read: {e!r}")
+            reports = self._booked_reports[controller_id] = self._read_stopped_executors(controller_id)
+            executors_info, unresolved_orders, errors = reports
+            errors = list(errors) if controller.keeps_books else []
             try:
                 booking = controller.finish(executors_info, unresolved_orders)
             except Exception as e:
@@ -581,6 +581,59 @@ class StrategyV2Base(StrategyPyBase):
                     errors.append(booking["reason"])
                 booking = {**booking, "result": "failed", "reason": "; ".join(errors)}
             self.controller_bookings[controller_id] = booking
+
+    def book_late_fills(self):
+        """
+        An order can fill until its connector is gone: while the rest of the orders are cancelled, and while the
+        connectors are closed. TradingCore calls this after each of these steps. It brings the rows of the executors and
+        their positions up to date, and every controller that has finished and keeps books repeats its booking, if its
+        executors report something new. Without that, this changes nothing.
+        """
+        self.executor_orchestrator.store_late_fills()
+        for controller_id, controller in list(self.controllers.items()):
+            earlier_reports = self._booked_reports.get(controller_id)
+            # If an executor could not be read, nobody knows how much of it is booked. That is in the result already.
+            if not controller.keeps_books or earlier_reports is None or earlier_reports[2]:
+                continue
+            reports = self._read_stopped_executors(controller_id)
+            if reports == earlier_reports:
+                continue
+            self._booked_reports[controller_id] = reports
+            executors_info, unresolved_orders, errors = reports
+            earlier = booking = self.controller_bookings[controller_id]
+            reasons = [earlier["reason"], *errors]
+            if not errors:
+                try:
+                    booking = controller.book_late_fills(executors_info, unresolved_orders)
+                    reasons.append(booking["reason"])
+                except Exception as e:
+                    self.logger().error(f"Controller {controller_id} cannot book a late fill.", exc_info=True)
+                    reasons.append(repr(e))
+            # What was booked before stays booked, and what has failed before was a failure
+            reason = "; ".join(dict.fromkeys(reason for reason in reasons if reason)) or None
+            has_booked = "booked" in (earlier["result"], booking["result"])
+            self.controller_bookings[controller_id] = {
+                **booking, "reason": reason,
+                "result": "failed" if reason else "booked" if has_booked else booking["result"]}
+
+    def stop_awaiting_late_fills(self):
+        """Nothing can fill any more, because the connectors are gone. TradingCore calls this at the end of a stop."""
+        self.executor_orchestrator.stop_awaiting_late_fills()
+
+    def _read_stopped_executors(self, controller_id: str) -> Tuple[List[ExecutorInfo], List[Dict[str, str]], List[str]]:
+        """What the executors of a controller report, which of their orders can still fill, and who cannot be read."""
+        executors_info, unresolved_orders, errors = [], [], []
+        for executor in self._stopped_executors.get(controller_id, []):
+            try:
+                executor._attach_missed_orders()  # it also takes note of a fill that came after the executor ended
+                unresolved_orders.extend(self._orders_left_open(executor))
+                executors_info.append(executor.executor_info)
+            except Exception as e:
+                self.logger().error(
+                    f"What executor {executor.config.id} of controller {controller_id} has filled cannot be read.",
+                    exc_info=True)
+                errors.append(f"executor {executor.config.id} cannot be read: {e!r}")
+        return executors_info, unresolved_orders, errors
 
     @staticmethod
     def _orders_left_open(executor) -> List[Dict[str, str]]:

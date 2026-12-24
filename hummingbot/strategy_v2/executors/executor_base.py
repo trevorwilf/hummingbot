@@ -94,6 +94,8 @@ class ExecutorBase(RunnableBase):
         # it is in the quote asset (see _known_fee).
         self._fees: Dict[Tuple[str, str, bool], Tuple[Decimal, bool]] = {}
         self._last_warning_timestamp: Optional[float] = None
+        # The stop of the bot sets this. A running executor then places no order any more, and waits to be stopped.
+        self.is_paused: bool = False
         self.connectors = {connector_name: connector for connector_name, connector in strategy.connectors.items() if
                            connector_name in connectors}
 
@@ -248,8 +250,9 @@ class ExecutorBase(RunnableBase):
             self.stop()
         while not self.terminated.is_set():
             try:
-                await self.control_task()
-                self.evaluate_max_retries()
+                if not (self.is_paused and self._status == RunnableStatus.RUNNING):
+                    await self.control_task()
+                    self.evaluate_max_retries()
             except Exception as e:
                 self.logger().error(e, exc_info=True)
             finally:

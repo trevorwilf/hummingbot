@@ -1771,6 +1771,8 @@ class RangeInventoryLadderController(ControllerBase):
         self._accounting_degraded: bool = False
         self._state_io_failures: int = 0
         self._last_state_error: str = ""  # why the last commit that failed did so
+        # The executors whose whole fee the final booking could not know, so that it took an estimate.
+        self._unavailable_fees: List[str] = []
 
         # Same-pair orders present in the connector but absent from this controller's live
         # executors are an ownership break, not spare wallet inventory. This is the exact
@@ -4427,14 +4429,28 @@ class RangeInventoryLadderController(ControllerBase):
 
     def _orders_left_open(self, progress: Any) -> List[Dict[str, str]]:
         """The orders that the stop of the bot could not resolve, each with what `progress` (see
-        booked_fill_progress) has of its executor."""
+        booked_fill_progress) has of its executor. An order that an earlier stop has left open is still
+        one of them as long as the connector follows it. No executor of this run has it, so it keeps
+        what was known of it then."""
         progress = progress if isinstance(progress, dict) else {}
         orders = []
         for order in self.unresolved_orders:
             entry = progress.get(order["executor_id"]) or {}
             orders.append({**order, **{f"booked_{key}": str(entry.get(key, "0"))
                                        for key in ("base", "quote", "fees")}})
+        of_this_run = {order["executor_id"] for order in orders} | {executor.id for executor in self.executors_info}
+        orders.extend(order for order in self._state.get("unresolved_orders") or []
+                      if order["executor_id"] not in of_this_run and self._is_still_tracked(order))
         return orders
+
+    def _is_still_tracked(self, order: Dict[str, str]) -> bool:
+        """Whether the connector still follows an order from before this run: it takes over the open and
+        the lost ones when it starts. If the connector cannot say so, nobody has resolved the order."""
+        try:
+            tracker = self.market_data_provider.get_connector(order["connector"])._order_tracker
+            return order["order_id"] in tracker.all_updatable_orders
+        except Exception:
+            return True
 
     def _write_purse_at_last(self) -> Optional[str]:
         """The last chance of this run to write what the purse journal lacks. Returns why it still
@@ -4469,10 +4485,12 @@ class RangeInventoryLadderController(ControllerBase):
 
         is_final: the bot is being stopped and every executor has ended. The orders that could not
         be resolved are then kept in the same commit under "unresolved_orders" (OPTIONAL as well),
-        in place of those of the stop before.
+        in place of those of the stop before that are resolved now.
         """
         if not self._state.get("initialized"):
             return
+        if is_final:
+            self._unavailable_fees = []
 
         base_asset, quote_asset = split_hb_trading_pair(self.config.trading_pair)
         owned_quote = self._d(self._state.get("owned_quote"), "0")
@@ -4550,6 +4568,11 @@ class RangeInventoryLadderController(ControllerBase):
             exec_base, exec_quote, exec_fees, alt_fees = self._sample_order_execution(
                 executor, quote_asset, base_asset, is_final
             )
+            if is_final and exec_base > Decimal("0") and executor.custom_info.get("cum_fees_quote", "0") is None:
+                # The executor cannot convert a part of its fee. The sample has an estimate then, which
+                # must not be less than the part that is known, and final_booking says what it is.
+                exec_fees = max(exec_fees, self._d(executor.cum_fees_quote, "0"))
+                self._unavailable_fees.append(eid)
 
             entry = progress.get(eid) or {}
             booked_base = self._d(entry.get("base"), "0")
@@ -4894,14 +4917,27 @@ class RangeInventoryLadderController(ControllerBase):
         never wedge shutdown; an unbooked trailing fill is caught on resume by checkpoint drift.
 
         When the BOT stops, finish() calls this instead, once every executor has ended, with their
-        final executors_info and the orders that could not be resolved. final_booking then says how
-        it went: a state or a purse that could not be written is a failure, with the reason."""
-        is_final = self.unresolved_orders is not None
-        failures: List[str] = []
+        final executors_info and the orders that could not be resolved."""
         try:
             super().on_stop()
         except Exception:
             self.logger().error(f"{self.config.id}: base on_stop failed", exc_info=True)
+        self._book_at_the_stop()
+
+    def book_late_fills(self, executors_info: List[ExecutorInfo],
+                        unresolved_orders: List[Dict[str, str]]) -> Dict[str, Any]:
+        """The booking of on_stop once more. The amounts of an executor are cumulative, so only what
+        it has filled since is booked."""
+        self.executors_info = executors_info
+        self.unresolved_orders = unresolved_orders
+        self._book_at_the_stop()
+        return self.final_booking
+
+    def _book_at_the_stop(self) -> None:
+        """The booking and save pass of on_stop. If the bot is being stopped, final_booking says how it
+        went: a state or a purse that could not be written is a failure, with the reason."""
+        is_final = self.unresolved_orders is not None
+        failures: List[str] = []
         try:
             if not self._state.get("initialized"):
                 return
@@ -4945,10 +4981,16 @@ class RangeInventoryLadderController(ControllerBase):
                 "reason": "; ".join(failures) or None,
                 "unresolved_orders": self._orders_left_open(self._state.get("booked_fill_progress")),
             }
-            if self.unresolved_orders:
+            if self.final_booking["unresolved_orders"]:
                 self.logger().warning(
-                    f"{self.config.id}: these orders can still be open, and the bot has stopped. What they "
-                    f"fill from now on is not in the ledger: {self.final_booking['unresolved_orders']!r}"
+                    f"{self.config.id}: these orders can still be open, and the bot is being stopped. What they "
+                    f"fill after that is not in the ledger: {self.final_booking['unresolved_orders']!r}"
+                )
+            if self._unavailable_fees:
+                self.final_booking["unavailable_fees"] = self._unavailable_fees
+                self.logger().warning(
+                    f"{self.config.id}: the whole fee of these executors is not available, because a part of it "
+                    f"cannot be converted. The ledger has an estimate for it: {self._unavailable_fees!r}"
                 )
 
     def _update_ledger_from_completed_executors(self):
