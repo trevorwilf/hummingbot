@@ -210,6 +210,21 @@ The brief names the first three. HB-3.3 found the others. They were there before
 - `strategy_v2_base.py`, `_collect_initial_positions`: with a configuration that is not a `StrategyV2ConfigBase` it logs an error, which has no effect.
 - `strategy_v2_base.py`, `on_stop`: a second call raises an error at its very end if MQTT is on, because the publisher is gone. Everything is stored by then.
 
+### Known weaknesses of stopping a bot, left as they are
+
+HB-4.2 was closed by the operator after its fourth fix round. What its last review still names:
+
+- Two commands at the same moment (P2-006, P2-V002): a start or a second stop that comes in through MQTT and is still queued when a stop ends can run after it. The owner works
+  alone and sends one command at a time.
+- A public stream that is already disconnecting when the connector is restarted, and whose disconnect fails, is not named in the record (P2-V003). The process ends anyway.
+- An order that is cancelled before the exchange has acknowledged its creation can stay as open in the saved market state if another order's event saved that state in between (P2-R3-002).
+  The next start asks the exchange for it and closes it.
+- A stop that is told **not** to cancel orders (P2-R4-001): an order whose FILLED status arrived within the last five seconds, with a trade message still missing, can stay open
+  in the database. The next start recovers its trades.
+- A record that was written again after a failed database write (P2-R4-002, P2-R4-003) can show the time and status of the creation, or a later cumulative quantity in its lifecycle row.
+  The fills themselves are right.
+- Kraken can start one balance request after its shutdown (P2-R4-004). The owner trades on NonKYC.
+
 ### Known weaknesses of the MQTT bridge, left as they are
 
 HB-4.1 found these in `hummingbot/remote_iface/mqtt.py`. They were there before the merge, and the brief does not name them.
