@@ -44,11 +44,10 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 | Phase | Clears | Pre-existing at fork tip | Fails in upstream alone | New in the merge | Total |
 |---|---|---|---|---|---|
-| HB-2.3 | OrderExecutor accounting | 0 | 0 | 2 | 2 |
 | HB-3.1 | PositionExecutor | 0 | 0 | 5 | 5 |
 | HB-3.2 | Grid, DCA, XEMM, arbitrage, simulator | 0 | 0 | 4 | 4 |
 | HB-3.3 | Orchestrator and strategy base | 0 | 0 | 3 | 3 |
-| **All** | | 0 | 0 | 14 | 14 |
+| **All** | | 0 | 0 | 12 | 12 |
 
 ## Not run by the gate at all
 
@@ -65,7 +64,18 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 - 99 tests that passed at the fork tip are absent from the staged merge. All are accounted for: 50 were removed or renamed by upstream, 25 cover the AscendEx candle feed that upstream deleted, and 24 are the retired `pmm_mister` tests moved to `patches/unapplied/`.
 - HB-3.3, position profit and fees: the fork subtracts `cum_fees_quote` from a position's realized profit in the performance report, because `PositionHold` accumulates realized profit gross of fees. Upstream reports the same number without the deduction, under a comment that says it is already net. The staged merge keeps the fork's deduction, so upstream's `test_lp_volume_survives_position_hold_archival_and_reload` fails by exactly the fee. Establish which is right from `_process_order` and the stored amounts before changing either; do not drop the deduction just to make that test pass.
 - HB-3.1: upstream now rejects a zero stop loss, take profit or trailing stop when the config is built. The fork's controllers lift a zero barrier to a floor afterwards. Decide where the floor belongs so that a zero can neither be traded with nor stop a controller from starting.
-- HB-2.3, a fee that has no conversion rate: `InFlightOrder.cumulative_fee_paid` logs the error and returns the part it could convert, which is zero for a single such fee. The executors add that number to their totals, and the held orders they store carry it. The recorder does not use it: it stores the fee of a fill, and since HB-2.1 the fee totals of a saved order, as unavailable.
+- HB-3.3, a saved position goes back into its own row (HB-2.3): `ExecutorOrchestrator.store_all_positions` looked for the row by controller, connector, pair and side. A spot position that had changed sides since it was loaded was therefore saved as a second row, the old row stayed, and the next start loaded both: every fill up to the last restart then counted twice in volume, fees, profit and amount. `PositionHold.stored_id` now keeps the ID of the row, and `MarketsRecorder.update_or_store_position` looks for that ID first. Two things are left for HB-3.3. A database that already has a BUY and a SELL row for one spot pair keeps both, because the rows do not say which one is stale. And a new position without a row, such as one seeded from the wallet, is still saved over a loaded position of the same controller, pair and side.
+- HB-3.3, what else HB-2.3 changed in `hummingbot/strategy_v2/executors/executor_orchestrator.py`, because a fill was lost or counted twice there:
+  - A flat position is saved under the side it is held under. It was always saved as a BUY, so the closed short of a hedge and a new long shared one row, and one of the two was lost at the next start.
+  - Known weakness, left as it was before the merge: the amount columns of a saved position keep six decimals and cut off the rest, so a restart can change its entry price, and with it the profit, by what the seventh decimal is worth. For a large amount of a cheap token that is more than a rounding error. The fill records keep six decimals too; only the held orders in the record of the executor have the full amounts. No column is added for it, and the difference is neither booked as profit nor stored elsewhere.
+  - `store_executor` updates the positions before it stores the executor. An executor that was stored before any report had been made was counted by nothing afterwards. If the update fails, the executor is not stored yet.
+  - `store_executor` does not store an order executor while it is stopping, nor in the first 300 seconds after its end if it has placed an order. The strategy stores the executors with the oldest creation time first, so one with an old order was stored on the next tick, and a fill reported after that reached no position. The tracker takes such a fill for 30 seconds, and a connector searches the trade history every two minutes. The strategy asks again on every tick; until then the executor stays in the reports.
+  - The held orders of an order executor are read again for every report, and `PositionHold` counts only what is new of an order. The order executor goes on listening for fills after it has ended, because the tracker takes them for another 30 seconds. All other executors are still read once.
+  - A bot stop does not wait for late fills: `store_all_executors` stores every executor at once. When an order executor is dropped, by a stop or by `store_executor`, `stop_awaiting_late_fills` removes its last listener. That must not be left to the garbage collector: `PubSub.c_trigger_event` looks for dead listeners only before it calls them, and calls one that dies in between without a check, which can crash the bot. `PubSub` itself is unchanged.
+  - However often a report is made, volume, fees and total profit are the same. How the total is divided into realized and unrealized profit can depend on the order in which the fills became known, for example when a late fill follows a sale.
+  - Known weakness: a fill that is reported after the executor was stored, which is 300 seconds after its end at the earliest, or after the bot stopped, reaches no position. The recorder still stores the fill itself. HB-5 reduces this in the NonKYC connector, which will not finish an order while fills are missing. Also left as it is: `store_executor` still accepts an executor of another type that is shutting down.
+- The profit of a running order executor (HB-2.3): `net_pnl_quote` was always zero, so the fees and the price change of its fills appeared only once it had ended. It is now the value of the fills at the mid price less their cost and the known fees, and zero again once a position has them. `is_trading` stays False as before, because the controllers refresh and stop only executors that are not trading.
+- HB-3.1, HB-3.2 and HB-3.3, a fee that has no conversion rate: `InFlightOrder.cumulative_fee_paid` logs the error and returns the part it could convert, which is zero for a single such fee. The recorder stores such a fee as unavailable. Since HB-2.3 the order executor names no `cum_fees_quote` in `custom_info` then, and its held order has no `cumulative_fee_paid_quote` but the part it could convert, as `known_fee_paid_quote`, with a warning. It converts the fee of each fill once, by the rule of the recorder and at the same moment, when the fill is reported: neither a later rate nor the time of a report changes anything, and a fee that had no rate then stays unavailable. Each charge of a fee is converted on its own, so one without a rate does not hide the others. The other executors still store the part as if it were the whole. The fee total of a position, of a report and the public `cum_fees_quote` of every executor must be a number, so there only the known part counts.
 - HB-3.2b, the XEMM executor when a rate is missing: `get_tx_cost_in_asset` still answers zero for a network fee it cannot convert, so a trade can look cheaper than it is. HB-2.1 left it alone on the operator's instruction, because a correct answer also needs the executor to keep an order it is cancelling. HB-3.2b does both.
 
 - A lost order (HB-2.2): when the order tracker gives up looking for an order it reports a failure (or a completion, if the order is nearly complete) but keeps it among its lost orders. Later it drops the order without an event and without the reason: cancelled, filled, or once more not found. The connector decides and the order executor waits: while the order is among the lost orders, the executor keeps it, places no replacement and counts no failure. When the connector has dropped it from there, that is the final answer: the executor takes the amounts filled so far, counts one failed attempt and goes on. The executor only reads the tracker and never changes it.
@@ -256,14 +266,31 @@ The contract also decides two expectations in tests that were not quarantined:
 | `test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestShutdownWithAnIndeterminateOrder::test_it_force_stops_once_the_bound_is_reached` | new in the merge | Upstream test of the executor-level forced stop that owner decision D2 removes. | AssertionError: None != <CloseType.FAILED: 8> |
 | `test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestShutdownWithAnIndeterminateOrder::test_it_waits_before_forcing` | new in the merge | Upstream test of the executor-level forced stop that owner decision D2 removes. | AssertionError: 0 != 1 |
 
-## Full list
+### Cleared by the brief's HB-2.3, OrderExecutor accounting (2)
 
-### HB-2.3 OrderExecutor accounting
+- `test_position_hold_public_filled_zero_but_custom_info_populated` pinned the fork's old rule that a held executor
+  reports a volume and fees of zero. The owner's decision D4 wants the amounts actually traded. The test keeps its name
+  and expects the real amounts, and its docstring says why. `test_fill_accounting.py` proves that they are still counted
+  once.
+- `test_limit_chaser_order_refresh` failed because of its mock. The order tracker of a connector is created in the
+  constructor, so a mock made from the class has none, while every exchange connector does. The test now gives its mock a
+  real tracker with the order in it; no assertion changed.
+
+`test_filled_amount_quote` was not quarantined. The executor now adds up the quote amounts its orders report instead of
+multiplying quantity and price, so the mock order of that test carries its quote amount too.
+
+The review of HB-2.3 changed the input of four tests in that file; no assertion was loosened. The executor now
+converts the fee of each fill itself, so `_make_filled_tracked_order`, which three tests use, builds a real order with one
+fill instead of a mock with a fee total. `test_force_stop_with_position_hold_holds_fills` had two orders that were called
+filled and partly filled but had executed nothing. Only an executed amount is held now, so both have one, and the test
+also checks the amounts.
 
 | Test | Class | Why | First line of the failure |
 |---|---|---|---|
 | `test/hummingbot/strategy_v2/executors/order_executor/test_order_executor.py::TestOrderExecutor::test_limit_chaser_order_refresh` | new in the merge | Order executor accounting after the merge. | AttributeError: Mock object has no attribute '_order_tracker' |
 | `test/hummingbot/strategy_v2/executors/order_executor/test_order_executor.py::TestOrderExecutor::test_position_hold_public_filled_zero_but_custom_info_populated` | new in the merge | Order executor accounting after the merge. | AssertionError: <MagicMock name='mock.average_executed_pr[66 chars]560'> != Decimal('0') |
+
+## Full list
 
 ### HB-3.1 PositionExecutor
 

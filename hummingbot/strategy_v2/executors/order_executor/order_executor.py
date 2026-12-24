@@ -1,18 +1,21 @@
 import asyncio
 import copy
 import logging
+from dataclasses import replace
 from decimal import Decimal
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.gateway.gateway_base import GatewayBase
+from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
+    MarketEvent,
     MarketOrderFailureEvent,
     OrderCancelledEvent,
     OrderFilledEvent,
@@ -40,12 +43,21 @@ class _OrderFromCompletion(InFlightOrder):
             return None
         return self.executed_amount_quote / self.executed_amount_base
 
+    @property
+    def is_missing_fills(self) -> bool:
+        fills = self.order_fills.values()
+        return not fills or sum(fill.fill_base_amount for fill in fills) < self.executed_amount_base
+
 
 class OrderExecutor(ExecutorBase):
     _logger = None
 
     # Warn about delayed shutdowns without abandoning possibly-live exchange orders.
     _SHUTDOWN_TIMEOUT_S = 30.0
+
+    # How long after its end the executor is kept for a fill that is reported late. The order tracker
+    # takes one for 30 seconds, and a connector searches the trade history every two minutes.
+    _LATE_FILL_WAIT_S = 300.0
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -74,6 +86,9 @@ class OrderExecutor(ExecutorBase):
         self._partial_filled_orders: list[TrackedOrder] = []
         # Fills that only an event reported, by order ID (see _keep_event_fill).
         self._event_fills: Dict[str, InFlightOrder] = {}
+        # The known fee of each fill and whether that is all of it, by order ID, trade ID and whether
+        # it is in the quote asset (see _known_fee).
+        self._fees: Dict[Tuple[str, str, bool], Tuple[Decimal, bool]] = {}
         # The last order the connector reported while it was lost. The connector drops such an
         # order without an event, so this outlives its place among the lost orders.
         self._lost_order_id: Optional[str] = None
@@ -123,11 +138,12 @@ class OrderExecutor(ExecutorBase):
     @property
     def filled_amount_quote(self) -> Decimal:
         """
-        Get the filled amount in quote currency.
+        Get the filled amount in quote currency. It is what the orders themselves report, which is
+        also what the held orders, the position and custom_info carry (owner decision D4).
 
         :return: The filled amount in quote currency.
         """
-        return self.executed_amount_base * self.average_executed_price
+        return sum((order.executed_amount_quote for order in self._orders_with_fills), Decimal("0"))
 
     async def control_task(self):
         """
@@ -182,8 +198,13 @@ class OrderExecutor(ExecutorBase):
         fills (that is a position executor's job), so any filled quantity is always
         terminated as a POSITION_HOLD rather than silently dropped from the store.
 
+        A stop that arrives after the executor has ended changes nothing. Its control loop is
+        gone, so it would stay SHUTTING_DOWN, and be counted next to the position it became.
+
         :return: None
         """
+        if self.is_closed:
+            return
         if not keep_position:
             self.logger().warning(
                 f"Executor {self.config.id}: keep_position=False is not supported by "
@@ -197,15 +218,15 @@ class OrderExecutor(ExecutorBase):
     def _collect_held_position_orders(self) -> List[Dict]:
         """Snapshot residual exposure for a forced stop at the shutdown deadline.
 
-        Same fills control_shutdown_process would retain: the tracked order if
-        filled, plus any partial fills from renewals. An order the connector lost, or
-        whose state is unknown, is no longer open; what it has filled is retained too.
+        Every order with fills, each once: the partial fills from renewals and the current
+        order. The current one counts in any state, also while it is open or its cancel is
+        not confirmed, because after a forced stop nothing records its fills any more. Only what
+        it executed counts: the tracker can call an order filled without having a fill of it.
         """
         held = list(self._held_position_orders)
         seen = {order.get("client_order_id") for order in held}
         candidates = list(self._partial_filled_orders)
-        if self._order and (self._order.is_filled or (
-                not self._order.is_open and self._executed_base(self._order) > Decimal("0"))):
+        if self._order and self._executed_base(self._order) > Decimal("0"):
             candidates.append(self._order)
         for tracked in candidates:
             if tracked.order_id not in seen:
@@ -291,27 +312,91 @@ class OrderExecutor(ExecutorBase):
                 "executed_amount_base": str(tracked.executed_amount_base),
                 "executed_amount_quote": str(tracked.executed_amount_quote),
             }
-        if order is not None and "cumulative_fee_paid_quote" not in record:
-            # The position adds up this fee and takes a missing one for zero. A Gateway order
-            # leaves it out of its JSON.
-            try:
-                record["cumulative_fee_paid_quote"] = float(self._fee_in_quote(order))
-            except Exception:
-                self.logger().warning(f"The fee of held order {tracked.order_id} is not available.", exc_info=True)
+        if order is not None:
+            # The position adds up the quote fee, and a Gateway order leaves it out of its JSON. The
+            # JSON of any other order has only the part of its fee that could be converted, which is
+            # zero for a single fee without a rate. A total that is not known is left out instead,
+            # and the part that is known has a name of its own.
+            for asset, to_quote in (("base", False), ("quote", True)):
+                known, is_complete = self._known_fee(order, to_quote)
+                record.pop(f"cumulative_fee_paid_{asset}", None)
+                if is_complete:
+                    record[f"cumulative_fee_paid_{asset}"] = float(known)
+                else:
+                    record[f"known_fee_paid_{asset}"] = float(known)
+                    self.logger().warning(
+                        f"The fee of held order {tracked.order_id} is not available in its {asset} asset. "
+                        f"The known part of it is {known}.")
         return record
 
+    def _known_fee(self, order: InFlightOrder, to_quote: bool) -> Tuple[Decimal, bool]:
+        """
+        What is known of the fee of the order, in its quote or its base asset, and whether that is
+        all of it. A fee without a rate is not available, and not zero.
+
+        A fee is converted once, when its fill is reported (see _convert_new_fees). Neither a later
+        rate nor the time of a report changes what a fill has cost, and a fee that had no rate then
+        stays unavailable, as it does in the record of the fill.
+        """
+        known = Decimal("0")
+        is_complete = not (isinstance(order, _OrderFromCompletion) and order.is_missing_fills)
+        for trade_id, fill in order.order_fills.items():
+            key = (order.client_order_id, trade_id, to_quote)
+            if key not in self._fees:
+                self._fees[key] = self._convert_fee(order, fill, to_quote)
+            fee, is_whole_fee = self._fees[key]
+            known += fee
+            is_complete = is_complete and is_whole_fee
+        return known, is_complete
+
     @staticmethod
-    def _fee_in_quote(order: InFlightOrder) -> Decimal:
+    def _convert_fee(order: InFlightOrder, fill: TradeUpdate, to_quote: bool) -> Tuple[Decimal, bool]:
         """
-        The fee of every fill of the order. Unlike InFlightOrder.cumulative_fee_paid, which leaves
-        out a fee it cannot convert, this raises: such a fee is not available, and not zero.
+        The part of the fee of one fill that can be converted, by the rule of the recorder, and
+        whether that is all of it. One fill can be charged in several assets, so each charge is
+        converted on its own: one without a rate must not hide the others.
         """
-        return sum((fill.fee.fee_amount_in_token(
-            trading_pair=order.trading_pair,
-            price=fill.fill_price,
-            order_amount=fill.fill_base_amount,
-            token=order.quote_asset,
-        ) for fill in order.order_fills.values()), Decimal("0"))
+        known, is_complete = Decimal("0"), True
+        try:
+            charges = [replace(fill.fee, flat_fees=[])]
+            charges.extend(
+                replace(fill.fee, percent=Decimal("0"), flat_fees=[flat_fee]) for flat_fee in fill.fee.flat_fees)
+        except Exception:  # not a fee at all
+            return known, False
+        for charge in charges:
+            try:
+                amount = MarketsRecorder._convert_fee(
+                    trade_fee=charge,
+                    trading_pair=order.trading_pair,
+                    price=fill.fill_price,
+                    amount=fill.fill_base_amount,
+                    to_quote=to_quote,
+                )
+                if not amount.is_finite():
+                    raise ValueError(f"the result is {amount}")
+                known += amount
+            except Exception:
+                is_complete = False
+        return known, is_complete
+
+    def _convert_new_fees(self, order_id: str):
+        """
+        Convert the fee of a fill of one of our orders as soon as it is reported. The recorder does so
+        on the same event, so both use the same rate, and it does not matter who asks for it when.
+        """
+        for tracked in self._orders_with_fills:
+            if tracked.order_id == order_id and tracked.order is not None:
+                self._known_fee(tracked.order, to_quote=True)
+                self._known_fee(tracked.order, to_quote=False)
+
+    def _known_quote_fee(self, tracked: TrackedOrder) -> Tuple[Decimal, bool]:
+        if tracked.order is None:
+            return Decimal("0"), True
+        return self._known_fee(tracked.order, to_quote=True)
+
+    def _is_fee_available(self) -> bool:
+        """Whether the fee of every known fill can be expressed in the quote currency."""
+        return all(self._known_quote_fee(tracked)[1] for tracked in self._orders_with_fills)
 
     @property
     def _orders_with_fills(self) -> List[TrackedOrder]:
@@ -339,8 +424,9 @@ class OrderExecutor(ExecutorBase):
                 return tracked
             order = copy.copy(order)
             order.order_fills = {**order.order_fills, **missing}
-            order.executed_amount_base += sum(fill.fill_base_amount for fill in missing.values())
-            order.executed_amount_quote += sum(fill.fill_quote_amount for fill in missing.values())
+            if not isinstance(order, _OrderFromCompletion):  # whose totals include every fill
+                order.executed_amount_base += sum(fill.fill_base_amount for fill in missing.values())
+                order.executed_amount_quote += sum(fill.fill_quote_amount for fill in missing.values())
         complete = TrackedOrder(tracked.order_id)
         complete.order = order
         return complete
@@ -515,6 +601,60 @@ class OrderExecutor(ExecutorBase):
         self.update_tracked_order_with_order_id(event.order_id)
         self._keep_event_fill(event)
         self._keep_late_fill(event.order_id)
+        self._convert_new_fees(event.order_id)
+        if self.is_closed:
+            self._hold_late_fill(event.order_id)
+
+    @property
+    def awaits_late_fills(self) -> bool:
+        """
+        Whether a fill can still be reported to the executor. The orchestrator stores it only after
+        that: it then drops the executor, and no position would count the fill.
+        """
+        if not self.is_closed:
+            return True
+        has_placed_an_order = bool(
+            self._order or self._failed_orders or self._canceled_orders or self._partial_filled_orders)
+        return has_placed_an_order and \
+            self._strategy.current_timestamp - self.close_timestamp < self._LATE_FILL_WAIT_S
+
+    def unregister_events(self):
+        """
+        Stop listening when the executor ends, except for fills.
+
+        The tracker still takes fills of an order that has just closed, and the executor may have
+        ended by then. The orchestrator ends this too when it drops the executor.
+        """
+        super().unregister_events()
+        for connector in self.connectors.values():
+            connector.add_listener(MarketEvent.OrderFilled, self._fill_order_forwarder)
+
+    def stop_awaiting_late_fills(self):
+        """
+        Stop listening for fills as well, because the orchestrator no longer has the executor.
+
+        The connector has only a weak reference to the listener, but this must not be left to the
+        garbage collector. PubSub removes dead listeners before it calls the others, not while it
+        does, so one that is collected in between would crash the bot.
+        """
+        for connector in self.connectors.values():
+            connector.remove_listener(MarketEvent.OrderFilled, self._fill_order_forwarder)
+
+    def _hold_late_fill(self, order_id: str):
+        """
+        Hold a fill that was reported after the executor had ended.
+
+        The order gets a new record in place of the one it has, if any. The position counts the
+        difference (see PositionHold.add_orders_from_executor).
+        """
+        tracked = next((order for order in self._orders_with_fills if order.order_id == order_id), None)
+        if tracked is None or tracked.executed_amount_base <= Decimal("0"):
+            return
+        # A new list, because the reports made so far refer to the old one.
+        records = {order["client_order_id"]: order for order in self._held_position_orders}
+        records[order_id] = self._order_json_safe(tracked)
+        self._held_position_orders = list(records.values())
+        self.close_type = CloseType.POSITION_HOLD
 
     def _keep_event_fill(self, event: OrderFilledEvent):
         """
@@ -580,11 +720,8 @@ class OrderExecutor(ExecutorBase):
             return
         self.update_tracked_order_with_order_id(event.order_id)
         if self._order and self._order.order_id == event.order_id:
-            fee_is_unknown = False
             if self._order.order is None:
                 self._order.order = self._order_from_completion(event)
-                fills = self._order.order.order_fills.values()
-                fee_is_unknown = not fills or sum(fill.fill_base_amount for fill in fills) < event.base_asset_amount
             elif not self._is_finished():
                 # The tracker also calls an order complete that is only nearly so, or that it has
                 # lost. The rest can still fill (see _settle_dropped_order).
@@ -599,16 +736,7 @@ class OrderExecutor(ExecutorBase):
                 # answer "filled" that was waiting for the fills all the while does that.
                 self._record_failed_order()
                 return
-            held_order = self._order_json_safe(self._order)
-            if fee_is_unknown:
-                self.logger().warning(
-                    f"Order {event.order_id} completed but the connector no longer has it. "
-                    f"Its amounts come from the event; its fee is not available."
-                )
-                # The rebuilt order does not know every fill, so the fee it reports is too low to record.
-                held_order.pop("cumulative_fee_paid_base", None)
-                held_order.pop("cumulative_fee_paid_quote", None)
-            self._hold_completed_order(held_order)
+            self._hold_completed_order(self._order_json_safe(self._order))
 
     def _hold_completed_order(self, held_order: Dict):
         """
@@ -770,7 +898,7 @@ class OrderExecutor(ExecutorBase):
             try:
                 filled_base += Decimal(str(t.executed_amount_base or 0))
                 filled_quote += Decimal(str(t.executed_amount_quote or 0))
-                cum_fees_quote += Decimal(str(t.cum_fees_quote or 0))
+                cum_fees_quote += self._known_quote_fee(t)[0]
             except Exception:
                 # A tracked order without an underlying InFlightOrder yet; skip it.
                 continue
@@ -858,13 +986,13 @@ class OrderExecutor(ExecutorBase):
             "order_last_update": self._order.last_update_timestamp if self._order else None,
             "held_position_orders": self._held_position_orders,
             # --- exact, controller-consumable fill accounting ---
-            # These are stored by the orchestrator but NOT aggregated into performance
-            # metrics (volume_traded / global_pnl), so exposing real fills here is safe
-            # while the public filled_amount_quote property stays 0 for POSITION_HOLD.
-            "side": self.config.side,
+            # The same amounts as the public properties, before and after POSITION_HOLD (owner
+            # decision D4). The orchestrator does not add these up: it counts the public
+            # properties while the executor runs, and held_position_orders once it holds.
             "filled_amount_base": filled_base,
             "filled_amount_quote": filled_quote,
-            "cum_fees_quote": cum_fees_quote,
+            # None when the fee of a fill cannot be converted: it is not known, and not zero.
+            "cum_fees_quote": cum_fees_quote if self._is_fee_available() else None,
             "executed_amount_base": self.executed_amount_base,
             "average_executed_price": self.average_executed_price,
             # The LIVE tolerance, not the configured one. A value above
@@ -957,20 +1085,51 @@ class OrderExecutor(ExecutorBase):
 
         :return: The net profit and loss percentage.
         """
-        return Decimal("0")
+        filled_amount_quote = self.filled_amount_quote
+        return self.get_net_pnl_quote() / filled_amount_quote if filled_amount_quote > Decimal("0") else Decimal("0")
 
     def get_net_pnl_quote(self) -> Decimal:
         """
-        Get the net profit and loss in quote currency.
+        Get the net profit and loss in quote currency: what the fills are worth at the mid price,
+        less what they cost and the known fees.
+
+        Only until the executor ends. What it traded then belongs to a position, which calculates
+        the same profit from the same price, so it counts once. Without a price only the fees are
+        known.
 
         :return: The net profit and loss in quote currency.
         """
-        return Decimal("0")
+        if self.close_type is not None or self.executed_amount_base <= Decimal("0"):
+            return Decimal("0")
+        fees = self.get_cum_fees_quote()
+        mid_price = self._get_mid_price()
+        if mid_price is None:
+            return -fees
+        gain = mid_price * self.executed_amount_base - self.filled_amount_quote
+        return (gain if self.config.side == TradeType.BUY else -gain) - fees
+
+    def _get_mid_price(self) -> Optional[Decimal]:
+        """The price the orchestrator values a position at, or None if there is none."""
+        try:
+            price = self._strategy.market_data_provider.get_price_by_type(
+                self.config.connector_name, self.config.trading_pair, PriceType.MidPrice)
+            return price if price > Decimal("0") else None
+        except Exception:  # an empty order book, or a price that is not a number
+            return None
+
+    @property
+    def is_trading(self) -> bool:
+        """
+        Always False, as before the executor reported a profit of its own. Controllers refresh and
+        stop only the executors that are not trading, and a partial fill must not change that.
+        """
+        return False
 
     def get_cum_fees_quote(self) -> Decimal:
         """
-        Get the cumulative fees in quote currency.
+        Get the cumulative fees in quote currency. It has to be a number, so a fee that is not
+        available adds nothing here; custom_info says that it is missing.
 
         :return: The cumulative fees in quote currency.
         """
-        return sum((order.cum_fees_quote for order in self._orders_with_fills), Decimal("0"))
+        return sum((self._known_quote_fee(order)[0] for order in self._orders_with_fills), Decimal("0"))

@@ -2,10 +2,6 @@
 # This list may only shrink. Each entry is cleared by the phase named above it; see
 # upgrade/TEST_DISPOSITION.md for the reason. Lines starting with # are comments.
 
-# HB-2.3 OrderExecutor accounting (2)
-test/hummingbot/strategy_v2/executors/order_executor/test_order_executor.py::TestOrderExecutor::test_limit_chaser_order_refresh
-test/hummingbot/strategy_v2/executors/order_executor/test_order_executor.py::TestOrderExecutor::test_position_hold_public_filled_zero_but_custom_info_populated
-
 # HB-3.1 PositionExecutor (5)
 test/hummingbot/strategy_v2/controllers/test_hbstratfix_p6_ailivestream.py::TestZeroTargetPct::test_barrier_floor_backstop_lifts_zeroed_barriers
 test/hummingbot/strategy_v2/controllers/test_hbstratfix_p6_ailivestream.py::TestZeroTargetPct::test_floor_preserves_none_barriers

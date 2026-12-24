@@ -357,16 +357,20 @@ class MarketsRecorder:
 
     def update_or_store_position(self, position: Position):
         with self._sql_manager.get_new_session() as session:
-            # Check if a position already exists for this controller, connector, trading pair, and side
-            existing_position = session.query(Position).filter(
-                Position.controller_id == position.controller_id,
-                Position.connector_name == position.connector_name,
-                Position.trading_pair == position.trading_pair,
-                Position.side == position.side
-            ).first()
+            # A position that was loaded from a row comes back with the id of that row, on whichever side it is now
+            existing_position = session.query(Position).filter(Position.id == position.id).first()
+            if existing_position is None:
+                # Check if a position already exists for this controller, connector, trading pair, and side
+                existing_position = session.query(Position).filter(
+                    Position.controller_id == position.controller_id,
+                    Position.connector_name == position.connector_name,
+                    Position.trading_pair == position.trading_pair,
+                    Position.side == position.side
+                ).first()
 
             if existing_position:
                 # Update the existing position
+                existing_position.side = position.side
                 existing_position.timestamp = position.timestamp
                 existing_position.volume_traded_quote = position.volume_traded_quote
                 existing_position.amount = position.amount

@@ -3,12 +3,14 @@ from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCa
 from test.logger_mixin_for_test import LoggerMixinForTest
 from unittest.mock import MagicMock, PropertyMock, patch
 
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.gateway.gateway import Gateway
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
 from hummingbot.core.event.events import MarketOrderFailureEvent
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.order_executor.data_types import (
@@ -238,13 +240,31 @@ class TestOrderExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
 
     @staticmethod
     def _make_filled_tracked_order(base, quote, fees, order_id="OID", last_update=123.0):
-        """Build a TrackedOrder mock whose executed amounts and quote fees are non-zero."""
-        tracked = MagicMock(spec=TrackedOrder)
-        tracked.executed_amount_base = Decimal(str(base))
-        tracked.executed_amount_quote = Decimal(str(quote))
-        tracked.cum_fees_quote = Decimal(str(fees))
-        tracked.order_id = order_id
-        tracked.last_update_timestamp = last_update
+        """Build a TrackedOrder whose order has one fill with these amounts and this quote fee."""
+        base, quote = Decimal(str(base)), Decimal(str(quote))
+        order = InFlightOrder(
+            client_order_id=order_id,
+            trading_pair="ETH-USDT",
+            order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY,
+            price=quote / base,
+            amount=base,
+            creation_timestamp=last_update,
+            initial_state=OrderState.OPEN,
+        )
+        order.update_with_trade_update(TradeUpdate(
+            trade_id=f"T-{order_id}",
+            client_order_id=order_id,
+            exchange_order_id=f"E-{order_id}",
+            trading_pair="ETH-USDT",
+            fill_timestamp=last_update,
+            fill_price=quote / base,
+            fill_base_amount=base,
+            fill_quote_amount=quote,
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", Decimal(str(fees)))]),
+        ))
+        tracked = TrackedOrder(order_id)
+        tracked.order = order
         return tracked
 
     def test_get_custom_info_reports_exact_fills(self):
@@ -317,8 +337,14 @@ class TestOrderExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         self.assertEqual(info["cum_fees_quote"], Decimal("0"))
 
     def test_position_hold_public_filled_zero_but_custom_info_populated(self):
-        """For a POSITION_HOLD full fill the public filled_amount_quote stays 0,
-        while custom_info reports the real fill (orchestrator semantics untouched)."""
+        """A held full fill is reported with its real amounts, publicly and in custom_info alike.
+
+        The name is from the fork's old rule: the public volume and fees of a held executor were
+        zero, so that the orchestrator could not count them next to the position. The owner has
+        since decided (D4) that a held position reports the amounts actually traded. The
+        orchestrator does not add up a held executor at all, only its position, so they still
+        count once; test_fill_accounting.py proves that. The profit stays zero, because the
+        position calculates it."""
         config = OrderExecutorConfig(
             id="test",
             timestamp=123,
@@ -333,12 +359,11 @@ class TestOrderExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         executor._order = self._make_filled_tracked_order("0.08", "27.72", "0.05", order_id="OID-HOLD")
         executor.close_type = CloseType.POSITION_HOLD
 
-        # Public property must remain 0 (we did NOT disturb orchestrator aggregation).
-        self.assertEqual(executor.filled_amount_quote, Decimal("0"))
-        self.assertEqual(executor.get_cum_fees_quote(), Decimal("0"))
+        self.assertEqual(executor.filled_amount_quote, Decimal("27.72"))
+        self.assertEqual(executor.get_cum_fees_quote(), Decimal("0.05"))
         self.assertEqual(executor.get_net_pnl_quote(), Decimal("0"))
 
-        # But custom_info reflects the real fill.
+        # custom_info reports the same fill.
         info = executor.get_custom_info()
         self.assertEqual(info["filled_amount_quote"], Decimal("27.72"))
         self.assertEqual(info["filled_amount_base"], Decimal("0.08"))
@@ -877,6 +902,12 @@ class TestOrderExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         executor._order = TrackedOrder("OID-CHASER")
         executor._order.order = order
 
+        # Every exchange connector has an order tracker, but a mock of the class lacks it, because
+        # the constructor creates it. The canceled event below looks the order up there.
+        connector = self.strategy.connectors["binance"]
+        connector._order_tracker = ClientOrderTracker(connector=connector)
+        connector._order_tracker.start_tracking_order(order)
+
         # Initial price setup
         mock_current_market_price.return_value = Decimal("120")
 
@@ -1065,6 +1096,7 @@ class TestOrderExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         # Create a filled order
         order = MagicMock()
         order.executed_amount_base = Decimal("0.5")
+        order.executed_amount_quote = Decimal("50")
         order.average_executed_price = Decimal("100")
         tracked_order = TrackedOrder("OID-1")
         tracked_order.order = order
@@ -1098,6 +1130,9 @@ class TestOrderExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
             creation_timestamp=1640001112.223,
             initial_state=OrderState.FILLED
         )
+        # A state alone is no exposure: only what an order executed is held.
+        filled.executed_amount_base = Decimal("0.6")
+        filled.executed_amount_quote = Decimal("60")
         tracked = TrackedOrder("OID-FILLED")
         tracked.order = filled
         executor._order = tracked
@@ -1112,6 +1147,8 @@ class TestOrderExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
             creation_timestamp=1640001112.223,
             initial_state=OrderState.PARTIALLY_FILLED
         )
+        partial.executed_amount_base = Decimal("0.4")
+        partial.executed_amount_quote = Decimal("39.6")
         tracked_partial = TrackedOrder("OID-PARTIAL")
         tracked_partial.order = partial
         executor._partial_filled_orders = [tracked_partial]
@@ -1122,3 +1159,7 @@ class TestOrderExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         self.assertEqual(executor.status, RunnableStatus.TERMINATED)
         held_ids = {order["client_order_id"] for order in executor._held_position_orders}
         self.assertEqual(held_ids, {"OID-FILLED", "OID-PARTIAL"})
+        self.assertEqual(
+            [("OID-PARTIAL", "0.4", "39.6"), ("OID-FILLED", "0.6", "60")],
+            [(order["client_order_id"], order["executed_amount_base"], order["executed_amount_quote"])
+             for order in executor._held_position_orders])

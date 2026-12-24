@@ -618,6 +618,36 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
         # Should now have 3 positions
         self.assertEqual(3, len(positions))
 
+    def test_a_position_goes_back_into_its_own_row(self):
+        """Also when it has changed sides since it was loaded, or when another row has that side too."""
+        recorder = MarketsRecorder(
+            sql=self.manager,
+            markets=[self],
+            config_file_path=self.config_file_path,
+            strategy_name=self.strategy_name,
+            market_data_collection=MarketDataCollectionConfigMap(market_data_collection_enabled=False),
+        )
+
+        def store(position_id, side, amount):
+            recorder.update_or_store_position(Position(
+                id=position_id, timestamp=123, controller_id="test_controller", connector_name="binance",
+                trading_pair="ETH-USDT", side=side, amount=Decimal(amount), breakeven_price=Decimal("1000"),
+                unrealized_pnl_quote=Decimal("0"), realized_pnl_quote=Decimal("0"), cum_fees_quote=Decimal("0"),
+                volume_traded_quote=Decimal("10")))
+
+        def rows():
+            return {row.id: (row.side, row.amount) for row in recorder.get_all_positions()}
+
+        store("one", "BUY", "1")
+        store("one", "SELL", "2")
+        self.assertEqual({"one": ("SELL", Decimal("2"))}, rows())
+
+        store("two", "BUY", "3")
+        store("one", "BUY", "4")
+        self.assertEqual({"one": ("BUY", Decimal("4")), "two": ("BUY", Decimal("3"))}, rows())
+        store("two", "BUY", "5")
+        self.assertEqual({"one": ("BUY", Decimal("4")), "two": ("BUY", Decimal("5"))}, rows())
+
     def test_get_positions_methods(self):
         recorder = MarketsRecorder(
             sql=self.manager,

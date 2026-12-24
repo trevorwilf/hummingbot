@@ -165,7 +165,7 @@ class ExecutorOnAConnectorTestCase(IsolatedAsyncioWrapperTestCase):
         self.tracker.start_tracking_order(order)
         return order
 
-    def fill(self, order_id, amount, trade="T", fee_token="USDT"):
+    def fill(self, order_id, amount, trade="T", fee_token="USDT", flat_fees=None, percent=Decimal("0")):
         self.tracker.process_trade_update(TradeUpdate(
             trade_id=f"{trade}-{order_id}",
             client_order_id=order_id,
@@ -175,7 +175,8 @@ class ExecutorOnAConnectorTestCase(IsolatedAsyncioWrapperTestCase):
             fill_price=Decimal("100"),
             fill_base_amount=amount,
             fill_quote_amount=amount * 100,
-            fee=AddedToCostTradeFee(flat_fees=[TokenAmount(fee_token, Decimal("0.04"))]),
+            fee=AddedToCostTradeFee(
+                percent=percent, flat_fees=flat_fees or [TokenAmount(fee_token, Decimal("0.04"))]),
         ))
 
     def fill_from_history(self, order_id, amount, trade="T", price=Decimal("100")):

@@ -4,7 +4,7 @@ import time
 import uuid
 from collections import deque
 from decimal import Decimal
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import PositionAction, PositionMode, PriceType, TradeType
@@ -40,8 +40,13 @@ class PositionHold:
         self.connector_name = connector_name
         self.trading_pair = trading_pair
         self.side = side
+        # The database row this position was loaded from. It goes back into the same row, also
+        # when its net amount has changed sides since: a second row would count its fills twice.
+        self.stored_id: Optional[str] = None
         # Store only client order IDs
         self.order_ids = set()
+        # What has been counted of each of these orders: base amount, quote amount and quote fee
+        self._counted_amounts: Dict[str, Tuple[Decimal, Decimal, Decimal]] = {}
 
         # Net position tracking (positive = long, negative = short)
         self.net_amount_base = Decimal("0")
@@ -117,9 +122,16 @@ class PositionHold:
             return
 
         for order in custom_info["held_position_orders"]:
-            # Skip if we've already processed this order
             order_id = order.get("client_order_id")
-            if order_id in self.order_ids:
+            executed_amount_base = Decimal(str(order.get("executed_amount_base", 0)))
+            executed_amount_quote = Decimal(str(order.get("executed_amount_quote", 0)))
+            # An order executor names the known part of a fee when the whole of it is not available
+            fee_quote = Decimal(str(order.get("cumulative_fee_paid_quote", order.get("known_fee_paid_quote", 0))))
+            amounts = (executed_amount_base, executed_amount_quote, fee_quote)
+
+            # Skip if we've already processed this order
+            counted = self._counted_amounts.get(order_id)
+            if order_id in self.order_ids and (executor.type != "order_executor" or counted == amounts):
                 logging.getLogger(__name__).debug(
                     f"PositionHold.add_orders: skipping duplicate order {order_id}"
                 )
@@ -127,10 +139,14 @@ class PositionHold:
 
             # Add the order ID to our set
             self.order_ids.add(order_id)
+            self._counted_amounts[order_id] = amounts
 
             # Update metrics incrementally
-            executed_amount_base = Decimal(str(order.get("executed_amount_base", 0)))
-            executed_amount_quote = Decimal(str(order.get("executed_amount_quote", 0)))
+            if counted is not None:
+                # An order executor holds a fill that is reported after it ended, too. Count only that.
+                executed_amount_base -= counted[0]
+                executed_amount_quote -= counted[1]
+                fee_quote -= counted[2]
 
             is_buy = order.get("trade_type") == "BUY"
             order_type_label = order.get("order_type", "N/A")
@@ -153,7 +169,7 @@ class PositionHold:
                 self.sell_amount_quote += executed_amount_quote
 
             # Update fees (tx fees paid)
-            self.cum_fees_quote += Decimal(str(order.get("cumulative_fee_paid_quote", 0)))
+            self.cum_fees_quote += fee_quote
 
             # Process order for incremental PnL calculation
             self._process_order(is_buy, executed_amount_base, executed_amount_quote)
@@ -313,23 +329,26 @@ class ExecutorOrchestrator:
         # Convert the database position back to a PositionHold object
         side = TradeType.BUY if db_position.side == "BUY" else TradeType.SELL
         position_hold = PositionHold(db_position.connector_name, db_position.trading_pair, side)
+        position_hold.stored_id = db_position.id
 
         # Set the aggregated values from the database
         position_hold.volume_traded_quote = db_position.volume_traded_quote
         position_hold.cum_fees_quote = db_position.cum_fees_quote
 
         # Restore net position and avg entry price from database
+        amount = db_position.amount
+        breakeven_price = db_position.breakeven_price
         if db_position.side == "BUY":
-            position_hold.net_amount_base = db_position.amount
-            position_hold.buy_amount_base = db_position.amount
-            position_hold.buy_amount_quote = db_position.amount * db_position.breakeven_price
+            position_hold.net_amount_base = amount
+            position_hold.buy_amount_base = amount
+            position_hold.buy_amount_quote = amount * breakeven_price
         else:
-            position_hold.net_amount_base = -db_position.amount
-            position_hold.sell_amount_base = db_position.amount
-            position_hold.sell_amount_quote = db_position.amount * db_position.breakeven_price
-        position_hold.avg_entry_price = db_position.breakeven_price
-        # Restore realized PnL if available
-        position_hold.realized_pnl_quote = getattr(db_position, 'realized_pnl_quote', Decimal("0"))
+            position_hold.net_amount_base = -amount
+            position_hold.sell_amount_base = amount
+            position_hold.sell_amount_quote = amount * breakeven_price
+        position_hold.avg_entry_price = breakeven_price
+        # Restore realized PnL
+        position_hold.realized_pnl_quote = db_position.realized_pnl_quote
 
         # Add to positions held
         self.positions_held[controller_id].append(position_hold)
@@ -569,13 +588,19 @@ class ExecutorOrchestrator:
                     position_summary = position.get_position_summary(
                         mid_price if not mid_price.is_nan() else Decimal("0"))
 
-                    # Create a Position record (id will only be used for new positions)
+                    # A flat position has no side of its own, and is summarized as a BUY. It keeps the side
+                    # it is held under: saved as a BUY, the closed short of a hedge would share its row with
+                    # a new long, and one of the two would be lost.
+                    side = position_summary.side
+                    if position_summary.amount == 0 and position.side is not None:
+                        side = position.side
+                    # Create a Position record (a new id will only be used for new positions)
                     position_record = Position(
-                        id=str(uuid.uuid4()),
+                        id=position.stored_id or str(uuid.uuid4()),
                         controller_id=controller_id,
                         connector_name=position_summary.connector_name,
                         trading_pair=position_summary.trading_pair,
-                        side=position_summary.side.name,
+                        side=side.name,
                         timestamp=int(self.strategy.current_timestamp * 1e3),
                         volume_traded_quote=position_summary.volume_traded_quote,
                         amount=position_summary.amount,
@@ -605,6 +630,11 @@ class ExecutorOrchestrator:
                     self.logger().error(
                         f"Failed to store executor {getattr(executor.config, 'id', 'unknown')} "
                         f"for controller {controller_id}.", exc_info=True)
+        # Only now that every executor is stored, so that nothing here can keep one from it
+        for executors_list in self.active_executors.values():
+            for executor in executors_list:
+                if isinstance(executor, OrderExecutor):
+                    executor.stop_awaiting_late_fills()
         # Remove the executors from the list
         self.active_executors = {}
 
@@ -1057,12 +1087,14 @@ class ExecutorOrchestrator:
         This is called before generating reports to ensure position state is current.
         """
         for controller_id, executors_list in self.active_executors.items():
-            # Filter executors that need position updates
+            # Filter executors that need position updates. An order executor can hold one more fill after it
+            # was processed; the position counts only what is new.
             executors_to_process = [
                 executor for executor in executors_list
                 if (executor.executor_info.is_done and
                     executor.executor_info.close_type == CloseType.POSITION_HOLD and
-                    executor.executor_info.config.id not in self.executors_ids_position_held)
+                    (executor.executor_info.type == "order_executor" or
+                     executor.executor_info.config.id not in self.executors_ids_position_held))
             ]
 
             # Skip if no executors to process
@@ -1073,7 +1105,8 @@ class ExecutorOrchestrator:
 
             for executor in executors_to_process:
                 executor_info = executor.executor_info
-                self.executors_ids_position_held.append(executor_info.config.id)
+                if executor_info.config.id not in self.executors_ids_position_held:
+                    self.executors_ids_position_held.append(executor_info.config.id)
 
                 # Determine position side (handling perpetual markets)
                 position_side = self._determine_position_side(executor_info)
@@ -1093,8 +1126,12 @@ class ExecutorOrchestrator:
                     f"existing_positions={len(positions)}"
                 )
 
-                # Find or create position
-                existing_position = self._find_existing_position(positions, executor_info, position_side)
+                # Find or create position. The one that has orders of this executor already stays the one, also
+                # when the position mode has changed since.
+                held_ids = {o.get("client_order_id") for o in held_orders} - {None}
+                existing_position = next(
+                    (position for position in positions if held_ids & position.order_ids), None
+                ) or self._find_existing_position(positions, executor_info, position_side)
 
                 if existing_position:
                     existing_position.add_orders_from_executor(executor_info)
@@ -1179,6 +1216,18 @@ class ExecutorOrchestrator:
         if executor.is_active:
             self.logger().error(f"Executor ID {executor_id} is still active.")
             return
+        if isinstance(executor, OrderExecutor) and executor.awaits_late_fills:
+            # The strategy asks again on every tick, and until then the executor stays in the reports.
+            self.logger().debug(f"Executor ID {executor_id} is not stored yet, because a fill can still be reported.")
+            return
+        try:
+            # Once it is stored, only a position counts what a held executor traded, and no report may have
+            # been made since it ended.
+            self._update_positions_from_done_executors()
+        except Exception:
+            self.logger().error(f"Executor ID {executor_id} is not stored yet, because the positions could not "
+                                f"be updated.", exc_info=True)
+            return
         try:
             MarketsRecorder.get_instance().store_or_update_executor(executor)
             self._update_cached_performance(controller_id, executor.executor_info)
@@ -1197,6 +1246,8 @@ class ExecutorOrchestrator:
             self.logger().error(f"Executor info: {executor.executor_info} | Config: {executor.config}")
 
         self.active_executors[controller_id].remove(executor)
+        if isinstance(executor, OrderExecutor):
+            executor.stop_awaiting_late_fills()
         del executor
         # Trigger garbage collection after executor cleanup
 
