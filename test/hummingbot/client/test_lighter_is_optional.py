@@ -14,6 +14,8 @@ PROGRAM = """
 import asyncio
 import json
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 sys.modules["lighter"] = None
@@ -21,10 +23,18 @@ sys.modules["lighter"] = None
 from typer.testing import CliRunner
 
 from hummingbot.cli.main import app
+from hummingbot.client.config.security import Security
 from hummingbot.client.settings import AllConnectorSettings
 from hummingbot.user.user_balances import UserBalances
 
 names = sys.argv[1:]
+
+# What is left in lighter/__init__.py after the damage.
+damages = {
+    "empty": "",
+    "cut off": "class SignerClient(",
+    "library": "raise OSError('the library cannot be read')",
+}
 
 
 class SignerClient:
@@ -57,6 +67,36 @@ async def create_signer(name):
     return [type(signer).__name__, getattr(signer, "arguments", None)]
 
 
+async def refresh_all():
+    # Binance is connected and has a balance. No other exchange has keys.
+    user_balances = UserBalances.instance()
+    user_balances._markets = {"binance": SimpleNamespace(get_all_balances=lambda: {"BTC": 1})}
+    balances = await user_balances.all_balances_all_exchanges(None)
+    return {"balances": balances, "answers": await user_balances.update_exchanges(None)}
+
+
+def with_damaged_package(content):
+    # A real package on the disk, so that Python itself finds the damage.
+    with TemporaryDirectory() as folder:
+        package = Path(folder, "lighter")
+        package.mkdir()
+        (package / "__init__.py").write_text(content, encoding="utf-8")
+        sys.path.insert(0, folder)
+        sys.modules.pop("lighter", None)
+        try:
+            return {
+                "connect": {name: connect(name) for name in names},
+                "keys": {name: asyncio.run(add(name, **made_up_keys(name))) for name in names},
+                "all": asyncio.run(refresh_all()),
+            }
+        finally:
+            sys.path.remove(folder)
+            sys.modules.pop("lighter", None)
+
+
+# As after a login that found no keys.
+Security._decryption_done.set()
+
 # A connector that is created without the package would ask the exchange for the balances next.
 UserBalances._update_balances = staticmethod(no_request)
 
@@ -72,6 +112,7 @@ report["connect with"] = {name: connect(name) for name in names}
 report["keys with"] = {name: asyncio.run(add(name, **made_up_keys(name))) for name in names}
 report["no keys with"] = {name: asyncio.run(add(name)) for name in names}
 report["signer"] = {name: asyncio.run(create_signer(name)) for name in names}
+report["damaged"] = {damage: with_damaged_package(content) for damage, content in damages.items()}
 print(json.dumps(report))
 """
 
@@ -130,6 +171,28 @@ class TestLighterIsOptional(unittest.TestCase):
                     }],
                     self.report["signer"][name],
                 )
+
+    def test_a_damaged_package_stops_only_the_connectors_for_lighter(self):
+        causes = {
+            "empty": "(ImportError: cannot import name 'SignerClient'",
+            "cut off": "(SyntaxError: ",
+            "library": "(OSError: the library cannot be read)",
+        }
+        self.assertEqual(set(causes), set(self.report["damaged"]))
+        for damage, cause in causes.items():
+            report = self.report["damaged"][damage]
+            answers = report["all"]["answers"]
+            with self.subTest(damage=damage):
+                self.assertEqual({"binance": {"BTC": 1}}, report["all"]["balances"])
+                self.assertEqual("a request to the exchange", answers["binance"])
+                self.assertEqual("API keys have not been added.", answers["nonkyc"])
+            for name in CONNECTORS:
+                with self.subTest(damage=damage, name=name):
+                    exit_code, output = report["connect"][name]
+                    self.assertEqual(4, exit_code)
+                    for answer in (output, report["keys"][name], answers[name]):
+                        self.assertIn("lighter-sdk, which is installed here but cannot be loaded", answer)
+                        self.assertIn(cause, answer)
 
 
 if __name__ == "__main__":
