@@ -589,6 +589,54 @@ class TestExecutorOrchestrator(unittest.TestCase):
 
     @patch.object(ExecutorOrchestrator, "store_all_positions")
     @patch.object(ExecutorOrchestrator, "store_all_executors")
+    def test_stop_never_sleeps_past_the_limit(self, store_all_executors, store_all_positions):
+        """The last sleep took a whole second, however little the reports had left of the 30 seconds."""
+        async def end_of_the_last_sleep(seconds_per_report):
+            executor = self._make_unfinished_executor("endless", RunnableStatus.SHUTTING_DOWN)
+            clock = MagicMock()
+            clock.monotonic.return_value = 500.0
+            ends = []
+
+            def report():
+                clock.monotonic.return_value += seconds_per_report
+                return MagicMock(is_done=False, custom_info={"state": clock.monotonic.return_value})
+
+            async def sleep(delay):
+                clock.monotonic.return_value += delay
+                ends.append(clock.monotonic.return_value)
+
+            type(executor).executor_info = PropertyMock(side_effect=report)
+            self.orchestrator.active_executors["test"] = [executor]
+            with patch("hummingbot.strategy_v2.executors.executor_orchestrator.time", new=clock), \
+                    patch("hummingbot.strategy_v2.executors.executor_orchestrator.asyncio.sleep", side_effect=sleep):
+                await self.orchestrator.stop(max_executors_close_attempts=1)
+
+            executor.force_stop_with_position_hold.assert_called_once()
+            return ends[-1]
+
+        # 0.625 seconds are left for the last sleep here, and it takes no more than these.
+        self.assertEqual(530.0, asyncio.run(end_of_the_last_sleep(0.0625)))
+        # Here the reports after the sleep that ends at 528 take until 531, so there is no other sleep.
+        self.assertEqual(528.0, asyncio.run(end_of_the_last_sleep(1.5)))
+
+    @patch.object(PositionExecutor, "start")
+    def test_create_executor_adds_the_time_that_the_configuration_leaves_out(self, _):
+        """Without it the executor traded all the same, but it could neither report nor be stored."""
+        fields = dict(connector_name="binance", trading_pair="ETH-USDT", side=TradeType.BUY,
+                      entry_price=Decimal(100), amount=Decimal(10))
+        without_time, with_time = PositionExecutorConfig(**fields), PositionExecutorConfig(timestamp=1234, **fields)
+        self.assertIsNone(without_time.timestamp)
+        before = time.time()
+
+        for config in (without_time, with_time):
+            self.orchestrator.execute_action(CreateExecutorAction(executor_config=config, controller_id="test"))
+
+        first, second = self.orchestrator.active_executors["test"]
+        self.assertGreaterEqual(first.config.timestamp, before)
+        self.assertEqual(1234, second.config.timestamp)
+
+    @patch.object(ExecutorOrchestrator, "store_all_positions")
+    @patch.object(ExecutorOrchestrator, "store_all_executors")
     def test_stop_logs_and_continues_when_force_stop_raises(self, store_all_executors, store_all_positions):
         """One executor failing to force-stop must not prevent the others from being forced."""
         async def test_async():

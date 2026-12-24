@@ -5,6 +5,7 @@ import time
 import uuid
 from collections import deque
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from hummingbot.connector.markets_recorder import MarketsRecorder
@@ -32,7 +33,7 @@ from hummingbot.strategy_v2.models.executor_actions import (
     StopExecutorAction,
     StoreExecutorAction,
 )
-from hummingbot.strategy_v2.models.executors import CloseType
+from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 from hummingbot.strategy_v2.models.executors_info import ExecutorInfo, PerformanceReport
 from hummingbot.strategy_v2.models.position_config import InitialPositionConfig
 
@@ -254,6 +255,8 @@ class ExecutorOrchestrator:
         "order_executor": OrderExecutor,
         "lp_executor": LPExecutor,
     }
+    # Their configuration names two markets, and a held position has one.
+    _EXECUTORS_ON_TWO_MARKETS = (ArbitrageExecutor, XEMMExecutor)
     # An executor that cannot be stored is tried again on every tick, but logged no more often than this.
     _NOT_STORED_LOG_INTERVAL_S = 300.0
 
@@ -507,7 +510,8 @@ class ExecutorOrchestrator:
         The wallet is only the last resort. A controller with configured initial positions keeps those, and
         one that already has a position in this market, usually reloaded from the database, keeps that one:
         the balance includes what it says. The balance also includes what other positions hold of the same
-        asset, so only the rest of it can be seeded.
+        asset, so only the rest of it can be seeded. It is the available balance that is shared out, as in
+        compute_wallet_seed_amount: it can be less than the total, because of a balance limit or an open order.
 
         :param controller_id: Controller ID to attach the position to
         :param connector_name: Exchange connector name
@@ -534,12 +538,12 @@ class ExecutorOrchestrator:
         base_asset = trading_pair.split("-")[0]
         held_already = self._held_base_amount(connector_name, base_asset)
         if side == TradeType.BUY and held_already > Decimal("0"):
-            balance = self.strategy.market_data_provider.get_balance(connector_name, base_asset)
-            amount = min(amount, balance - held_already)
+            available = self.strategy.market_data_provider.get_available_balance(connector_name, base_asset)
+            amount = min(amount, available - held_already)
             if amount <= Decimal("0"):
                 self.logger().info(
-                    f"Wallet seed skipped for controller {controller_id}: of the {balance} {base_asset} on "
-                    f"{connector_name}, other positions hold {held_already}.")
+                    f"Wallet seed skipped for controller {controller_id}: of the {available} {base_asset} that are "
+                    f"available on {connector_name}, other positions hold {held_already}.")
                 return
 
         self._seed_position(controller_id, connector_name, trading_pair, side, amount, entry_price)
@@ -579,11 +583,31 @@ class ExecutorOrchestrator:
             return None
 
     @staticmethod
-    def _trades_on_two_markets(executor) -> bool:
-        try:
-            return not hasattr(executor.config, "connector_name")
-        except Exception:
-            return False
+    def _orders_by_market(executor) -> List[Tuple[str, str, List[TrackedOrder]]]:
+        """
+        Every order of an executor on two markets, also those that have failed: the connector and the trading pair of
+        each leg, and the orders placed there.
+        """
+        if isinstance(executor, ArbitrageExecutor):
+            (buy_orders, _), (sell_orders, _) = executor._legs
+            return [(executor.buying_market.connector_name, executor.buying_market.trading_pair, buy_orders),
+                    (executor.selling_market.connector_name, executor.selling_market.trading_pair, sell_orders)]
+        failed_maker_orders = [order for order in executor.failed_orders if order not in executor._failed_taker_orders]
+        return [
+            (executor.maker_connector, executor.maker_trading_pair, failed_maker_orders + executor._maker_orders),
+            (executor.taker_connector, executor.taker_trading_pair, executor._taker_orders)]
+
+    def _executed_amount(self, executor) -> Decimal:
+        """
+        What the orders of an executor have filled so far, in the base asset. filled_amount_quote does not say it for
+        every executor: it is zero for one on two markets, and for a position executor that will hold its position.
+        """
+        if isinstance(executor, self._EXECUTORS_ON_TWO_MARKETS):
+            amounts = [executor._executed_base(order, connector_name)
+                       for connector_name, _, orders in self._orders_by_market(executor) for order in orders]
+        else:
+            amounts = [order.executed_amount_base for order in executor._orders_with_fills]
+        return sum(amounts, Decimal("0"))
 
     @staticmethod
     def _is_unfinished(executor) -> bool:
@@ -615,7 +639,7 @@ class ExecutorOrchestrator:
                         executor.status,
                         info.is_done,
                         executor.close_type,
-                        info.filled_amount_quote,
+                        self._executed_amount(executor),
                         str(info.custom_info.get("state")),
                     ))
                 except Exception:
@@ -635,15 +659,12 @@ class ExecutorOrchestrator:
         An executor can raise whenever it is asked for something. That is logged, and
         all the others are stopped and stored all the same.
         """
+        ended_by_this_stop = []
         for controller_id, executors_list in self.active_executors.items():
             for executor in executors_list:
                 # Each of these is asked on its own: one that raises must not hide what the next one says.
                 if self._read(executor, "is_closed"):
                     continue
-                if self._trades_on_two_markets(executor):
-                    self.logger().error(
-                        f"Executor {self._executor_id(executor)} for controller {controller_id} trades on two "
-                        f"markets. This stop records what it has traded in no position. Check both markets.")
                 if self._read(executor, "status") == RunnableStatus.SHUTTING_DOWN:
                     # A SHUTTING_DOWN executor already had its close_type chosen (by a
                     # StopExecutorAction or its own logic). Calling early_stop again
@@ -652,6 +673,7 @@ class ExecutorOrchestrator:
                     # silently skips its close-out swap.
                     continue
                 # One that does not say that it is stopping already is told to.
+                ended_by_this_stop.append(executor)
                 try:
                     executor.early_stop()
                 except Exception:
@@ -664,30 +686,32 @@ class ExecutorOrchestrator:
         # meaning as a budget of ~2s units, but the budget now bounds *stall* time
         # rather than total time: a draining grid or a mid-swap LP keeps earning time,
         # while a hung executor still hits the deadline.
-        # The stall budget counts polls, because an executor can only make progress
-        # between them. The hard cap counts the time that has really passed: a busy event
-        # loop wakes up late, and reading the executors takes time as well.
+        # The stall budget counts the sleeps, because an executor can only make progress
+        # during them. The hard cap counts the time that has really passed: a busy event
+        # loop wakes up late, and reading the executors takes time as well. Progress never
+        # moves it, and no sleep goes beyond it.
         poll_interval = 1.0
         stall_budget = max_executors_close_attempts * 2.0
         hard_cap = max(30.0, stall_budget)
-        elapsed = stalled = 0.0
-        checked_at = time.monotonic()
+        started_at = time.monotonic()
+        slept = stalled = 0.0
         last_signature = None
-        while not self._all_executors_done():
-            if stalled >= stall_budget or elapsed >= hard_cap:
-                break
+        while not self._all_executors_done() and stalled < stall_budget:
             if last_signature is None:
                 last_signature = self._executors_shutdown_signature()
-            await asyncio.sleep(poll_interval)
+            # The clock is read last, after everything that takes time.
+            remaining = hard_cap - max(slept, time.monotonic() - started_at)
+            if remaining <= 0:
+                break
+            pause = min(poll_interval, remaining)
+            await asyncio.sleep(pause)
+            slept += pause
             signature = self._executors_shutdown_signature()
-            now = time.monotonic()
-            elapsed += max(poll_interval, now - checked_at)
-            checked_at = now
             if signature != last_signature:
                 stalled = 0.0
                 last_signature = signature
             else:
-                stalled += poll_interval
+                stalled += pause
 
         unfinished_executors = [
             (controller_id, executor)
@@ -707,6 +731,16 @@ class ExecutorOrchestrator:
                     self.logger().exception(
                         f"Error forcing executor {self._executor_id(executor)} for controller {controller_id} to stop.")
                     self._end_with_known_fills(executor)
+                ended_by_this_stop.append(executor)
+
+        for executor in ended_by_this_stop:
+            if isinstance(executor, self._EXECUTORS_ON_TWO_MARKETS):
+                try:
+                    self._hold_fills_of_both_markets(executor)
+                except Exception:
+                    self.logger().exception(
+                        f"What executor {self._executor_id(executor)} traded can be missing from the stored "
+                        f"positions. Check both of its markets.")
 
         # Convert executors that ended holding exposure into persisted position records
         # while connector prices and strategy market registrations are still available.
@@ -742,6 +776,25 @@ class ExecutorOrchestrator:
             executor.stop()
         except Exception:
             self.logger().exception(f"Executor {self._executor_id(executor)} is still running.")
+
+    def _hold_fills_of_both_markets(self, executor):
+        """
+        Finish what ending an executor on two markets leaves undone: neither its early stop nor its forced stop cancels
+        every order or looks at what has filled. If anything has, the executor ends as a held position, and
+        _split_by_market gives each market its part. One that completed its trade during the wait does not come here.
+        """
+        for connector_name, trading_pair, orders in self._orders_by_market(executor):
+            for tracked in orders:
+                try:
+                    executor._attach_order(tracked, is_last_chance=True, connector_name=connector_name)
+                    if tracked.is_open:
+                        self.strategy.cancel(connector_name, trading_pair, tracked.order_id)
+                except Exception:
+                    # What is known of it is held all the same.
+                    self.logger().exception(
+                        f"Error cancelling order {tracked.order_id} of executor {self._executor_id(executor)}.")
+        if self._executed_amount(executor) > Decimal("0"):
+            executor.close_type = CloseType.POSITION_HOLD
 
     def _all_executors_done(self) -> bool:
         """
@@ -1245,6 +1298,10 @@ class ExecutorOrchestrator:
         controller_id = action.controller_id
         executor_config = action.executor_config
         executor_config.controller_id = controller_id
+        if getattr(executor_config, "timestamp", None) is None:
+            # The configuration fills in the time if it is given as None, but not if it is left out. Without it the
+            # executor trades all the same, but it can neither report nor be stored.
+            executor_config.timestamp = time.time()
 
         # Log balance BEFORE order placement
         connector_name = getattr(executor_config, 'connector_name', None)
@@ -1327,8 +1384,13 @@ class ExecutorOrchestrator:
             for executor in executors_list:
                 try:
                     executor_info = self._get_held_executor_info(executor)
-                    if executor_info is not None:
-                        self._add_executor_to_positions(controller_id, executor_info)
+                    if executor_info is None:
+                        continue
+                    for market_info in self._split_by_market(executor, executor_info):
+                        self._add_executor_to_positions(controller_id, market_info)
+                    # Only now: an executor that raised above is tried again. An order that was counted is skipped then.
+                    if executor_info.config.id not in self.executors_ids_position_held:
+                        self.executors_ids_position_held.append(executor_info.config.id)
                 except Exception as error:
                     failures.append((self._executor_id(executor), error))
         return failures
@@ -1342,14 +1404,11 @@ class ExecutorOrchestrator:
                 raise
             if executor.close_type != CloseType.POSITION_HOLD:
                 return None
-            # It cannot say one of the values it reports. A position needs none of them, only the orders, so
-            # nothing is asked again here that is known already.
-            config = executor.config
-            executor_info = ExecutorInfo(
-                id=config.id, timestamp=config.timestamp, type=config.type, status=RunnableStatus.TERMINATED,
-                config=config, net_pnl_pct=Decimal("0"), net_pnl_quote=Decimal("0"), cum_fees_quote=Decimal("0"),
-                filled_amount_quote=Decimal("0"), is_active=False, is_trading=False,
-                close_type=CloseType.POSITION_HOLD, controller_id=config.controller_id,
+            # It cannot say one of the values it reports, or one of them is not valid. A position needs only the
+            # orders and their market, so nothing else is asked or checked here: the rest is left out.
+            executor_info = ExecutorInfo.model_construct(
+                id=self._executor_id(executor), type=executor.config.type, config=executor.config,
+                status=RunnableStatus.TERMINATED, close_type=CloseType.POSITION_HOLD,
                 custom_info={"held_position_orders": executor._held_position_orders})
         if not executor_info.is_done or executor_info.close_type != CloseType.POSITION_HOLD:
             return None
@@ -1359,67 +1418,77 @@ class ExecutorOrchestrator:
             return None
         return executor_info
 
+    def _split_by_market(self, executor, executor_info: ExecutorInfo) -> List[ExecutorInfo]:
+        """
+        The report of a held executor, once for each market it has traded on, with the orders placed there. An executor
+        on two markets does not name its orders in its report, so they are read from the executor itself.
+        """
+        if not isinstance(executor, self._EXECUTORS_ON_TWO_MARKETS):
+            return [executor_info]
+        reports = []
+        for connector_name, trading_pair, orders in self._orders_by_market(executor):
+            orders = [executor._with_event_fills(order, connector_name) for order in orders]
+            held_orders = [executor._order_json_safe(order) for order in orders
+                           if order.executed_amount_base > Decimal("0")]
+            if held_orders:
+                market = SimpleNamespace(
+                    id=executor_info.config.id, connector_name=connector_name, trading_pair=trading_pair,
+                    side=TradeType[held_orders[0]["trade_type"]])
+                reports.append(executor_info.model_copy(
+                    update={"config": market, "custom_info": {"held_position_orders": held_orders}}))
+        return reports
+
     def _add_executor_to_positions(self, controller_id: str, executor_info: ExecutorInfo):
         """Count what one held executor has traded in the position of its market."""
-        if hasattr(executor_info.config, "connector_name"):
-            positions = self.positions_held.setdefault(controller_id, [])
+        positions = self.positions_held.setdefault(controller_id, [])
 
-            # Determine position side (handling perpetual markets)
-            position_side = self._determine_position_side(executor_info)
+        # Determine position side (handling perpetual markets)
+        position_side = self._determine_position_side(executor_info)
 
-            held_orders = executor_info.custom_info.get("held_position_orders", [])
-            held_summary = [
-                f"{o.get('trade_type')}:{o.get('executed_amount_base')}@{o.get('position', 'N/A')}"
-                for o in held_orders
-            ]
+        held_orders = executor_info.custom_info.get("held_position_orders", [])
+        held_summary = [
+            f"{o.get('trade_type')}:{o.get('executed_amount_base')}@{o.get('position', 'N/A')}"
+            for o in held_orders
+        ]
 
+        self.logger().debug(
+            f"Processing POSITION_HOLD executor: {executor_info.id[:8]} | "
+            f"controller={controller_id} | side={executor_info.config.side} | "
+            f"level={executor_info.custom_info.get('level_id', 'N/A')} | "
+            f"position_side_resolved={position_side} | "
+            f"held_orders({len(held_orders)}): {held_summary} | "
+            f"existing_positions={len(positions)}"
+        )
+
+        # Find or create position. The one that has orders of this executor already stays the one, also
+        # when the position mode has changed since. Two markets can use the same order ID.
+        held_ids = {o.get("client_order_id") for o in held_orders} - {None}
+        existing_position = next(
+            (position for position in positions
+             if held_ids & position.order_ids and
+             position.connector_name == executor_info.connector_name and
+             position.trading_pair == executor_info.trading_pair), None
+        ) or self._find_existing_position(positions, executor_info, position_side)
+
+        if existing_position:
+            existing_position.add_orders_from_executor(executor_info)
             self.logger().debug(
-                f"Processing POSITION_HOLD executor: {executor_info.id[:8]} | "
-                f"controller={controller_id} | side={executor_info.config.side} | "
-                f"level={executor_info.custom_info.get('level_id', 'N/A')} | "
-                f"position_side_resolved={position_side} | "
-                f"held_orders({len(held_orders)}): {held_summary} | "
-                f"existing_positions={len(positions)}"
+                f"Merged executor {executor_info.id[:8]} into existing position: "
+                f"net={existing_position.net_amount_base} avg_entry={existing_position.avg_entry_price:.4f}"
             )
-
-            # Find or create position. The one that has orders of this executor already stays the one, also
-            # when the position mode has changed since. Two markets can use the same order ID.
-            held_ids = {o.get("client_order_id") for o in held_orders} - {None}
-            existing_position = next(
-                (position for position in positions
-                 if held_ids & position.order_ids and
-                 position.connector_name == executor_info.connector_name and
-                 position.trading_pair == executor_info.trading_pair), None
-            ) or self._find_existing_position(positions, executor_info, position_side)
-
-            if existing_position:
-                existing_position.add_orders_from_executor(executor_info)
-                self.logger().debug(
-                    f"Merged executor {executor_info.id[:8]} into existing position: "
-                    f"net={existing_position.net_amount_base} avg_entry={existing_position.avg_entry_price:.4f}"
-                )
-            else:
-                # Create new position (handles both spot/perp and LP)
-                assigned_side = position_side
-                self.logger().debug(
-                    f"Creating new PositionHold for executor {executor_info.id[:8]} with side={assigned_side}"
-                )
-                position = PositionHold(
-                    executor_info.connector_name,
-                    executor_info.trading_pair,
-                    assigned_side
-                )
-                position.add_orders_from_executor(executor_info)
-                positions.append(position)
         else:
-            # An executor on two markets reports no orders that a position could hold.
-            self.logger().error(
-                f"Executor {executor_info.id} for controller {controller_id} ended as a held position, but trades on "
-                f"two markets. What it traded is in no position. Check both markets.")
-
-        # Only now: an executor that raised above is tried again.
-        if executor_info.config.id not in self.executors_ids_position_held:
-            self.executors_ids_position_held.append(executor_info.config.id)
+            # Create new position (handles both spot/perp and LP)
+            assigned_side = position_side
+            self.logger().debug(
+                f"Creating new PositionHold for executor {executor_info.id[:8]} with side={assigned_side}"
+            )
+            position = PositionHold(
+                executor_info.connector_name,
+                executor_info.trading_pair,
+                assigned_side
+            )
+            position.add_orders_from_executor(executor_info)
+            positions.append(position)
 
     def _determine_position_side(self, executor_info: ExecutorInfo) -> Optional[TradeType]:
         """

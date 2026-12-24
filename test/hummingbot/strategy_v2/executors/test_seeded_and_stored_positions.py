@@ -6,6 +6,7 @@ Like test_fill_accounting, this uses a real orchestrator and a real recorder on 
 """
 from decimal import Decimal
 from test.hummingbot.strategy_v2.executors.order_executor.test_fill_accounting import FillAccountingTestCase
+from test.hummingbot.strategy_v2.executors.test_retry_limit_and_fills import TwoMarketsTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from hummingbot.connector.markets_recorder import MarketsRecorder
@@ -14,11 +15,13 @@ from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.model.position import Position
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.controllers.market_making_controller_base import MarketMakingControllerConfigBase
+from hummingbot.strategy_v2.executors.arbitrage_executor.arbitrage_executor import ArbitrageExecutor
 from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
-from hummingbot.strategy_v2.executors.data_types import ConnectorPair
 from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
 from hummingbot.strategy_v2.executors.order_executor.order_executor import OrderExecutor
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
+from hummingbot.strategy_v2.executors.xemm_executor.data_types import XEMMExecutorConfig
+from hummingbot.strategy_v2.executors.xemm_executor.xemm_executor import XEMMExecutor
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType
 from hummingbot.strategy_v2.models.executors_info import ExecutorInfo
@@ -110,11 +113,19 @@ class TestAPositionFromTheWallet(SeededPositionTestCase):
         self.seed_from_wallet("5", "120")
         self.assert_position(TradeType.BUY, "0", "0", volume="220", fees="0.04", profit="19.96")
 
+    def set_balance(self, available, total):
+        """The two differ if a balance limit is set, or if an order has reserved a part."""
+        self.strategy.market_data_provider.get_available_balance.return_value = Decimal(available)
+        self.strategy.market_data_provider.get_balance.return_value = Decimal(total)
+
     async def test_the_same_coins_are_seeded_once(self):
-        """Each controller reads the whole balance, so two of them were given the same coins."""
+        """
+        Each controller reads the whole balance, so two of them were given the same coins. The test had only a total
+        balance. What is shared out is the available one: of the total, a balance limit can hold back a part.
+        """
         self.strategy.controllers = {controller_id: MagicMock() for controller_id in ("main", "second", "third")}
         self.strategy.markets["binance"].add("ETH-BTC")
-        self.strategy.market_data_provider.get_balance.return_value = Decimal("10")
+        self.set_balance(available="10", total="20")
         self.orchestrator = ExecutorOrchestrator(strategy=self.strategy)
 
         for _ in range(2):  # the second time, the first two positions come from the database
@@ -129,7 +140,8 @@ class TestAPositionFromTheWallet(SeededPositionTestCase):
             await self.restart()
 
     async def test_leaves_the_coins_of_a_position_that_still_waits_for_its_price(self):
-        self.strategy.market_data_provider.get_balance.return_value = Decimal("10")
+        """The test had only a total balance. The available one is shared out, see the test above."""
+        self.set_balance(available="10", total="20")
         self.start_with(self.an_initial_position("6"))
 
         self.seed_from_wallet("7", "100", controller_id="second", trading_pair="ETH-BTC")
@@ -308,7 +320,57 @@ class TestPositionsInTheDatabase(FillAccountingTestCase):
         self.assertEqual(2, len(self.orchestrator.positions_held["main"]))
 
 
-class TestHeldFills(FillAccountingTestCase):
+class OtherExecutorsAccountingTestCase(TwoMarketsTestCase, FillAccountingTestCase):
+    """Executors that are not order executors. Binance and KuCoin have an order tracker each."""
+
+    def setUp(self):
+        super().setUp()
+        self.strategy.markets["kucoin"] = {"ETH-USDT"}
+        self.start_patch(patch.object(XEMMExecutor, "update_tx_costs", new_callable=AsyncMock))
+        self.at("binance")
+
+    def orchestrated(self, executor):
+        self.orchestrator.active_executors["main"].append(executor)
+        return executor
+
+    async def a_placed_arbitrage(self) -> ArbitrageExecutor:
+        """Buys 1 ETH on Binance and sells it on KuCoin. The exchanges have not confirmed the orders yet."""
+        executor = self.orchestrated(self.running(ArbitrageExecutor(self.strategy, ArbitrageExecutorConfig(
+            id="arbitrage", timestamp=1000.0, order_amount=Decimal("1"), min_profitability=Decimal("0.01"),
+            **self.pairs), update_interval=0, max_retries=2)))
+        await executor.execute_arbitrage()
+        return executor
+
+    async def an_arbitrage(self) -> ArbitrageExecutor:
+        """Both of its orders are open."""
+        executor = await self.a_placed_arbitrage()
+        for exchange, order in (("binance", executor.buy_order), ("kucoin", executor.sell_order)):
+            self.at(exchange)
+            await self.open(order.order_id)
+        return executor
+
+    async def an_xemm(self) -> XEMMExecutor:
+        """Its maker order, which buys 1 ETH on Binance, is open."""
+        executor = self.orchestrated(self.running(XEMMExecutor(self.strategy, XEMMExecutorConfig(
+            id="xemm", timestamp=1000.0, maker_side=TradeType.BUY, order_amount=Decimal("1"),
+            min_profitability=Decimal("0.01"), target_profitability=Decimal("0.015"),
+            max_profitability=Decimal("0.02"), **self.pairs), update_interval=0, max_retries=2)))
+        executor._tx_cost_pct = Decimal("0.001")
+        await self.poll(executor)
+        self.at("binance")
+        await self.open(executor.maker_order.order_id)
+        return executor
+
+    def assert_positions(self, *expected):
+        """All positions, sorted by exchange: its name, the side and the amount."""
+        positions = self.orchestrator.get_all_reports()["main"]["positions"]
+        self.assertEqual(
+            [(exchange, side, Decimal(amount)) for exchange, side, amount in expected],
+            sorted(((position.connector_name, position.side, position.amount) for position in positions),
+                   key=lambda position: position[0]))
+
+
+class TestHeldFills(OtherExecutorsAccountingTestCase):
     def hold(self, config, orders):
         """An executor that has ended as a held position, seen from the orchestrator."""
         executor = MagicMock(config=config, executor_info=ExecutorInfo(
@@ -351,20 +413,24 @@ class TestHeldFills(FillAccountingTestCase):
         self.assert_counted(volume="200", fees="0.08", profit="-0.08")
 
     async def test_an_executor_on_two_markets_does_not_stop_the_reports(self):
-        """It has no single market a position could be in. That is logged once, and the others are counted."""
-        self.hold(
-            ArbitrageExecutorConfig(
-                id="two-markets", timestamp=1000, order_amount=Decimal("1"), min_profitability=Decimal("0.01"),
-                buying_market=ConnectorPair(connector_name="binance", trading_pair="ETH-USDT"),
-                selling_market=ConnectorPair(connector_name="kraken", trading_pair="ETH-USDT")),
-            [])
+        """
+        Its configuration names no single market, so a report that looked for one failed. The test expected an error in
+        the log, and that what it had traded was counted nowhere. Now each of its markets has a position, like any
+        other, so the test asks for both of them and expects no error.
+        """
+        executor = await self.an_arbitrage()
+        self.at("binance")
+        self.fill("OID-BUY-1", "1")
+        self.at("kucoin")
+        self.fill("OID-SELL-2", "0.4")
+        executor.early_stop(keep_position=True)
         self.hold_a_purchase("one-market")
 
         with patch.object(ExecutorOrchestrator, "logger") as logger:
-            self.assert_counted(volume="100", fees="0.04", profit="-0.04")
+            self.assert_counted(volume="240", fees="0.12", profit="-0.12")
+            self.assert_positions(("binance", TradeType.BUY, "2"), ("kucoin", TradeType.SELL, "0.4"))
 
-        logger.return_value.error.assert_called_once()
-        self.assertIn("two-markets", logger.return_value.error.call_args.args[0])
+        logger.return_value.error.assert_not_called()
 
 
 class _ExecutorWithoutStatus(OrderExecutor):
@@ -403,6 +469,18 @@ class TestABotLevelStop(FillAccountingTestCase):
 
         await self.stop_and_get_errors()
 
+        self.orchestrator = ExecutorOrchestrator(strategy=self.strategy)
+        self.assertEqual(Decimal("1"), self.position().amount)
+        self.assert_counted(volume="100", fees="0.04", profit="-0.04")
+
+    async def test_saves_what_a_held_executor_without_a_timestamp_has_traded(self):
+        """A configuration can leave it out. No report could be made then, and neither could the one instead of it."""
+        executor = await self.trade(TradeType.BUY, "1", "100")
+        executor.config.timestamp = None
+
+        errors = await self.stop_and_get_errors()
+
+        self.assertEqual([], [error for error in errors if "missing from the stored positions" in error])
         self.orchestrator = ExecutorOrchestrator(strategy=self.strategy)
         self.assertEqual(Decimal("1"), self.position().amount)
         self.assert_counted(volume="100", fees="0.04", profit="-0.04")
@@ -507,3 +585,139 @@ class TestABotLevelStop(FillAccountingTestCase):
         for _ in range(3):
             assert_counted_once()
             await self.restart()
+
+
+class TestABotLevelStopOfOtherExecutors(OtherExecutorsAccountingTestCase):
+    async def stop_and_start(self, during_each_wait=None):
+        """Stop the bot, and start it again on the same database. No second of the wait really passes."""
+        with patch("hummingbot.strategy_v2.executors.executor_orchestrator.asyncio.sleep",
+                   new=during_each_wait or AsyncMock()):
+            await self.orchestrator.stop()
+        self.orchestrator = ExecutorOrchestrator(strategy=self.strategy)
+
+    def close_types(self):
+        return {info.id: info.close_type for info in self.recorder.get_all_executors()}
+
+    def cancelled(self):
+        """The exchange, the pair and the ID of each order that was cancelled. Asking twice changes nothing."""
+        return {call.args for call in self.strategy.cancel.call_args_list}
+
+    async def test_holds_the_filled_purchase_of_an_arbitrage_whose_sale_is_open(self):
+        """It ended as FAILED, the purchase was in no position, and the sale could go on filling."""
+        await self.an_arbitrage()
+        self.at("binance")
+        await self.complete("OID-BUY-1")
+        self.at("kucoin")
+        self.fill("OID-SELL-2", "0.4")
+
+        await self.stop_and_start()
+
+        self.assertEqual({("kucoin", "ETH-USDT", "OID-SELL-2")}, self.cancelled())
+        for _ in range(2):
+            self.assert_positions(("binance", TradeType.BUY, "1"), ("kucoin", TradeType.SELL, "0.4"))
+            self.assert_counted(volume="140", fees="0.08", profit="-0.08")
+            self.assertEqual({CloseType.POSITION_HOLD: 1}, self.performance().close_type_counts)
+            await self.restart()
+
+    async def test_holds_what_the_maker_orders_of_an_xemm_have_bought(self):
+        """The one that is open, and one that has failed before it. An early stop ends this executor at once."""
+        executor = await self.an_xemm()
+        self.fill("OID-BUY-1", "0.4")
+        await self.update("OID-BUY-1", OrderState.FAILED)
+        await self.poll(executor)
+        await self.open("OID-BUY-2")
+        self.fill("OID-BUY-2", "0.1")
+
+        await self.stop_and_start()
+
+        self.assertEqual({("binance", "ETH-USDT", "OID-BUY-2")}, self.cancelled())
+        self.assertEqual({"xemm": CloseType.POSITION_HOLD}, self.close_types())
+        self.assert_positions(("binance", TradeType.BUY, "0.5"))
+        self.assert_counted(volume="50", fees="0.08", profit="-0.08")
+
+    async def test_holds_both_legs_when_no_order_can_be_cancelled(self):
+        """An error of the first cancel must keep neither the second one nor a fill from being dealt with."""
+        await self.an_arbitrage()
+        self.at("binance")
+        self.fill("OID-BUY-1", "0.3")
+        self.at("kucoin")
+        self.fill("OID-SELL-2", "0.4")
+        self.strategy.cancel.side_effect = RuntimeError("no connection")
+
+        await self.stop_and_start()
+
+        self.assertEqual(
+            {("binance", "ETH-USDT", "OID-BUY-1"), ("kucoin", "ETH-USDT", "OID-SELL-2")}, self.cancelled())
+        self.assert_positions(("binance", TradeType.BUY, "0.3"), ("kucoin", TradeType.SELL, "0.4"))
+
+    async def test_holds_what_an_order_whose_messages_were_missed_has_filled(self):
+        executor = await self.a_placed_arbitrage()
+        executor.unregister_events()
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "0.4")
+        executor.register_events()
+        self.assertIsNone(executor.buy_order.order)
+
+        await self.stop_and_start()
+
+        self.assertEqual({("binance", "ETH-USDT", "OID-BUY-1")}, self.cancelled())
+        self.assert_positions(("binance", TradeType.BUY, "0.4"))
+
+    async def test_holds_a_fill_that_only_an_event_reported(self):
+        await self.an_arbitrage()
+        self.fill_from_history("OID-SELL-2", Decimal("0.4"))
+
+        await self.stop_and_start()
+
+        self.assert_positions(("kucoin", TradeType.SELL, "0.4"))
+        self.assert_counted(volume="40", fees="0.04", profit="-0.04")
+
+    async def test_holds_nothing_if_nothing_was_traded(self):
+        await self.an_arbitrage()
+        await self.an_xemm()
+
+        await self.stop_and_start()
+
+        self.assertEqual(
+            {("binance", "ETH-USDT", "OID-BUY-1"), ("kucoin", "ETH-USDT", "OID-SELL-2"),
+             ("binance", "ETH-USDT", "OID-BUY-3")}, self.cancelled())
+        self.assertEqual({"arbitrage": CloseType.FAILED, "xemm": CloseType.EARLY_STOP}, self.close_types())
+        self.assert_positions()
+        self.assert_counted(volume="0", fees="0", profit="0")
+
+    async def test_does_not_hold_a_trade_that_completes_during_the_wait(self):
+        executor = await self.an_arbitrage()
+
+        async def complete_both_legs(_):
+            for exchange, order_id in (("binance", "OID-BUY-1"), ("kucoin", "OID-SELL-2")):
+                self.at(exchange)
+                await self.complete(order_id)
+            await self.poll(executor)
+
+        await self.stop_and_start(complete_both_legs)
+
+        self.assertEqual({"arbitrage": CloseType.COMPLETED}, self.close_types())
+        self.assertEqual(set(), self.cancelled())
+        self.assert_positions()
+
+    async def test_waits_as_long_as_the_entry_of_a_position_executor_fills(self):
+        """It will hold its position, so the filled amount it reports is zero, and its fills were no progress."""
+        executor = self.orchestrated(self.a_running_executor())
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        executor.early_stop(keep_position=True)
+        polls = []
+
+        async def one_poll(_):
+            await self.poll(executor)
+            polls.append(executor.status)
+            if len(polls) <= 10:
+                self.fill("OID-BUY-1", "0.05", trade=f"T{len(polls)}")
+            elif len(polls) == 11:
+                await self.update("OID-BUY-1", OrderState.CANCELED)
+
+        await self.stop_and_start(one_poll)  # without progress it waits for six seconds
+
+        self.assertEqual([RunnableStatus.SHUTTING_DOWN] * 11 + [RunnableStatus.TERMINATED], polls)
+        self.assertEqual(Decimal("0.5"), self.position().amount)
+        self.assert_counted(volume="50", fees="0.4", profit="-0.4")

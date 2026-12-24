@@ -167,7 +167,8 @@ The retry evaluation, for every executor of this phase and `twap_executor.py`:
 
 `_end_at_retry_limit` cancels every order that can still fill, and waits for it in SHUTTING_DOWN. After that, what has
 filled ends as POSITION_HOLD, and FAILED means that nothing has filled. XEMM and arbitrage cannot end as POSITION_HOLD,
-because a held position has one connector and one pair. `upgrade/TEST_DISPOSITION.md` lists under "HB-7" what is left to do about that.
+because a held position has one connector and one pair. At a bot-level stop the orchestrator makes a position for each of
+their two markets (HB-3.3, see the row of `stop` below).
 
 The limits differ, as they did before: DCA stops at `>=`, the others at `>`.
 
@@ -204,11 +205,12 @@ Like the audit of HB-3.2, this one had no access to the Git history. "Changed by
 |---|---|---|---|
 | Fork (dd88b0d3e, 4408c0fde) | `add_wallet_position`: a position from the wallet. | Kept. It set only the buy and sell totals, with a quote amount that is not a number. | **Defect of the merge.** Upstream reports a position from its net amount and entry price, so a seeded one was reported as zero. Changed in HB-3.3. |
 | Upstream | `_create_initial_positions`: the initial positions of the configuration, once, at the mid price. | Upstream | **Defect.** The price was not checked, and there was no second try. Both kinds of seed use `_seed_position` now. Two entries for one position became two positions with one row, and an entry that cannot be used hid the saved position; `_prepare_initial_positions` adds up the first and leaves out the second. Changed in HB-3.3. |
-| Fork (dd88b0d3e) | Each controller takes what it needs from the whole balance of the wallet. | Kept | **Two controllers got the same coins.** `add_wallet_position` gives out only what no position has yet. Changed in HB-3.3. |
+| Fork (dd88b0d3e) | Each controller takes what it needs from the whole balance of the wallet. | Kept | **Two controllers got the same coins.** `add_wallet_position` gives out only what no position has yet of the available balance, which is what the controller measures as well. Changed in HB-3.3. |
 | Upstream | `PositionHold` adds up its realized profit and restores it from its row. | Upstream | Right. The saved profit is the starting value, so it counts once. |
 | Fork (47c714a19) | The report subtracts the fees of a position from its profit. | Kept | Right. The profit of a position and of its row is gross. `upgrade/TEST_DISPOSITION.md` has the proof. |
 | Upstream | A held liquidity executor reports its own swap volume, because its position does not have it. | Upstream | Right for the volume. **The fee was counted twice**, because the position has it. Changed in HB-3.3. |
-| Upstream | `stop`: executors that are shutting down are left alone, the wait goes on while there is progress, 30 seconds at most, and what is unfinished is stopped with its fills held. The limit is longer only if a strategy sets `max_executors_close_attempts` above 15. | Upstream | Right, as D2 wants. **The reads were not guarded**, so one executor that raised kept all others from being stopped and stored. Another fill did not count as progress, and the limit counted polls, not time. Changed in HB-3.3. |
+| Upstream | `stop`: executors that are shutting down are left alone, the wait goes on while there is progress, 30 seconds at most, and what is unfinished is stopped with its fills held. The limit is longer only if a strategy sets `max_executors_close_attempts` above 15. | Upstream | Right, as D2 wants. **The reads were not guarded**, so one executor that raised kept all others from being stopped and stored. Another fill did not count as progress, and the limit counted polls, not time. No sleep goes beyond the limit now. **What XEMM and arbitrage had traded was in no position**, and their open orders were not all cancelled. The orchestrator now cancels them and makes a position for each of the two markets. Changed in HB-3.3. |
+| Upstream | `create_executor`: the time of a configuration can be missing, if it was left out. | Upstream | **Defect.** The executor traded, but every report of it raised an error. The time is set now. Changed in HB-3.3. |
 | Fork (6b4479da6) | `_all_executors_done`: an executor that raises counts as done. | Kept, the only definition | Right. The wait must not depend on it. What happens to it afterwards is decided apart from that: if it does not say that it is done, it is stopped. |
 | Fork (6b4479da6) | Two stores, each guarded on its own and for each row. | Kept | Right. The log now names what was not stored. |
 | Both, before the merge | `store_executor` dropped an executor that could not be written. | Unchanged | **Volume, fees and profit left the report.** Changed in HB-3.3. |
