@@ -50,7 +50,7 @@ class DCAExecutorSimulator(ExecutorSimulatorBase):
                 break
             returns_df = df_filtered[entry_timestamp:]
             returns = returns_df['close'].pct_change().fillna(0)
-            cumulative_returns = (((1 + returns).cumprod() - 1) * side_multiplier) - trade_cost
+            cumulative_returns = (((1 + returns).cumprod() - 1) * side_multiplier) - 2 * trade_cost
             take_profit_timestamp = None
             stop_loss_timestamp = None
             trailing_sl_timestamp = None
@@ -81,10 +81,13 @@ class DCAExecutorSimulator(ExecutorSimulatorBase):
                 take_profit_condition = returns_df['close'] >= take_profit_price if config.side == TradeType.BUY else returns_df['close'] <= take_profit_price
                 take_profit_timestamp = returns_df[take_profit_condition]['timestamp'].min()
 
-            if is_last_order and config.stop_loss:
-                stop_loss_price = break_even_price * (1 - config.stop_loss * side_multiplier)
-                stop_loss_condition = returns_df['low'] <= stop_loss_price if config.side == TradeType.BUY else returns_df['high'] >= stop_loss_price
-                stop_loss_timestamp = returns_df[stop_loss_condition]['timestamp'].min()
+            if is_last_order:
+                if config.stop_loss:
+                    stop_loss_price = break_even_price * (1 - config.stop_loss * side_multiplier)
+                    stop_loss_condition = returns_df['low'] <= stop_loss_price if config.side == TradeType.BUY else returns_df['high'] >= stop_loss_price
+                    stop_loss_timestamp = returns_df[stop_loss_condition]['timestamp'].min()
+                # No next level to advance to and no stop_loss configured: the position
+                # can only close via take_profit, trailing_stop or time_limit above.
             else:
                 next_order_condition = returns_df['close'] <= config.prices[i + 1] if config.side == TradeType.BUY else returns_df['close'] >= config.prices[i + 1]
                 next_order_timestamp = returns_df[next_order_condition]['timestamp'].min()
@@ -137,7 +140,7 @@ class DCAExecutorSimulator(ExecutorSimulatorBase):
         df_filtered = df_filtered[:last_timestamp].copy()
         df_filtered['filled_amount_quote'] = sum([df_filtered[f'filled_amount_quote_{i}'] for i in range(len(potential_dca_stages))])
         df_filtered['net_pnl_quote'] = sum([df_filtered[f'net_pnl_quote_{i}'] for i in range(len(potential_dca_stages))])
-        df_filtered['cum_fees_quote'] = trade_cost * df_filtered['filled_amount_quote']
+        df_filtered['cum_fees_quote'] = 2 * trade_cost * df_filtered['filled_amount_quote']
         df_filtered.loc[df_filtered["filled_amount_quote"] > 0, "net_pnl_pct"] = df_filtered["net_pnl_quote"] / df_filtered["filled_amount_quote"]
         df_filtered.loc[df_filtered.index[-1], "filled_amount_quote"] = df_filtered["filled_amount_quote"].iloc[-1] * 2
 

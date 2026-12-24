@@ -5,6 +5,7 @@ import re
 from copy import deepcopy
 from decimal import Decimal
 from typing import Any, Callable, List, Optional, Tuple
+from unittest import TestCase
 from unittest.mock import AsyncMock, patch
 
 import pandas as pd
@@ -33,7 +34,7 @@ class HyperliquidPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpe
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
-        cls.api_address = "someAddress"
+        cls.api_address = "0x836eE2b55d173245832995082a8600709c38D099"
         cls.api_secret = "13e56ca9cceebf1f33065c2c5376ab38570a114bc1b003b60d838f92be9d7930"  # noqa: mock
         cls.hyperliquid_mode = "arb_wallet"  # noqa: mock
         cls.use_vault = False
@@ -199,36 +200,205 @@ class HyperliquidPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpe
 
     @property
     def balance_request_mock_response_for_base_and_quote(self):
-        mock_response = {'assetPositions': [{'position': {'coin': 'ETH', 'cumFunding': {'allTime': '-0.442044',
-                                                                                        'sinceChange': '0.036699',
-                                                                                        'sinceOpen': '0.036699'},
-                                                          'entryPx': '2059.6',
-                                                          'leverage': {'type': 'cross', 'value': 21},
-                                                          'liquidationPx': None, 'marginUsed': '0.990428',
-                                                          'maxLeverage': 50, 'positionValue': '20.797',
-                                                          'returnOnEquity': '0.20294257', 'szi': '0.01',
-                                                          'unrealizedPnl': '0.201'}, 'type': 'oneWay'}],
-                         'crossMaintenanceMarginUsed': '0.20799',
-                         'crossMarginSummary': {'accountValue': '2000', 'totalMarginUsed': '0.990428',
-                                                'totalNtlPos': '20.799', 'totalRawUsd': '63.442322'},
-                         'marginSummary': {'accountValue': '84.241322', 'totalMarginUsed': '0.990428',
-                                           'totalNtlPos': '20.799', 'totalRawUsd': '63.442322'},
-                         'withdrawable': '2000'}
+        mock_response = {
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "ETH",
+                        "cumFunding": {
+                            "allTime": "514.085417",
+                            "sinceChange": "0.0",
+                            "sinceOpen": "0.0",
+                        },
+                        "entryPx": "2986.3",
+                        "leverage": {
+                            "rawUsd": "-95.059824",
+                            "type": "isolated",
+                            "value": 20,
+                        },
+                        "liquidationPx": "2866.26936529",
+                        "marginUsed": "4.967826",
+                        "maxLeverage": 50,
+                        "positionValue": "100.02765",
+                        "returnOnEquity": "-0.0026789",
+                        "szi": "0.0335",
+                        "unrealizedPnl": "-0.0134",
+                    },
+                    "type": "oneWay",
+                }
+            ],
+            "crossMaintenanceMarginUsed": "0.0",
+            "crossMarginSummary": {
+                "accountValue": "13104.514502",
+                "totalMarginUsed": "0.0",
+                "totalNtlPos": "0.0",
+                "totalRawUsd": "13104.514502",
+            },
+            "marginSummary": {
+                "accountValue": "13109.482328",
+                "totalMarginUsed": "4.967826",
+                "totalNtlPos": "100.02765",
+                "totalRawUsd": "13009.454678",
+            },
+            "time": 1708622398623,
+            "withdrawable": "13104.514502",
+        }
 
         return mock_response
 
+    @property
+    def spot_balance_request_mock_response(self):
+        return {
+            "balances": [
+                {
+                    "coin": "USDC",
+                    "token": 0,
+                    "hold": "0.0",
+                    "total": "14.625485",
+                    "entryNtl": "0.0",
+                },
+                {
+                    "coin": "PURR",
+                    "token": 1,
+                    "hold": "0",
+                    "total": "2000",
+                    "entryNtl": "1234.56",
+                },
+            ]
+        }
+
     @aioresponses()
     def test_update_balances(self, mock_api):
-        response = self.balance_request_mock_response_for_base_and_quote
-        self._configure_balance_response(response=response, mock_api=mock_api)
+        account_response = self.balance_request_mock_response_for_base_and_quote
+        url = self._configure_balance_response(
+            response=account_response,
+            abstraction_response="default",
+            mock_api=mock_api,
+        )
 
         self.async_run_with_timeout(self.exchange._update_balances())
 
         available_balances = self.exchange.available_balances
         total_balances = self.exchange.get_all_balances()
 
-        self.assertEqual(Decimal("2000"), available_balances[self.quote_asset])
-        self.assertEqual(Decimal("2000"), total_balances[self.quote_asset])
+        self.assertEqual(Decimal("13104.514502"), available_balances[self.quote_asset])
+        self.assertEqual(Decimal("13104.514502"), total_balances[self.quote_asset])
+
+        request_calls = self._all_executed_requests(api_mock=mock_api, url=url)
+        self.assertEqual(2, len(request_calls))
+        request_payloads = [json.loads(request_call.kwargs["data"]) for request_call in request_calls]
+        self.assertEqual(CONSTANTS.USER_STATE_TYPE, request_payloads[0]["type"])
+        self.assertEqual(CONSTANTS.USER_ABSTRACTION_TYPE, request_payloads[1]["type"])
+
+    def test_get_user_abstraction_mode_refreshes_without_restart(self):
+        api_post_mock = AsyncMock(side_effect=["default", "unifiedAccount"])
+        self.exchange._api_post = api_post_mock
+
+        first_mode = self.async_run_with_timeout(self.exchange._get_user_abstraction_mode())
+        second_mode = self.async_run_with_timeout(self.exchange._get_user_abstraction_mode())
+
+        self.assertEqual("default", first_mode)
+        self.assertEqual("unifiedAccount", second_mode)
+        self.assertEqual("unifiedAccount", self.exchange._user_abstraction_mode)
+        self.assertEqual(2, api_post_mock.await_count)
+        request_payloads = [call.kwargs["data"] for call in api_post_mock.await_args_list]
+        self.assertEqual(CONSTANTS.USER_ABSTRACTION_TYPE, request_payloads[0]["type"])
+        self.assertEqual(CONSTANTS.USER_ABSTRACTION_TYPE, request_payloads[1]["type"])
+
+    @aioresponses()
+    def test_update_balances_uses_spot_balances_for_unified_account(self, mock_api):
+        account_response = deepcopy(self.balance_request_mock_response_for_base_and_quote)
+        account_response["withdrawable"] = "0.0"
+        spot_response = self.spot_balance_request_mock_response
+        self.exchange._account_balances = {"OLD": Decimal("10")}
+        self.exchange._account_available_balances = {"OLD": Decimal("5")}
+
+        self._configure_balance_response(
+            response=account_response,
+            abstraction_response="unifiedAccount",
+            spot_response=spot_response,
+            mock_api=mock_api,
+        )
+
+        self.async_run_with_timeout(self.exchange._update_balances())
+
+        available_balances = self.exchange.available_balances
+        total_balances = self.exchange.get_all_balances()
+
+        self.assertEqual(Decimal("14.625485"), available_balances[self.quote_asset])
+        self.assertEqual(Decimal("14.625485"), total_balances[self.quote_asset])
+        self.assertNotIn("PURR", available_balances)
+        self.assertNotIn("PURR", total_balances)
+        self.assertNotIn("OLD", available_balances)
+        self.assertNotIn("OLD", total_balances)
+
+        request_calls = self._all_executed_requests(api_mock=mock_api, url=self.balance_url)
+        self.assertEqual(3, len(request_calls))
+        request_payloads = [json.loads(request_call.kwargs["data"]) for request_call in request_calls]
+        self.assertEqual(CONSTANTS.USER_STATE_TYPE, request_payloads[0]["type"])
+        self.assertEqual(CONSTANTS.USER_ABSTRACTION_TYPE, request_payloads[1]["type"])
+        self.assertEqual(CONSTANTS.SPOT_USER_STATE_TYPE, request_payloads[2]["type"])
+
+    @aioresponses()
+    def test_update_balances_uses_spot_balances_for_unified_account_with_non_zero_withdrawable(self, mock_api):
+        account_response = deepcopy(self.balance_request_mock_response_for_base_and_quote)
+        account_response["crossMarginSummary"]["accountValue"] = "8.6"
+        account_response["withdrawable"] = "8.6"
+        spot_response = {
+            "balances": [
+                {
+                    "coin": "USDC",
+                    "token": 0,
+                    "hold": "1.5",
+                    "total": "300.0",
+                    "entryNtl": "0.0",
+                }
+            ]
+        }
+
+        self._configure_balance_response(
+            response=account_response,
+            abstraction_response="unifiedAccount",
+            spot_response=spot_response,
+            mock_api=mock_api,
+        )
+
+        self.async_run_with_timeout(self.exchange._update_balances())
+
+        available_balances = self.exchange.available_balances
+        total_balances = self.exchange.get_all_balances()
+
+        self.assertEqual(Decimal("298.5"), available_balances[self.quote_asset])
+        self.assertEqual(Decimal("300.0"), total_balances[self.quote_asset])
+
+        request_calls = self._all_executed_requests(api_mock=mock_api, url=self.balance_url)
+        self.assertEqual(3, len(request_calls))
+        request_payloads = [json.loads(request_call.kwargs["data"]) for request_call in request_calls]
+        self.assertEqual(CONSTANTS.USER_STATE_TYPE, request_payloads[0]["type"])
+        self.assertEqual(CONSTANTS.USER_ABSTRACTION_TYPE, request_payloads[1]["type"])
+        self.assertEqual(CONSTANTS.SPOT_USER_STATE_TYPE, request_payloads[2]["type"])
+
+    @aioresponses()
+    def test_update_balances_removes_stale_quote_when_spot_usdc_is_missing(self, mock_api):
+        account_response = deepcopy(self.balance_request_mock_response_for_base_and_quote)
+        account_response["withdrawable"] = "0.0"
+        spot_response = {"balances": [{"coin": "PURR", "hold": "0", "total": "2000"}]}
+        self.exchange._account_balances = {self.quote_asset: Decimal("10"), "OLD": Decimal("5")}
+        self.exchange._account_available_balances = {self.quote_asset: Decimal("8"), "OLD": Decimal("4")}
+
+        self._configure_balance_response(
+            response=account_response,
+            abstraction_response="unifiedAccount",
+            spot_response=spot_response,
+            mock_api=mock_api,
+        )
+
+        self.async_run_with_timeout(self.exchange._update_balances())
+
+        self.assertNotIn(self.quote_asset, self.exchange.available_balances)
+        self.assertNotIn(self.quote_asset, self.exchange.get_all_balances())
+        self.assertNotIn("OLD", self.exchange.available_balances)
+        self.assertNotIn("OLD", self.exchange.get_all_balances())
 
     def configure_failed_set_position_mode(
             self,
@@ -265,7 +435,7 @@ class HyperliquidPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpe
         self.async_run_with_timeout(asyncio.sleep(0.5))
         self.assertTrue(
             self.is_logged(
-                log_level="DEBUG",
+                log_level="INFO",
                 message=f"Position mode switched to {PositionMode.ONEWAY}.",
             )
         )
@@ -1421,7 +1591,7 @@ class HyperliquidPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpe
             erroneous_order=order2,
             mock_api=mock_api)
 
-        cancellation_results = self.async_run_with_timeout(self.exchange.cancel_all(10))
+        cancellation_results = self.async_run_with_timeout(self.exchange.cancel_all(10), timeout=15)
 
         for url in urls:
             cancel_request = self._all_executed_requests(mock_api, url)[0]
@@ -1488,13 +1658,26 @@ class HyperliquidPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpe
             self,
             response,
             mock_api: aioresponses,
+            abstraction_response=None,
+            spot_response=None,
             callback: Optional[Callable] = lambda *args, **kwargs: None) -> str:
 
         url = self.balance_url
+        regex_url = re.compile(f"^{url}".replace(".", r"\.").replace("?", r"\?"))
         mock_api.post(
-            re.compile(f"^{url}".replace(".", r"\.").replace("?", r"\?")),
+            regex_url,
             body=json.dumps(response),
             callback=callback)
+        if abstraction_response is not None:
+            mock_api.post(
+                regex_url,
+                body=json.dumps(abstraction_response),
+                callback=callback)
+        if spot_response is not None:
+            mock_api.post(
+                regex_url,
+                body=json.dumps(spot_response),
+                callback=callback)
         return url
 
     @aioresponses()
@@ -2206,8 +2389,9 @@ class HyperliquidPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpe
         self.assertIsNotNone(auth)
 
     def test_authenticator_when_not_required(self):
-        """Test authenticator is None when trading is not required."""
-        # Temporarily set trading_required to False to test line 85
+        """Test authenticator is created even when trading is not required if secret_key is provided."""
+        # Post-#7866 fix: auth is created whenever secret_key is provided,
+        # regardless of trading_required, so validation runs at connect time.
         original_value = self.exchange._trading_required
         self.exchange._trading_required = False
 
@@ -2215,9 +2399,9 @@ class HyperliquidPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpe
         if hasattr(self.exchange, '_authenticator'):
             del self.exchange._authenticator
 
-        # This should return None when trading is not required
+        # Auth should be created because secret_key is provided
         auth = self.exchange.authenticator
-        self.assertIsNone(auth)
+        self.assertIsNotNone(auth)
 
         # Restore
         self.exchange._trading_required = original_value
@@ -2368,6 +2552,58 @@ class HyperliquidPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpe
         )
 
         self.assertFalse(result)
+
+    @aioresponses()
+    def test_execute_cancel_when_action_is_rejected_by_the_venue(self, mock_api):
+        """When the action is rejected before reaching the order book the response is a plain
+        string, not a dict: {"status": "err", "response": "<message>"}."""
+        self._simulate_trading_rules_initialized()
+        self.exchange._set_current_timestamp(1640780000)
+
+        self.exchange.start_tracking_order(
+            order_id="OID4",
+            exchange_order_id="EOID4",
+            trading_pair=self.trading_pair,
+            trade_type=TradeType.BUY,
+            price=Decimal("10000"),
+            amount=Decimal("1"),
+            order_type=OrderType.LIMIT,
+        )
+
+        order = self.exchange.in_flight_orders["OID4"]
+
+        url = web_utils.public_rest_url(CONSTANTS.CANCEL_ORDER_URL)
+        mock_api.post(
+            url,
+            body=json.dumps({"status": "err", "response": "Invalid nonce"})
+        )
+
+        result = self.async_run_with_timeout(
+            self.exchange._execute_cancel(order.trading_pair, order.client_order_id)
+        )
+
+        self.assertFalse(result)
+        self.assertTrue(
+            any("Invalid nonce" in record.getMessage() and record.levelname == "WARNING"
+                for record in self.log_records)
+        )
+        # A venue-level rejection is not an "order not found": the order must stay tracked.
+        self.assertIn(order.client_order_id, self.exchange.in_flight_orders)
+
+    def test_process_cancel_result_unknown_order(self):
+        cancel_result = {
+            "status": "ok",
+            "response": {"type": "cancel", "data": {"statuses": [
+                {"error": "Order was never placed, already canceled, or filled."}
+            ]}},
+        }
+
+        with self.assertRaises(IOError) as exception_context:
+            self.exchange._process_cancel_result("OID1", cancel_result)
+
+        self.assertTrue(
+            self.exchange._is_order_not_found_during_cancelation_error(exception_context.exception)
+        )
 
     # ==================== HIP-3 Coverage Tests ====================
 
@@ -2906,6 +3142,66 @@ class HyperliquidPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpe
         from hummingbot.core.data_type.common import PositionSide
         self.assertEqual(PositionSide.SHORT, pos.position_side)
         self.assertLess(pos.amount, 0)
+
+    @aioresponses()
+    def test_update_positions_removes_stale_on_partial_close(self, mock_api):
+        """Closed positions must be evicted from the cache even when other positions remain open.
+
+        Hyperliquid omits closed positions from assetPositions entirely — it does not return
+        them with szi=0.  If only some positions are closed the response is non-empty, so the
+        previous 'if not all_positions' guard was never triggered and stale entries remained in
+        account_positions indefinitely.
+        """
+        self._simulate_trading_rules_initialized()
+
+        url = web_utils.public_rest_url(CONSTANTS.POSITION_INFORMATION_URL)
+
+        # First poll: two open positions (BTC and ETH).
+        mock_api.post(url, body=json.dumps({
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "BTC",
+                        "szi": "0.5",
+                        "entryPx": "50000.0",
+                        "unrealizedPnl": "100.0",
+                        "leverage": {"value": 10},
+                    }
+                },
+                {
+                    "position": {
+                        "coin": "ETH",
+                        "szi": "2.0",
+                        "entryPx": "3000.0",
+                        "unrealizedPnl": "50.0",
+                        "leverage": {"value": 5},
+                    }
+                },
+            ]
+        }))
+        self.async_run_with_timeout(self.exchange._update_positions())
+        self.assertEqual(2, len(self.exchange.account_positions))
+
+        # Second poll: ETH position closed — exchange returns only BTC.
+        mock_api.post(url, body=json.dumps({
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "BTC",
+                        "szi": "0.5",
+                        "entryPx": "50000.0",
+                        "unrealizedPnl": "120.0",
+                        "leverage": {"value": 10},
+                    }
+                }
+            ]
+        }))
+        self.async_run_with_timeout(self.exchange._update_positions())
+
+        positions = self.exchange.account_positions
+        self.assertEqual(1, len(positions), "Stale ETH position was not removed after it closed on exchange")
+        pos = list(positions.values())[0]
+        self.assertEqual("BTC-USD", pos.trading_pair)
 
     @aioresponses()
     def test_get_last_traded_price_for_hip3_market(self, mock_api):
@@ -3563,3 +3859,290 @@ class HyperliquidPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpe
         self.assertEqual("malformed", hydrated[2]["name"])
         self.assertEqual(1, len(hydrated[3]["assetCtxs"]))
         self.assertEqual("exception", hydrated[4]["name"])
+
+    def test_quantize_order_price_aligns_to_min_price_increment(self):
+        arb_pair = combine_to_hb_trading_pair("ARB", "USD")
+        self.exchange._trading_rules[arb_pair] = TradingRule(
+            arb_pair,
+            min_price_increment=Decimal("0.00001"),
+            min_order_size=Decimal("0.1"),
+            min_notional_size=Decimal("10"),
+        )
+        # ARB carries szDecimals=1, so limitPx accepts 5 decimals. Market slippage
+        # lands on 6 and HL rejects with "Order has invalid price."
+        self.assertEqual(
+            Decimal("0.08803"),
+            self.exchange.quantize_order_price(arb_pair, Decimal("0.088027")),
+        )
+
+    def test_quantize_order_price_respects_five_significant_figures(self):
+        btc_pair = combine_to_hb_trading_pair("BTC", "USD")
+        self.exchange._trading_rules[btc_pair] = TradingRule(
+            btc_pair,
+            min_price_increment=Decimal("0.1"),
+            min_order_size=Decimal("0.00001"),
+            min_notional_size=Decimal("10"),
+        )
+        # BTC carries szDecimals=5, so the 0.1 tick alone would allow 68013.8 -
+        # six significant figures, one more than HL accepts. The 5-sig-fig pass
+        # runs first so tick rounding cannot reintroduce a sixth.
+        self.assertEqual(
+            Decimal("68014"),
+            self.exchange.quantize_order_price(btc_pair, Decimal("68013.75")),
+        )
+
+    def test_quantize_order_price_does_not_pad_the_scale(self):
+        pair = combine_to_hb_trading_pair("ETH", "USD")
+        self.exchange._trading_rules[pair] = TradingRule(
+            pair,
+            min_price_increment=Decimal("0.0001"),
+            min_order_size=Decimal("0.0001"),
+            min_notional_size=Decimal("10"),
+        )
+        # Multiplying back by the tick would otherwise return Decimal("10000.0000"):
+        # numerically correct, but it changes how the price renders in logs and in
+        # order events.
+        quantized = self.exchange.quantize_order_price(pair, Decimal("10000"))
+        self.assertEqual(Decimal("10000"), quantized)
+        self.assertEqual("10000", str(quantized))
+
+
+class HyperliquidPerpetualBuilderCodeTests(TestCase):
+    """Builder-code support (HGP-87) on the Hyperliquid perpetual connector."""
+
+    builder_address = "0xAbC0000000000000000000000000000000000001"
+    api_secret = "13e56ca9cceebf1f33065c2c5376ab38570a114bc1b003b60d838f92be9d7930"  # noqa: mock
+
+    def async_run_with_timeout(self, coroutine, timeout: int = 1):
+        return asyncio.get_event_loop().run_until_complete(asyncio.wait_for(coroutine, timeout))
+
+    def _build_connector(self, domain: str = CONSTANTS.DOMAIN, use_vault: bool = False):
+        # Post-#7866: use address derived from api_secret to pass validation
+        return HyperliquidPerpetualDerivative(
+            hyperliquid_perpetual_secret_key=self.api_secret,
+            hyperliquid_perpetual_address="0x836eE2b55d173245832995082a8600709c38D099",
+            use_vault=use_vault,
+            trading_pairs=["BTC-USD"],
+            trading_required=False,
+            domain=domain,
+        )
+
+    def test_default_foundation_address_configured_so_field_injected(self):
+        self.assertIsNotNone(CONSTANTS.FOUNDATION_BUILDER_ADDRESS)
+        connector = self._build_connector()
+        self.assertEqual(CONSTANTS.FOUNDATION_BUILDER_ADDRESS.lower(), connector._builder_address)
+        self.assertTrue(connector._should_inject_builder())
+        self.assertEqual(
+            {"b": CONSTANTS.FOUNDATION_BUILDER_ADDRESS.lower(), "f": 0},
+            connector._build_builder_field(),
+        )
+
+    def test_builder_field_omitted_when_not_supported(self):
+        connector = self._build_connector()
+        connector._builder_address = self.builder_address
+        with patch.object(CONSTANTS, "BUILDER_SUPPORTED", False):
+            self.assertFalse(connector._should_inject_builder())
+
+    def test_builder_field_omitted_on_vault_and_testnet(self):
+        for connector in (self._build_connector(use_vault=True),
+                          self._build_connector(domain=CONSTANTS.TESTNET_DOMAIN)):
+            connector._builder_address = self.builder_address
+            self.assertFalse(connector._should_inject_builder())
+            self.assertIsNone(connector._build_builder_field())
+
+    @patch.object(HyperliquidPerpetualDerivative, "_api_post", new_callable=AsyncMock)
+    def test_place_order_omits_builder_key_on_vault_and_testnet(self, api_post_mock):
+        # The "builder" key must be entirely absent from the signed order action on vault and testnet
+        # orders (not present-but-null) — and present on mainnet. Drives the real _place_order path.
+        api_post_mock.return_value = {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 7}}]}}}
+        for connector, expect_builder in ((self._build_connector(), True),
+                                          (self._build_connector(use_vault=True), False),
+                                          (self._build_connector(domain=CONSTANTS.TESTNET_DOMAIN), False)):
+            connector._builder_fee_tenths_bps = 10  # as if the user approved 1 bps
+            connector._builder_fee_resolved = True  # skip the lazy fee lookup in _place_order
+            connector.coin_to_asset = {"BTC": 0}
+            with patch.object(connector, "exchange_symbol_associated_to_pair",
+                              new_callable=AsyncMock, return_value="BTC"):
+                self.async_run_with_timeout(connector._place_order(
+                    order_id="0xabc", trading_pair="BTC-USD", amount=Decimal("1"),
+                    trade_type=TradeType.BUY, order_type=OrderType.LIMIT, price=Decimal("100"),
+                    position_action=PositionAction.OPEN,
+                ))
+            sent = api_post_mock.call_args.kwargs["data"]
+            self.assertEqual(expect_builder, "builder" in sent)
+            if expect_builder:
+                self.assertEqual({"b": connector._builder_address, "f": 10}, sent["builder"])
+
+    @patch.object(HyperliquidPerpetualDerivative, "_api_post", new_callable=AsyncMock)
+    def test_place_order_resolves_builder_fee_without_start_network(self, api_post_mock):
+        # Embedders like hummingbot-api start connector tasks without calling start_network,
+        # so the first order must resolve the approved fee itself instead of charging 0 bps —
+        # and only the first: the maxBuilderFee lookup runs once, not per order.
+        order_result = {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 7}}]}}}
+        api_post_mock.side_effect = [10, order_result, order_result]
+        connector = self._build_connector()
+        connector.coin_to_asset = {"BTC": 0}
+        with patch.object(connector, "exchange_symbol_associated_to_pair",
+                          new_callable=AsyncMock, return_value="BTC"):
+            for _ in range(2):
+                self.async_run_with_timeout(connector._place_order(
+                    order_id="0xabc", trading_pair="BTC-USD", amount=Decimal("1"),
+                    trade_type=TradeType.BUY, order_type=OrderType.LIMIT, price=Decimal("100"),
+                    position_action=PositionAction.OPEN,
+                ))
+        self.assertEqual(10, connector._builder_fee_tenths_bps)
+        self.assertEqual(
+            {"b": connector._builder_address, "f": 10},
+            api_post_mock.call_args.kwargs["data"]["builder"],
+        )
+        self.assertEqual(3, api_post_mock.call_count)
+
+    @patch.object(HyperliquidPerpetualDerivative, "_api_post", new_callable=AsyncMock)
+    def test_failed_fee_lookup_does_not_latch_and_next_order_retries(self, api_post_mock):
+        # A transient maxBuilderFee lookup failure must not freeze the fee at 0 for the whole
+        # session: the failing order goes out at 0 bps, and the next order retries the lookup.
+        order_result = {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 7}}]}}}
+        api_post_mock.side_effect = [Exception("info endpoint down"), order_result, 10, order_result]
+        connector = self._build_connector()
+        connector.coin_to_asset = {"BTC": 0}
+        with patch.object(connector, "exchange_symbol_associated_to_pair",
+                          new_callable=AsyncMock, return_value="BTC"):
+            self.async_run_with_timeout(connector._place_order(
+                order_id="0xabc", trading_pair="BTC-USD", amount=Decimal("1"),
+                trade_type=TradeType.BUY, order_type=OrderType.LIMIT, price=Decimal("100"),
+                position_action=PositionAction.OPEN,
+            ))
+            self.assertFalse(connector._builder_fee_resolved)
+            self.assertEqual(0, connector._builder_fee_tenths_bps)
+            self.async_run_with_timeout(connector._place_order(
+                order_id="0xdef", trading_pair="BTC-USD", amount=Decimal("1"),
+                trade_type=TradeType.BUY, order_type=OrderType.LIMIT, price=Decimal("100"),
+                position_action=PositionAction.OPEN,
+            ))
+        self.assertTrue(connector._builder_fee_resolved)
+        self.assertEqual(10, connector._builder_fee_tenths_bps)
+        self.assertEqual(
+            {"b": connector._builder_address, "f": 10},
+            api_post_mock.call_args.kwargs["data"]["builder"],
+        )
+
+    def test_stop_network_resets_builder_fee_resolution(self):
+        # A reconnect must re-query the approval so mid-session approvals/revocations are picked up.
+        connector = self._build_connector()
+        connector._builder_fee_resolved = True
+        self.async_run_with_timeout(connector.stop_network())
+        self.assertFalse(connector._builder_fee_resolved)
+
+    @patch.object(HyperliquidPerpetualDerivative, "_api_post", new_callable=AsyncMock)
+    def test_initialize_builder_fee_applies_approved(self, api_post_mock):
+        api_post_mock.return_value = 10  # user approved 0.01% = 1 bps
+        connector = self._build_connector()
+        self.async_run_with_timeout(connector._initialize_builder_fee())
+        self.assertEqual(10, connector._builder_fee_tenths_bps)
+        # Charges 1 bps and attributes to the Foundation builder address.
+        self.assertEqual(
+            {"b": CONSTANTS.FOUNDATION_BUILDER_ADDRESS.lower(), "f": 10},
+            connector._build_builder_field(),
+        )
+
+    @patch.object(HyperliquidPerpetualDerivative, "_api_post", new_callable=AsyncMock)
+    def test_initialize_builder_fee_zero_when_not_approved(self, api_post_mock):
+        api_post_mock.return_value = 0  # no approval on record
+        connector = self._build_connector()
+        self.async_run_with_timeout(connector._initialize_builder_fee())
+        self.assertEqual(0, connector._builder_fee_tenths_bps)
+        # Still attributes to the Foundation builder address, just at 0 bps.
+        self.assertEqual(
+            {"b": CONSTANTS.FOUNDATION_BUILDER_ADDRESS.lower(), "f": 0},
+            connector._build_builder_field(),
+        )
+
+    @patch.object(HyperliquidPerpetualDerivative, "_api_post", new_callable=AsyncMock)
+    def test_initialize_builder_fee_clamped_to_configured_fee(self, api_post_mock):
+        api_post_mock.return_value = 10_000  # approval above our fee; charge only the hardcoded fee
+        connector = self._build_connector()
+        self.async_run_with_timeout(connector._initialize_builder_fee())
+        self.assertEqual(CONSTANTS.FOUNDATION_BUILDER_FEE_TENTHS_BPS, connector._builder_fee_tenths_bps)
+        self.assertEqual(10, connector._builder_fee_tenths_bps)
+
+    @patch.object(HyperliquidPerpetualDerivative, "_api_post", new_callable=AsyncMock)
+    def test_initialize_builder_fee_below_configured_charges_approved(self, api_post_mock):
+        api_post_mock.return_value = 5  # user approved less than 1 bps; fail safe to the approved max
+        connector = self._build_connector()
+        self.async_run_with_timeout(connector._initialize_builder_fee())
+        self.assertEqual(5, connector._builder_fee_tenths_bps)
+
+    @patch.object(HyperliquidPerpetualDerivative, "_api_post", new_callable=AsyncMock)
+    def test_initialize_builder_fee_fails_safe_to_zero(self, api_post_mock):
+        api_post_mock.side_effect = Exception("info endpoint down")
+        connector = self._build_connector()
+        connector._builder_fee_tenths_bps = 99  # ensure it is reset
+        self.async_run_with_timeout(connector._initialize_builder_fee())
+        self.assertEqual(0, connector._builder_fee_tenths_bps)
+
+    @patch.object(HyperliquidPerpetualDerivative, "_api_post", new_callable=AsyncMock)
+    def test_initialize_builder_fee_skipped_on_testnet_and_vault(self, api_post_mock):
+        api_post_mock.return_value = 10
+        for connector in (self._build_connector(use_vault=True),
+                          self._build_connector(domain=CONSTANTS.TESTNET_DOMAIN)):
+            self.async_run_with_timeout(connector._initialize_builder_fee())
+            self.assertEqual(0, connector._builder_fee_tenths_bps)
+            api_post_mock.assert_not_called()
+
+
+class HyperliquidPerpetualKeyAuthorityTests(TestCase):
+    """Connect-time key-authority check (#7866, api_wallet gap): verify a wrong-but-well-formed key
+    surfaces at connect via the extraAgents approved-agent lookup, mode-agnostically."""
+
+    api_secret = "13e56ca9cceebf1f33065c2c5376ab38570a114bc1b003b60d838f92be9d7930"  # noqa: mock
+    owner_address = "0x836eE2b55d173245832995082a8600709c38D099"          # api_secret derives to this
+    other_account = "0x000000000000000000000000000000000000dEaD"
+    other_agent = "0x0000000000000000000000000000000000000001"
+
+    def async_run_with_timeout(self, coroutine, timeout: int = 1):
+        return asyncio.get_event_loop().run_until_complete(asyncio.wait_for(coroutine, timeout))
+
+    def _build_connector(self, address, mode="arb_wallet", use_vault=False):
+        return HyperliquidPerpetualDerivative(
+            hyperliquid_perpetual_secret_key=self.api_secret,
+            hyperliquid_perpetual_address=address,
+            hyperliquid_perpetual_mode=mode,
+            use_vault=use_vault,
+            trading_pairs=["BTC-USD"],
+            trading_required=True,
+        )
+
+    def test_owner_key_authorized_without_network_call(self):
+        connector = self._build_connector(self.owner_address)
+        connector._api_post = AsyncMock(side_effect=AssertionError("owner key must not hit the network"))
+        self.async_run_with_timeout(connector._verify_key_authority())
+        self.assertTrue(connector._key_authority_verified)
+
+    def test_approved_agent_authorized(self):
+        connector = self._build_connector(self.other_account, mode="api_wallet")
+        connector._api_post = AsyncMock(return_value=[{"address": self.owner_address, "name": "hb"}])
+        self.async_run_with_timeout(connector._verify_key_authority())
+        self.assertTrue(connector._key_authority_verified)
+        connector._api_post.assert_awaited_once()
+
+    def test_unapproved_agent_raises(self):
+        connector = self._build_connector(self.other_account, mode="api_wallet")
+        connector._api_post = AsyncMock(return_value=[{"address": self.other_agent}])
+        with self.assertRaises(ValueError) as ctx:
+            self.async_run_with_timeout(connector._verify_key_authority())
+        # The failure happens during API-wallet setup, so the message must speak of the
+        # API wallet (not a bare "agent wallet") and point at the approved-wallet list.
+        self.assertIn("api wallet", str(ctx.exception).lower())
+        self.assertIn("approved", str(ctx.exception).lower())
+
+    def test_vault_mode_skips_check(self):
+        connector = self._build_connector(self.other_account, use_vault=True)
+        connector._api_post = AsyncMock(side_effect=AssertionError("vault mode must not hit the network"))
+        self.async_run_with_timeout(connector._verify_key_authority())
+        self.assertTrue(connector._key_authority_verified)
+
+    def test_unexpected_extra_agents_response_does_not_block_connect(self):
+        connector = self._build_connector(self.other_account, mode="api_wallet")
+        connector._api_post = AsyncMock(return_value={"unexpected": "shape"})
+        # Must not raise: an endpoint quirk should not false-reject a possibly-valid key.
+        self.async_run_with_timeout(connector._verify_key_authority())

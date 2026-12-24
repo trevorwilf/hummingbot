@@ -44,14 +44,10 @@ class GridExecutor(ExecutorBase):
         :param update_interval: The interval at which the PositionExecutor should be updated, defaults to 1.0.
         :param max_retries: The maximum number of retries for the PositionExecutor, defaults to 5.
         """
+        # The config validates itself on construction, see GridExecutorConfig.
         self.config: GridExecutorConfig = config
-        if config.triple_barrier_config.time_limit_order_type != OrderType.MARKET or \
-                config.triple_barrier_config.stop_loss_order_type != OrderType.MARKET:
-            error = "Only market orders are supported for time_limit and stop_loss"
-            self.logger().error(error)
-            raise ValueError(error)
         super().__init__(strategy=strategy, config=config, connectors=[config.connector_name],
-                         update_interval=update_interval)
+                         update_interval=update_interval, max_retries=max_retries)
         self.open_order_price_type = PriceType.BestBid if config.side == TradeType.BUY else PriceType.BestAsk
         self.close_order_price_type = PriceType.BestAsk if config.side == TradeType.BUY else PriceType.BestBid
         self.close_order_side = TradeType.BUY if config.side == TradeType.SELL else TradeType.SELL
@@ -85,8 +81,6 @@ class GridExecutor(ExecutorBase):
         self._open_fee_in_base = False
 
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
-        self._current_retries = 0
-        self._max_retries = max_retries
         self._barriers_suspended_warning_ts: float = 0.0
 
         # Grid levels are generated last: an empty/NaN order book during construction
@@ -316,7 +310,6 @@ class GridExecutor(ExecutorBase):
                 )
         elif self.status == RunnableStatus.SHUTTING_DOWN:
             await self.control_shutdown_process()
-        self.evaluate_max_retries()
 
     def early_stop(self, keep_position: bool = False):
         """
@@ -327,6 +320,26 @@ class GridExecutor(ExecutorBase):
         self.cancel_open_orders()
         self._status = RunnableStatus.SHUTTING_DOWN
         self.close_type = CloseType.POSITION_HOLD if keep_position else CloseType.EARLY_STOP
+
+    def _collect_held_position_orders(self) -> List[Dict]:
+        """Snapshot residual exposure for a forced stop at the shutdown deadline.
+
+        Mirrors the POSITION_HOLD branch of control_shutdown_process without waiting
+        for open/close liquidity to drain: levels whose open order filled but whose
+        close order has not completed are the net exposure still on the exchange.
+        """
+        held = list(self._held_position_orders)
+        seen = {order.get("client_order_id") for order in held}
+        for state in (GridLevelStates.OPEN_ORDER_FILLED, GridLevelStates.CLOSE_ORDER_PLACED):
+            for level in self.levels_by_state.get(state, []):
+                tracked = (level.active_open_order if state == GridLevelStates.OPEN_ORDER_FILLED
+                           else level.active_close_order)
+                if tracked and tracked.order:
+                    order_json = tracked.order.to_json()
+                    if order_json.get("client_order_id") not in seen:
+                        seen.add(order_json.get("client_order_id"))
+                        held.append(order_json)
+        return held
 
     def update_grid_levels(self):
         self.levels_by_state = {state: [] for state in GridLevelStates}
@@ -408,7 +421,7 @@ class GridExecutor(ExecutorBase):
             else:
                 self._failed_orders.append(self._close_order.order_id)
                 self._close_order = None
-        elif not self.config.keep_position or self.close_type == CloseType.TAKE_PROFIT:
+        else:
             self.place_close_order_and_cancel_open_orders(close_type=self.close_type)
 
     def adjust_and_place_open_order(self, level: GridLevel):
@@ -745,9 +758,20 @@ class GridExecutor(ExecutorBase):
             for order in self._held_position_orders
         ])
 
+        # Grid visualization data (shared structure with backtesting simulator)
+        grid_level_prices = [float(level.price) for level in self.grid_levels]
+        tp_prices = []
+        for level in self.grid_levels:
+            tp = float(level.take_profit)
+            price = float(level.price)
+            if self.config.side == TradeType.BUY:
+                tp_prices.append(price * (1 + tp))
+            else:
+                tp_prices.append(price * (1 - tp))
+
         return {
             "side": self.config.side,
-            "levels_by_state": {key.name: value for key, value in self.levels_by_state.items()},
+            "levels_by_state": {key.name: len(value) for key, value in self.levels_by_state.items()},
             "filled_orders": self._filled_orders,
             "held_position_orders": self._held_position_orders,
             "held_position_value": held_position_value,
@@ -761,10 +785,16 @@ class GridExecutor(ExecutorBase):
             "realized_pnl_pct": self.realized_pnl_pct,
             "position_size_quote": self.position_size_quote,
             "position_fees_quote": self.position_fees_quote,
-            "break_even_price": self.position_break_even_price,
+            "current_position_average_price": self.position_break_even_price,
             "position_pnl_quote": self.position_pnl_quote,
             "open_liquidity_placed": self.open_liquidity_placed,
             "close_liquidity_placed": self.close_liquidity_placed,
+            # Shared grid viz fields (same keys as backtesting simulator)
+            "grid_level_prices": grid_level_prices,
+            "grid_tp_prices": tp_prices,
+            "grid_side": self.config.side.name,
+            "grid_limit_price": float(self.config.limit_price) if self.config.limit_price else None,
+            "fill_events": self._filled_orders,
         }
 
     async def on_start(self):
@@ -780,17 +810,6 @@ class GridExecutor(ExecutorBase):
             self.logger().error(f"Grid is already expired by {self.close_type}.")
 
             self._status = RunnableStatus.SHUTTING_DOWN
-
-    def evaluate_max_retries(self):
-        """
-        This method is responsible for evaluating the maximum number of retries to place an order and stop the executor
-        if the maximum number of retries is reached.
-
-        :return: None
-        """
-        if self._current_retries > self._max_retries:
-            self.close_type = CloseType.FAILED
-            self.stop()
 
     def update_tracked_orders_with_order_id(self, order_id: str):
         """

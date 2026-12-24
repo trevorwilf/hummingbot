@@ -11,6 +11,7 @@ from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
 from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
+from hummingbot.strategy_v2.executors.validation import are_tokens_interchangeable
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
@@ -26,44 +27,22 @@ class ArbitrageExecutor(ExecutorBase):
 
     @staticmethod
     def _are_tokens_interchangeable(first_token: str, second_token: str):
-        interchangeable_tokens = [
-            {"WETH", "ETH"},
-            {"WBTC", "BTC"},
-            {"WBNB", "BNB"},
-            {"WPOL", "POL"},
-            {"WAVAX", "AVAX"},
-            {"WONE", "ONE"},
-            {"USDC", "USDC.E"},
-            {"WBTC", "BTC"},
-            {"USOL", "SOL"},
-            {"UETH", "ETH"},
-            {"UBTC", "BTC"}
-        ]
-        same_token_condition = first_token == second_token
-        tokens_interchangeable_condition = any(({first_token, second_token} <= interchangeable_pair
-                                                for interchangeable_pair
-                                                in interchangeable_tokens))
-        # for now, we will consider all the stablecoins interchangeable
-        stable_coins_condition = "USD" in first_token and "USD" in second_token
-        return same_token_condition or tokens_interchangeable_condition or stable_coins_condition
+        return are_tokens_interchangeable(first_token, second_token)
 
     def __init__(self,
                  strategy: StrategyV2Base,
                  config: ArbitrageExecutorConfig,
                  update_interval: float = 1.0,
                  max_retries: int = 3):
-        if not self.is_arbitrage_valid(pair1=config.buying_market.trading_pair,
-                                       pair2=config.selling_market.trading_pair):
-            raise Exception("Arbitrage is not valid since the trading pairs are not interchangeable.")
+        # The markets being interchangeable is validated by ArbitrageExecutorConfig.
         super().__init__(strategy=strategy,
                          connectors=[config.buying_market.connector_name, config.selling_market.connector_name],
-                         config=config, update_interval=update_interval)
+                         config=config, update_interval=update_interval, max_retries=max_retries)
         self.config = config
         self.buying_market = config.buying_market
         self.selling_market = config.selling_market
         self.min_profitability = config.min_profitability
         self.order_amount = config.order_amount
-        self.max_retries = max_retries
 
         # Order tracking
         self._buy_order: TrackedOrder = TrackedOrder()
@@ -172,14 +151,14 @@ class ArbitrageExecutor(ExecutorBase):
             except Exception as e:
                 self.logger().error(f"Error calculating profitability: {e}")
         elif self.status == RunnableStatus.SHUTTING_DOWN:
-            if self._cumulative_failures > self.max_retries:
+            if self._cumulative_failures > self._max_retries:
                 self.close_type = CloseType.FAILED
                 self.stop()
             else:
                 self.check_order_status()
 
     def early_stop(self, keep_position: bool = False):
-        self.close_type = CloseType.EARLY_STOP
+        self.close_type = CloseType.POSITION_HOLD if keep_position else CloseType.EARLY_STOP
         self.stop()
 
     def check_order_status(self):
@@ -303,7 +282,6 @@ class ArbitrageExecutor(ExecutorBase):
                 price=price,
                 order_amount=order_amount,
                 token=asset,
-                exchange=connector,
             )
 
     def process_order_created_event(self, _, market, event: Union[BuyOrderCreatedEvent, SellOrderCreatedEvent]):
@@ -320,11 +298,11 @@ class ArbitrageExecutor(ExecutorBase):
         # events could re-fire past max_retries at stale prices.
         if self.buy_order.order_id == event.order_id:
             self._cumulative_failures += 1
-            if self._cumulative_failures <= self.max_retries:
+            if self._cumulative_failures <= self._max_retries:
                 self.place_buy_arbitrage_order()
         elif self.sell_order.order_id == event.order_id:
             self._cumulative_failures += 1
-            if self._cumulative_failures <= self.max_retries:
+            if self._cumulative_failures <= self._max_retries:
                 self.place_sell_arbitrage_order()
 
     def get_custom_info(self) -> Dict:

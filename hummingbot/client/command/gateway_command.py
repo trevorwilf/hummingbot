@@ -43,29 +43,10 @@ class GatewayCommand(GatewayChainApiManager):
         super().__init__(client_config_map)
         self.client_config_map = client_config_map
 
+    @ensure_gateway_online
     def gateway(self):
-        """Show gateway help when no subcommand is provided."""
-        self.notify("""
-Gateway Commands:
-  gateway allowance <connector> [tokens]                    - Check token allowances
-  gateway approve <connector> <tokens>                      - Approve tokens for spending
-  gateway balance [chain] [tokens]                          - Check token balances
-  gateway config [namespace]                                - Show configuration
-  gateway config <namespace> update                         - Update configuration (interactive)
-  gateway config <namespace> update <path> <value>          - Update configuration (direct)
-  gateway connect <chain>                                   - View and add wallets for a chain
-  gateway generate-certs                                    - Generate SSL certificates
-  gateway list                                              - List available connectors
-  gateway lp <connector> <action>                           - Manage liquidity positions
-  gateway ping [chain]                                      - Test node and chain/network status
-  gateway pool <connector> <pair>                           - View pool information
-  gateway pool <connector> <pair> update                    - Add/update pool information (interactive)
-  gateway pool <connector> <pair> update <address>          - Add/update pool information (direct)
-  gateway swap <connector> [pair] [side] [amount]           - Swap tokens
-  gateway token <symbol_or_address>                         - View token information
-  gateway token <symbol> update                             - Update token information
-
-Use 'gateway <command> --help' for more information about a command.""")
+        """Test node and chain/network status when no subcommand is provided."""
+        safe_ensure_future(self._gateway_ping(), loop=self.ev_loop)
 
     @ensure_gateway_online
     def gateway_status(self):
@@ -105,22 +86,6 @@ Use 'gateway <command> --help' for more information about a command.""")
 
     def generate_certs(self):
         safe_ensure_future(self._generate_certs(), loop=self.ev_loop)
-
-    @ensure_gateway_online
-    def gateway_ping(self, chain: str = None):
-        safe_ensure_future(self._gateway_ping(chain), loop=self.ev_loop)
-
-    @ensure_gateway_online
-    def gateway_token(self, symbol_or_address: Optional[str], action: Optional[str]):
-        # Delegate to GatewayTokenCommand
-        from hummingbot.client.command.gateway_token_command import GatewayTokenCommand
-        GatewayTokenCommand.gateway_token(self, symbol_or_address, action)
-
-    @ensure_gateway_online
-    def gateway_pool(self, connector: Optional[str], trading_pair: Optional[str], action: Optional[str], args: List[str] = None):
-        # Delegate to GatewayPoolCommand
-        from hummingbot.client.command.gateway_pool_command import GatewayPoolCommand
-        GatewayPoolCommand.gateway_pool(self, connector, trading_pair, action, args)
 
     @ensure_gateway_online
     def gateway_list(self):
@@ -549,9 +514,7 @@ Use 'gateway <command> --help' for more information about a command.""")
 
             # Get chain and network from the connector
             gateway = self._get_gateway_instance()
-            chain, network, error = await self._get_gateway_instance().get_connector_chain_network(
-                connector
-            )
+            dex_name, trading_type, chain, network, error = await gateway.get_dex_info(connector)
 
             if error:
                 self.logger().warning(f"Error getting chain/network for {exchange}: {error}")
@@ -635,17 +598,12 @@ Use 'gateway <command> --help' for more information about a command.""")
         try:
             # If specific connector requested
             if connector is not None:
-                # Parse connector format (e.g., "uniswap/amm")
-                if "/" not in connector:
-                    self.notify(f"Error: Invalid connector format '{connector}'. Use format like 'uniswap/amm'")
-                    return
-
-                # Get chain and network from connector
-                chain, network, error = await self._get_gateway_instance().get_connector_chain_network(
+                # Get DEX info (dex_name, trading_type, chain, network)
+                dex_name, trading_type, chain, network, error = await self._get_gateway_instance().get_dex_info(
                     connector
                 )
                 if error:
-                    self.notify(error)
+                    self.notify(f"Error: {error}")
                     return
 
                 if chain.lower() != "ethereum":

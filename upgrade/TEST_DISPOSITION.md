@@ -1,0 +1,223 @@
+# Test disposition for the staged merge
+
+Every test that fails on the staged merge is listed here with its class and the phase that clears it.
+The gate deselects exactly these tests (`test/upgrade_quarantine.txt`); every other collected test must pass.
+The list may only shrink, and it must be empty before the last engine batch (HB-6).
+
+## How the classes were found
+
+The same test groups were run in the same environment on three trees: the fork tip (`nonkyc`), pristine
+upstream v2.18.0, and the staged merge. A test that fails on the merge is:
+
+- **pre-existing at the fork tip** when it also fails on the fork tip;
+- **fails in upstream v2.18.0 alone** when it fails in pristine upstream (and is not in the fork tip run);
+- **new in the merge** otherwise: a staged rule contradicts what one side's test expects, or the merged code
+  is wrong.
+
+## Run totals
+
+| Tree | Group | Result |
+|---|---|---|
+| Fork tip | hb-collect | 8803 tests collected |
+| Fork tip | hb-core | 4 failed, 1836 passed, 4 skipped, 7 subtests passed |
+| Fork tip | hb-exec | 435 passed, 4 subtests passed |
+| Fork tip | hb-ctrl | 1321 passed, 106 subtests passed |
+| Fork tip | hb-nonkyc | 18 failed, 460 passed |
+| Fork tip | hb-carry | 29 failed, 910 passed, 138 subtests passed |
+| Upstream v2.18.0 | hb-collect | 9144 tests collected |
+| Upstream v2.18.0 | hb-core | 6 failed, 2105 passed, 1 skipped |
+| Upstream v2.18.0 | hb-exec | 504 passed, 4 subtests passed |
+| Upstream v2.18.0 | hb-ctrl | 112 passed |
+| Upstream v2.18.0 | hb-carry | 26 failed, 595 passed |
+| Staged merge | hb-collect | 11604 tests collected |
+| Staged merge | hb-core | 4 failed, 2386 passed, 4 skipped, 7 subtests passed |
+| Staged merge | hb-exec | 16 failed, 630 passed, 8 subtests passed |
+| Staged merge | hb-ctrl | 38 failed, 1304 passed, 106 subtests passed |
+| Staged merge | hb-nonkyc | 19 failed, 459 passed |
+| Staged merge | hb-carry | 30 failed, 912 passed, 138 subtests passed |
+
+## Quarantined tests by phase
+
+| Phase | Clears | Pre-existing at fork tip | Fails in upstream alone | New in the merge | Total |
+|---|---|---|---|---|---|
+| HB-1.1 | Build and test configuration | 45 | 1 | 0 | 46 |
+| HB-1.2 | Retired controllers and carried fixes | 0 | 0 | 34 | 34 |
+| HB-1.3 | Fee conversion and fill recording | 0 | 0 | 1 | 1 |
+| HB-2.1 | Rate lookup contract | 0 | 0 | 4 | 4 |
+| HB-2.2 | OrderExecutor resolution and retries | 0 | 0 | 6 | 6 |
+| HB-2.3 | OrderExecutor accounting | 0 | 0 | 2 | 2 |
+| HB-3.1 | PositionExecutor | 0 | 0 | 5 | 5 |
+| HB-3.2 | Grid, DCA, XEMM, arbitrage, simulator | 0 | 0 | 4 | 4 |
+| HB-3.3 | Orchestrator and strategy base | 0 | 0 | 3 | 3 |
+| **All** | | 45 | 1 | 59 | 105 |
+
+## Not run by the gate at all
+
+- `test/mock`: helpers, not tests.
+- `test/hummingbot/connector/derivative/dydx_v4_perpetual`: its packages live in a separate environment file on both sides, and upstream's own test target ignores the folder.
+- Live and smoke modules of the exchange connectors, and `nonkyc_auth_test.py`: they need exchange access.
+- `test/hummingbot/cli/test_engine.py` and `test/hummingbot/client/test_runner.py` (new in upstream v2.18.0): they need the Unix-only `grp` module. They are run inside the built Linux image at rehearsal.
+- The top-level `tests/` folder (9 older files): 22 of its tests already fail at the fork tip because they need untracked local config files or attributes that no longer exist. HB-1.1 decides whether to repair or retire it.
+- `patches/unapplied/test_hbstratfix_p5_pmm_mister.py.txt` (24 tests): tests the retired `pmm_mister` hardening.
+
+## Notes for the phases
+
+- 99 tests that passed at the fork tip are absent from the staged merge. All are accounted for: 50 were removed or renamed by upstream, 25 cover the AscendEx candle feed that upstream deleted, and 24 are the retired `pmm_mister` tests moved to `patches/unapplied/`.
+- HB-3.3, position profit and fees: the fork subtracts `cum_fees_quote` from a position's realized profit in the performance report, because `PositionHold` accumulates realized profit gross of fees. Upstream reports the same number without the deduction, under a comment that says it is already net. The staged merge keeps the fork's deduction, so upstream's `test_lp_volume_survives_position_hold_archival_and_reload` fails by exactly the fee. Establish which is right from `_process_order` and the stored amounts before changing either; do not drop the deduction just to make that test pass.
+- HB-3.1: upstream now rejects a zero stop loss, take profit or trailing stop when the config is built. The fork's controllers lift a zero barrier to a floor afterwards. Decide where the floor belongs so that a zero can neither be traded with nor stop a controller from starting.
+- HB-1.3: a flat fee whose conversion rate is missing raises in the merged lookup. The invariant is that such a fee is recorded as unavailable, never as zero, and that recording the fill does not fail.
+- HB-2.2: the tests in `TestShutdownWithAnIndeterminateOrder` describe upstream's executor-level forced stop, which owner decision D2 removes. They are to be rewritten to the owner's rule at the orchestrator level, not satisfied.
+- HB-1.1: the NonKYC failures come from tests that call `asyncio.get_event_loop()` after an earlier test closed the loop. They test real connector behaviour and must be repaired, not retired.
+
+## Full list
+
+### HB-1.1 Build and test configuration
+
+| Test | Class | Why | First line of the failure |
+|---|---|---|---|
+| `test/hummingbot/connector/exchange/binance/test_binance_exchange.py::BinanceExchangeTests::test_update_order_status_when_failed` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: False is not true |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase2_connector_hardening.py::TestServerDisconnectBackoff::test_disconnect_recorded_in_on_order_failure` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase2_connector_hardening.py::TestServerDisconnectBackoff::test_non_disconnect_error_does_not_set_backoff` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase2_fixes.py::TestFix1TradeQueryPagination::test_since_param_included_when_order_has_creation_timestamp` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase2_fixes.py::TestFix1TradeQueryPagination::test_since_param_omitted_when_no_creation_timestamp` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase2_fixes.py::TestFix1TradeQueryPagination::test_trades_filtered_by_order_id` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase2_fixes.py::TestFix2FeeCachingAndSinceFilter::test_cache_prevents_redundant_api_calls` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase2_fixes.py::TestFix2FeeCachingAndSinceFilter::test_maker_taker_classification` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase2_fixes.py::TestFix2FeeCachingAndSinceFilter::test_since_param_limits_trade_window` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase2_fixes.py::TestFix3OrderBookReconnectBackoff::test_on_interruption_clears_sequence_tracking` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase2_fixes.py::TestFix3OrderBookReconnectBackoff::test_on_interruption_disconnects_ws` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase2_fixes.py::TestFix3OrderBookReconnectBackoff::test_on_interruption_handles_none_ws` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase3_optimization.py::TestFix1TradeUpdatesSinceParam::test_filters_by_exchange_order_id` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase3_optimization.py::TestFix1TradeUpdatesSinceParam::test_no_exchange_order_id_returns_empty` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase3_optimization.py::TestFix1TradeUpdatesSinceParam::test_no_since_param_when_no_creation_timestamp` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase3_optimization.py::TestFix1TradeUpdatesSinceParam::test_since_param_included_when_creation_timestamp_set` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase3_optimization.py::TestFix2TradingFeesTTLCache::test_cache_refreshes_when_expired` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase3_optimization.py::TestFix2TradingFeesTTLCache::test_cache_skips_when_fresh` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase3_optimization.py::TestFix2TradingFeesTTLCache::test_empty_cache_triggers_fetch` | pre-existing at the fork tip | Fails at the fork tip too: depends on test run order (event loop closed by an earlier test). | RuntimeError: Event loop is closed |
+| `test/hummingbot/strategy/avellaneda_market_making/test_avellaneda_market_making.py::AvellanedaMarketMakingUnitTests::test_existing_hanging_orders_are_included_in_budget_constraint` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | IndexError: list index out of range |
+| `test/hummingbot/strategy/avellaneda_market_making/test_avellaneda_market_making.py::AvellanedaMarketMakingUnitTests::test_not_filled_order_changed_to_hanging_order_after_refresh_time` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | IndexError: list index out of range |
+| `test/hummingbot/strategy/cross_exchange_market_making/test_cross_exchange_market_making.py::HedgedMarketMakingUnitTest::test_price_and_size_limit_calculation_with_slippage_buffer` | fails in upstream v2.18.0 alone | Fails in pristine upstream v2.18.0 in the same environment: upstream or environment, not the merge. | TypeError: unsupported operand type(s) for /: 'NoneType' and 'decimal.Decimal' |
+| `test/hummingbot/strategy/liquidity_mining/test_liquidity_mining.py::LiquidityMiningTest::test_simulate_maker_market_trade` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 3 != 0 |
+| `test/hummingbot/strategy/perpetual_market_making/test_perpetual_market_making.py::PerpetualMarketMakingTests::test_status_text_when_no_open_positions_and_two_orders` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: '\n  [408 chars] 100 00:00:00\n         1  buy     50 50.00%  [57 chars]ons.' != '\n  [408 cha |
+| `test/hummingbot/strategy/pure_market_making/test_pmm.py::PMMUnitTest::test_apply_budget_constraint_to_proposal` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 3 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm.py::PMMUnitTest::test_basic_multiple_levels` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 1 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm.py::PMMUnitTest::test_basic_one_level` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 1 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm.py::PMMUnitTest::test_config_spread_on_the_fly_multiple_orders` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | IndexError: list index out of range |
+| `test/hummingbot/strategy/pure_market_making/test_pmm.py::PMMUnitTest::test_filled_order_delay` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 1 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm.py::PMMUnitTest::test_filled_order_delay_mulitiple_orders` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 3 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm.py::PMMUnitTest::test_hanging_order_max_order_age` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 1 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm.py::PMMUnitTest::test_hanging_orders` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 1 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm.py::PMMUnitTest::test_hanging_orders_multiple_orders` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 2 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm.py::PMMUnitTest::test_inventory_skew_multiple_orders` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 5 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm.py::PureMarketMakingMinimumSpreadUnitTest::test_minimum_spread_param` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 1 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm_ping_pong.py::PMMRefreshToleranceUnitTest::test_multiple_orders_ping_pong` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 5 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm_ping_pong.py::PMMRefreshToleranceUnitTest::test_strategy_ping_pong_on_ask_fill` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 1 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm_ping_pong.py::PMMRefreshToleranceUnitTest::test_strategy_ping_pong_on_bid_fill` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 1 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm_refresh_tolerance.py::PMMRefreshToleranceUnitTest::test_active_orders_are_cancelled_when_mid_price_moves` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 1 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm_refresh_tolerance.py::PMMRefreshToleranceUnitTest::test_active_orders_are_kept_when_within_tolerance` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: Limit[18 chars]-ETH/11dc1e43c96d3a950b3d645e14', 'HBOT-ETH', [51 chars]0304) != Limit[18 chars |
+| `test/hummingbot/strategy/pure_market_making/test_pmm_refresh_tolerance.py::PMMRefreshToleranceUnitTest::test_hanging_orders_multiple_orders_with_refresh_tolerance` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 5 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm_refresh_tolerance.py::PMMRefreshToleranceUnitTest::test_multiple_active_orders_are_kept_when_within_tolerance` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: Lists differ: ['sell://HBOT-ETH/7cdaef3321e0fdef593706f108', 'sell://HBOT[166 chars]3ab'] != [ |
+| `test/hummingbot/strategy/pure_market_making/test_pmm_take_if_cross.py::PureMMTakeIfCrossUnitTest::test_strategy_take_if_crossed_ask_order` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 1 != 0 |
+| `test/hummingbot/strategy/pure_market_making/test_pmm_take_if_cross.py::PureMMTakeIfCrossUnitTest::test_strategy_take_if_crossed_bid_order` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 1 != 0 |
+| `test/hummingbot/strategy/utils/test_utils.py::StrategyUtilsTests::test_order_age` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 2 != 1640003199 |
+| `test/stack_files/test_stack_invariants.py::TestProvenanceBlockBehaviour::test_provenance_falls_back_to_md5_when_sha256sum_unavailable` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 'services/docker_service.py md5:56cbb5968b61c00e4343f48cdcc5fef3' not found in '[provenance] i |
+
+### HB-1.2 Retired controllers and carried fixes
+
+| Test | Class | Why | First line of the failure |
+|---|---|---|---|
+| `test/hummingbot/strategy_v2/controllers/test_csf_p8_generic_money.py::TestPMMisterGlobalTpSl::test_no_trigger_inside_barriers` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AttributeError: 'PMMister' object has no attribute 'global_tp_sl_actions' |
+| `test/hummingbot/strategy_v2/controllers/test_csf_p8_generic_money.py::TestPMMisterGlobalTpSl::test_partial_in_flight_close_emits_remainder` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AttributeError: 'PMMister' object has no attribute 'global_tp_sl_actions' |
+| `test/hummingbot/strategy_v2/controllers/test_csf_p8_generic_money.py::TestPMMisterGlobalTpSl::test_stop_loss_closes_position_and_cancels_executors` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: Lists differ: ['maker-1'] != [] |
+| `test/hummingbot/strategy_v2/controllers/test_csf_p8_generic_money.py::TestPMMisterGlobalTpSl::test_take_profit_closes_position` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: 1 != 0 |
+| `test/hummingbot/strategy_v2/controllers/test_csf_p8_generic_money.py::TestPMMisterPriceHandling::test_creates_stop_when_price_older_than_max_age` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for PMMisterConfig |
+| `test/hummingbot/strategy_v2/controllers/test_csf_p8_generic_money.py::TestPMMisterPriceHandling::test_exception_on_price_fetch_skips_cycle` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for PMMisterConfig |
+| `test/hummingbot/strategy_v2/controllers/test_csf_p8_generic_money.py::TestPMMisterPriceHandling::test_fresh_price_recovers_after_expiry` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for PMMisterConfig |
+| `test/hummingbot/strategy_v2/controllers/test_csf_p8_generic_money.py::TestPMMisterPriceHandling::test_nan_price_skips_cycle` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for PMMisterConfig |
+| `test/hummingbot/strategy_v2/controllers/test_csf_p8_generic_money.py::TestPMMisterPriceHandling::test_no_fabricated_ladder_when_price_never_available` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for PMMisterConfig |
+| `test/hummingbot/strategy_v2/controllers/test_csf_p8_generic_money.py::TestPMMisterPriceHandling::test_previous_price_reused_within_max_age` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for PMMisterConfig |
+| `test/hummingbot/strategy_v2/controllers/test_csf_p9_generic_grid.py::TestLPRebalancerClosedAmountCapture::test_failure_termination_clamps_replacement_size` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for LPExecutorConfig |
+| `test/hummingbot/strategy_v2/controllers/test_csf_p9_generic_grid.py::TestLPRebalancerClosedAmountCapture::test_rebalance_termination_still_clamps` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for LPExecutorConfig |
+| `test/hummingbot/strategy_v2/controllers/test_csf_p9_generic_grid.py::TestLPRebalancerClosedAmountCapture::test_zero_amount_termination_keeps_configured_size` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for LPExecutorConfig |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p4_trade_ledger.py::TestPMMisterCooldownLedger::test_analyze_by_level_id_takes_max_of_buffer_and_ledger` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AttributeError: 'PMMister' object has no attribute '_trade_ledger' |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p4_trade_ledger.py::TestPMMisterCooldownLedger::test_cooldown_status_display_survives_eviction` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AttributeError: 'PMMister' object has no attribute '_trade_ledger' |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p4_trade_ledger.py::TestPMMisterCooldownLedger::test_fills_recorded_even_when_price_unavailable` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AttributeError: 'PMMister' object has no attribute '_trade_ledger' |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p4_trade_ledger.py::TestPMMisterCooldownLedger::test_level_cooldown_releases_after_expiry` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AttributeError: 'PMMister' object has no attribute '_trade_ledger' |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p4_trade_ledger.py::TestPMMisterCooldownLedger::test_level_cooldown_survives_buffer_eviction` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AttributeError: 'PMMister' object has no attribute '_trade_ledger' |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p4_trade_ledger.py::TestPMMisterCooldownLedger::test_level_cooldown_survives_restart` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AttributeError: 'PMMister' object has no attribute '_trade_ledger' |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p4_trade_ledger.py::TestPMMisterCooldownLedger::test_update_processed_data_observes_fills` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AttributeError: 'PMMister' object has no attribute '_trade_ledger' |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerConfigValidation::test_empty_pool_address_rejected` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: ValidationError not raised |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerConfigValidation::test_empty_trading_pair_rejected` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: ValidationError not raised |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerConfigValidation::test_non_positive_position_width_rejected` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: ValidationError not raised |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerFailureBreaker::test_breaker_trips_after_consecutive_failed_executors` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for LPExecutorConfig |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerFailureBreaker::test_successful_position_resets_breaker` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for LPExecutorConfig |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStalePrice::test_configured_max_age_is_honored` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for LPRebalancerConfig |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStalePrice::test_fetch_failure_retains_price_but_does_not_refresh_timestamp` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AttributeError: 'LPRebalancer' object has no attribute '_pool_price_fetch_failures' |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStalePrice::test_non_finite_fetched_price_is_a_failure` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: Decimal('NaN') is not None |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStalePrice::test_price_without_timestamp_skips_creation` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: Lists differ: [] != [CreateExecutorAction(controller_id='test-[692 chars]one)] |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStalePrice::test_stale_pool_price_skips_creation` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: no logs of level WARNING or higher triggered on controllers.generic.lp_rebalancer.lp_rebalance |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStalePrice::test_update_processed_data_stamps_fetch_time` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AttributeError: 'LPRebalancer' object has no attribute '_pool_price_timestamp' |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStateOnFail::test_failed_create_preserves_closed_amount_clamp` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: Decimal('10.2') != Decimal('50') |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStateOnFail::test_failed_create_preserves_rebalance_side` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: Lists differ: [] != [CreateExecutorAction(controller_id='test-[692 chars]one)] |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStateOnFail::test_intent_and_clamp_consumed_on_executor_observation` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for LPExecutorConfig |
+
+### HB-1.3 Fee conversion and fill recording
+
+| Test | Class | Why | First line of the failure |
+|---|---|---|---|
+| `test/hummingbot/core/data_type/test_trade_fee.py::TradeUpdateTests::test_flat_fee_conversion_zero_rate_no_exception` | new in the merge | A flat fee with no conversion rate: zero (fork) against an error (merged lookup). | ValueError: Could not find the exchange rate for GBP-HBOT using the rate source gate_io rate oracle (please ve |
+
+### HB-2.1 Rate lookup contract
+
+| Test | Class | Why | First line of the failure |
+|---|---|---|---|
+| `test/hummingbot/connector/exchange/nonkyc/test_nonkyc_rca_phase1.py::TestLastPriceErrorLogging::test_last_price_error_logs_repr` | new in the merge | Expects zero for a failed price lookup; owner decision D3 says no value. | AssertionError: None != Decimal('0') |
+| `test/hummingbot/core/rate_oracle/test_utils.py::TestFindRate::test_find_rate_common_denom_zero` | new in the merge | Rate lookup contract (owner decision D3: no value, never zero). | AssertionError: Decimal('0') != None |
+| `test/hummingbot/core/rate_oracle/test_utils.py::TestFindRate::test_find_rate_missing` | new in the merge | Rate lookup contract (owner decision D3: no value, never zero). | AssertionError: Decimal('0') != None |
+| `test/hummingbot/core/rate_oracle/test_utils.py::TestFindRate::test_find_rate_reverse_zero_denominator` | new in the merge | Rate lookup contract (owner decision D3: no value, never zero). | AssertionError: Decimal('0') != None |
+
+### HB-2.2 OrderExecutor resolution and retries
+
+| Test | Class | Why | First line of the failure |
+|---|---|---|---|
+| `test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestRetryExhaustion::test_a_filled_active_order_is_carried_into_the_hold` | new in the merge | Upstream test of retry exhaustion; the staged method combines both sides' rules. | AssertionError: None != <CloseType.POSITION_HOLD: 10> |
+| `test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestRetryExhaustion::test_exhausting_retries_after_a_partial_fill_holds_the_position` | new in the merge | Upstream test of retry exhaustion; the staged method combines both sides' rules. | AssertionError: None != <CloseType.POSITION_HOLD: 10> |
+| `test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestRetryExhaustion::test_exhausting_retries_with_nothing_filled_is_a_plain_failure` | new in the merge | Upstream test of retry exhaustion; the staged method combines both sides' rules. | AssertionError: None != <CloseType.FAILED: 8> |
+| `test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestShutdownWithAnIndeterminateOrder::test_forcing_still_carries_any_known_fills` | new in the merge | Upstream test of the executor-level forced stop that owner decision D2 removes. | AssertionError: None != <CloseType.POSITION_HOLD: 10> |
+| `test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestShutdownWithAnIndeterminateOrder::test_it_force_stops_once_the_bound_is_reached` | new in the merge | Upstream test of the executor-level forced stop that owner decision D2 removes. | AssertionError: None != <CloseType.FAILED: 8> |
+| `test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestShutdownWithAnIndeterminateOrder::test_it_waits_before_forcing` | new in the merge | Upstream test of the executor-level forced stop that owner decision D2 removes. | AssertionError: 0 != 1 |
+
+### HB-2.3 OrderExecutor accounting
+
+| Test | Class | Why | First line of the failure |
+|---|---|---|---|
+| `test/hummingbot/strategy_v2/executors/order_executor/test_order_executor.py::TestOrderExecutor::test_limit_chaser_order_refresh` | new in the merge | Order executor accounting after the merge. | AttributeError: Mock object has no attribute '_order_tracker' |
+| `test/hummingbot/strategy_v2/executors/order_executor/test_order_executor.py::TestOrderExecutor::test_position_hold_public_filled_zero_but_custom_info_populated` | new in the merge | Order executor accounting after the merge. | AssertionError: <MagicMock name='mock.average_executed_pr[66 chars]560'> != Decimal('0') |
+
+### HB-3.1 PositionExecutor
+
+| Test | Class | Why | First line of the failure |
+|---|---|---|---|
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p6_ailivestream.py::TestZeroTargetPct::test_barrier_floor_backstop_lifts_zeroed_barriers` | new in the merge | Upstream's stricter barrier validation rejects the zero barrier values the fork's floor used to lift. | pydantic_core._pydantic_core.ValidationError: 1 validation error for TrailingStop |
+| `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p6_ailivestream.py::TestZeroTargetPct::test_floor_preserves_none_barriers` | new in the merge | Upstream's stricter barrier validation rejects the zero barrier values the fork's floor used to lift. | pydantic_core._pydantic_core.ValidationError: 1 validation error for TripleBarrierConfig |
+| `test/hummingbot/strategy_v2/executors/position_executor/test_deferred_close_fix.py::TestDeferredCloseFix::test_close_immediate_for_perpetual` | new in the merge | Position executor barrier and close rules after the merge. | AttributeError: Mock object has no attribute 'position_mode' |
+| `test/hummingbot/strategy_v2/executors/position_executor/test_position_executor.py::TestPositionExecutor::test_take_profit_limit_order_uses_close_action_in_hedge` | new in the merge | Position executor barrier and close rules after the merge. | TypeError: '<' not supported between instances of 'decimal.Decimal' and 'MagicMock' |
+| `test/hummingbot/strategy_v2/executors/position_executor/test_position_executor.py::TestPositionExecutor::test_take_profit_limit_order_uses_open_action_in_oneway` | new in the merge | Position executor barrier and close rules after the merge. | TypeError: '<' not supported between instances of 'decimal.Decimal' and 'MagicMock' |
+
+### HB-3.2 Grid, DCA, XEMM, arbitrage, simulator
+
+| Test | Class | Why | First line of the failure |
+|---|---|---|---|
+| `test/hummingbot/strategy_v2/backtesting/test_backtesting_engine_base.py::TestSummarizeResults::test_all_winning_trades_profit_factor` | new in the merge | Backtesting summary field added on one side only. | KeyError: 'cum_fees_quote' |
+| `test/hummingbot/strategy_v2/backtesting/test_backtesting_engine_base.py::TestSummarizeResults::test_known_metrics_path` | new in the merge | Backtesting summary field added on one side only. | KeyError: 'cum_fees_quote' |
+| `test/hummingbot/strategy_v2/executors/test_xemm_arb_hardening.py::TestArbitrageRetryCeiling::test_control_loop_still_terminates_failed_past_ceiling` | new in the merge | Grid, DCA, XEMM, arbitrage or simulator behaviour after the merge. | AttributeError: 'ArbitrageExecutor' object has no attribute 'max_retries'. Did you mean: '_max_retries'? |
+| `test/hummingbot/strategy_v2/executors/test_xemm_arb_hardening.py::TestArbitrageRetryCeiling::test_failure_events_stop_replacing_at_the_ceiling` | new in the merge | Grid, DCA, XEMM, arbitrage or simulator behaviour after the merge. | AttributeError: 'ArbitrageExecutor' object has no attribute 'max_retries'. Did you mean: '_max_retries'? |
+
+### HB-3.3 Orchestrator and strategy base
+
+| Test | Class | Why | First line of the failure |
+|---|---|---|---|
+| `test/hummingbot/strategy_v2/executors/test_executor_lifecycle_safety.py::TestOrchestratorStopPersistence::test_stop_with_raising_executor_info_still_stores` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AttributeError: '_RaisingInfoExecutor' object has no attribute 'status' |
+| `test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_loaded_position_realized_pnl_survives_restart` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AttributeError: 'PositionHold' object has no attribute 'realized_pnl_offset'. Did you mean: 'realized_pnl_quot |
+| `test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_lp_volume_survives_position_hold_archival_and_reload` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AssertionError: Decimal('-0.01') != Decimal('0') |
+

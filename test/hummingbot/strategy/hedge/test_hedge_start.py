@@ -17,7 +17,7 @@ class HedgeStartTest(unittest.TestCase):
         self.markets = {
             "binance": ExchangeBase(),
             "kucoin": ExchangeBase(),
-            "ascend_ex": ExchangeBase()
+            "gate_io": ExchangeBase()
         }
         self.notifications = []
         self.log_errors = []
@@ -39,7 +39,7 @@ class HedgeStartTest(unittest.TestCase):
                 offsets=[Decimal("0.02")],
             ),
             connector_1=MarketConfigMap(
-                connector="ascend_ex",
+                connector="gate_io",
                 markets=["ETH-USDT", "BTC-USDT"],
                 offsets=[Decimal("0.03")],
             ),
@@ -66,7 +66,7 @@ class HedgeStartTest(unittest.TestCase):
         self.log_errors.append(message)
 
     def test_start_pads_missing_offsets_instead_of_dropping_markets(self):
-        """Would have caught ARB-10: zip(markets, offsets) silently dropped the ascend_ex
+        """Would have caught ARB-10: zip(markets, offsets) silently dropped the gate_io
         BTC-USDT market (2 markets, 1 offset) from monitoring entirely."""
         import asyncio
 
@@ -75,10 +75,10 @@ class HedgeStartTest(unittest.TestCase):
         asyncio.new_event_loop().run_until_complete(hedge_start.start(self))
         strategy = self.strategy
         self.assertEqual(1, len(strategy._hedge_market_pairs))
-        # kucoin ETH-USDT + ascend_ex ETH-USDT + ascend_ex BTC-USDT (dropped before the fix)
+        # kucoin ETH-USDT + gate_io ETH-USDT + gate_io BTC-USDT (dropped before the fix)
         self.assertEqual(3, len(strategy._market_pairs))
         ascend_pairs = {mp.trading_pair: strategy._offsets[mp]
-                        for mp in strategy._market_pairs if mp.market is self.markets["ascend_ex"]}
+                        for mp in strategy._market_pairs if mp.market is self.markets["gate_io"]}
         self.assertEqual({"ETH-USDT": Decimal("0.03"), "BTC-USDT": Decimal("0")}, ascend_pairs)
 
     def test_start_keys_offsets_by_slot_when_hedge_connector_is_monitored(self):

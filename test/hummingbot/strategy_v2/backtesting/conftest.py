@@ -8,9 +8,19 @@ import pandas as pd
 import numpy as np
 from decimal import Decimal
 from unittest.mock import MagicMock
-from hummingbot.strategy_v2.models.executors import CloseType
-from hummingbot.strategy_v2.models.base import RunnableStatus
-from hummingbot.core.data_type.common import TradeType
+
+# Patch broken optional dependencies so backtesting tests can import
+# without requiring every connector SDK to be perfectly installed (from upstream).
+try:
+    from pyinjective.proto.injective.stream.v2 import query_pb2
+    if not hasattr(query_pb2, 'OrderFailuresFilter'):
+        query_pb2.OrderFailuresFilter = type('OrderFailuresFilter', (), {})
+except ImportError:
+    pass
+
+from hummingbot.strategy_v2.models.executors import CloseType  # noqa: E402
+from hummingbot.strategy_v2.models.base import RunnableStatus  # noqa: E402
+from hummingbot.core.data_type.common import TradeType  # noqa: E402
 
 
 @pytest.fixture

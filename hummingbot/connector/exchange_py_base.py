@@ -15,6 +15,7 @@ from hummingbot.connector.time_synchronizer import TimeSynchronizer
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import get_new_client_order_id
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+from hummingbot.core.api_throttler.async_throttler_base import AsyncThrottlerBase
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import OrderType, TradeType
@@ -174,6 +175,14 @@ class ExchangePyBase(ExchangeBase, ABC):
         return self._order_tracker.active_orders
 
     @property
+    def throttler(self) -> AsyncThrottlerBase:
+        """
+        The rate-limit throttler used by this connector. Exposed publicly so other REST consumers
+        targeting the same exchange (e.g. a candles feed) can share a single rate-limit budget.
+        """
+        return self._throttler
+
+    @property
     def trading_rules(self) -> Dict[str, TradingRule]:
         return self._trading_rules
 
@@ -202,6 +211,23 @@ class ExchangePyBase(ExchangeBase, ABC):
     @property
     def name_cap(self) -> str:
         return self.name.capitalize()
+
+    @property
+    def account_group_id(self) -> Optional[str]:
+        """
+        Identifies the exchange-side account this connector reads, for connectors that are one of
+        several views onto the same account.
+
+        Unified-account venues expose one wallet through more than one connector - a Bitget UTA
+        is read by both bitget and bitget_perpetual, and Bybit and OKX have the same shape. Each connector reports that single wallet in full, so anything summing across
+        connectors counts the same funds once per connector.
+
+        Connectors backed by the same account return the same id, and it must be derived from the
+        account the credentials belong to rather than the connector name: two different accounts
+        must never be folded together. Returning None, the default, means this connector's
+        balance stands on its own and nothing changes.
+        """
+        return None
 
     @property
     def tracking_states(self) -> Dict[str, any]:

@@ -1,10 +1,11 @@
 import asyncio
 import logging
 from decimal import Decimal
-from typing import Dict, Optional, Union
+from typing import Dict, List, Optional, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
-from hummingbot.core.data_type.common import OrderType, PriceType, TradeType
+from hummingbot.connector.gateway.gateway_base import GatewayBase
+from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
@@ -18,6 +19,7 @@ from hummingbot.core.event.events import (
 from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
+from hummingbot.strategy_v2.executors.gateway_utils import is_slippage_failure, next_slippage_pct
 from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy, OrderExecutorConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
@@ -46,7 +48,7 @@ class OrderExecutor(ExecutorBase):
         :param max_retries: The maximum number of retries for the OrderExecutor, defaults to 10.
         """
         super().__init__(strategy=strategy, config=config, connectors=[config.connector_name],
-                         update_interval=update_interval)
+                         update_interval=update_interval, max_retries=max_retries)
         self.config: OrderExecutorConfig = config
 
         # Order tracking
@@ -54,10 +56,18 @@ class OrderExecutor(ExecutorBase):
         self._failed_orders: list[TrackedOrder] = []
         self._canceled_orders: list[TrackedOrder] = []
         self._partial_filled_orders: list[TrackedOrder] = []
-        self._current_retries = 0
-        self._max_retries = max_retries
+        self._shutdown_ticks: int = 0
         self._shutdown_start_timestamp: Optional[float] = None
         self._shutdown_last_warning_timestamp: Optional[float] = None
+        # The tolerance the next Gateway swap will carry. Gateway connectors only — a CEX
+        # order has a price and a book and nothing to be tolerant about. Widens only on a
+        # failure Gateway attributed to slippage, never past max_slippage_pct.
+        self._slippage_pct: Decimal = config.slippage_pct
+
+    # Shutdown ticks (5s apart) tolerated for an order stuck in a state that is
+    # neither open nor filled (e.g. the created event never arrived) before the
+    # executor force-stops with whatever exposure it knows about.
+    MAX_SHUTDOWN_TICKS = 12
 
     @property
     def current_market_price(self) -> Decimal:
@@ -68,6 +78,49 @@ class OrderExecutor(ExecutorBase):
         """
         price_type = PriceType.BestBid if self.config.side == TradeType.BUY else PriceType.BestAsk
         return self.get_price(self.config.connector_name, self.config.trading_pair, price_type=price_type)
+
+    @property
+    def executed_amount_base(self) -> Decimal:
+        """
+        Get the total executed amount in base currency.
+
+        :return: The total executed amount.
+        """
+        total = Decimal("0")
+        if self._order:
+            total += self._order.executed_amount_base
+        total += sum(order.executed_amount_base for order in self._partial_filled_orders)
+        return total
+
+    @property
+    def average_executed_price(self) -> Decimal:
+        """
+        Get the average executed price.
+
+        :return: The average executed price.
+        """
+        total_amount = Decimal("0")
+        total_value = Decimal("0")
+
+        if self._order and self._order.executed_amount_base > Decimal("0"):
+            total_amount += self._order.executed_amount_base
+            total_value += self._order.executed_amount_base * self._order.average_executed_price
+
+        for order in self._partial_filled_orders:
+            if order.executed_amount_base > Decimal("0"):
+                total_amount += order.executed_amount_base
+                total_value += order.executed_amount_base * order.average_executed_price
+
+        return total_value / total_amount if total_amount > Decimal("0") else Decimal("0")
+
+    @property
+    def filled_amount_quote(self) -> Decimal:
+        """
+        Get the filled amount in quote currency.
+
+        :return: The filled amount in quote currency.
+        """
+        return self.executed_amount_base * self.average_executed_price
 
     async def control_task(self):
         """
@@ -81,7 +134,6 @@ class OrderExecutor(ExecutorBase):
                 self.control_order()
         elif self.status == RunnableStatus.SHUTTING_DOWN:
             await self.control_shutdown_process()
-        self.evaluate_max_retries()
 
     def control_order(self):
         """
@@ -99,6 +151,10 @@ class OrderExecutor(ExecutorBase):
         """
         if not self._order or not self._order.order or not self._order.order.is_open:
             return
+        if self._order.order.is_pending_cancel_confirmation:
+            # A renewal is already in flight: wait for the cancel to resolve
+            # (the replacement is placed by control_order once _order clears).
+            return
 
         current_price = self.current_market_price
         threshold = self.config.chaser_config.refresh_threshold
@@ -114,9 +170,38 @@ class OrderExecutor(ExecutorBase):
         """
         This method allows strategy to stop the executor early.
 
+        keep_position=False is NOT supported here: an order executor cannot unwind
+        fills (that is a position executor's job), so any filled quantity is always
+        terminated as a POSITION_HOLD rather than silently dropped from the store.
+
         :return: None
         """
+        if not keep_position:
+            self.logger().warning(
+                f"Executor {self.config.id}: keep_position=False is not supported by "
+                "OrderExecutor — filled quantity (if any) will be held, not unwound."
+            )
         self._status = RunnableStatus.SHUTTING_DOWN
+
+    def _cancel_outstanding_orders(self):
+        self.cancel_order()
+
+    def _collect_held_position_orders(self) -> List[Dict]:
+        """Snapshot residual exposure for a forced stop at the shutdown deadline.
+
+        Same fills control_shutdown_process would retain: the tracked order if
+        filled, plus any partial fills from renewals.
+        """
+        held = list(self._held_position_orders)
+        seen = {order.get("client_order_id") for order in held}
+        candidates = list(self._partial_filled_orders)
+        if self._order and self._order.is_filled:
+            candidates.append(self._order)
+        for tracked in candidates:
+            if tracked.order and tracked.order.client_order_id not in seen:
+                seen.add(tracked.order.client_order_id)
+                held.append(tracked.order.to_json())
+        return held
 
     async def control_shutdown_process(self):
         """
@@ -140,6 +225,11 @@ class OrderExecutor(ExecutorBase):
                 self._held_position_orders.append(self._order_json_safe(self._order))
                 self._held_position_orders.extend([self._order_json_safe(order) for order in self._partial_filled_orders])
                 self.stop()
+            # else: neither open nor filled (usually the created event never arrived).
+            # Owner decision D2: during normal trading the executor keeps such an order and
+            # stays in SHUTTING_DOWN, repeating the warning below; it is never force-stopped
+            # here. Only the bot-level stop in ExecutorOrchestrator.stop() bounds the wait and
+            # then calls force_stop_with_position_hold(), which records the known fills.
         else:
             if self._partial_filled_orders:
                 self._held_position_orders.extend([self._order_json_safe(order) for order in self._partial_filled_orders])
@@ -187,29 +277,49 @@ class OrderExecutor(ExecutorBase):
             "executed_amount_quote": str(tracked.executed_amount_quote),
         }
 
-    def evaluate_max_retries(self):
-        """
-        Evaluate if the maximum number of retries has been reached.
-        """
-        if self._current_retries > self._max_retries and self._order is None \
-                and self.status == RunnableStatus.RUNNING:
-            self.stop()
-
     def place_open_order(self):
         """
         Place the order based on the execution strategy.
+        Accounts for previously filled amounts so renewals only order the remaining quantity.
         """
-        order_id = self.place_order(
-            connector_name=self.config.connector_name,
-            trading_pair=self.config.trading_pair,
-            order_type=self.get_order_type(),
-            amount=self.config.amount,
-            price=self.get_order_price(),
-            side=self.config.side,
-            position_action=self.config.position_action,
-        )
+        remaining = self.config.amount - self.executed_amount_base
+        if remaining <= Decimal("0"):
+            self.logger().info(
+                f"Executor {self.config.id}: fully filled ({self.executed_amount_base}/{self.config.amount}). "
+                f"No new order needed."
+            )
+            self._held_position_orders.extend([order.order.to_json() for order in self._partial_filled_orders])
+            self.close_type = CloseType.POSITION_HOLD
+            self.stop()
+            return
+        connector = self.connectors[self.config.connector_name]
+        if isinstance(connector, GatewayBase):
+            # Straight to the connector, because the strategy's buy/sell carries no
+            # place for a slippage tolerance and a Gateway order is a swap against a
+            # pool. Same call the LP executor's close-out swap makes.
+            order_id = connector.place_order(
+                is_buy=self.config.side == TradeType.BUY,
+                trading_pair=self.config.trading_pair,
+                amount=remaining,
+                price=self.get_order_price(),
+                slippage_pct=float(self._slippage_pct),
+                max_retries=self._max_retries,
+            )
+        else:
+            order_id = self.place_order(
+                connector_name=self.config.connector_name,
+                trading_pair=self.config.trading_pair,
+                order_type=self.get_order_type(),
+                amount=remaining,
+                price=self.get_order_price(),
+                side=self.config.side,
+                position_action=self.config.position_action,
+            )
         self._order = TrackedOrder(order_id=order_id)
-        self.logger().debug(f"Executor ID: {self.config.id} - Placing order {order_id}")
+        self.logger().debug(
+            f"Executor ID: {self.config.id} - Placing order {order_id} "
+            f"(remaining: {remaining}, filled: {self.executed_amount_base}/{self.config.amount})"
+        )
 
     def get_order_type(self) -> OrderType:
         """
@@ -258,13 +368,17 @@ class OrderExecutor(ExecutorBase):
 
     def renew_order(self):
         """
-        Renew the order with a new price.
+        Renew the order: request cancellation of the current order and let
+        control_order place the replacement once the cancel RESOLVES (the canceled
+        event moves the order to the partial/canceled lists and clears self._order).
 
-        :param new_price: The new price for the order.
+        Placing the replacement immediately used to reassign self._order before the
+        cancel resolved: every subsequent event for the old id failed the identity
+        check, so fills-during-cancel vanished from executed_amount_base and the
+        replacement was sized without them — re-ordering quantity already bought.
         """
         self.cancel_order()
-        self.place_open_order()
-        self.logger().debug("Renewing order")
+        self.logger().debug("Renewing order: cancel requested; replacement placed once the cancel resolves")
 
     def cancel_order(self):
         """
@@ -308,7 +422,11 @@ class OrderExecutor(ExecutorBase):
             return
         self.update_tracked_order_with_order_id(event.order_id)
         if self._order and self._order.order_id == event.order_id:
+            # Hold the completed order AND every earlier partial fill from renewals —
+            # the position store must see the executor's full exposure.
             self._held_position_orders.append(self._order_json_safe(self._order))
+            self._held_position_orders.extend(
+                [self._order_json_safe(order) for order in self._partial_filled_orders])
             self.close_type = CloseType.POSITION_HOLD
             self.stop()
 
@@ -332,8 +450,15 @@ class OrderExecutor(ExecutorBase):
         Process the order failed event.
         """
         if self._order and event.order_id == self._order.order_id:
-            self._failed_orders.append(self._order)
+            # An order that failed AFTER partially filling carries real exposure:
+            # keep those fills in the partial list so they count toward
+            # executed_amount_base (sizing) and the terminal hold.
+            if self._order.executed_amount_base > Decimal("0"):
+                self._partial_filled_orders.append(self._order)
+            else:
+                self._failed_orders.append(self._order)
             self._order = None
+            self._widen_slippage_if_that_was_it(event.order_id)
             self.logger().error(f"Order failed {event.order_id}. Retrying {self._current_retries}/{self._max_retries}")
             self._current_retries += 1
 
@@ -363,6 +488,58 @@ class OrderExecutor(ExecutorBase):
                 continue
         return filled_base, filled_quote, cum_fees_quote
 
+    def _widen_slippage_if_that_was_it(self, order_id: str):
+        """Widen the tolerance for the next attempt when slippage is what failed.
+
+        The order tracker records FAILED and no reason, so the reason comes from the
+        connector, which keeps what Gateway said. Retrying at a tolerance that has
+        already been refused is the behaviour this replaces: ten identical attempts, each
+        paying gas if it reached the chain.
+
+        Nothing here applies to a CEX order — a non-Gateway connector remembers no
+        reason, so the ramp never moves.
+        """
+        connector = self.connectors.get(self.config.connector_name)
+        reason = getattr(connector, "order_failure_reason", lambda _: None)(order_id)
+        if not reason or not is_slippage_failure(Exception(reason)):
+            return
+
+        widened = next_slippage_pct(
+            self._slippage_pct, self.config.slippage_multiplier, self.config.max_slippage_pct
+        )
+        if widened is None:
+            self.logger().warning(
+                f"Slippage failure at {self._slippage_pct}%, which is max_slippage_pct "
+                f"({self.config.max_slippage_pct}%). Not widening further."
+            )
+            return
+
+        self.logger().info(
+            f"Slippage failure at {self._slippage_pct}%; retrying at {widened}% "
+            f"(x{self.config.slippage_multiplier}, ceiling {self.config.max_slippage_pct}%)."
+        )
+        self._slippage_pct = widened
+
+    def evaluate_max_retries(self):
+        """
+        Stop after the retry budget, but never discard real exposure and never abandon
+        an order that may still be live.
+
+        Fork rule: stop only while RUNNING and with no current order; an order that is
+        live or whose state is unknown keeps the executor (and its listeners) alive.
+        Upstream rule: retry exhaustion with partial fills terminates POSITION_HOLD
+        carrying them; FAILED only when nothing filled.
+        """
+        if self._current_retries > self._max_retries and self._order is None \
+                and self.status == RunnableStatus.RUNNING:
+            self._held_position_orders.extend(
+                [self._order_json_safe(order) for order in self._partial_filled_orders])
+            if self._held_position_orders:
+                self.close_type = CloseType.POSITION_HOLD
+            else:
+                self.close_type = CloseType.FAILED
+            self.stop()
+
     def get_custom_info(self) -> Dict:
         """
         Get custom information about the executor.
@@ -370,7 +547,9 @@ class OrderExecutor(ExecutorBase):
         :return: A dictionary containing custom information.
         """
         filled_base, filled_quote, cum_fees_quote = self._aggregate_fills()
+        connector = self.connectors.get(self.config.connector_name)
         return {
+            "side": self.config.side,
             "level_id": self.config.level_id,
             "current_retries": self._current_retries,
             "max_retries": self._max_retries,
@@ -385,6 +564,29 @@ class OrderExecutor(ExecutorBase):
             "filled_amount_base": filled_base,
             "filled_amount_quote": filled_quote,
             "cum_fees_quote": cum_fees_quote,
+            "executed_amount_base": self.executed_amount_base,
+            "average_executed_price": self.average_executed_price,
+            # The LIVE tolerance, not the configured one. A value above
+            # config.slippage_pct is the only evidence that attempts already failed and
+            # this one is paying to get through — lp_executor reports it for exactly that
+            # reason, and without it a widening leaves no trace after the fact.
+            "slippage_pct": self._slippage_pct,
+            "max_slippage_pct": self.config.max_slippage_pct,
+            # On a Gateway swap the connector sets exchange_order_id to the transaction
+            # hash. order_id is internal (buy-SOL-USDC-1787271213996599) and appears
+            # nowhere on chain, so without this there is no path from an executor record
+            # to what it actually did — confirming a swap meant querying the wallet's
+            # recent signatures and matching by timestamp.
+            "transaction_hash": (
+                self._order.order.exchange_order_id
+                if self._order and self._order.order else None
+            ),
+            # Who actually executed it, and from which wallet. connector_name names the
+            # NETWORK (solana-mainnet-beta); the DEX comes from that network's configured
+            # swapProvider and is resolved inside the connector, so this is the only place
+            # it can be observed. Both are None off Gateway, where neither applies.
+            "swap_provider": getattr(connector, "swap_provider", None),
+            "wallet_address": getattr(connector, "address", None),
         }
 
     def to_format_status(self, scale=1.0):
@@ -402,6 +604,17 @@ class OrderExecutor(ExecutorBase):
         return lines
 
     async def validate_sufficient_balance(self):
+        connector = self.connectors[self.config.connector_name]
+        # Gateway swap connectors have no order book and are not registered in
+        # AllConnectorSettings, so they carry no CEX fee schema. The BudgetChecker /
+        # OrderCandidate path raises trying to load that schema, so it cannot be used
+        # here. Skip the pre-flight check: Gateway itself rejects an under-funded swap
+        # (EVM reverts on gas estimation before submission, Solana fails the quote/sim),
+        # and the executor surfaces that failure through its normal retry path. This
+        # keeps the OrderExecutor identical across Hummingbot and Hummingbot API without
+        # a per-order network round-trip to price the swap.
+        if isinstance(connector, GatewayBase):
+            return
         price_for_validation = self.get_price_for_balance_validation()
         if self.is_perpetual_connector(self.config.connector_name):
             order_candidate = PerpetualOrderCandidate(
@@ -412,6 +625,7 @@ class OrderExecutor(ExecutorBase):
                 amount=self.config.amount,
                 price=price_for_validation,
                 leverage=Decimal(self.config.leverage),
+                position_close=self.config.position_action == PositionAction.CLOSE,
             )
         else:
             order_candidate = OrderCandidate(
@@ -458,4 +672,9 @@ class OrderExecutor(ExecutorBase):
 
         :return: The cumulative fees in quote currency.
         """
-        return Decimal("0")
+        total = Decimal("0")
+        if self._order:
+            total += self._order.cum_fees_quote
+        for order in self._partial_filled_orders:
+            total += order.cum_fees_quote
+        return total

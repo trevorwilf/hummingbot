@@ -1,0 +1,6 @@
+# SHA-256 of each retired controller file as stored in Git (LF line endings).
+# Each must equal upstream v2.18.0 (3351adad0). Checked at staging: the Git blob ids match upstream's.
+aa531b172e5ee0933a3110eb399c39e5a54cbcb7503a1d9febd78bdc6d568da3  controllers/generic/pmm_mister.py
+5bd0aabeaf2780b03c9ae5c269ef76fc0bf408e3a84c68dc2631cfb34d4c79b0  controllers/generic/lp_rebalancer/README.md
+3cb505c1f97faa6ca286fd44249620d7ab75c07893be7093e16750222652a9b1  controllers/generic/lp_rebalancer/__init__.py
+8116d22b4d07cf5cd4ae63b8bdbb70757ee7bc4f761f74a50406c8364313d1d4  controllers/generic/lp_rebalancer/lp_rebalancer.py

@@ -5,6 +5,10 @@ markers = [
     "live_api: tests that hit live exchange endpoints and require real API credentials",
     "slow: tests that take more than 30 seconds to run",
 ]
+# Fail any single test that runs longer than this (seconds) instead of hanging the
+# whole run. No timeout_method is set: upstream's "signal" method needs SIGALRM,
+# which Windows lacks, so the caller chooses the method on its command line.
+timeout = 120
 
 [tool.black]
 line-length = 120

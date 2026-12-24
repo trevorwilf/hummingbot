@@ -18,6 +18,7 @@ from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
+from hummingbot.strategy_v2.executors.validation import are_tokens_interchangeable
 from hummingbot.strategy_v2.executors.xemm_executor.data_types import XEMMExecutorConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
@@ -34,26 +35,7 @@ class XEMMExecutor(ExecutorBase):
 
     @staticmethod
     def _are_tokens_interchangeable(first_token: str, second_token: str):
-        interchangeable_tokens = [
-            {"WETH", "ETH"},
-            {"WBTC", "BTC"},
-            {"WBNB", "BNB"},
-            {"WPOL", "POL"},
-            {"WAVAX", "AVAX"},
-            {"WONE", "ONE"},
-            {"USDC", "USDC.E"},
-            {"WBTC", "BTC"},
-            {"USOL", "SOL"},
-            {"UETH", "ETH"},
-            {"UBTC", "BTC"}
-        ]
-        same_token_condition = first_token == second_token
-        tokens_interchangeable_condition = any(({first_token, second_token} <= interchangeable_pair
-                                                for interchangeable_pair
-                                                in interchangeable_tokens))
-        # for now, we will consider all the stablecoins interchangeable
-        stable_coins_condition = "USD" in first_token and "USD" in second_token
-        return same_token_condition or tokens_interchangeable_condition or stable_coins_condition
+        return are_tokens_interchangeable(first_token, second_token)
 
     def is_arbitrage_valid(self, pair1, pair2):
         base_asset1, _ = split_hb_trading_pair(pair1)
@@ -62,9 +44,7 @@ class XEMMExecutor(ExecutorBase):
 
     def __init__(self, strategy: StrategyV2Base, config: XEMMExecutorConfig, update_interval: float = 1.0,
                  max_retries: int = 10):
-        if not self.is_arbitrage_valid(pair1=config.buying_market.trading_pair,
-                                       pair2=config.selling_market.trading_pair):
-            raise Exception("XEMM is not valid since the trading pairs are not interchangeable.")
+        # The markets being interchangeable is validated by XEMMExecutorConfig.
         self.config = config
         self.rate_oracle = RateOracle.get_instance()
         if config.maker_side == TradeType.BUY:
@@ -99,12 +79,10 @@ class XEMMExecutor(ExecutorBase):
         self.maker_order = None
         self.taker_order = None
         self.failed_orders = []
-        self._current_retries = 0
-        self._max_retries = max_retries
         self._degenerate_target_warning_ts: float = 0.0
         super().__init__(strategy=strategy,
                          connectors=[config.buying_market.connector_name, config.selling_market.connector_name],
-                         config=config, update_interval=update_interval)
+                         config=config, update_interval=update_interval, max_retries=max_retries)
 
     async def validate_sufficient_balance(self):
         mid_price = self.get_price(self.maker_connector, self.maker_trading_pair,
@@ -228,7 +206,6 @@ class XEMMExecutor(ExecutorBase):
                 price=self._taker_result_price,
                 order_amount=order_amount,
                 token=asset,
-                exchange=connector,
             )
 
     async def get_resulting_price_for_amount(self, connector: str, trading_pair: str, is_buy: bool,
@@ -351,7 +328,7 @@ class XEMMExecutor(ExecutorBase):
         if self.maker_order and self.maker_order.order and self.maker_order.order.is_open:
             self.logger().info(f"Cancelling maker order {self.maker_order.order_id}.")
             self._strategy.cancel(self.maker_connector, self.maker_trading_pair, self.maker_order.order_id)
-        self.close_type = CloseType.EARLY_STOP
+        self.close_type = CloseType.POSITION_HOLD if keep_position else CloseType.EARLY_STOP
         self.stop()
 
     def get_cum_fees_quote(self) -> Decimal:
