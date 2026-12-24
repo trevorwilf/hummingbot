@@ -259,7 +259,7 @@ class NonkycExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests)
 
     @property
     def is_order_fill_http_update_included_in_status_update(self) -> bool:
-        return False
+        return True
 
     @property
     def is_order_fill_http_update_executed_during_websocket_order_event_processing(self) -> bool:
@@ -318,11 +318,65 @@ class NonkycExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests)
         pass
 
     def validate_trades_request(self, order: InFlightOrder, request_call: RequestCall):
-        request_params = request_call.kwargs.get("params", {})
+        # The authentication moves the parameters into the URL it signs, so the request call has none.
+        request_params = self.trades_request_url.query
         self.assertEqual(
             self.exchange_symbol_for_tokens(self.base_asset, self.quote_asset),
             request_params.get("symbol"),
         )
+        self.assertEqual("500", request_params.get("limit"))
+
+    def _recording_trades_request(self, callback: Optional[Callable]) -> Callable:
+        def record(url, **kwargs):
+            self.trades_request_url = url
+            return callback(url, **kwargs) if callback is not None else None
+
+        return record
+
+    @aioresponses()
+    async def test_update_order_status_when_filled_correctly_processed_even_when_trade_fill_update_fails(self, mock_api):
+        """
+        HB-5.1: an order is not finished while its recorded fills are smaller than what the exchange says was executed.
+        The inherited test expects the order to be completed with an amount of zero here.
+        """
+        self.exchange._set_current_timestamp(1640780000)
+        self.exchange.start_tracking_order(
+            order_id=self.client_order_id_prefix + "1",
+            exchange_order_id=str(self.expected_exchange_order_id),
+            trading_pair=self.trading_pair,
+            order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY,
+            price=Decimal("10000"),
+            amount=Decimal("1"),
+        )
+        order: InFlightOrder = self.exchange.in_flight_orders[self.client_order_id_prefix + "1"]
+
+        # The fills are asked for before the status, and once more when the status says that some are missing.
+        self.configure_erroneous_http_fill_trade_response(order=order, mock_api=mock_api)
+        self.configure_erroneous_http_fill_trade_response(order=order, mock_api=mock_api)
+        self.configure_completely_filled_order_status_response(order=order, mock_api=mock_api)
+        await self.exchange._update_order_status()
+        await asyncio.sleep(0.1)
+
+        self.assertIn(order.client_order_id, self.exchange.in_flight_orders)
+        self.assertTrue(order.is_open)
+        self.assertEqual(0, len(self.order_filled_logger.event_log))
+        self.assertEqual(0, len(self.buy_order_completed_logger.event_log))
+
+        self.configure_full_fill_trade_response(order=order, mock_api=mock_api)
+        self.configure_completely_filled_order_status_response(order=order, mock_api=mock_api)
+        await self.exchange._update_order_status()
+        await asyncio.sleep(0.1)
+
+        self.assertNotIn(order.client_order_id, self.exchange.in_flight_orders)
+        self.assertTrue(order.is_filled)
+        self.assertEqual(1, len(self.order_filled_logger.event_log))
+        self.assertEqual(self.expected_fill_fee, self.order_filled_logger.event_log[0].trade_fee)
+        self.assertEqual(1, len(self.buy_order_completed_logger.event_log))
+        buy_event = self.buy_order_completed_logger.event_log[0]
+        self.assertEqual(order.client_order_id, buy_event.order_id)
+        self.assertEqual(Decimal("1"), buy_event.base_asset_amount)
+        self.assertEqual(Decimal("10000"), buy_event.quote_asset_amount)
 
     def configure_successful_cancelation_response(
         self,
@@ -452,7 +506,7 @@ class NonkycExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests)
         url = web_utils.private_rest_url(path_url=CONSTANTS.ACCOUNT_TRADES_PATH_URL)
         regex_url = re.compile(f"^{url}".replace(".", r"\.").replace("?", r"\?"))
         response = self._order_fills_request_partial_fill_mock_response(order=order)
-        mock_api.get(regex_url, body=json.dumps(response), callback=callback)
+        mock_api.get(regex_url, body=json.dumps(response), callback=self._recording_trades_request(callback))
         return url
 
     def configure_erroneous_http_fill_trade_response(
@@ -475,7 +529,7 @@ class NonkycExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests)
         url = web_utils.private_rest_url(path_url=CONSTANTS.ACCOUNT_TRADES_PATH_URL)
         regex_url = re.compile(f"^{url}".replace(".", r"\.").replace("?", r"\?"))
         response = self._order_fills_request_full_fill_mock_response(order=order)
-        mock_api.get(regex_url, body=json.dumps(response), callback=callback)
+        mock_api.get(regex_url, body=json.dumps(response), callback=self._recording_trades_request(callback))
         return url
 
     def order_event_for_new_order_websocket_update(self, order: InFlightOrder):

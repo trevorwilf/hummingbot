@@ -129,6 +129,23 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - The tracker does not say why it dropped a lost order. If the exchange answers "filled" before the connector has received the trades, the executor orders the missing amount again. The late trades are still counted. HB-5.2 checks the answers of NonKYC in the connector.
   - What is left for the order tracker or the connector: while an order is among the lost orders, the tracker ignores a late success of its creation request, so the exchange's order ID is not stored. Kraken needs that ID to cancel, so such an order cannot be cancelled by the bot; the executor still keeps it and does not replace it. NonKYC cancels and queries by the client order ID instead.
 
+- What HB-5.1 settled for the fills in `hummingbot/connector/exchange/nonkyc/nonkyc_exchange.py`. The facts it relies on are in `upgrade/NONKYC_CONTRACT.md`:
+  - The poll of the account trades reads every page. Its watermark moves only when all pages were read and each row was applied or set aside with a warning, and then to the time before the first request. After a failed page the next cycle starts again from the old watermark. After ten pages the next cycle goes on where this one stopped.
+  - The watermark stays behind the creation of an order whose exchange ID is not known yet, because a trade of such an order looks like one of somebody else.
+  - The watermark is saved as the entry `fills-watermark:<seconds>` in the saved list of processed trade IDs, not under a key of its own. The build that runs today takes every other key for an order and could not load the state. In the list it takes the entry for a trade ID.
+  - An order that the exchange calls filled, cancelled or rejected stays open as partly filled while its recorded fills are smaller than its `executedQuantity`, with a warning every 30 seconds at most. This holds for the answer to a status request, for a message of the stream and for the answer to a cancel. A difference below the smallest quantity step counts as none.
+  - A trade row without a fee is set aside. Before, it was recorded with a fee of zero.
+
+### Known weaknesses of the NonKYC connector, left as they are
+
+- Two faults, a lost trade message and a trade row that stays unreadable: the order stays open, with the warning, and its trades are asked for in every polling cycle. It ends when the row can be read or when the operator steps in.
+- Two faults, an unreadable row and an order that is no longer tracked: the row is read again for ten minutes, and once more at each start within six days. After that the fill is missing.
+- Two faults, missing fills and an exchange that no longer knows the order: the order counts as lost after four answers "Order not found" and is dropped after the next one, with the fills missing. HB-5.2 takes a second look at that answer.
+- A cancel answer or a stream message without `executedQuantity` cannot show that fills are missing, so a cancelled order finishes. The bulk poll still records such a fill while the order is in the tracker's cache, which is 30 seconds, or if the recorder has given its ID to the connector. HB-5.3 changes the cancel.
+- A message that shows missing fills in the middle of a polling cycle can wait for the next one, up to two minutes.
+- The connector remembers the last 5000 trade IDs. A start that reads further back can report a fill of a finished order a second time. The database keeps one row for it.
+- At a start, `MarketsRecorder` gives the connector the exchange IDs of the 2000 oldest orders of the configuration and not of the newest (`get_orders_for_config_and_market` sorts by creation time, upwards). A fill of a newer order that is not in the saved tracking state either looks like one of somebody else and is not recovered. An unfinished order is in that state from its creation event on. The file belongs to HB-4 at the moment.
+
 ### Known weaknesses of the position executor, left as they are
 
 HB-3.1 found these in `hummingbot/strategy_v2/executors/position_executor/position_executor.py`. They were there before the
@@ -478,6 +495,26 @@ of XEMM and arbitrage on each of their two markets. Others are next to the tests
 | `test/hummingbot/strategy_v2/executors/test_executor_lifecycle_safety.py::TestOrchestratorStopPersistence::test_stop_with_raising_executor_info_still_stores` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AttributeError: '_RaisingInfoExecutor' object has no attribute 'status' |
 | `test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_loaded_position_realized_pnl_survives_restart` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AttributeError: 'PositionHold' object has no attribute 'realized_pnl_offset'. Did you mean: 'realized_pnl_quot |
 | `test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_lp_volume_survives_position_hold_archival_and_reload` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AssertionError: Decimal('-0.01') != Decimal('0') |
+
+### Changed by the brief's HB-5.1, recovering fills (0 cleared)
+
+No entry was left in the quarantine. These tests under `test/hummingbot/connector/exchange/nonkyc/` expected what the brief
+changes:
+
+- `test_nonkyc_phase9_hardening.py`: the first poll looks back six days and not three, and the second one starts at the
+  watermark minus the overlap of ten minutes. `test_first_poll_includes_since_three_days_back` is now called
+  `test_first_poll_includes_since_six_days_back`.
+- `test_nonkyc_phase2_fixes.py::TestFix1TradeQueryPagination::test_fills_are_still_fetched_when_no_creation_timestamp`: the
+  request has a `limit` of 500.
+- `test_nonkyc_exchange.py`: `is_order_fill_http_update_included_in_status_update` is true now, so the inherited tests check
+  the fills of a status update, which they skipped before. The check of the request reads the signed URL, because the
+  authentication moves the parameters there.
+- `test_nonkyc_exchange.py::test_update_order_status_when_filled_correctly_processed_even_when_trade_fill_update_fails`: the
+  inherited test wants an order without a single recorded fill to be completed. The connector has its own version, which wants
+  the order to stay open until the fills are there, and then to be completed with the right amounts.
+
+New tests: `test_nonkyc_fill_recovery.py` runs the real connector against an imitation of `/account/trades` that pages like the
+exchange.
 
 ## HB-7, after the switch: open findings in executors the ladders do not use
 

@@ -71,6 +71,16 @@ ONE_MINUTE = 60
 ONE_SECOND = 1
 ONE_DAY = 86400
 
+# Reading /account/trades (observed 2026-12-24, see upgrade/NONKYC_CONTRACT.md): newest first, 80 rows unless `limit`
+# asks for more, never more than 500. `skip` pages by rows, `since` filters by time in milliseconds.
+ACCOUNT_TRADES_PAGE_LIMIT = 500
+# Pages one walk through the trades may read per polling cycle. What is left is read in the next cycle.
+ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE = 10
+# Seconds read again at every poll, for trades that are listed late and for clocks that differ.
+ACCOUNT_TRADES_OVERLAP = 10 * ONE_MINUTE
+# Seconds the first poll after a start looks back at least. The owner allows outages of up to five days.
+ACCOUNT_TRADES_START_LOOKBACK = 6 * ONE_DAY
+
 # Order params
 SIDE_BUY = "buy"
 SIDE_SELL = "sell"

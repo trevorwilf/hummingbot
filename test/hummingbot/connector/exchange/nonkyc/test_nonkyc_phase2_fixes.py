@@ -122,7 +122,7 @@ class TestFix1TradeQueryPagination(LocalTestEventLoopWrapperTestCase):
 
                 self.exchange._api_get.assert_awaited_once_with(
                     path_url=CONSTANTS.ACCOUNT_TRADES_PATH_URL,
-                    params={"symbol": "BTC/USDT"},
+                    params={"symbol": "BTC/USDT", "limit": 500},
                     is_auth_required=True,
                 )
                 self.assertEqual(["t1"], [trade_update.trade_id for trade_update in result])

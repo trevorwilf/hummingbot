@@ -1,10 +1,12 @@
 import asyncio
 import logging
+import math
 import re
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from decimal import Decimal, DivisionByZero, InvalidOperation
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from async_timeout import timeout
 from bidict import ValueDuplicationError, bidict
@@ -33,12 +35,27 @@ from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 
+@dataclass
+class _TradeHistoryWalk:
+    """A walk through /account/trades, from the newest trade back to `since_ms`. The start stays the same for the whole
+    walk, so a trade that arrives meanwhile only pushes the others further down: rows can repeat, none is skipped."""
+    params: Dict[str, Any]
+    since_ms: Optional[int]
+    watermark: float = 0.0  # where the watermark goes once the walk is complete (bulk poll only)
+    skip: int = 0
+    is_complete: bool = False
+
+
 class NonkycExchange(ExchangePyBase):
     UPDATE_ORDER_STATUS_MIN_INTERVAL = 10.0
     # Cap of the persisted processed-trade-id dedupe set (FIFO eviction of the oldest ids).
     _PROCESSED_TRADE_IDS_MAX = 5000
     # Reserved key under which the dedupe set is persisted inside tracking_states.
     _PROCESSED_TRADE_IDS_STATE_KEY = "__nonkyc_processed_trade_ids__"
+    # The fill watermark is saved as an entry of that list and not under a key of its own: builds without it hand every
+    # other key to the order tracker, which fails on anything but an order. In the list they take it for a trade id.
+    _FILLS_WATERMARK_STATE_PREFIX = "fills-watermark:"
+    _FINAL_ORDER_STATES = (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
     ENABLE_BALANCE_WS = True  # Undocumented WS methods (subscribeBalances/currentBalances/balanceUpdate).
                                # Confirmed working 2026-03-29. Auto-disables if no response within 60s.
                                # unsubscribeBalances does NOT exist (404). Do not attempt to unsubscribe.
@@ -66,7 +83,18 @@ class NonkycExchange(ExchangePyBase):
         self._trading_required = trading_required
         self._trading_pairs = trading_pairs
         self._cancel_exchange_orphans = cancel_exchange_orphans
-        self._last_trades_poll_nonkyc_timestamp = 1.0
+        # Watermark of the bulk fill poll, in seconds: every trade up to here was applied or set aside. Zero means that
+        # there is none yet. Saved with the tracking state.
+        self._last_trades_poll_nonkyc_timestamp = 0.0
+        # Local time of the last bulk fill poll that read everything it wanted.
+        self._last_fills_poll_timestamp: float = 0.0
+        # True until the first bulk fill poll after a start is complete. Until then it looks back further.
+        self._fill_recovery_pending: bool = True
+        # Walks that reached the page bound of a cycle and go on in the next one: of the bulk poll, and per order.
+        self._fill_walk: Optional[_TradeHistoryWalk] = None
+        self._order_fill_walks: Dict[str, _TradeHistoryWalk] = {}
+        # Trade rows that could not be read and were logged. The overlap reads them again, one line is enough.
+        self._trade_rows_set_aside: set = set()
         self._bulk_fills_fetched_this_cycle: bool = False
         self._balance_ws_confirmed: bool = False
         self._balance_ws_subscription_time: Optional[float] = None
@@ -214,7 +242,10 @@ class NonkycExchange(ExchangePyBase):
     def tracking_states(self) -> Dict[str, Any]:
         # Persist the dedupe set alongside the in-flight order states so it survives restarts.
         states = super().tracking_states
-        states[self._PROCESSED_TRADE_IDS_STATE_KEY] = list(self._processed_trade_ids.keys())
+        processed = list(self._processed_trade_ids.keys())
+        if self._last_trades_poll_nonkyc_timestamp > 0:
+            processed.insert(0, f"{self._FILLS_WATERMARK_STATE_PREFIX}{self._last_trades_poll_nonkyc_timestamp}")
+        states[self._PROCESSED_TRADE_IDS_STATE_KEY] = processed
         return states
 
     def restore_tracking_states(self, saved_states: Dict[str, Any]):
@@ -224,9 +255,26 @@ class NonkycExchange(ExchangePyBase):
             saved_states = dict(saved_states)
             processed = saved_states.pop(self._PROCESSED_TRADE_IDS_STATE_KEY, None)
         super().restore_tracking_states(saved_states)
+        self._fill_recovery_pending = True
+        self._fill_walk = None
         if processed:
             for tid in processed:
-                self._mark_trade_processed(str(tid))
+                if str(tid).startswith(self._FILLS_WATERMARK_STATE_PREFIX):
+                    self._restore_fills_watermark(str(tid)[len(self._FILLS_WATERMARK_STATE_PREFIX):])
+                else:
+                    self._mark_trade_processed(str(tid))
+
+    def _restore_fills_watermark(self, saved_watermark: str):
+        try:
+            watermark = float(saved_watermark)
+        except ValueError:
+            watermark = 0.0
+        if math.isfinite(watermark) and watermark > 0:
+            self._last_trades_poll_nonkyc_timestamp = watermark
+        else:
+            self.logger().warning(
+                f"The saved time of the last fill poll cannot be read ({saved_watermark}). The first poll looks back "
+                f"{CONSTANTS.ACCOUNT_TRADES_START_LOOKBACK / CONSTANTS.ONE_DAY:.0f} days, or to the oldest open order.")
 
     async def _safe_resolve_trading_pair(self, trade: Dict[str, Any]) -> Optional[str]:
         """Resolve a trade record's actual hb trading pair from its ``market.symbol`` (never from the
@@ -934,9 +982,15 @@ class NonkycExchange(ExchangePyBase):
             self.logger().warning(
                 f"REST SLOW: cancelorder {tracked_order.trading_pair} took {t_elapsed:.0f}ms"
             )
-        if cancel_result.get("id") is not None:
-            return True
-        return False
+        if cancel_result.get("id") is None:
+            return False
+        # A True here finishes the order as cancelled. If the answer says that more was executed than is recorded, the
+        # order stays open until its fills are there, and a status answer finishes it.
+        await self._recover_missing_fills(tracked_order, OrderState.CANCELED, cancel_result)
+        if self._state_unless_fills_missing(tracked_order, OrderState.CANCELED, cancel_result) != OrderState.CANCELED:
+            self._poll_notifier.set()
+            return False
+        return True
 
     async def cancel_all(self, timeout_seconds: float) -> List[CancellationResult]:
         """
@@ -1239,9 +1293,9 @@ class NonkycExchange(ExchangePyBase):
     async def _status_polling_loop_fetch_updates(self):
         # NKC-7: try/finally — an exception mid-cycle previously left the flag stuck True,
         # permanently disabling per-order fill recovery in _all_trade_updates_for_order.
-        self._bulk_fills_fetched_this_cycle = True
         try:
-            await self._update_order_fills_from_trades()
+            # Only a bulk poll that read everything replaces the per-order requests of this cycle.
+            self._bulk_fills_fetched_this_cycle = bool(await self._update_order_fills_from_trades())
             await super()._status_polling_loop_fetch_updates()
         finally:
             self._bulk_fills_fetched_this_cycle = False
@@ -1455,6 +1509,9 @@ class NonkycExchange(ExchangePyBase):
                                 source_channel="ws",
                             )
                             self._order_tracker.process_trade_update(trade_update)
+                            # The fill poll after a restart reads days of trades. It must know this one, also when
+                            # the order is no longer tracked then.
+                            self._mark_trade_processed(trade_update.trade_id)
                             # Tag fill source for provenance tracking
                             tracked_order.fill_sources[str(message_params["tradeId"])] = "ws"
                             try:
@@ -1488,8 +1545,12 @@ class NonkycExchange(ExchangePyBase):
                         # NKC-1(b): repair the "UNKNOWN" placement sentinel from the WS report.
                         self._repair_unknown_exchange_order_id(tracked_order, message_params.get("id"))
                         # NKC-9: unknown statuses coerce to OPEN with a rate-limited WARNING.
-                        new_state = self._order_state_for_status(
+                        reported_state = self._order_state_for_status(
                             message_params["status"], client_order_id, "ws")
+                        new_state = self._state_unless_fills_missing(tracked_order, reported_state, message_params)
+                        if new_state != reported_state:
+                            # The status poll recovers the fills and finishes the order.
+                            self._poll_notifier.set()
                         order_update = OrderUpdate(
                             trading_pair=tracked_order.trading_pair,
                             update_timestamp=message_params["updatedAt"] * 1e-3,
@@ -1584,8 +1645,11 @@ class NonkycExchange(ExchangePyBase):
                         if tracked_order is not None:
                             # NKC-1(b) + NKC-9 (see the report branch above).
                             self._repair_unknown_exchange_order_id(tracked_order, order_data.get("id"))
-                            new_state = self._order_state_for_status(
+                            reported_state = self._order_state_for_status(
                                 order_data.get("status", ""), client_order_id, "ws")
+                            new_state = self._state_unless_fills_missing(tracked_order, reported_state, order_data)
+                            if new_state != reported_state:
+                                self._poll_notifier.set()
                             order_update = OrderUpdate(
                                 trading_pair=tracked_order.trading_pair,
                                 update_timestamp=order_data.get("updatedAt", 0) * 1e-3,
@@ -1618,7 +1682,7 @@ class NonkycExchange(ExchangePyBase):
                 )
                 await self._sleep(5.0)
 
-    async def _update_order_fills_from_trades(self):
+    async def _update_order_fills_from_trades(self) -> bool:
         """
         This is intended to be a backup measure to get filled events with trade ID for orders,
         in case Nonkyc's user stream events are not working.
@@ -1626,54 +1690,61 @@ class NonkycExchange(ExchangePyBase):
         This is separated from _update_order_status which only updates the order status without producing filled
         events, since Nonkyc's get order endpoint does not return trade IDs.
         The minimum poll interval for order status is 10 seconds.
+
+        The watermark moves only when every page of the wanted time was read. Until then the next cycle asks for that
+        time again.
+
+        :return: False if trades of the wanted time are still unread, because a request failed or because the page
+            bound of the cycle was reached. The fills are then asked for order by order.
         """
-        small_interval_last_tick = self._last_poll_timestamp / self.UPDATE_ORDER_STATUS_MIN_INTERVAL
-        small_interval_current_tick = self.current_timestamp / self.UPDATE_ORDER_STATUS_MIN_INTERVAL
-        long_interval_last_tick = self._last_poll_timestamp / self.LONG_POLL_INTERVAL
-        long_interval_current_tick = self.current_timestamp / self.LONG_POLL_INTERVAL
+        if not self._is_fills_poll_due():
+            return True
+        poll_timestamp = self.current_timestamp
+        walk = self._fill_walk or self._new_fill_walk()
+        # Kept for the next cycle only when the page bound ends this one. After a failed page or a cancelled task the
+        # walk starts over, so that the newest trades are read in any case.
+        self._fill_walk = None
 
-        if (long_interval_current_tick > long_interval_last_tick
-                or (self.in_flight_orders and small_interval_current_tick > small_interval_last_tick)):
-            query_time = int(self._last_trades_poll_nonkyc_timestamp * 1e3)
-            self._last_trades_poll_nonkyc_timestamp = self._time_synchronizer.time()
-            order_by_exchange_id_map = {}
-            sentinel_orders = []
-            for order in self._order_tracker.all_fillable_orders.values():
-                if order.exchange_order_id is None:
-                    continue
-                if str(order.exchange_order_id) == self.UNKNOWN_EXCHANGE_ORDER_ID:
-                    sentinel_orders.append(order)
-                    continue
-                order_by_exchange_id_map[str(order.exchange_order_id)] = order
-            # NKC-1(c): never key the fill map under the "UNKNOWN" placement sentinel — a real
-            # trade's orderid can never match it, so its fills would fall into the untracked branch
-            # and be dropped. Resolve the real id by client id first (repairs the tracked order);
-            # orders that cannot be resolved yet stay out of the map for this cycle.
-            for order in sentinel_orders:
-                repaired_id = await self._resolve_unknown_exchange_order_id(order)
-                if repaired_id is not None:
-                    order_by_exchange_id_map[repaired_id] = order
-
-            # NKC-8: /account/trades IGNORES the symbol param and returns the GLOBAL account trade
-            # list, so the previous per-pair fan-out fetched N identical copies of the same list
-            # every cycle (20 weight each). Fetch ONCE per cycle; attribution below is by orderid /
-            # market.symbol — never a poll pair — so the dedupe makes this behavior-neutral.
-            params = {}
-            if self._last_poll_timestamp > 0:
-                params["since"] = query_time
+        order_by_exchange_id_map = {}
+        sentinel_orders = []
+        unidentified_orders = []
+        fillable_orders = self._order_tracker.all_fillable_orders
+        self._order_fill_walks = {order_id: order_walk for order_id, order_walk in self._order_fill_walks.items()
+                                  if order_id in fillable_orders}
+        for order in fillable_orders.values():
+            if order.exchange_order_id is None:
+                unidentified_orders.append(order)
+                continue
+            if str(order.exchange_order_id) == self.UNKNOWN_EXCHANGE_ORDER_ID:
+                sentinel_orders.append(order)
+                continue
+            order_by_exchange_id_map[str(order.exchange_order_id)] = order
+        # NKC-1(c): never key the fill map under the "UNKNOWN" placement sentinel — a real
+        # trade's orderid can never match it, so its fills would fall into the untracked branch
+        # and be dropped. Resolve the real id by client id first (repairs the tracked order);
+        # orders that cannot be resolved yet stay out of the map for this cycle.
+        for order in sentinel_orders:
+            repaired_id = await self._resolve_unknown_exchange_order_id(order)
+            if repaired_id is not None:
+                order_by_exchange_id_map[repaired_id] = order
             else:
-                # First poll: /account/trades is GLOBAL, so omitting `since` pulls the
-                # account's entire trade history on startup. Floor to the last 3 days.
-                params["since"] = int((self._time_synchronizer.time() - 3 * 24 * 3600) * 1e3)
+                unidentified_orders.append(order)
+        # A trade of an order whose exchange id is not known yet looks like a trade of somebody else. The watermark
+        # stays behind the creation of such an order, so that its trades are read again once the id is known.
+        oldest_unidentified = self._oldest_creation_time(unidentified_orders)
+        if oldest_unidentified is not None:
+            walk.watermark = min(walk.watermark, oldest_unidentified)
 
-            self.logger().debug(
-                f"Polling for order fills (single global trades fetch covering "
-                f"{len(self.trading_pairs or [])} trading pairs).")
+        # NKC-8: /account/trades IGNORES the symbol param and returns the GLOBAL account trade
+        # list, so the previous per-pair fan-out fetched N identical copies of the same list
+        # every cycle (20 weight each). Read it ONCE per cycle; attribution below is by orderid /
+        # market.symbol — never a poll pair — so the dedupe makes this behavior-neutral.
+        self.logger().debug(
+            f"Polling for order fills (single global trades fetch covering "
+            f"{len(self.trading_pairs or [])} trading pairs).")
+        for _ in range(CONSTANTS.ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE):
             try:
-                trades = await self._api_get(
-                    path_url=CONSTANTS.ACCOUNT_TRADES_PATH_URL,
-                    params=params,
-                    is_auth_required=True)
+                trades = await self._read_account_trades_page(walk)
             except asyncio.CancelledError:
                 raise
             except Exception as request_error:
@@ -1681,108 +1752,285 @@ class NonkycExchange(ExchangePyBase):
                     f"Error fetching account trades update: {request_error}.",
                     app_warning_msg="Failed to fetch trade updates for nonkyc."
                 )
-                return
-            if not isinstance(trades, list):
-                return
-
-            # Attribute each trade to its OWN order (by orderid) / its OWN market (resolved from
-            # market.symbol) -- NEVER a poll pair -- and dedupe by trade id so each trade is
-            # processed exactly once. This eliminates both the cross-pair fill leak and the
-            # duplicate-fill re-insert.
+                return False
             for trade in trades:
-                trade_id = str(trade["id"])
-                if self._is_trade_processed(trade_id):
-                    continue
-                exchange_order_id = str(trade["orderid"])
-                if exchange_order_id in order_by_exchange_id_map:
-                    # Fill for a currently-tracked order. The ORDER (not the poll pair) is
-                    # authoritative for the trading pair.
-                    tracked_order = order_by_exchange_id_map[exchange_order_id]
-                    order_pair = tracked_order.trading_pair
-                    # Secondary guard: if the trade's market resolves and disagrees with the order's
-                    # pair, skip it -- never attribute a trade to the wrong market.
-                    resolved_pair = await self._safe_resolve_trading_pair(trade)
-                    if resolved_pair is not None and resolved_pair != order_pair:
-                        self.logger().debug(
-                            f"Skipping trade {trade_id}: market {resolved_pair} != order pair {order_pair}.")
-                        continue
-                    _, quote_asset = split_hb_trading_pair(trading_pair=order_pair)
-                    fee_token, fee_amount = self._extract_fee_token_and_amount(trade, quote_asset)
-                    fee = TradeFeeBase.new_spot_fee(
+                try:
+                    await self._process_account_trade(trade, order_by_exchange_id_map)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as row_error:
+                    self._set_trade_row_aside(trade, row_error)
+            if walk.is_complete:
+                self._last_trades_poll_nonkyc_timestamp = walk.watermark
+                self._last_fills_poll_timestamp = poll_timestamp if math.isfinite(poll_timestamp) else 0.0
+                self._fill_recovery_pending = False
+                return True
+
+        self._fill_walk = walk
+        self.logger().info(
+            f"Read {walk.skip} account trades so far. The older ones are read in the next polling cycle.")
+        return False
+
+    def _is_fills_poll_due(self) -> bool:
+        if self._fill_recovery_pending or self._fill_walk is not None:
+            return True
+
+        def is_in_a_later_interval(interval: float) -> bool:
+            return self.current_timestamp // interval > self._last_fills_poll_timestamp // interval
+
+        return (is_in_a_later_interval(self.LONG_POLL_INTERVAL)
+                or (bool(self.in_flight_orders) and is_in_a_later_interval(self.UPDATE_ORDER_STATUS_MIN_INTERVAL)))
+
+    def _new_fill_walk(self) -> _TradeHistoryWalk:
+        """The bulk walk from now back to the watermark. The first one after a start goes back at least six days, and to
+        the creation of the oldest order that is not finished."""
+        now = self._time_synchronizer.time()
+        since = self._last_trades_poll_nonkyc_timestamp - CONSTANTS.ACCOUNT_TRADES_OVERLAP
+        if self._fill_recovery_pending:
+            starts = [now - CONSTANTS.ACCOUNT_TRADES_START_LOOKBACK]
+            if self._last_trades_poll_nonkyc_timestamp > 0:
+                starts.append(since)
+            oldest_order = self._oldest_creation_time(self._order_tracker.all_updatable_orders.values())
+            if oldest_order is not None:
+                starts.append(oldest_order - CONSTANTS.ACCOUNT_TRADES_OVERLAP)
+            since = min(starts)
+        since_ms = int(max(since, 0) * 1e3)
+        return _TradeHistoryWalk(params={"since": since_ms}, since_ms=since_ms, watermark=now)
+
+    @staticmethod
+    def _oldest_creation_time(orders: Iterable[InFlightOrder]) -> Optional[float]:
+        creation_times = [order.creation_timestamp for order in orders]
+        return min((created for created in creation_times
+                    if isinstance(created, (int, float)) and math.isfinite(created) and created > 0),
+                   default=None)
+
+    async def _read_account_trades_page(self, walk: _TradeHistoryWalk) -> List[Any]:
+        """Reads the next page of the walk. Raises if the request fails or if its answer is not a list."""
+        params = {**walk.params, "limit": CONSTANTS.ACCOUNT_TRADES_PAGE_LIMIT}
+        if walk.skip > 0:
+            params["skip"] = walk.skip
+        page = await self._api_get(
+            path_url=CONSTANTS.ACCOUNT_TRADES_PATH_URL,
+            params=params,
+            is_auth_required=True)
+        if not isinstance(page, list):
+            raise IOError(f"the answer of {CONSTANTS.ACCOUNT_TRADES_PATH_URL} is not a list but {type(page).__name__}")
+        walk.skip += len(page)
+        walk.is_complete = self._is_last_trades_page(page, walk.since_ms)
+        return page
+
+    @staticmethod
+    def _is_last_trades_page(page: List[Any], since_ms: Optional[int]) -> bool:
+        if len(page) < CONSTANTS.ACCOUNT_TRADES_PAGE_LIMIT:
+            return True
+        if since_ms is None:
+            return False
+        times = []
+        for trade in page:
+            try:
+                times.append(float(trade["timestamp"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        # `since` already keeps older trades out. The newest time of the page decides and not the oldest, so that one
+        # row with a wrong time cannot end the walk early.
+        return bool(times) and max(times) < since_ms
+
+    async def _process_account_trade(self, trade: Dict[str, Any], order_by_exchange_id_map: Dict[str, InFlightOrder]):
+        """
+        Attributes a trade to its OWN order (by orderid) / its OWN market (resolved from market.symbol) -- NEVER a
+        poll pair -- and dedupes by trade id so each trade is processed exactly once. This eliminates both the
+        cross-pair fill leak and the duplicate-fill re-insert. Raises if the row cannot be used.
+        """
+        trade_id = self._trade_row_id(trade, "id")
+        if self._is_trade_processed(trade_id):
+            return
+        exchange_order_id = self._trade_row_id(trade, "orderid")
+        if exchange_order_id not in order_by_exchange_id_map and exchange_order_id not in self._exchange_order_ids:
+            return  # not an order of this bot: the account can be shared
+        resolved_pair = await self._safe_resolve_trading_pair(trade)
+        # Asked of the tracker and not of the map, which can be out of date by now: the tracker forgets a finished
+        # order after 30 seconds, and an order can get its exchange id while the pages are read.
+        tracked_order = self._order_tracker.all_fillable_orders_by_exchange_order_id.get(exchange_order_id)
+        if tracked_order is not None:
+            # Fill for a currently-tracked order. The ORDER (not the poll pair) is
+            # authoritative for the trading pair.
+            # Secondary guard: if the trade's market resolves and disagrees with the order's
+            # pair, set it aside -- never attribute a trade to the wrong market.
+            if resolved_pair is not None and resolved_pair != tracked_order.trading_pair:
+                raise ValueError(f"its market {resolved_pair} is not the {tracked_order.trading_pair} of its order")
+            self._order_tracker.process_trade_update(self._trade_update_from_row(trade, tracked_order))
+            # Tag fill source for provenance tracking
+            tracked_order.fill_sources[trade_id] = "rest_poll"
+            self._mark_trade_processed(trade_id)
+            return
+
+        # Fill for an order registered in the DB but no longer tracked. Recover it ONLY
+        # for the trade's ACTUAL market (resolved from market.symbol) -- never fan it out
+        # across every connector market, and never use the poll pair.
+        if exchange_order_id not in self._exchange_order_ids:
+            raise ValueError("its order is no longer tracked, and not recorded either")
+        if resolved_pair is None:
+            raise ValueError("its market cannot be resolved")
+        if self.is_confirmed_new_order_filled_event(trade_id, exchange_order_id, resolved_pair):
+            _, quote_asset = split_hb_trading_pair(trading_pair=resolved_pair)
+            price, quantity, fee, timestamp = self._read_trade_row(trade, quote_asset)
+            side = str(trade["side"]).lower()
+            if side not in (CONSTANTS.SIDE_BUY, CONSTANTS.SIDE_SELL):
+                raise ValueError(f"its side is {side}")
+            trade_type = TradeType.BUY if side == CONSTANTS.SIDE_BUY else TradeType.SELL
+            self._current_trade_fills.add(TradeFillOrderDetails(
+                market=self.display_name,
+                exchange_trade_id=trade_id,
+                symbol=resolved_pair))
+            self.trigger_event(
+                MarketEvent.OrderFilled,
+                OrderFilledEvent(
+                    timestamp=timestamp,
+                    order_id=self._exchange_order_ids.get(exchange_order_id, None),
+                    trading_pair=resolved_pair,
+                    trade_type=trade_type,
+                    order_type=OrderType.LIMIT,
+                    price=price,
+                    amount=quantity,
+                    trade_fee=TradeFeeBase.new_spot_fee(
                         fee_schema=self.trade_fee_schema(),
-                        trade_type=tracked_order.trade_type,
-                        percent_token=fee_token,
-                        flat_fees=[TokenAmount(amount=fee_amount, token=fee_token)]
-                    )
-                    # Derive maker/taker from side vs triggeredBy
-                    _side = str(trade.get("side", "")).lower()
-                    _triggered_by = str(trade.get("triggeredBy", "")).lower()
-                    _is_taker = (_side == _triggered_by) if (_side and _triggered_by) else True
-                    trade_update = TradeUpdate(
-                        trade_id=trade_id,
-                        client_order_id=tracked_order.client_order_id,
-                        exchange_order_id=exchange_order_id,
-                        trading_pair=order_pair,
-                        fee=fee,
-                        fill_base_amount=Decimal(trade["quantity"]),
-                        fill_quote_amount=Decimal(trade["quantity"]) * Decimal(trade["price"]),
-                        fill_price=Decimal(trade["price"]),
-                        fill_timestamp=trade["timestamp"] * 1e-3,
-                        is_taker=_is_taker,
-                        received_timestamp_ms=int(time.time() * 1e3),
-                        source_channel="rest_poll",
-                    )
-                    self._order_tracker.process_trade_update(trade_update)
-                    # Tag fill source for provenance tracking
-                    tracked_order.fill_sources[trade_id] = "rest_poll"
-                    self._mark_trade_processed(trade_id)
-                else:
-                    # Fill for an order registered in the DB but no longer tracked. Recover it ONLY
-                    # for the trade's ACTUAL market (resolved from market.symbol) -- never fan it out
-                    # across every connector market, and never use the poll pair.
-                    resolved_pair = await self._safe_resolve_trading_pair(trade)
-                    if resolved_pair is None:
-                        self.logger().debug(
-                            f"Skipping untracked trade {trade_id}: cannot resolve its market.")
-                        continue
-                    if self.is_confirmed_new_order_filled_event(trade_id, exchange_order_id, resolved_pair):
-                        self._current_trade_fills.add(TradeFillOrderDetails(
-                            market=self.display_name,
-                            exchange_trade_id=trade_id,
-                            symbol=resolved_pair))
-                        _, quote_asset = split_hb_trading_pair(trading_pair=resolved_pair)
-                        _fee_token, _fee_amount = self._extract_fee_token_and_amount(trade, quote_asset)
-                        _trade_type = TradeType.BUY if str(trade["side"]).lower() == "buy" else TradeType.SELL
-                        self.trigger_event(
-                            MarketEvent.OrderFilled,
-                            OrderFilledEvent(
-                                timestamp=float(trade["timestamp"]) * 1e-3,
-                                order_id=self._exchange_order_ids.get(exchange_order_id, None),
-                                trading_pair=resolved_pair,
-                                trade_type=_trade_type,
-                                order_type=OrderType.LIMIT,
-                                price=Decimal(trade["price"]),
-                                amount=Decimal(trade["quantity"]),
-                                trade_fee=TradeFeeBase.new_spot_fee(
-                                    fee_schema=self.trade_fee_schema(),
-                                    trade_type=_trade_type,
-                                    flat_fees=[TokenAmount(_fee_token, _fee_amount)]
-                                ),
-                                exchange_trade_id=trade_id
-                            ))
-                        self._mark_trade_processed(trade_id)
-                        self.logger().info(
-                            f"Recreating missing trade in TradeFill (pair={resolved_pair}): {trade}")
+                        trade_type=trade_type,
+                        flat_fees=[fee]
+                    ),
+                    exchange_trade_id=trade_id
+                ))
+            self.logger().info(
+                f"Recreating missing trade in TradeFill (pair={resolved_pair}): {trade}")
+        # Recorded just now, or before by a request for its order alone. The poll after a restart must know it in both
+        # cases, because the recorder hands only its newest fills back to the connector.
+        self._mark_trade_processed(trade_id)
+
+    @staticmethod
+    def _trade_row_id(trade: Dict[str, Any], field: str) -> str:
+        value = trade[field]
+        if value is None or str(value) == "":
+            raise ValueError(f"it has no {field}")
+        return str(value)
+
+    @classmethod
+    def _read_trade_row(cls, trade: Dict[str, Any], quote_asset: str) -> Tuple[Decimal, Decimal, TokenAmount, float]:
+        """Returns the price, the quantity, the fee and the time in seconds. Raises if one is missing or cannot be
+        right. A missing fee is not a fee of zero."""
+        price = Decimal(str(trade["price"]))
+        quantity = Decimal(str(trade["quantity"]))
+        if not (price.is_finite() and price > 0 and quantity.is_finite() and quantity > 0):
+            raise ValueError(f"its price is {price} and its quantity {quantity}")
+        fee_fields = ("alternateFee",) if trade.get("alternateFeeAsset") else ("fee", "tradeFee")
+        if all(trade.get(field) in (None, "") for field in fee_fields):
+            raise ValueError("it has no fee")
+        fee_token, fee_amount = cls._extract_fee_token_and_amount(trade, quote_asset)
+        if not fee_amount.is_finite():
+            raise ValueError(f"its fee is {fee_amount}")
+        timestamp = float(trade["timestamp"]) * 1e-3
+        if not (math.isfinite(timestamp) and timestamp > 0):
+            raise ValueError(f"its time is {trade['timestamp']}")
+        return price, quantity, TokenAmount(amount=fee_amount, token=fee_token), timestamp
+
+    def _trade_update_from_row(self, trade: Dict[str, Any], order: InFlightOrder) -> TradeUpdate:
+        """The fill of the order that the trade row describes. Raises if the row cannot be used."""
+        _, quote_asset = split_hb_trading_pair(trading_pair=order.trading_pair)
+        price, quantity, fee, timestamp = self._read_trade_row(trade, quote_asset)
+        # Derive maker/taker from side vs triggeredBy
+        side = str(trade.get("side", "")).lower()
+        triggered_by = str(trade.get("triggeredBy", "")).lower()
+        return TradeUpdate(
+            trade_id=self._trade_row_id(trade, "id"),
+            client_order_id=order.client_order_id,
+            exchange_order_id=self._trade_row_id(trade, "orderid"),
+            trading_pair=order.trading_pair,
+            fee=TradeFeeBase.new_spot_fee(
+                fee_schema=self.trade_fee_schema(),
+                trade_type=order.trade_type,
+                percent_token=fee.token,
+                flat_fees=[fee]
+            ),
+            fill_base_amount=quantity,
+            fill_quote_amount=quantity * price,
+            fill_price=price,
+            fill_timestamp=timestamp,
+            is_taker=(side == triggered_by) if (side and triggered_by) else True,
+            received_timestamp_ms=int(time.time() * 1e3),
+            source_channel="rest_poll",
+        )
+
+    def _set_trade_row_aside(self, trade: Any, reason: Exception):
+        """Logs a trade row that cannot be used, once. It is not marked as processed: if a later answer has it in order,
+        it is applied then, and until then the order it belongs to does not finish."""
+        row_key = str(trade["id"]) if isinstance(trade, dict) and trade.get("id") else repr(trade)
+        if row_key in self._trade_rows_set_aside:
+            return
+        if len(self._trade_rows_set_aside) >= self._PROCESSED_TRADE_IDS_MAX:
+            self._trade_rows_set_aside.clear()
+        self._trade_rows_set_aside.add(row_key)
+        self.logger().warning(f"Account trade set aside, it cannot be recorded ({repr(reason)}): {trade}")
+
+    def _are_fills_missing(self, order: InFlightOrder, new_state: OrderState, order_data: Dict[str, Any]) -> bool:
+        """
+        True if the exchange calls the order finished and says that more of it was executed than its recorded fills add
+        up to. A difference below the smallest quantity step, or from about the 15th digit on, is none.
+        """
+        if new_state not in self._FINAL_ORDER_STATES:
+            return False
+        try:
+            executed = Decimal(str(order_data["executedQuantity"]))
+        except (KeyError, TypeError, InvalidOperation):
+            executed = None
+        if executed is None or not executed.is_finite():
+            if new_state != OrderState.FILLED:
+                return False  # the answer does not say how much was executed
+            executed = order.amount
+        missing = executed - order.executed_amount_base
+        trading_rule = self._trading_rules.get(order.trading_pair)
+        quantity_step = trading_rule.min_base_amount_increment if trading_rule is not None else Decimal("0")
+        return missing > executed * Decimal("1e-14") and missing >= quantity_step
+
+    async def _recover_missing_fills(self, order: InFlightOrder, new_state: OrderState, order_data: Dict[str, Any]):
+        """Asks for the trades of an order that the exchange calls finished, if some of its fills are missing."""
+        if not self._are_fills_missing(order, new_state, order_data):
+            return
+        try:
+            for trade_update in await self._fetch_trade_updates_for_order(order):
+                self._order_tracker.process_trade_update(trade_update)
+        except asyncio.CancelledError:
+            raise
+        except Exception as request_error:
+            self.logger().warning(
+                f"Failed to fetch the missing fills of order {order.client_order_id}. Error: {request_error}")
+
+    def _state_unless_fills_missing(
+            self, order: InFlightOrder, new_state: OrderState, order_data: Dict[str, Any]) -> OrderState:
+        """An order is not finished while its recorded fills are smaller than what the exchange says was executed. It
+        stays open then, and every status poll asks for its trades again."""
+        warn_key = f"missing-fills:{order.client_order_id}"
+        if not self._are_fills_missing(order, new_state, order_data):
+            if new_state in self._FINAL_ORDER_STATES:
+                self._unknown_status_last_warn.pop(warn_key, None)
+            return new_state
+        now = time.time()
+        if now - self._unknown_status_last_warn.get(warn_key, 0.0) >= self._UNKNOWN_STATUS_WARN_INTERVAL_S:
+            self._unknown_status_last_warn[warn_key] = now
+            self.logger().warning(
+                f"NonKYC reports order {order.client_order_id} as {new_state.name} with an executed quantity of "
+                f"{order_data.get('executedQuantity')}, but its recorded fills add up to {order.executed_amount_base}. "
+                f"The order stays open until the missing fills are recorded.")
+        return OrderState.PARTIALLY_FILLED
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         # Skip per-order fill fetching if bulk _update_order_fills_from_trades()
-        # already ran this cycle (prevents duplicate /account/trades API calls).
+        # already read everything this cycle (prevents duplicate /account/trades API calls).
         # The flag is cleared after the polling cycle, so lost order updates
         # (which run separately) still get their fills fetched correctly.
         if self._bulk_fills_fetched_this_cycle:
             return []
+        return await self._fetch_trade_updates_for_order(order)
 
-        trade_updates = []
+    async def _fetch_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
+        trade_updates: Dict[str, TradeUpdate] = {}
 
         order_exchange_id = order.exchange_order_id
         if order_exchange_id is not None and str(order_exchange_id) == self.UNKNOWN_EXCHANGE_ORDER_ID:
@@ -1792,59 +2040,37 @@ class NonkycExchange(ExchangePyBase):
 
         if order_exchange_id is not None:
             exchange_order_id = str(order_exchange_id)
-            symbol = await self.exchange_symbol_associated_to_pair(trading_pair=order.trading_pair)
-            base_asset, quote_asset = split_hb_trading_pair(trading_pair=order.trading_pair)
+            # A walk that reached the page bound goes on where it was. After a failed page it starts over.
+            walk = self._order_fill_walks.pop(order.client_order_id, None)
+            if walk is None:
+                symbol = await self.exchange_symbol_associated_to_pair(trading_pair=order.trading_pair)
+                # Use the order's creation timestamp to limit the trade window.
+                # This prevents fetching the entire trade history for accounts with
+                # thousands of trades. Subtract 60 seconds as safety margin.
+                params = {"symbol": symbol}
+                since_ms = None
+                created = self._oldest_creation_time([order])
+                if created is not None:
+                    since_ms = int((created - 60) * 1e3)
+                    params["since"] = str(since_ms)
+                walk = _TradeHistoryWalk(params=params, since_ms=since_ms)
 
-            # Use the order's creation timestamp to limit the trade window.
-            # This prevents fetching the entire trade history for accounts with
-            # thousands of trades. Subtract 60 seconds as safety margin.
-            params = {"symbol": symbol}
-            if order.creation_timestamp and order.creation_timestamp > 0:
-                since_ms = int((order.creation_timestamp - 60) * 1e3)
-                params["since"] = str(since_ms)
+            for _ in range(CONSTANTS.ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE):
+                for trade in await self._read_account_trades_page(walk):
+                    try:
+                        # Filter the GLOBAL trade list to THIS order (orderid match). The tracker skips the
+                        # trades that the order already has (dedupe by exchange trade id).
+                        if str(trade.get("orderid")) == exchange_order_id:
+                            trade_update = self._trade_update_from_row(trade, order)
+                            trade_updates[trade_update.trade_id] = trade_update
+                    except Exception as row_error:
+                        self._set_trade_row_aside(trade, row_error)
+                if walk.is_complete:
+                    break
+            else:
+                self._order_fill_walks[order.client_order_id] = walk
 
-            all_fills_response = await self._api_get(
-                path_url=CONSTANTS.ACCOUNT_TRADES_PATH_URL,
-                params=params,
-                is_auth_required=True,)
-
-            # Filter the GLOBAL trade list to THIS order (orderid match), and skip any trade already
-            # processed by the bulk reconciliation path (dedupe by exchange trade id).
-            filtered_trades = [
-                trade for trade in (all_fills_response if isinstance(all_fills_response, list) else [])
-                if str(trade.get("orderid")) == exchange_order_id
-                and not self._is_trade_processed(str(trade["id"]))
-            ]
-
-            for trade in filtered_trades:
-                fee_token, fee_amount = self._extract_fee_token_and_amount(trade, quote_asset)
-                fee = TradeFeeBase.new_spot_fee(
-                    fee_schema=self.trade_fee_schema(),
-                    trade_type=order.trade_type,
-                    percent_token=fee_token,
-                    flat_fees=[TokenAmount(amount=fee_amount, token=fee_token)]
-                )
-                # Derive maker/taker from side vs triggeredBy
-                _side = str(trade.get("side", "")).lower()
-                _triggered_by = str(trade.get("triggeredBy", "")).lower()
-                _is_taker = (_side == _triggered_by) if (_side and _triggered_by) else True
-                trade_update = TradeUpdate(
-                    trade_id=str(trade["id"]),
-                    client_order_id=order.client_order_id,
-                    exchange_order_id=exchange_order_id,
-                    trading_pair=order.trading_pair,
-                    fee=fee,
-                    fill_base_amount=Decimal(trade["quantity"]),
-                    fill_quote_amount=Decimal(trade["quantity"]) * Decimal(trade["price"]),
-                    fill_price=Decimal(trade["price"]),
-                    fill_timestamp=trade["timestamp"] * 1e-3,
-                    is_taker=_is_taker,
-                    received_timestamp_ms=int(time.time() * 1e3),
-                    source_channel="rest_poll",
-                )
-                trade_updates.append(trade_update)
-
-        return trade_updates
+        return list(trade_updates.values())
 
     def _repair_unknown_exchange_order_id(self, tracked_order: InFlightOrder, exchange_order_id: Any) -> None:
         """NKC-1(b): overwrite the "UNKNOWN" placement sentinel with the real exchange id carried by
@@ -1937,6 +2163,12 @@ class NonkycExchange(ExchangePyBase):
 
         raw_status = updated_order_data["status"]
         new_state = self._order_state_for_status(raw_status, tracked_order.client_order_id, "rest")
+        if (new_state in self._FINAL_ORDER_STATES and tracked_order.exchange_order_id is None
+                and updated_order_data["id"] is not None):
+            # Its fills cannot be found without the id, and the tracker does not store it for a lost order.
+            tracked_order.update_exchange_order_id(str(updated_order_data["id"]))
+        await self._recover_missing_fills(tracked_order, new_state, updated_order_data)
+        new_state = self._state_unless_fills_missing(tracked_order, new_state, updated_order_data)
 
         order_update = OrderUpdate(
             client_order_id=tracked_order.client_order_id,

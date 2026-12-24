@@ -5,9 +5,10 @@
     connector_fill_received structured event; missing fields default to taker.
 9b: /getorder (ORDER_INFO_PATH_URL) no longer draws from the ORDERS / ORDERS_24HR throttle
     pools, so status polling cannot starve create/cancel capacity during refresh waves.
-9c: the FIRST fill poll passes since = now - 3 days instead of omitting `since`, so an old
-    account doesn't pull its entire global trade history at startup; subsequent polls keep
-    using the tracked timestamp.
+9c: the FIRST fill poll passes since = now - 6 days instead of omitting `since`, so an old
+    account doesn't pull its entire global trade history at startup; subsequent polls use
+    the watermark minus an overlap. (HB-5.1: three days before, although the owner allows
+    outages of up to five.)
 """
 import asyncio
 import unittest
@@ -21,7 +22,8 @@ from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS
 from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
 from hummingbot.core.data_type.common import OrderType, TradeType
 
-THREE_DAYS_S = 3 * 24 * 3600
+SIX_DAYS_S = 6 * 24 * 3600
+OVERLAP_S = 600
 
 
 class _Base(unittest.TestCase):
@@ -164,7 +166,7 @@ class TestFirstPollSinceFloor(_Base):
         self.exchange._time_synchronizer = MagicMock()
         self.exchange._time_synchronizer.time.return_value = self.NOW
 
-    def test_first_poll_includes_since_three_days_back(self):
+    def test_first_poll_includes_since_six_days_back(self):
         api = AsyncMock(return_value=[])
         with patch.object(self.exchange, "_api_get", new=api):
             self.async_run(self.exchange._update_order_fills_from_trades())
@@ -172,7 +174,7 @@ class TestFirstPollSinceFloor(_Base):
         self.assertEqual(1, api.await_count)
         params = api.call_args.kwargs["params"]
         self.assertIn("since", params)
-        self.assertEqual(int((self.NOW - THREE_DAYS_S) * 1e3), params["since"])
+        self.assertEqual(int((self.NOW - SIX_DAYS_S) * 1e3), params["since"])
 
     def test_second_poll_uses_tracked_timestamp(self):
         api = AsyncMock(return_value=[])
@@ -185,8 +187,8 @@ class TestFirstPollSinceFloor(_Base):
 
         self.assertEqual(2, api.await_count)
         second_params = api.call_args.kwargs["params"]
-        # The tracked poll timestamp (set to NOW during the first poll), not the 3-day floor.
-        self.assertEqual(int(self.NOW * 1e3), second_params["since"])
+        # The watermark (the NOW of the first poll) minus the overlap, not the 6-day floor.
+        self.assertEqual(int((self.NOW - OVERLAP_S) * 1e3), second_params["since"])
 
 
 if __name__ == "__main__":
