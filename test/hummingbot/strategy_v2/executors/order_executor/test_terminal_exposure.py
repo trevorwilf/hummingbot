@@ -178,7 +178,7 @@ class ExecutorOnAConnectorTestCase(IsolatedAsyncioWrapperTestCase):
             fee=AddedToCostTradeFee(flat_fees=[TokenAmount(fee_token, Decimal("0.04"))]),
         ))
 
-    def fill_from_history(self, order_id, amount, trade="T"):
+    def fill_from_history(self, order_id, amount, trade="T", price=Decimal("100")):
         """What a connector does with a trade of an order it does not find in its tracker: only the event."""
         self.connector.trigger_event(MarketEvent.OrderFilled, OrderFilledEvent(
             timestamp=1000.0,
@@ -186,7 +186,7 @@ class ExecutorOnAConnectorTestCase(IsolatedAsyncioWrapperTestCase):
             trading_pair="ETH-USDT",
             trade_type=TradeType.BUY,
             order_type=OrderType.LIMIT,
-            price=Decimal("100"),
+            price=price,
             amount=amount,
             trade_fee=AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", Decimal("0.04"))]),
             exchange_trade_id=f"{trade}-{order_id}",
@@ -516,6 +516,30 @@ class TestAnOrderTheConnectorHasNotConfirmed(ExecutorOnAConnectorTestCase):
                 self.assertEqual(Decimal("1"), executor.executed_amount_base)
                 self.assertEqual(fee, executor._held_position_orders[0].get("cumulative_fee_paid_quote"))
 
+    async def test_the_quote_amount_of_such_a_completion_is_the_one_of_the_event(self):
+        """However many of its fills are known, and whatever their price was."""
+        for fills in ((), (("0.4", "100"),), (("0.4", "100"), ("0.6", "110"))):
+            with self.subTest(fills=fills):
+                self.connect(ExchangePyBase)
+                executor = self.a_running_executor()
+                await self.poll(executor)
+                for number, (amount, price) in enumerate(fills):
+                    self.fill_from_history("OID-BUY-1", Decimal(amount), trade=f"T{number}", price=Decimal(price))
+
+                self.connector.trigger_event(MarketEvent.BuyOrderCompleted, BuyOrderCompletedEvent(
+                    timestamp=1000.0, order_id="OID-BUY-1", base_asset="ETH", quote_asset="USDT",
+                    base_asset_amount=Decimal("1"), quote_asset_amount=Decimal("106"), order_type=OrderType.LIMIT))
+
+                self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+                self.assertEqual(Decimal("106"), executor.average_executed_price)
+                info = executor.executor_info
+                self.assertEqual(Decimal("106"), info.filled_amount_quote)
+                self.assertEqual(Decimal("106"), info.custom_info["filled_amount_quote"])
+                self.assertEqual(Decimal("106"), info.custom_info["average_executed_price"])
+                position = PositionHold("binance", "ETH-USDT", TradeType.BUY)
+                position.add_orders_from_executor(info)
+                self.assertEqual(Decimal("106"), position.volume_traded_quote)
+
 
 class TestAnOrderTheConnectorLost(ExecutorOnAConnectorTestCase):
     """The tracker reports a failure when it gives up looking for an order.
@@ -618,6 +642,76 @@ class TestAnOrderTheConnectorLost(ExecutorOnAConnectorTestCase):
                 await self.poll(executor)
                 self.assertEqual(1, executor._current_retries)
                 self.assertEqual({"OID-BUY-1": Decimal("1"), "OID-BUY-2": Decimal(next_amount)}, self.placed)
+
+    async def drop_it_while_a_filled_answer_waits(self, executor, filled, drop):
+        """The answer "filled" waits for the fills. Before it goes on, the connector loses the order and drops it."""
+        self.tracker.TRADE_FILLS_WAIT_TIMEOUT = 0.01
+        completed = MagicMock()
+        listener = EventForwarder(completed)
+        self.events.add_listener(MarketEvent.BuyOrderCompleted, listener)
+        order = self.track("OID-BUY-1")
+        await self.update("OID-BUY-1", OrderState.OPEN)
+        answer = asyncio.ensure_future(self.update("OID-BUY-1", OrderState.FILLED))
+        await asyncio.sleep(0)  # the answer now waits
+        if filled is not None:
+            self.fill("OID-BUY-1", Decimal(filled))
+        await self.lose("OID-BUY-1")
+        await drop()
+        self.assertEqual({}, self.tracker.all_fillable_orders)
+        self.assertEqual(OrderState.FAILED, order.current_state)
+        self.assertEqual("OID-BUY-1", executor._order.order_id)  # it has not seen the drop yet
+        completed.reset_mock()
+
+        await answer
+
+        self.assertEqual(OrderState.FILLED, order.current_state)
+        completed.assert_called_once()
+
+    async def test_a_filled_answer_that_goes_on_after_the_drop_counts_as_the_failure(self):
+        """The tracker then reports the dropped order as completed, and the executor hears that first."""
+        # The tracker already reported the last one as completed when it lost it.
+        amounts = ((None, "1"), ("0.4", "0.6"), ("0.9999999999", "0.0000000001"))
+        for name, drop in self.ways_to_drop_it().items():
+            for filled, next_amount in amounts:
+                with self.subTest(name, filled=filled):
+                    self.connect(ExchangePyBase, step=Decimal("0.0000000001"))
+                    executor = self.a_running_executor()
+                    await self.poll(executor)
+
+                    await self.drop_it_while_a_filled_answer_waits(executor, filled, drop)
+                    await self.poll(executor, MANY_POLLS)
+
+                    self.assertEqual(RunnableStatus.RUNNING, executor.status)
+                    self.assertEqual(1, executor._current_retries)
+                    self.assertEqual({"OID-BUY-1": Decimal("1"), "OID-BUY-2": Decimal(next_amount)}, self.placed)
+                    self.assertEqual(Decimal(filled or "0"), executor.executed_amount_base)
+                    self.assertEqual([], executor._held_position_orders)
+
+    async def test_such_an_answer_does_not_change_how_the_executor_ends(self):
+        def use_up_the_retries(executor):
+            executor._current_retries = executor._max_retries
+
+        cases = (
+            (use_up_the_retries, None, CloseType.FAILED),
+            (use_up_the_retries, "0.4", CloseType.POSITION_HOLD),
+            (OrderExecutor.early_stop, None, CloseType.EARLY_STOP),
+            (OrderExecutor.early_stop, "0.4", CloseType.POSITION_HOLD),
+        )
+        for prepare, filled, close_type in cases:
+            with self.subTest(prepare.__name__, filled=filled):
+                self.connect(ExchangePyBase)
+                executor = self.a_running_executor()
+                await self.poll(executor)
+                prepare(executor)
+
+                await self.drop_it_while_a_filled_answer_waits(
+                    executor, filled, lambda: self.tracker.process_order_not_found("OID-BUY-1"))
+                await self.poll(executor)
+
+                self.assertEqual(RunnableStatus.TERMINATED, executor.status)
+                self.assertEqual(close_type, executor.close_type)
+                self.assertEqual([] if filled is None else [("OID-BUY-1", filled)], self.held(executor))
+                self.assertEqual(["OID-BUY-1"], list(self.placed))
 
     async def test_a_fill_only_an_event_reports_leaves_the_tracker_alone(self):
         """Some connectors look through their trades without the lost orders, and only send the event."""

@@ -28,6 +28,19 @@ from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
 
+class _OrderFromCompletion(InFlightOrder):
+    """
+    A filled order rebuilt from its completion event. Its amounts are the totals of the event, but
+    its fills can be only some of them, so the average price comes from the totals.
+    """
+
+    @property
+    def average_executed_price(self) -> Optional[Decimal]:
+        if self.executed_amount_base == Decimal("0"):
+            return None
+        return self.executed_amount_quote / self.executed_amount_base
+
+
 class OrderExecutor(ExecutorBase):
     _logger = None
 
@@ -61,6 +74,9 @@ class OrderExecutor(ExecutorBase):
         self._partial_filled_orders: list[TrackedOrder] = []
         # Fills that only an event reported, by order ID (see _keep_event_fill).
         self._event_fills: Dict[str, InFlightOrder] = {}
+        # The last order the connector reported while it was lost. The connector drops such an
+        # order without an event, so this outlives its place among the lost orders.
+        self._lost_order_id: Optional[str] = None
         self._shutdown_start_timestamp: Optional[float] = None
         self._last_warning_timestamp: Optional[float] = None
         # The tolerance the next Gateway swap will carry. Gateway connectors only — a CEX
@@ -338,7 +354,7 @@ class OrderExecutor(ExecutorBase):
         it executed in total, but not what it cost in fees. Only the fills an event reported say so.
         """
         base, quote = event.base_asset_amount, event.quote_asset_amount
-        order = InFlightOrder(
+        order = _OrderFromCompletion(
             client_order_id=event.order_id,
             exchange_order_id=event.exchange_order_id,
             trading_pair=self.config.trading_pair,
@@ -572,9 +588,15 @@ class OrderExecutor(ExecutorBase):
             elif not self._is_finished():
                 # The tracker also calls an order complete that is only nearly so, or that it has
                 # lost. The rest can still fill (see _settle_dropped_order).
+                if self._is_lost(event.order_id):
+                    self._lost_order_id = event.order_id
                 return
-            elif self._order.order.is_failure and not self._is_current_order_complete():
-                # Nearly complete, but the exchange failed it: the rest has to be ordered again.
+            elif (self._order.order.is_failure or self._lost_order_id == event.order_id) and \
+                    not self._is_current_order_complete():
+                # The rest has to be ordered again. Either the exchange failed the order when it was
+                # nearly complete, or the connector lost it and has dropped it since. The tracker can
+                # still report a dropped order as completed, before the executor has settled it: an
+                # answer "filled" that was waiting for the fills all the while does that.
                 self._record_failed_order()
                 return
             held_order = self._order_json_safe(self._order)
@@ -623,7 +645,9 @@ class OrderExecutor(ExecutorBase):
                 # It failed before its creation event. Attach it now, while the tracker still
                 # finds it, so that a fill reported later is seen.
                 self.update_tracked_order_with_order_id(event.order_id)
-            if not self._is_lost(event.order_id):
+            if self._is_lost(event.order_id):
+                self._lost_order_id = event.order_id
+            else:
                 self._record_failed_order()
 
     @property
