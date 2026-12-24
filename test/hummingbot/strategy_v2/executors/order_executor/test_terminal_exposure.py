@@ -19,13 +19,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.gateway.gateway import Gateway
+from hummingbot.connector.gateway.gateway_in_flight_order import GatewayInFlightOrder
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
-from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount, TradeFeeBase
 from hummingbot.core.event.event_forwarder import EventForwarder
-from hummingbot.core.event.events import MarketEvent, OrderFilledEvent
+from hummingbot.core.event.events import (
+    BuyOrderCompletedEvent,
+    MarketEvent,
+    MarketOrderFailureEvent,
+    OrderFilledEvent,
+)
 from hummingbot.core.pubsub import PubSub
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
@@ -71,10 +77,21 @@ def a_tracked_order(order_id="o-1", filled=Decimal("0"), is_filled=False, is_ope
 
 
 def an_order_without_json(order_id, filled, is_filled=False):
-    tracked = a_tracked_order(order_id, filled=filled, is_filled=is_filled)
-    tracked.order.executed_amount_quote = filled * 100
-    tracked.order.cumulative_fee_paid.return_value = filled / 10
-    tracked.order.to_json.side_effect = RuntimeError("this order cannot be serialised")
+    order = an_in_flight_order(order_id, state=OrderState.FILLED if is_filled else OrderState.CANCELED)
+    order.update_with_trade_update(TradeUpdate(
+        trade_id=f"T-{order_id}",
+        client_order_id=order_id,
+        exchange_order_id=f"E-{order_id}",
+        trading_pair="ETH-USDT",
+        fill_timestamp=1000.0,
+        fill_price=Decimal("100"),
+        fill_base_amount=filled,
+        fill_quote_amount=filled * 100,
+        fee=AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", filled / 10)]),
+    ))
+    order.to_json = MagicMock(side_effect=RuntimeError("this order cannot be serialised"))
+    tracked = TrackedOrder(order_id=order_id)
+    tracked.order = order
     return tracked
 
 
@@ -130,6 +147,11 @@ class ExecutorOnAConnectorTestCase(IsolatedAsyncioWrapperTestCase):
         self.connector._order_tracker = self.tracker
         self.strategy.connectors = {"binance": self.connector}
         self.placed: Dict[str, Decimal] = {}  # order ID -> amount, in the order they were placed
+        if connector_class is Gateway:  # the executor places a swap without the strategy
+            self.connector.order_failure_reason.return_value = None
+            self.connector.place_order.side_effect = lambda **order: self._buy(
+                "binance", order["trading_pair"], order["amount"], OrderType.MARKET, order["price"],
+                PositionAction.OPEN)
 
     def _buy(self, connector_name, trading_pair, amount, order_type, price, position_action) -> str:
         order_id = f"OID-BUY-{len(self.placed) + 1}"
@@ -143,7 +165,7 @@ class ExecutorOnAConnectorTestCase(IsolatedAsyncioWrapperTestCase):
         self.tracker.start_tracking_order(order)
         return order
 
-    def fill(self, order_id, amount, trade="T"):
+    def fill(self, order_id, amount, trade="T", fee_token="USDT"):
         self.tracker.process_trade_update(TradeUpdate(
             trade_id=f"{trade}-{order_id}",
             client_order_id=order_id,
@@ -153,11 +175,11 @@ class ExecutorOnAConnectorTestCase(IsolatedAsyncioWrapperTestCase):
             fill_price=Decimal("100"),
             fill_base_amount=amount,
             fill_quote_amount=amount * 100,
-            fee=AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", Decimal("0.04"))]),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount(fee_token, Decimal("0.04"))]),
         ))
 
     def fill_from_history(self, order_id, amount, trade="T"):
-        """What a connector does with a trade of an order its tracker has dropped: only the event."""
+        """What a connector does with a trade of an order it does not find in its tracker: only the event."""
         self.connector.trigger_event(MarketEvent.OrderFilled, OrderFilledEvent(
             timestamp=1000.0,
             order_id=order_id,
@@ -435,6 +457,65 @@ class TestAnOrderTheConnectorHasNotConfirmed(ExecutorOnAConnectorTestCase):
         self.assertEqual(RunnableStatus.RUNNING, executor.status)
         self.assertEqual(["OID-BUY-1", "OID-BUY-2"], list(self.placed))
 
+    async def test_a_fill_of_an_order_the_executor_never_saw_is_counted_once(self):
+        """Only the event tells of it. The order that is placed next is smaller by that fill."""
+        executor = self.a_running_executor()
+        await self.poll(executor)
+        self.fill_from_history("OID-BUY-1", Decimal("0.4"))
+        self.fill_from_history("OID-BUY-1", Decimal("0.4"))
+        await self.poll(executor, MANY_POLLS)
+        self.assertIsNone(executor._order.order)
+        self.assertEqual(["OID-BUY-1"], list(self.placed))
+        self.assertEqual(Decimal("0.4"), executor.executed_amount_base)
+
+        self.connector.trigger_event(MarketEvent.OrderFailure, MarketOrderFailureEvent(
+            timestamp=1000.0, order_id="OID-BUY-1", order_type=OrderType.LIMIT))
+        await self.poll(executor)
+        self.assertEqual({"OID-BUY-1": Decimal("1"), "OID-BUY-2": Decimal("0.6")}, self.placed)
+        self.assertEqual(1, executor._current_retries)
+        info = executor.get_custom_info()
+        self.assertEqual(
+            (Decimal("0.4"), Decimal("40"), Decimal("0.04")),
+            (info["filled_amount_base"], info["filled_amount_quote"], info["cum_fees_quote"]))
+
+        executor.force_stop_with_position_hold()
+        self.assertEqual([("OID-BUY-1", "0.4")], self.held(executor))
+        position = PositionHold("binance", "ETH-USDT", TradeType.BUY)
+        position.add_orders_from_executor(executor.executor_info)
+        self.assertEqual(Decimal("0.4"), position.net_amount_base)
+        self.assertEqual(Decimal("40"), position.volume_traded_quote)
+        self.assertEqual(Decimal("0.04"), position.cum_fees_quote)
+
+    async def test_a_forced_stop_holds_the_fills_of_an_order_the_executor_never_saw(self):
+        executor = self.a_running_executor()
+        await self.poll(executor)
+        self.fill_from_history("OID-BUY-1", Decimal("0.4"))
+
+        executor.force_stop_with_position_hold()
+
+        self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+        self.assertEqual([("OID-BUY-1", "0.4")], self.held(executor))
+        self.assertEqual(0.04, executor._held_position_orders[0]["cumulative_fee_paid_quote"])
+
+    async def test_a_completion_includes_the_fills_of_such_an_order(self):
+        """The event says how much it executed. The fee is known only when every fill is."""
+        for fills, fee in ((("0.4", "0.6"), 0.08), (("0.4",), None)):
+            with self.subTest(fills=fills):
+                self.connect(ExchangePyBase)
+                executor = self.a_running_executor()
+                await self.poll(executor)
+                for number, amount in enumerate(fills):
+                    self.fill_from_history("OID-BUY-1", Decimal(amount), trade=f"T{number}")
+
+                self.connector.trigger_event(MarketEvent.BuyOrderCompleted, BuyOrderCompletedEvent(
+                    timestamp=1000.0, order_id="OID-BUY-1", base_asset="ETH", quote_asset="USDT",
+                    base_asset_amount=Decimal("1"), quote_asset_amount=Decimal("100"), order_type=OrderType.LIMIT))
+
+                self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+                self.assertEqual([("OID-BUY-1", "1")], self.held(executor))
+                self.assertEqual(Decimal("1"), executor.executed_amount_base)
+                self.assertEqual(fee, executor._held_position_orders[0].get("cumulative_fee_paid_quote"))
+
 
 class TestAnOrderTheConnectorLost(ExecutorOnAConnectorTestCase):
     """The tracker reports a failure when it gives up looking for an order.
@@ -505,6 +586,78 @@ class TestAnOrderTheConnectorLost(ExecutorOnAConnectorTestCase):
                     self.assertEqual("OID-BUY-2", executor._order.order_id)
                     self.assertEqual({}, self.tracker.all_fillable_orders)  # nothing was put back
 
+    async def test_a_filled_answer_under_way_when_it_was_lost_does_not_release_it(self):
+        """The tracker waits for the fills before it takes that answer, and loses the order meanwhile."""
+        for filled, next_amount in ((None, "1"), ("0.4", "0.6")):
+            with self.subTest(filled=filled):
+                self.connect(ExchangePyBase)
+                self.tracker.TRADE_FILLS_WAIT_TIMEOUT = 0.01
+                executor = self.a_running_executor()
+                await self.poll(executor)
+                order = self.track("OID-BUY-1")
+                await self.update("OID-BUY-1", OrderState.OPEN)
+                if filled is not None:
+                    self.fill("OID-BUY-1", Decimal(filled))
+                answer = asyncio.ensure_future(self.update("OID-BUY-1", OrderState.FILLED))
+                await asyncio.sleep(0)  # the answer now waits for the fills
+
+                await self.lose("OID-BUY-1")
+                await answer
+
+                self.assertEqual(OrderState.FILLED, order.current_state)
+                self.assertIn("OID-BUY-1", self.tracker.lost_orders)
+                await self.poll(executor, MANY_POLLS)
+                self.assert_kept(executor, order)
+                executor._current_retries = executor._max_retries + 1
+                await self.poll(executor)
+                self.assertEqual(RunnableStatus.RUNNING, executor.status)
+                executor._current_retries = 0
+
+                # Dropped, it counts like any other lost order.
+                await self.update("OID-BUY-1", OrderState.FILLED)
+                await self.poll(executor)
+                self.assertEqual(1, executor._current_retries)
+                self.assertEqual({"OID-BUY-1": Decimal("1"), "OID-BUY-2": Decimal(next_amount)}, self.placed)
+
+    async def test_a_fill_only_an_event_reports_leaves_the_tracker_alone(self):
+        """Some connectors look through their trades without the lost orders, and only send the event."""
+        executor = self.a_running_executor()
+        order = await self.a_lost_order(executor)
+        before = order.attributes
+
+        self.fill_from_history("OID-BUY-1", Decimal("0.4"))
+        self.fill_from_history("OID-BUY-1", Decimal("0.4"))
+        await self.poll(executor, MANY_POLLS)
+
+        self.assert_kept(executor, order)
+        self.assertEqual(before, order.attributes)
+        self.assertEqual({}, order.order_fills)
+        self.assertEqual(Decimal("0.4"), executor.executed_amount_base)
+        self.assertEqual(Decimal("0.04"), executor.get_cum_fees_quote())
+
+        # The tracker can still take the same trade, and then it counts once.
+        self.fill("OID-BUY-1", Decimal("0.4"))
+        self.assertEqual(Decimal("0.4"), order.executed_amount_base)
+        self.assertEqual(Decimal("0.4"), executor.executed_amount_base)
+        self.assertEqual(Decimal("0.04"), executor.get_cum_fees_quote())
+
+        await self.tracker.process_order_not_found("OID-BUY-1")
+        await self.poll(executor)
+        self.assertEqual({"OID-BUY-1": Decimal("1"), "OID-BUY-2": Decimal("0.6")}, self.placed)
+
+    async def test_fills_only_events_report_can_complete_it(self):
+        executor = self.a_running_executor()
+        order = await self.a_lost_order(executor)
+        self.fill_from_history("OID-BUY-1", Decimal("0.4"))
+        self.fill_from_history("OID-BUY-1", Decimal("0.6"), trade="T2")
+
+        await self.poll(executor)
+
+        self.assert_held_in_full(executor)
+        self.assertEqual(Decimal("0"), order.executed_amount_base)
+        self.assertFalse(order.completely_filled_event.is_set())  # the tracker waits on this
+        self.assertIs(order, self.tracker.lost_orders["OID-BUY-1"])
+
     async def test_a_fill_found_after_it_was_dropped_is_counted_once(self):
         executor = self.a_running_executor()
         await self.a_lost_order(executor)
@@ -548,14 +701,22 @@ class TestAnOrderTheConnectorLost(ExecutorOnAConnectorTestCase):
         return order
 
     async def test_a_nearly_complete_one_is_held_when_the_rest_cannot_fill(self):
-        executor = self.a_running_executor()
-        await self.a_nearly_complete_order(executor)
+        ways_to_end = {
+            "lost": lambda: self.lose("OID-BUY-1"),
+            "failed by the exchange": lambda: self.update("OID-BUY-1", OrderState.FAILED),
+        }
+        for name, end in ways_to_end.items():
+            with self.subTest(name):
+                self.connect(ExchangePyBase)
+                executor = self.a_running_executor()
+                await self.a_nearly_complete_order(executor)
 
-        await self.lose("OID-BUY-1")
+                await end()
 
-        self.assertEqual(RunnableStatus.TERMINATED, executor.status)
-        self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
-        self.assertEqual([("OID-BUY-1", "0.9999999999")], self.held(executor))
+                self.assertEqual(RunnableStatus.TERMINATED, executor.status)
+                self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+                self.assertEqual([("OID-BUY-1", "0.9999999999")], self.held(executor))
+                self.assertEqual(0, executor._current_retries)
 
     async def test_a_nearly_complete_one_is_kept_when_the_rest_can_fill(self):
         self.connect(ExchangePyBase, step=Decimal("0.0000000001"))
@@ -574,17 +735,19 @@ class TestAnOrderTheConnectorLost(ExecutorOnAConnectorTestCase):
         await self.poll(executor)
         self.assert_held_in_full(executor)
 
-    async def test_a_nearly_complete_one_the_exchange_failed_is_held(self):
-        """It was not lost: the exchange itself said that nothing more will fill."""
+    async def test_a_nearly_complete_one_the_exchange_failed_is_a_failed_attempt(self):
+        """The tracker reports it as completed, but one quantity step is missing and can be ordered."""
         self.connect(ExchangePyBase, step=Decimal("0.0000000001"))
         executor = self.a_running_executor()
         await self.a_nearly_complete_order(executor)
 
         await self.update("OID-BUY-1", OrderState.FAILED)
+        await self.poll(executor)
 
-        self.assertEqual(RunnableStatus.TERMINATED, executor.status)
-        self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
-        self.assertEqual([("OID-BUY-1", "0.9999999999")], self.held(executor))
+        self.assertEqual(RunnableStatus.RUNNING, executor.status)
+        self.assertEqual(1, executor._current_retries)
+        self.assertEqual({"OID-BUY-1": Decimal("1"), "OID-BUY-2": Decimal("0.0000000001")}, self.placed)
+        self.assertEqual(Decimal("0.9999999999"), executor.executed_amount_base)
 
     def assert_held_in_full(self, executor):
         self.assertEqual(RunnableStatus.TERMINATED, executor.status)
@@ -649,22 +812,16 @@ class TestAnOrderTheConnectorLost(ExecutorOnAConnectorTestCase):
                 self.assertEqual([] if filled is None else [("OID-BUY-1", filled)], self.held(executor))
                 self.assertEqual(["OID-BUY-1"], list(self.placed))
 
-    async def test_a_lost_gateway_order_is_a_failed_one(self):
-        """Gateway counts a miss only once the transaction can no longer land, and never looks at
-        a lost order again: waiting for an answer would block the executor for good."""
+    async def test_a_lost_gateway_order_is_kept_as_well(self):
+        """The rule has no exception. Gateway never looks at a lost order again, so only the
+        bot-level stop ends this wait."""
         self.connect(Gateway)
-        self.connector.order_failure_reason.return_value = None
-        self.connector.place_order.side_effect = lambda **order: self._buy(
-            "binance", order["trading_pair"], order["amount"], OrderType.MARKET, order["price"], PositionAction.OPEN)
         executor = self.a_running_executor()
-        await self.poll(executor)
-        self.track("OID-BUY-1")
-        await self.lose("OID-BUY-1")
+        order = await self.a_lost_order(executor)
 
-        await self.poll(executor)
+        await self.poll(executor, MANY_POLLS)
 
-        self.assertEqual(1, executor._current_retries)
-        self.assertEqual(["OID-BUY-1", "OID-BUY-2"], list(self.placed))
+        self.assert_kept(executor, order)
 
 
 class TestAnOrderInAnUnknownState(ExecutorOnAConnectorTestCase):
@@ -957,6 +1114,73 @@ class TestThePositionOfAnOrderThatCannotBeSerialised(ExecutorOnAConnectorTestCas
 
         await self.assert_position_keeps_amounts_and_fee(force)
 
+    async def test_after_the_completion_of_its_replacement(self):
+        """The completed order is held together with the earlier one, broken or gone."""
+        def broken(tracked):
+            tracked.order.to_json = MagicMock(side_effect=RuntimeError("this order cannot be serialised"))
+
+        def gone(tracked):
+            tracked.order = None
+
+        for damage, amount, fee in ((broken, "0.4", 0.04), (gone, "0", None)):
+            with self.subTest(damage.__name__):
+                self.connect(ExchangePyBase)
+                self.strategy.cancel.reset_mock()
+                executor = self.a_running_executor()
+                await self.poll(executor)
+                self.track("OID-BUY-1")
+                await self.update("OID-BUY-1", OrderState.OPEN)
+                self.fill("OID-BUY-1", Decimal("0.4"))
+                executor.renew_order()
+                self.strategy.cancel.assert_called_once()
+                await self.update("OID-BUY-1", OrderState.CANCELED)
+                await self.poll(executor)
+                self.assertEqual({"OID-BUY-1": Decimal("1"), "OID-BUY-2": Decimal("0.6")}, self.placed)
+                damage(executor._partial_filled_orders[0])
+
+                self.track("OID-BUY-2")
+                self.fill("OID-BUY-2", Decimal("0.6"))
+                await self.update("OID-BUY-2", OrderState.FILLED)
+
+                self.assertEqual(RunnableStatus.TERMINATED, executor.status)
+                self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+                self.assertEqual([("OID-BUY-2", "0.6"), ("OID-BUY-1", amount)], self.held(executor))
+                self.assertEqual(
+                    [0.04, fee], [o.get("cumulative_fee_paid_quote") for o in executor._held_position_orders])
+
+
+class TestTheFeeOfAHeldGatewayOrder(ExecutorOnAConnectorTestCase):
+    """GatewayInFlightOrder.to_json does not mention the fee, and the position takes that for zero."""
+
+    async def a_held_record(self, fee_token):
+        self.connect(Gateway)
+        executor = self.a_running_executor()
+        await self.poll(executor)
+        order = GatewayInFlightOrder(
+            client_order_id="OID-BUY-1",
+            trading_pair="ETH-USDT",
+            order_type=OrderType.AMM_SWAP,
+            trade_type=TradeType.BUY,
+            creation_timestamp=1000.0,
+            price=Decimal("100"),
+            amount=Decimal("1"),
+        )
+        self.assertNotIn("cumulative_fee_paid_quote", order.to_json())
+        self.tracker.start_tracking_order(order)
+        await self.update("OID-BUY-1", OrderState.OPEN)
+        self.fill("OID-BUY-1", Decimal("1"), fee_token=fee_token)
+        await self.update("OID-BUY-1", OrderState.FILLED)
+        self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+        self.assertEqual([("OID-BUY-1", "1")], self.held(executor))
+        return executor._held_position_orders[0]
+
+    async def test_a_known_fee_is_recorded(self):
+        self.assertEqual(0.04, (await self.a_held_record("USDT"))["cumulative_fee_paid_quote"])
+
+    async def test_a_fee_without_a_rate_is_not_recorded_as_zero(self):
+        with patch.object(TradeFeeBase, "_get_exchange_rate", side_effect=ValueError("no rate")):
+            self.assertNotIn("cumulative_fee_paid_quote", await self.a_held_record("SOL"))
+
 
 class TestShutdownWithAnIndeterminateOrder(ExecutorOnAConnectorTestCase):
     """Neither open nor filled — usually a created event that never arrived.
@@ -1064,6 +1288,35 @@ class TestShutdownWithAnIndeterminateOrder(ExecutorOnAConnectorTestCase):
                 position = self.recorder.update_or_store_position.call_args.args[0]
                 self.assertEqual(Decimal("0.2"), position.amount)
                 self.assertEqual(Decimal("0.04"), position.cum_fees_quote)
+
+    async def test_an_order_in_an_unknown_state_is_kept_after_the_tracker_forgot_it(self):
+        """The tracker keeps such an order for 30 seconds. After that no update can reach it."""
+        executor = self.a_running_executor()
+        await self.poll(executor)
+        order = self.track("OID-BUY-1")
+        await self.update("OID-BUY-1", OrderState.OPEN)
+        self.fill("OID-BUY-1", Decimal("0.4"))
+        await self.update("OID-BUY-1", OrderState.PENDING_APPROVAL)
+        self.tracker._cached_orders.clear()
+        self.assertIsNone(self.tracker.fetch_order("OID-BUY-1"))
+
+        with patch.object(executor.logger(), "warning") as warning:
+            await self.poll(executor, MANY_POLLS)
+        self.assertEqual(5, warning.call_count)  # 150 seconds, one every 30
+        self.assertEqual(RunnableStatus.RUNNING, executor.status)
+        self.assertIs(order, executor._order.order)
+        self.assertEqual(Decimal("0.4"), executor.executed_amount_base)
+        self.assertEqual(0, executor._current_retries)
+        self.assertEqual(["OID-BUY-1"], list(self.placed))
+
+        await self.stop_the_bot(executor)
+
+        self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+        self.assertEqual([("OID-BUY-1", "0.4")], self.held(executor))
+        self.recorder.update_or_store_position.assert_called_once()
+        position = self.recorder.update_or_store_position.call_args.args[0]
+        self.assertEqual(Decimal("0.4"), position.amount)
+        self.assertEqual(Decimal("0.04"), position.cum_fees_quote)
 
 
 class TestEarlyStop(IsolatedAsyncioWrapperTestCase):
