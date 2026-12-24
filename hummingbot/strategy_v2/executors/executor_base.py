@@ -272,6 +272,14 @@ class ExecutorBase(RunnableBase):
         """
         return list(self._held_position_orders)
 
+    def _attach_missed_orders(self):
+        """
+        Get the connector's order for every order whose creation event was missed (see
+        _find_in_tracker), so that a forced stop can cancel it and record what it executed. No
+        later poll does that. The default does nothing.
+        """
+        pass
+
     def _cancel_outstanding_orders(self):
         """
         Best-effort cancellation of live orders before a forced stop. Subclasses whose
@@ -293,6 +301,10 @@ class ExecutorBase(RunnableBase):
         store for recovery on the next start. Executors with nothing executed are
         closed as FAILED so the abnormal end stays visible.
         """
+        try:
+            self._attach_missed_orders()
+        except Exception:
+            self.logger().exception("Failed to look up orders in the connector during forced stop.")
         try:
             self._cancel_outstanding_orders()
         except Exception:
@@ -377,6 +389,19 @@ class ExecutorBase(RunnableBase):
     @property
     def _connector_order_tracker(self) -> Optional[ClientOrderTracker]:
         return getattr(self.connectors.get(self.config.connector_name), "_order_tracker", None)
+
+    def _find_in_tracker(self, order_id: str) -> Optional[InFlightOrder]:
+        """
+        The connector's order with this ID, or None. It can be active, closed a short time ago, or
+        lost: a lost order is only among the lost orders. This reads the tracker and changes nothing.
+        """
+        tracker = self._connector_order_tracker
+        if tracker is None:
+            return None
+        order = self.get_in_flight_order(self.config.connector_name, order_id)
+        if order is None and order_id in tracker.lost_orders:
+            order = tracker.lost_orders[order_id]
+        return order
 
     def _is_lost(self, order_id: str) -> bool:
         """

@@ -95,7 +95,8 @@ class PositionExecutor(ExecutorBase):
         # Orders the connector reported while they were lost. It drops them without an event, so this
         # outlives their place among its lost orders.
         self._lost_order_ids: Set[str] = set()
-        # Orders with a completion event. An order that the connector no longer finds does not show it itself.
+        # Orders with a completion event, unless they were only almost filled (see process_order_completed_event).
+        # An order that the connector no longer finds does not show it itself.
         self._completed_order_ids: Set[str] = set()
         # The amount and the price each order asked for, by order ID. The executor may never get the connector's order.
         self._requested: Dict[str, Tuple[Decimal, Decimal]] = {}
@@ -563,10 +564,12 @@ class PositionExecutor(ExecutorBase):
         the balance did not cover a rest that is too small to trade. That does not hold for a provisional one, which
         was for less than the position (see _note_provisional_close), nor if the price has changed since, and the rest
         is worth enough for an order now. Once the retries are used up any rest is held, so none counts as closed.
+        Nor does it hold for one that is only almost filled, unless the exchange calls it filled: its rest is held too.
         """
         if self.open_filled_amount == Decimal("0") or self._is_position_closed():
             return True
         return bool(self._close_order and self._close_order.is_filled
+                    and (self._is_reported_filled(self._close_order) or self._is_order_complete(self._close_order))
                     and self._current_retries < self._max_retries
                     and self._close_order.order_id not in self._provisional_close_ids
                     and not self._is_tradable(self.amount_to_close, self.get_price(
@@ -1178,10 +1181,14 @@ class PositionExecutor(ExecutorBase):
                 held.append(self._order_json_safe(tracked))
         return held
 
+    @property
+    def _all_orders(self) -> List[TrackedOrder]:
+        """Every order of this executor, also those that have ended."""
+        return [*self._current_orders, *self._failed_orders, *self._ended_close_orders]
+
     def _find_order(self, order_id: str) -> Optional[TrackedOrder]:
         """The order of this executor with that ID, also if it has ended."""
-        orders = [*self._current_orders, *self._failed_orders, *self._ended_close_orders]
-        return next((order for order in orders if order.order_id == order_id), None)
+        return next((order for order in self._all_orders if order.order_id == order_id), None)
 
     def update_tracked_orders_with_order_id(self, order_id: str):
         """
@@ -1198,22 +1205,28 @@ class PositionExecutor(ExecutorBase):
         if in_flight_order is not None:
             tracked.order = in_flight_order
 
-    def _attach_order(self, tracked: TrackedOrder):
+    def _attach_order(self, tracked: TrackedOrder, is_last_chance: bool = False):
         """
         Get the connector's order if the creation event was missed, so that its fills are seen and it can be cancelled.
         An order the connector does not find stays: that does not prove that it has ended. One the exchange has not
         confirmed is left for later, as its creation event would do. The connector may not be able to cancel it yet,
-        and counts an attempt that fails as an order that was not found. A lost order is only among the lost orders.
+        and counts an attempt that fails as an order that was not found.
+
+        :param tracked: One of the orders of this executor.
+        :param is_last_chance: Take an order that is not confirmed as well. It can have a fill already.
         """
-        tracker = self._connector_order_tracker
-        if tracked.order is not None or tracker is None:
+        if tracked.order is not None:
             return
-        order = self.get_in_flight_order(self.config.connector_name, tracked.order_id)
-        if order is None and tracked.order_id in tracker.lost_orders:
-            order = tracker.lost_orders[tracked.order_id]
+        order = self._find_in_tracker(tracked.order_id)
+        if order is None or (order.current_state == OrderState.PENDING_CREATE and not is_last_chance):
+            return
+        if tracked.order_id in self._connector_order_tracker.lost_orders:
             self._lost_order_ids.add(tracked.order_id)
-        if order is not None and order.current_state != OrderState.PENDING_CREATE:
-            tracked.order = order
+        tracked.order = order
+
+    def _attach_missed_orders(self):
+        for tracked in self._all_orders:
+            self._attach_order(tracked, is_last_chance=True)
 
     def _end_order(self, tracked: TrackedOrder):
         """
@@ -1383,7 +1396,13 @@ class PositionExecutor(ExecutorBase):
             # can still fill, or has to be closed by another order (see _settle_dropped_orders).
             self._lost_order_ids.add(event.order_id)
             return
-        self._completed_order_ids.add(event.order_id)
+        if tracked.order.is_filled and tracked.order.current_state not in (OrderState.FILLED, OrderState.COMPLETED):
+            # The tracker calls an order complete when almost all of it has filled, also if the exchange says that it
+            # has failed. Only what it executed counts then, and not its whole size.
+            if not is_entry and not self._is_finished(tracked):
+                return  # the exchange has not said what became of it, so the rest can still fill
+        else:
+            self._completed_order_ids.add(event.order_id)
         self._ended_order_ids.add(event.order_id)
         if is_entry:
             self._adopt_late_entry()

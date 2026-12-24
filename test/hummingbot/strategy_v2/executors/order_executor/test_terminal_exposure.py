@@ -208,6 +208,12 @@ class ExecutorOnAConnectorTestCase(IsolatedAsyncioWrapperTestCase):
             await self.tracker.process_order_not_found(order_id)
         self.assertIn(order_id, self.tracker.lost_orders)
 
+    def tracker_state(self):
+        """Every order of the tracker with all it knows of it, to see that nothing has changed it."""
+        return [
+            {order_id: order.attributes for order_id, order in orders.items()}
+            for orders in (self.tracker.active_orders, self.tracker.cached_orders, self.tracker.lost_orders)]
+
     @staticmethod
     def held(executor):
         return [(o["client_order_id"], o["executed_amount_base"]) for o in executor._held_position_orders]
@@ -497,6 +503,50 @@ class TestAnOrderTheConnectorHasNotConfirmed(ExecutorOnAConnectorTestCase):
         self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
         self.assertEqual([("OID-BUY-1", "0.4")], self.held(executor))
         self.assertEqual(0.04, executor._held_position_orders[0]["cumulative_fee_paid_quote"])
+
+    async def test_a_forced_stop_finds_an_order_whose_messages_were_missed(self):
+        """The executor has only the ID, or does not know of the last fill. The connector knows, and is only read."""
+        async def still_open(miss_messages):
+            miss_messages()
+            self.track("OID-BUY-1")
+            await self.update("OID-BUY-1", OrderState.OPEN)
+            self.fill("OID-BUY-1", Decimal("0.4"))
+
+        async def cancelled(miss_messages):
+            await still_open(miss_messages)
+            await self.update("OID-BUY-1", OrderState.CANCELED)
+
+        async def lost(miss_messages):
+            await still_open(miss_messages)
+            await self.lose("OID-BUY-1")
+
+        async def filled_after_its_cancel(miss_messages):
+            self.track("OID-BUY-1")
+            await self.update("OID-BUY-1", OrderState.CANCELED)
+            miss_messages()
+            self.fill("OID-BUY-1", Decimal("0.4"))
+
+        for happens in (still_open, cancelled, lost, filled_after_its_cancel):
+            with self.subTest(happens.__name__):
+                self.connect(ExchangePyBase)
+                executor = self.a_running_executor()
+                await self.poll(executor)
+
+                def miss_messages():
+                    executor.unregister_events()
+                    executor.stop_awaiting_late_fills()
+
+                await happens(miss_messages)
+                executor.register_events()
+                self.assertEqual(Decimal("0"), executor.executed_amount_base)
+                before = self.tracker_state()
+
+                executor.force_stop_with_position_hold()
+
+                self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+                self.assertEqual([("OID-BUY-1", "0.4")], self.held(executor))
+                self.assertEqual(0.04, executor._held_position_orders[0]["cumulative_fee_paid_quote"])
+                self.assertEqual(before, self.tracker_state())
 
     async def test_a_completion_includes_the_fills_of_such_an_order(self):
         """The event says how much it executed. The fee is known only when every fill is."""

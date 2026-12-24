@@ -181,6 +181,15 @@ class OrderExecutor(ExecutorBase):
             )
         self._status = RunnableStatus.SHUTTING_DOWN
 
+    def _attach_missed_orders(self):
+        """An order that has closed counts as partly filled if the connector knows of a fill of it."""
+        for tracked in [self._order, *self._failed_orders, *self._canceled_orders, *self._partial_filled_orders]:
+            if tracked is None:
+                continue
+            if tracked.order is None:
+                tracked.order = self._find_in_tracker(tracked.order_id)
+            self._keep_late_fill(tracked.order_id)
+
     def _cancel_outstanding_orders(self):
         self.cancel_order()
 
