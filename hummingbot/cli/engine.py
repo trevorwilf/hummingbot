@@ -18,7 +18,7 @@ import os
 import signal
 import sys
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set
 
 from hummingbot.cli import bot
 from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
@@ -90,9 +90,14 @@ async def _serve(hb: HummingbotApplication, name: str) -> None:
     stop_event = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop_event.set)
-    loop.add_signal_handler(
-        signal.SIGUSR1,
-        lambda: loop.create_task(_write_snapshot(hb, name, running=True)))
+    requested_snapshots: Set[asyncio.Task] = set()
+
+    def write_requested_snapshot():
+        task = loop.create_task(_write_snapshot(hb, name, running=True))
+        requested_snapshots.add(task)
+        task.add_done_callback(requested_snapshots.discard)
+
+    loop.add_signal_handler(signal.SIGUSR1, write_requested_snapshot)
 
     # Initial snapshot so `hbot start` can detect readiness.
     await _write_snapshot(hb, name, running=True)
@@ -109,6 +114,13 @@ async def _serve(hb: HummingbotApplication, name: str) -> None:
             await hb.trading_core.shutdown()
         except Exception:
             logging.getLogger().error("Error during shutdown.", exc_info=True)
+        # A requested snapshot that still waits for a balance would replace the last one. The signal keeps a handler,
+        # because without one it ends the process.
+        loop.add_signal_handler(signal.SIGUSR1, lambda: None)
+        still_writing = list(requested_snapshots)
+        for task in still_writing:
+            task.cancel()
+        await asyncio.gather(*still_writing, return_exceptions=True)
         await _write_snapshot(hb, name, running=False)
         bot.clear_pid()
 

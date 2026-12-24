@@ -32,6 +32,12 @@ class ExitCommand:
 
             # Keep recorder listeners through cancellation, then close this run before exit.
             await self.trading_core.close_down()
+            if force is False and not record.stop_complete:
+                # The end of the process would also end what another "exit" can still make up for.
+                self.notify('Wind down process terminated: Failed to shut everything down. '
+                            f'\n{record.what_is_left()}'
+                            '\n\nEnter "exit" to try again. To force exit the app, enter "exit -f"')
+                return
 
         what_is_left = record.what_is_left()
         if what_is_left:

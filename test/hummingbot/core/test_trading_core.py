@@ -835,7 +835,7 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
         # Set up state
         self.trading_core._strategy_running = False
         self.trading_core._is_running = True
-        self.trading_core.clock = Mock()
+        clock = self.trading_core.clock = Mock()  # the core lets go of it when it stops
 
         # Add metrics collectors
         mock_collector1 = Mock(spec=MetricsCollector)
@@ -846,7 +846,7 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
         }
 
         # Set up to raise exception on one collector (to test error handling)
-        self.trading_core.clock.remove_iterator.side_effect = [Exception("Test error"), None]
+        clock.remove_iterator.side_effect = [Exception("Test error"), None]
 
         # Shutdown
         result = await self.trading_core.shutdown(skip_order_cancellation=True)
@@ -855,4 +855,4 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
         self.assertTrue(result)
         self.assertEqual(len(self.trading_core._metrics_collectors), 0)
         # Verify both collectors were attempted to be removed
-        self.assertEqual(self.trading_core.clock.remove_iterator.call_count, 2)
+        self.assertEqual(clock.remove_iterator.call_count, 2)
