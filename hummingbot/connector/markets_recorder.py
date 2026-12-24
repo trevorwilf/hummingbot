@@ -14,6 +14,7 @@ from shutil import move
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import pandas as pd
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
 
@@ -406,12 +407,34 @@ class MarketsRecorder:
     def get_executors_by_controller(self, controller_id: str = None) -> List[ExecutorInfo]:
         with self._sql_manager.get_new_session() as session:
             executors = session.query(Executors).filter(Executors.controller_id == controller_id).all()
-            return [executor.to_executor_info() for executor in executors]
+            return self._to_executor_infos(executors)
 
     def get_all_executors(self) -> List[ExecutorInfo]:
         with self._sql_manager.get_new_session() as session:
             executors = session.query(Executors).all()
-            return [executor.to_executor_info() for executor in executors]
+            return self._to_executor_infos(executors)
+
+    @classmethod
+    def _to_executor_infos(cls, executors: List[Executors]) -> List[ExecutorInfo]:
+        """
+        Returns the executors that can be read. A configuration can break a rule that the build that stored it did not
+        have. Such a record is set aside with a log line: it must not cost the other records, or the start of the bot.
+        """
+        executor_infos = []
+        for executor in executors:
+            try:
+                executor_infos.append(executor.to_executor_info())
+            except Exception as e:
+                if isinstance(e, ValidationError):
+                    reason = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in e.errors())
+                else:
+                    reason = repr(e)
+                cls.logger().error(
+                    f"The stored executor {executor.id} cannot be read and is set aside: {reason}. It stays in the "
+                    f"database, but the reports leave it out: type {executor.type}, controller "
+                    f"{executor.controller_id}, close type {executor.close_type}, profit {executor.net_pnl_quote}, "
+                    f"fees {executor.cum_fees_quote}, volume {executor.filled_amount_quote}.")
+        return executor_infos
 
     def get_positions_by_ids(self, position_ids: List[str]) -> List[Position]:
         with self._sql_manager.get_new_session() as session:

@@ -117,6 +117,10 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - A lost maker order of XEMM is neither cancelled nor replaced. If it fills after all, it is hedged, although no event says that it is complete. A maker order is hedged once, whoever finds out first.
   - XEMM and arbitrage name an order by its connector and its ID. Some connectors only count up from the time, so both exchanges can give the same ID. Both executors also count a fill that only an event reports, and a leg is complete only when nothing more of its order can fill.
   - A fee of grid, DCA and TWAP is converted once, at the rate of its fill, as in the record of the fill. The part of it that cannot be converted is left out, and the held order says so. XEMM and arbitrage still convert at the time of the report (HB-3.2b, missing rates).
+- What HB-4.1 settled for the message format and the stored data. The audit is in `upgrade/RESOLUTION_RULES.md`:
+  - A stored executor that cannot be read is set aside by `MarketsRecorder.get_all_executors` and `get_executors_by_controller`. The log line has its ID, the reason, its type, controller and close type, and its profit, fees and volume, because the reports leave these out. The record stays in the database unchanged, and the line comes again at every start. If the executor held its position, the position has the amounts, so nothing is missing from the totals then.
+  - The API can rely on the fields that `test_status_stop_and_heartbeat_keep_their_fields` pins. New fields may be added, and a reader must not need them.
+- For HB-4.2: a synchronous stop still has 30 seconds. When they are over, `call_sync` cancels `stop_loop`, so the stop does not go on in the background. The orchestrator alone may wait 30 seconds, so the executors may not have been stopped or stored by then, and the orders may not have been cancelled. The reply says so now, but it cannot say how far the stop came. A second stop command starts the stop again. The asynchronous stop has no such limit, but its reply does not wait for the stop and says nothing about how it went.
 - For HB-3.2b: `ExecutorOrchestrator._orders_by_market` names every order of the XEMM executor for a bot-level stop. If HB-3.2b keeps orders in another list, for example a maker order that is being cancelled, that list has to be added there. Until then a maker order that XEMM itself has cancelled to place it at another price is in no list, so what it had filled is in no position.
 - HB-3.2b, the XEMM executor when a rate is missing: `get_tx_cost_in_asset` still answers zero for a network fee it cannot convert, so a trade can look cheaper than it is. HB-2.1 left it alone on the operator's instruction, because a correct answer also needs the executor to keep an order it is cancelling. HB-3.2b does both.
 
@@ -181,6 +185,14 @@ The brief names the first three. HB-3.3 found the others. They were there before
 - `strategy_v2_base.py`, `update_controllers_configs`: a controller that is added while the bot runs gets no wallet seed and no initial positions, and it is not started.
 - `strategy_v2_base.py`, `_collect_initial_positions`: with a configuration that is not a `StrategyV2ConfigBase` it logs an error, which has no effect.
 - `strategy_v2_base.py`, `on_stop`: a second call raises an error at its very end if MQTT is on, because the publisher is gone. Everything is stored by then.
+
+### Known weaknesses of the MQTT bridge, left as they are
+
+HB-4.1 found these in `hummingbot/remote_iface/mqtt.py`. They were there before the merge, and the brief does not name them.
+
+- `_drain_outgoing`: a message that is being sent at the moment the connection breaks is not sent again. If it is the reply to a command, the caller waits until its own time limit, although the command was carried out. Messages that are still in the queue are not affected.
+- `MQTTNotifier`: the application hands its notifications to `add_message_to_queue`, but this class sends only what it gets through `add_msg_to_queue`. The others stay in a queue that nobody reads, so nothing that the application notifies, for example "Hummingbot stopped." or the text of an asynchronous status command, reaches the `/notify` topic. A repair would send messages that the readers of that topic do not get today, so it needs a decision.
+- A request that cannot be parsed gets no reply, only a log line.
 
 ### Known weaknesses around a missing rate, left as they are
 

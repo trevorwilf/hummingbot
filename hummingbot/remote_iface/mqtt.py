@@ -202,13 +202,17 @@ class MQTTCommands:
                 )
             else:
                 res = call_sync(
-                    self._hb_app.stop_loop(),
+                    self._hb_app.stop_loop(
+                        skip_order_cancellation=msg.skip_order_cancellation
+                    ),
                     loop=self._ev_loop,
                     timeout=timeout
                 )
                 response.msg = res if res is not None else ''
         except asyncio.exceptions.TimeoutError:
-            response.msg = f'Hummingbot start command timed out after {timeout} seconds'
+            # call_sync cancels stop_loop when the time is over, so the stop does not go on after this reply.
+            response.msg = (f'Hummingbot stop command timed out after {timeout} seconds. The stop was interrupted '
+                            'before it finished: the strategy may still be running and orders may still be open.')
             response.status = MQTT_STATUS_CODE.ERROR
         except Exception as e:
             response.status = MQTT_STATUS_CODE.ERROR

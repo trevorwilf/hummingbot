@@ -66,6 +66,34 @@ strict-JSON guarantees are kept.
 | `test/hummingbot/remote_iface/test_mqtt.py` | 2 | Fork side: fixtures set `trading_core.strategy`, which the merged `mqtt.py` reads. |
 | `test/mock/mock_mqtt_server.py` | 2 | Fork side (docstrings only differ). |
 
+### Audit of HB-4.1
+
+Like the audits below, this one had no access to the Git history. It read the five files of the table as one contract.
+The code is in `hummingbot/remote_iface/mqtt.py`, unless another file is named.
+
+| Part of the contract | Staged files | Verdict |
+|---|---|---|
+| Strict JSON | Every payload goes through `mqtt_serialize`: a number that is not finite becomes `null`, an enum key becomes its name. | Right. The fake broker read with `ujson`, which accepts a bare `NaN`, so no test could see one. It reads strictly now. |
+| Reply envelope | `_wrap_response`: `header` with an empty `reply_to`, the time, `json`, `utf8` and the literal agent value, and `data` with the fields of the reply. | Right. No change. |
+| Correlation | A reply goes to the topic that its own request names in `reply_to`. Commands run in worker threads, so a slow one does not hold up the next. | Right. A test with two requests that are open at the same time proves it. |
+| Status codes | 200 and 400, from `messages.py`. A request that cannot be parsed gets a log line and no reply, as before. | Right. No change. |
+| Fields of the status, stop and heartbeat messages | `status`, `msg` and `data`; `status` and `msg`; `ts` in microseconds. | Right. A contract test pins them now. It allows more fields. |
+| Synchronous stop | `_on_cmd_stop` did not pass `skip_order_cancellation` on, and a timeout was reported as one of the start command. | **Two defects from before the merge.** Changed in HB-4.1: both modes honour the flag, and the default is to cancel. The message names the stop and says that it was interrupted. |
+| Reconnecting | One loop connects again after five seconds and renews the subscriptions. What was published in between waits in a queue. | Right. A test proves both. |
+| Empty broker credentials | `_create_client` turns an empty user name or password into `None`. | Right. Every test replaced this method. One calls it now. |
+| Starting and stopping the bridge | `hummingbot/client/command/mqtt_command.py` | Right. No change. |
+
+### Stored records, audited in HB-4.1
+
+`hummingbot/connector/markets_recorder.py`, `hummingbot/model/` and `hummingbot/strategy_v2/models/executors_info.py`. The
+schema is unchanged.
+
+| What | Staged files | Verdict |
+|---|---|---|
+| Executor records | `Executors.to_executor_info` builds the configuration again, so the new rules of upstream also judge what an older build has stored. | Records of the fork load with every field unchanged, and the new fields take their defaults. **One rejected record kept the strategy from starting.** Changed in HB-4.1: `MarketsRecorder` sets it aside with a log line and loads the others. |
+| Positions, orders, fills and the orders that were still tracked | No rule is applied when they are read. | Right. No change. |
+| Liquidity executor records of the fork | They have no `lp_provider`, which upstream requires. | They are set aside. The owner does not run this executor. |
+
 ## Order executor (audited in HB-2.2 and HB-2.3; owner decisions D2 and D4)
 
 `hummingbot/strategy_v2/executors/order_executor/order_executor.py`, 6 hunks:
