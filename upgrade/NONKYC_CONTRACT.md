@@ -50,6 +50,7 @@ Orders:
 - Order types beyond limit and market: post-only and other time-in-force values.
 - The exact response to cancelling an order that is already filled, already cancelled or unknown.
 - The exact response to creating an order whose `userProvidedId` was already used.
+- Whether the response to creating an order repeats its `userProvidedId`. The connector does not compare it.
 - The unit of the quantity of a market buy: base or quote asset.
 - Whether the trade history endpoint can be filtered by order id.
 - Rate limits and the response returned when one is exceeded.

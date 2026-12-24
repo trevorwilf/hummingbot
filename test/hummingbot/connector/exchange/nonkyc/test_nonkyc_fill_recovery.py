@@ -158,14 +158,26 @@ class _FillRecoveryTestCase(IsolatedAsyncioWrapperTestCase):
         for _ in range(50):
             await asyncio.sleep(0)
 
-    async def receive(self, *messages):
+    async def receive(self, *messages, drained=True):
         async def events():
             for message in messages:
                 yield message
 
         with patch.object(self.ex, "_iter_user_event_queue", events):
             await self.ex._user_stream_event_listener()
+        if drained:
+            await self.let_the_tracker_finish()
+
+    async def answer_the_creation(self, order, exchange_id):
+        self.ex._api_post = AsyncMock(return_value={"id": exchange_id, "createdAt": int(self.now * 1e3)})
+        await self.ex._place_order_and_process_update(order)
         await self.let_the_tracker_finish()
+
+    async def read_the_trades(self, order, path):
+        if path == "bulk":
+            self.assertTrue(await self.poll())
+        else:
+            await self.ex._update_orders_fills([order])
 
     def report(self, status, executed, trade_id=None, quantity="1", client_id="c-1", exchange_id="EX-1"):
         params = {
@@ -343,6 +355,32 @@ class TestPaging(_FillRecoveryTestCase):
             self.assertEqual(4, len(self.requested_skips()))
         self.assert_recorded_once(["mine"])
         self.assertNotIn("c-1", self.ex._order_tracker.lost_orders)
+
+    async def test_the_cancels_of_the_lost_orders_are_in_that_page_bound(self):
+        # A round of their loop cancels them first. The answer says that fills are missing, so that asks for trades too.
+        self.track_three_orders_with_one_filled()
+        for _ in range(self.ex._order_tracker.lost_order_count_limit + 1):
+            await self.ex._order_tracker.process_order_not_found("c-1")
+        self.ex._api_post = AsyncMock(return_value={"id": "EX-1", "executedQuantity": "10"})
+
+        async def run_one_round():
+            with patch.object(self.ex, "_sleep", AsyncMock(side_effect=asyncio.CancelledError)):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.ex._lost_orders_update_polling_loop()
+            await self.let_the_tracker_finish()
+            return self.requested_skips()
+
+        with patch.object(CONSTANTS, "ACCOUNT_TRADES_PAGE_LIMIT", 3), \
+                patch.object(CONSTANTS, "ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE", 2):
+            for expected_skips in ([None, 3], [6, 9]):
+                self.assertEqual(expected_skips, await run_one_round())
+                self.assertEqual(["c-1"], list(self.ex._order_tracker.lost_orders))
+            skips = await run_one_round()
+        self.assertEqual(12, skips[0])
+        self.assertLessEqual(len(skips), 2)
+        self.assertEqual(3, self.ex._api_post.await_count)
+        self.assert_recorded_once(["mine"])
+        self.assertEqual({}, self.ex._order_tracker.lost_orders)
 
     async def test_a_polling_cycle_pays_for_the_lost_orders_it_asks_for(self):
         # The polling cycle asks for the fills of the lost orders too, not only the loop that is made for them.
@@ -596,7 +634,7 @@ class TestFailures(_FillRecoveryTestCase):
         self.assert_recorded_once(["t-1"])
 
     async def test_a_trade_report_without_a_fee_is_left_to_the_fill_poll(self):
-        for fee in (None, "", "missing"):
+        for fee in (None, "", [], {}, False, "missing"):
             with self.subTest(fee=fee):
                 self.exchange = _FakeNonkyc()
                 self.start_connector()
@@ -629,6 +667,28 @@ class TestFailures(_FillRecoveryTestCase):
                 await self.receive(message)
                 self.assert_recorded_once(["t-1"])
                 self.assertEqual(Decimal("0"), self.filled.event_log[0].trade_fee.flat_fees[0].amount)
+
+    async def test_a_fee_that_is_not_a_number(self):
+        # Python takes an empty list, an empty object and False for nothing, and so for a fee of zero.
+        bad_fees = [{"fee": fee} for fee in ([], {}, False, True, None, "", "NaN")]
+        bad_fees += [{"alternateFeeAsset": "NKC", "alternateFee": fee} for fee in ([], False, None)]
+        bad_fees += [{"alternateFeeAsset": asset, "alternateFee": "0.5"} for asset in ([], {}, False, 0, " ", ["NKC"])]
+        for path in ("bulk", "order"):
+            for bad_fee in bad_fees:
+                with self.subTest(path=path, bad_fee=bad_fee):
+                    self.exchange = _FakeNonkyc()
+                    self.start_connector()
+                    order = self.track(amount="10")
+                    self.exchange.trades = [self.row("t-1", **bad_fee)]
+                    await self.read_the_trades(order, path)
+                    self.assertEqual([], self.recorded())
+                    self.assertFalse(self.ex._is_trade_processed("t-1"))
+
+                    self.exchange.trades = [self.row("t-1", fee="0.08")]
+                    self.advance(120)
+                    await self.read_the_trades(order, path)
+                    self.assert_recorded_once(["t-1"])
+                    self.assertEqual(Decimal("0.08"), self.filled.event_log[0].trade_fee.flat_fees[0].amount)
 
     async def test_the_per_order_path_works_when_the_bulk_poll_failed(self):
         order = self.track()
@@ -740,29 +800,96 @@ class TestWhichOrderIsMeant(_FillRecoveryTestCase):
         self.assertTrue(await self.poll())
         self.assertEqual("EX-1", order.exchange_order_id)
 
-    async def test_the_answer_to_the_creation_decides_the_id(self):
-        # A message of the stream can come first. With a wrong id every later message about the order would be ignored.
-        for first_id, answered_id, expected_id in (("EX-WRONG", "EX-1", "EX-1"), ("EX-1", "EX-1", "EX-1"),
-                                                   ("EX-1", None, "EX-1"), (None, None, self.UNKNOWN)):
-            with self.subTest(first_id=first_id, answered_id=answered_id):
+    async def test_which_id_an_order_has_after_its_creation(self):
+        # A message of the stream can come before the answer to the creation. If they name different ids, nobody can say
+        # which one is wrong, and with a wrong one every later message about the order would be ignored. "EX-2" belongs
+        # to another order. Not drained: the tracker has not processed the message when the answer comes.
+        for first_id, answered_id, expected_id in (
+                ("EX-WRONG", "EX-1", self.UNKNOWN), ("EX-1", "EX-WRONG", self.UNKNOWN), ("EX-1", "EX-1", "EX-1"),
+                ("EX-1", None, "EX-1"), ("EX-1", "EX-2", "EX-1"), (None, "EX-2", self.UNKNOWN),
+                (None, None, self.UNKNOWN), (None, "EX-1", "EX-1")):
+            for drained in (True, False):
+                with self.subTest(first_id=first_id, answered_id=answered_id, drained=drained):
+                    self.start_connector()
+                    self.track("c-2", "EX-2")
+                    order = self.track(exchange_id=None)
+                    if first_id is not None:
+                        await self.receive(self.report("Active", "0", exchange_id=first_id), drained=drained)
+                    self.assertEqual(first_id, order.exchange_order_id)
+                    await self.answer_the_creation(order, answered_id)
+                    self.assertEqual(expected_id, order.exchange_order_id)
+                    self.assertEqual(OrderState.OPEN, order.current_state)
+
+                    await self.receive(self.report("Active", "1", trade_id="t-1"))
+                    self.assert_recorded_once(["t-1"])
+                    self.assertEqual("EX-1", order.exchange_order_id)
+
+    async def test_a_wrong_id_in_the_answer_to_the_creation(self):
+        order = self.track(exchange_id=None)
+        await self.answer_the_creation(order, "EX-WRONG")
+        self.assertEqual("EX-WRONG", order.exchange_order_id)
+
+        self.exchange.trades.append(self.row("t-1"))
+        self.set_order_status("Active", "1")
+        self.ex._poll_notifier.clear()
+        await self.receive(self.report("Active", "1", trade_id="t-1"))
+        self.assert_report_is_ignored(order, self.UNKNOWN)
+
+        await self.status_cycle()
+        self.assertEqual(["c-1", "EX-1"], self.exchange.order_requests)
+        self.assertEqual("EX-1", order.exchange_order_id)
+        self.assert_recorded_once(["t-1"])
+
+    async def test_a_second_id_for_an_order(self):
+        for source in ("report", "active orders", "status answer", "list of orders"):
+            with self.subTest(source=source):
+                self.exchange = _FakeNonkyc()
                 self.start_connector()
-                order = self.track(exchange_id=None)
-                if first_id is not None:
-                    await self.receive(self.report("Active", "0", exchange_id=first_id))
-                self.assertEqual(first_id, order.exchange_order_id)
+                order = self.track(amount="10")
+                self.set_order_status("Active", "0")
+                self.assertTrue(await self.poll())
+                wrong = self.report("Cancelled", "0", exchange_id="EX-WRONG")
+                if source == "report":
+                    await self.receive(wrong)
+                elif source == "active orders":
+                    await self.receive({"method": "activeOrders", "result": [wrong["params"]]})
+                elif source == "status answer":
+                    self.exchange.orders["EX-1"] = wrong["params"]
+                    await self.status_cycle()
+                else:
+                    self.exchange.active_orders = [wrong["params"]]
+                    await self.ex._reconcile_active_orders_after_reconnect()
+                self.assertEqual(self.UNKNOWN, order.exchange_order_id)
+                self.assertTrue(order.is_open)
 
-                self.ex._api_post = AsyncMock(return_value={"id": answered_id, "createdAt": int(self.now * 1e3)})
-                await self.ex._place_order_and_process_update(order)
-                await self.let_the_tracker_finish()
-                self.assertEqual(expected_id, order.exchange_order_id)
-
-                await self.receive(self.report("Active", "1", trade_id="t-1"))
-                self.assert_recorded_once(["t-1"])
+                self.set_order_status("Active", "0")
+                self.advance(120)
+                await self.status_cycle()
                 self.assertEqual("EX-1", order.exchange_order_id)
+                self.assertIn("c-1", self.ex.in_flight_orders)
+
+    async def test_an_id_that_is_put_in_doubt_while_the_trades_of_its_order_are_read(self):
+        order = self.track(exchange_id="EX-WRONG", amount="10")
+        self.exchange.trades += [self.row("foreign", order_id="EX-WRONG"), self.row("t-1", age=1)]
+
+        async def name_the_right_id(_):
+            await self.receive(self.report("Active", "0"))
+
+        self.exchange.before_answer = name_the_right_id
+        await self.ex._update_orders_fills([order])
+        self.assertEqual([], self.recorded())
+        self.assertEqual(self.UNKNOWN, order.exchange_order_id)
+
+        self.exchange.before_answer = None
+        self.set_order_status("Active", "1")
+        self.advance(120)
+        self.assertTrue(await self.poll())
+        self.assert_recorded_once(["t-1"])
+        self.assertEqual("EX-1", order.exchange_order_id)
 
 
 class TestRecordedFills(_FillRecoveryTestCase):
-    """With the real recorder and a database in memory. The connector knows an order that has finished only from there."""
+    """With the real recorder and a database in memory. The connector knows a finished order only from there."""
 
     def start_recorder(self):
         self.recorder = MarketsRecorder(
@@ -770,9 +897,7 @@ class TestRecordedFills(_FillRecoveryTestCase):
             market_data_collection=MarketDataCollectionConfigMap(market_data_collection_enabled=False))
         self.recorder.start()
 
-    async def restart_after_a_finished_order(self, with_watermark):
-        """Four fills of an order that has finished are recorded, and one of another order came while the bot was down.
-        The saved list has room for two trades, and the recorder hands back only its newest fill."""
+    def start_with_an_empty_database(self):
         engine = create_engine("sqlite:///:memory:")
         HummingbotBase.metadata.create_all(engine)
         self.addCleanup(engine.dispose)
@@ -780,6 +905,11 @@ class TestRecordedFills(_FillRecoveryTestCase):
         self.exchange = _FakeNonkyc()
         self.start_connector()
         self.start_recorder()
+
+    async def restart_after_a_finished_order(self, with_watermark):
+        """Four fills of an order that has finished are recorded, and one of another order came while the bot was down.
+        The saved list has room for two trades, and the recorder hands back only its newest fill."""
+        self.start_with_an_empty_database()
         self.track(amount="4")
         self.track("c-2", "EX-2", amount="10")
         await self.receive(self.report("Active", "0"), self.report("Active", "0", client_id="c-2", exchange_id="EX-2"))
@@ -837,8 +967,108 @@ class TestRecordedFills(_FillRecoveryTestCase):
         self.assert_recorded_once(["late"])
         self.assertEqual(5, self.count_recorded_fills())
 
+    async def test_a_trade_that_is_recorded_for_another_order(self):
+        # After the restart only the database knows that the first order has this trade.
+        await self.restart_after_a_finished_order(with_watermark=False)
+        handed_back = [fill.exchange_trade_id for fill in self.ex._current_trade_fills]
+        late_trade = self.exchange.trades[-1]
+        late_trade["id"] = next(trade_id for trade_id in ("t-0", "t-1") if trade_id not in handed_back)
+        self.assertTrue(await self.poll())
+        self.assertEqual([], self.recorded())
+        self.assertEqual(4, self.count_recorded_fills())
+
+        late_trade["id"] = "late"
+        self.advance(120)
+        self.assertTrue(await self.poll())
+        self.assert_recorded_once(["late"])
+        self.assertEqual(5, self.count_recorded_fills())
+
+    async def test_a_number_that_the_database_cannot_hold(self):
+        # The order would have the fill, and the database would never get it.
+        for path in ("bulk", "order", "stream"):
+            for field, report_field, value in (("price", "tradePrice", "10000000000000"),
+                                               ("timestamp", "updatedAt", 10 ** 19)):
+                with self.subTest(path=path, field=field):
+                    self.start_with_an_empty_database()
+                    order = self.track(amount="10")
+                    await self.receive(self.report("Active", "0"))
+                    if path == "stream":
+                        message = self.report("Active", "1", trade_id="t-1")
+                        message["params"][report_field] = value
+                        await self.receive(message)
+                    else:
+                        self.exchange.trades = [self.row("t-1", **{field: value})]
+                        await self.read_the_trades(order, path)
+                    self.assertEqual([], self.recorded())
+                    self.assertEqual(Decimal("0"), order.executed_amount_base)
+
+                    self.exchange.trades = [self.row("t-1")]
+                    self.advance(120)
+                    self.assertTrue(await self.poll())
+                    self.assert_recorded_once(["t-1"])
+                    with self.sql.get_new_session() as session:
+                        fill = session.query(TradeFill).one()
+                        self.assertEqual(("c-1", Decimal("10")), (fill.order_id, fill.price))
+                        self.assertAlmostEqual(
+                            self.exchange.trades[0]["timestamp"], fill.exchange_timestamp_ms, delta=1)
+
+    async def test_an_id_that_was_put_in_doubt(self):
+        # The recorder has told the connector about the order with the wrong id. Later nobody else knows the order.
+        self.start_with_an_empty_database()
+        order = self.track(exchange_id=None, amount="4")
+        await self.receive(self.report("Active", "0", exchange_id="EX-WRONG"))
+        self.assertEqual({"EX-WRONG": "c-1"}, self.ex._exchange_order_ids)
+        await self.answer_the_creation(order, "EX-1")
+        await self.receive(self.report("Active", "1", trade_id="t-1"), self.report("Cancelled", "1"))
+        self.assertEqual({}, self.ex.in_flight_orders)
+        self.ex._order_tracker._cached_orders.clear()
+
+        self.exchange.trades += [self.row("foreign", order_id="EX-WRONG"), self.row("t-1"), self.row("late")]
+        self.assertTrue(await self.poll())
+        self.assert_recorded_once(["t-1", "late"])
+        self.assertEqual(["c-1", "c-1"], [event.order_id for event in self.filled.event_log])
+        self.assertEqual(2, self.count_recorded_fills())
+
 
 class TestDuplicates(_FillRecoveryTestCase):
+
+    async def test_a_trade_that_another_order_has_already(self):
+        # The tracker compares a trade only with the fills of its own order. Either the list of processed trades knows
+        # the trade, or an order that is still tracked has it: the list has an end, and the tracker forgets.
+        for first_path in ("order", "stream"):
+            for path in ("bulk", "order", "stream"):
+                for known_from in ("list", "tracker"):
+                    with self.subTest(first_path=first_path, path=path, known_from=known_from):
+                        self.exchange = _FakeNonkyc()
+                        self.start_connector()
+                        first = self.track(amount="4")
+                        second = self.track("c-2", "EX-2", amount="10")
+                        if first_path == "stream":
+                            await self.receive(self.report("Active", "4", trade_id="t-1", quantity="4"))
+                        else:
+                            self.exchange.trades = [self.row("t-1", quantity="4")]
+                            await self.read_the_trades(first, "order")
+                        self.assertEqual(Decimal("4"), first.executed_amount_base)
+                        if known_from == "list":
+                            self.ex.stop_tracking_order("c-1")
+                            self.ex._order_tracker._cached_orders.clear()
+                        else:
+                            self.ex._processed_trade_ids.clear()
+
+                        if path == "stream":
+                            await self.receive(self.report(
+                                "Active", "4", trade_id="t-1", quantity="4", client_id="c-2", exchange_id="EX-2"))
+                        else:
+                            self.exchange.trades = [self.row("t-1", order_id="EX-2", quantity="4")]
+                            await self.read_the_trades(second, path)
+                        self.assert_recorded_once(["t-1"])
+                        self.assertEqual(Decimal("0"), second.executed_amount_base)
+
+                        self.exchange.trades = [self.row("t-2", order_id="EX-2", quantity="4")]
+                        self.advance(120)
+                        self.assertTrue(await self.poll())
+                        self.assert_recorded_once(["t-1", "t-2"])
+                        self.assertEqual(Decimal("4"), second.executed_amount_base)
 
     async def test_the_same_trades_delivered_again(self):
         order = self.track()
@@ -865,8 +1095,8 @@ class TestDuplicates(_FillRecoveryTestCase):
         self.assertEqual([], self.recorded())
 
     async def test_a_fill_recovered_for_its_order_alone_is_not_recovered_again_after_a_restart(self):
-        # The bulk request fails, so the status poll finds the fill and the order finishes. The tracker has forgotten the
-        # order when the next bulk poll reads the trade.
+        # The bulk request fails, so the status poll finds the fill and the order finishes. The tracker has forgotten
+        # the order when the next bulk poll reads the trade.
         self.track(amount="10")
         self.exchange.trades.append(self.row("t-0", quantity="10"))
         self.set_order_status("Filled", "10")
@@ -922,6 +1152,27 @@ class TestWatermark(_FillRecoveryTestCase):
         await self.poll()
         self.assert_recorded_once(["early"])
         self.assertEqual(Decimal("1"), order.executed_amount_base)
+
+    async def test_an_id_that_is_put_in_doubt_while_paging(self):
+        # The trade is older than the overlap, so only the watermark brings it back.
+        order = self.track()
+        self.set_order_status("Active", "1")
+        self.advance(DAY)
+        self.exchange.trades.append(self.row("old", age=DAY / 2))
+
+        async def name_another_id(request_number):
+            if request_number == 1:
+                await self.receive(self.report("Active", "1", exchange_id="EX-WRONG"))
+
+        self.exchange.before_answer = name_another_id
+        self.assertTrue(await self.poll())
+        self.assertEqual([], self.recorded())
+        self.assertEqual(NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID, order.exchange_order_id)
+
+        self.advance(120)
+        self.assertTrue(await self.poll())
+        self.assert_recorded_once(["old"])
+        self.assertEqual("EX-1", order.exchange_order_id)
 
     async def test_an_order_that_the_tracker_forgets_while_paging(self):
         self.track()
@@ -1199,7 +1450,8 @@ class TestAnOrderIsNotFinishedWhileFillsAreMissing(_FillRecoveryTestCase):
 
     async def acknowledge_the_subscription(self, *orders):
         async def messages():
-            yield SimpleNamespace(data={"id": 7, "jsonrpc": "2.0", "method": "subscribeReports", "result": list(orders)})
+            yield SimpleNamespace(
+                data={"id": 7, "jsonrpc": "2.0", "method": "subscribeReports", "result": list(orders)})
 
         data_source = self.ex._create_user_stream_data_source()
         await data_source._wait_for_subscribe_reports_ack(SimpleNamespace(iter_messages=messages), 7)

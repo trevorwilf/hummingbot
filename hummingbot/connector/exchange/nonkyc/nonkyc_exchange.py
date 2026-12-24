@@ -58,9 +58,10 @@ class _TradePageBudget:
         return self.pages_read >= CONSTANTS.ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE
 
 
-# The budget of the running round of the loop of the lost orders, None everywhere else. The status poll can run at the same
-# time and asks for the lost orders too, so not the order decides which budget pays for a page but the loop that asks. That
-# loop is a task of its own, and each task sees its own value.
+# The budget of the running round of the loop of the lost orders, None everywhere else. A round first cancels these
+# orders and then asks for their status, and both can ask for trades. The status poll can run at the same time and asks
+# for the lost orders too, so not the order decides which budget pays for a page but the loop that asks. That loop is a
+# task of its own, and each task sees its own value.
 _lost_orders_round_budget: ContextVar[Optional[_TradePageBudget]] = ContextVar(
     "nonkyc_lost_orders_round_budget", default=None)
 
@@ -74,6 +75,9 @@ class NonkycExchange(ExchangePyBase):
     # The fill watermark is saved as an entry of that list and not under a key of its own: builds without it hand every
     # other key to the order tracker, which fails on anything but an order. In the list they take it for a trade id.
     _FILLS_WATERMARK_STATE_PREFIX = "fills-watermark:"
+    # The recorder keeps the numbers of a fill in 64 bits, prices and quantities with six decimals. It cannot save a
+    # larger one, and the fill is lost then. As a time in milliseconds this is the year 2262.
+    _MAX_RECORDED_NUMBER = Decimal(2 ** 63 - 1) / 10 ** 6
     _FINAL_ORDER_STATES = (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
     ENABLE_BALANCE_WS = True  # Undocumented WS methods (subscribeBalances/currentBalances/balanceUpdate).
                                # Confirmed working 2026-03-29. Auto-disables if no response within 60s.
@@ -665,15 +669,18 @@ class NonkycExchange(ExchangePyBase):
             return AddedToCostTradeFee(percent=fee_pct)
         return DeductedFromReturnsTradeFee(percent=fee_pct)
 
-    @staticmethod
-    def _extract_fee_token_and_amount(trade_data: Dict[str, Any], quote_asset: str) -> Tuple[str, Decimal]:
-        """Extract fee token and amount, respecting alternateFeeAsset if present."""
+    @classmethod
+    def _extract_fee_token_and_amount(cls, trade_data: Dict[str, Any], quote_asset: str) -> Tuple[str, Decimal]:
+        """Extract fee token and amount, respecting alternateFeeAsset if present. Raises if the fee is missing or is
+        not a number: neither means a fee of zero."""
         alt_asset = trade_data.get("alternateFeeAsset")
-        if alt_asset:
-            return alt_asset, Decimal(str(trade_data.get("alternateFee", "0")))
+        if alt_asset not in (None, ""):
+            if not isinstance(alt_asset, str) or not alt_asset.strip():
+                raise ValueError(f"its alternateFeeAsset is {alt_asset!r}")
+            return alt_asset, cls._read_number(trade_data, "alternateFee")
         # WS reports use 'tradeFee', REST uses 'fee'
-        fee_amount = trade_data.get("fee") or trade_data.get("tradeFee", "0")
-        return quote_asset, Decimal(str(fee_amount))
+        has_only_trade_fee = "tradeFee" in trade_data and trade_data.get("fee") in (None, "", 0)
+        return quote_asset, cls._read_number(trade_data, "tradeFee" if has_only_trade_fee else "fee")
 
     # NOTE: The connector reports accurate available/held balances. However, position
     # executors that create exit orders (take-profit/stop-loss) must size them from
@@ -714,13 +721,7 @@ class NonkycExchange(ExchangePyBase):
             transact_time = order_result["createdAt"] * 1e-3
             tracked_order = self._order_tracker.fetch_tracked_order(order_id)
             if tracked_order is not None:
-                self._note_reported_execution(tracked_order, order_result)
-                if order_result["id"] and tracked_order.exchange_order_id not in (None, o_id):
-                    # A message of the stream came first and named another id. This answer decides: with a wrong id every
-                    # later message about the order would be ignored (see _check_names_order).
-                    self.logger().warning(
-                        f"Order {order_id} has the exchange order id {o_id} and not {tracked_order.exchange_order_id}.")
-                    tracked_order.update_exchange_order_id(o_id)
+                o_id = await self._exchange_order_id_after_creation(tracked_order, order_result)
             self._record_api_latency("createorder", t_elapsed)
             self.logger().debug(
                 f"REST latency: createorder {trading_pair} {trade_type.name} -> "
@@ -1744,11 +1745,7 @@ class NonkycExchange(ExchangePyBase):
                 order_by_exchange_id_map[repaired_id] = order
             else:
                 unidentified_orders.append(order)
-        # A trade of an order whose exchange id is not known yet looks like a trade of somebody else. The watermark
-        # stays behind the creation of such an order, so that its trades are read again once the id is known.
-        oldest_unidentified = self._oldest_creation_time(unidentified_orders)
-        if oldest_unidentified is not None:
-            walk.watermark = min(walk.watermark, oldest_unidentified)
+        self._hold_watermark(walk, unidentified_orders)
 
         # NKC-8: /account/trades IGNORES the symbol param and returns the GLOBAL account trade
         # list, so the previous per-pair fan-out fetched N identical copies of the same list
@@ -1782,6 +1779,9 @@ class NonkycExchange(ExchangePyBase):
                     return False
                 except Exception as row_error:
                     self._set_trade_row_aside(trade, row_error)
+            # The id of an order can have been put in doubt since this poll began (see _doubt_exchange_order_id).
+            self._hold_watermark(walk, [order for order in self._order_tracker.all_fillable_orders.values()
+                                        if order.exchange_order_id == self.UNKNOWN_EXCHANGE_ORDER_ID])
             if walk.is_complete:
                 self._last_trades_poll_nonkyc_timestamp = walk.watermark
                 self._last_fills_poll_timestamp = poll_timestamp if math.isfinite(poll_timestamp) else 0.0
@@ -1818,6 +1818,13 @@ class NonkycExchange(ExchangePyBase):
             since = min(starts)
         since_ms = int(max(since, 0) * 1e3)
         return _TradeHistoryWalk(params={"since": since_ms}, since_ms=since_ms, watermark=now)
+
+    def _hold_watermark(self, walk: _TradeHistoryWalk, unidentified_orders: Iterable[InFlightOrder]):
+        """A trade of an order whose exchange id is not known looks like a trade of somebody else. The watermark stays
+        behind the creation of such an order, so that its trades are read again once the id is known."""
+        oldest_unidentified = self._oldest_creation_time(unidentified_orders)
+        if oldest_unidentified is not None:
+            walk.watermark = min(walk.watermark, oldest_unidentified)
 
     @staticmethod
     def _oldest_creation_time(orders: Iterable[InFlightOrder]) -> Optional[float]:
@@ -1887,7 +1894,7 @@ class NonkycExchange(ExchangePyBase):
         # for the trade's ACTUAL market (resolved from market.symbol) -- never fan it out
         # across every connector market, and never use the poll pair.
         if exchange_order_id not in self._exchange_order_ids:
-            raise ValueError("its order is no longer tracked, and not recorded either")
+            raise ValueError("its order is no longer tracked under this id, and not recorded either")
         if resolved_pair is None:
             raise ValueError("its market cannot be resolved")
         if self.is_confirmed_new_order_filled_event(trade_id, exchange_order_id, resolved_pair):
@@ -1939,8 +1946,9 @@ class NonkycExchange(ExchangePyBase):
         self._mark_trade_processed(trade_id)
 
     def _is_fill_recorded(self, client_order_id: str, trade_id: str) -> bool:
-        """Asks the database of the recorder for one fill, by its key. Only the recorder tells the connector about orders
-        that the tracker does not know, so there is one whenever this matters."""
+        """Asks the database of the recorder for one fill. Only the recorder tells the connector about orders that the
+        tracker does not know, so there is one whenever this matters. Raises if the trade is recorded for another
+        order."""
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.model.trade_fill import TradeFill
 
@@ -1948,10 +1956,16 @@ class NonkycExchange(ExchangePyBase):
         if recorder is None:
             return False
         with recorder.sql_manager.get_new_session() as session:
-            return session.query(TradeFill.exchange_trade_id).filter(
-                TradeFill.market == self.display_name,
-                TradeFill.order_id == client_order_id,
-                TradeFill.exchange_trade_id == trade_id).first() is not None
+            fills = session.query(TradeFill.order_id).filter(
+                TradeFill.market == self.display_name, TradeFill.exchange_trade_id == trade_id)
+            # First by the whole key. Without the order the database has to search all fills of this exchange, which is
+            # needed only for the few that are about to be recorded.
+            if fills.filter(TradeFill.order_id == client_order_id).first() is not None:
+                return True
+            other_fill = fills.first()
+        if other_fill is not None:
+            raise ValueError(f"it is recorded for the order {other_fill.order_id} already")
+        return False
 
     @staticmethod
     def _read_id(data: Dict[str, Any], field: str) -> str:
@@ -1968,14 +1982,23 @@ class NonkycExchange(ExchangePyBase):
         part then: a fill would reach the wrong order, and the right one would never get it, because its trade would
         count as processed.
         """
-        exchange_order_id = self._read_id(order_data, "id")
         client_order_id = order_data.get("userProvidedId")
-        if client_order_id not in (None, "") and str(client_order_id) != order.client_order_id:
+        names_client_order_id = client_order_id not in (None, "")
+        if names_client_order_id and str(client_order_id) != order.client_order_id:
             raise ValueError(f"it names the client order id {client_order_id}")
-        if order.exchange_order_id and order.exchange_order_id != self.UNKNOWN_EXCHANGE_ORDER_ID:
-            if exchange_order_id != str(order.exchange_order_id):
-                raise ValueError(f"it names the exchange order id {exchange_order_id} and not {order.exchange_order_id}")
-        else:
+        exchange_order_id = await self._read_exchange_order_id(order, order_data)
+        known_id = order.exchange_order_id
+        if known_id in (None, "", self.UNKNOWN_EXCHANGE_ORDER_ID, exchange_order_id):
+            return
+        if names_client_order_id and order.client_order_id in self._order_tracker.all_updatable_orders:
+            self._doubt_exchange_order_id(order, exchange_order_id)
+        raise ValueError(f"it names the exchange order id {exchange_order_id} and not {known_id}")
+
+    async def _read_exchange_order_id(self, order: InFlightOrder, order_data: Dict[str, Any]) -> str:
+        """Returns the exchange id that an answer or message about this order names. Raises if there is none, if it is
+        the id of another order, or if the market is another one."""
+        exchange_order_id = self._read_id(order_data, "id")
+        if exchange_order_id != order.exchange_order_id:
             other_order = self._order_tracker.all_fillable_orders_by_exchange_order_id.get(exchange_order_id)
             owner = (other_order.client_order_id if other_order is not None
                      else self._exchange_order_ids.get(exchange_order_id, order.client_order_id))
@@ -1985,10 +2008,11 @@ class NonkycExchange(ExchangePyBase):
             trading_pair = await self._safe_resolve_trading_pair(order_data)
             if trading_pair is not None and trading_pair != order.trading_pair:
                 raise ValueError(f"its market {trading_pair} is not the {order.trading_pair} of the order")
+        return exchange_order_id
 
     async def _is_message_about(self, order: InFlightOrder, message: Dict[str, Any]) -> bool:
-        """False if a message of the stream with the client id of this order cannot be about it. It is ignored with a log
-        line then, and the polls bring what it had to say."""
+        """False if a message of the stream with the client id of this order cannot be about it. It is ignored with a
+        log line then, and the polls bring what it had to say."""
         try:
             await self._check_names_order(order, message)
         except Exception as reason:
@@ -1999,23 +2023,28 @@ class NonkycExchange(ExchangePyBase):
         return True
 
     @classmethod
+    def _read_number(cls, data: Dict[str, Any], field: str) -> Decimal:
+        """Returns the number in a field of a trade. Raises if there is none, if it is anything but a number or a text
+        with one, or if the database cannot hold it: the order would have such a fill, and no record of it."""
+        value = data.get(field)
+        if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
+            raise ValueError(f"its {field} is {value!r}")
+        number = Decimal(str(value))
+        if not (number.is_finite() and abs(number) <= cls._MAX_RECORDED_NUMBER):
+            raise ValueError(f"its {field} is {value!r}")
+        return number
+
+    @classmethod
     def _read_trade_row(cls, trade: Dict[str, Any], quote_asset: str) -> Tuple[Decimal, Decimal, TokenAmount, float]:
         """Returns the price, the quantity, the fee and the time in seconds. Raises if one is missing or cannot be
-        right. A missing fee is not a fee of zero."""
-        price = Decimal(str(trade["price"]))
-        quantity = Decimal(str(trade["quantity"]))
-        if not (price.is_finite() and price > 0 and quantity.is_finite() and quantity > 0):
-            raise ValueError(f"its price is {price} and its quantity {quantity}")
-        fee_fields = ("alternateFee",) if trade.get("alternateFeeAsset") else ("fee", "tradeFee")
-        if all(trade.get(field) in (None, "") for field in fee_fields):
-            raise ValueError("it has no fee")
+        right."""
+        price = cls._read_number(trade, "price")
+        quantity = cls._read_number(trade, "quantity")
+        time_ms = cls._read_number(trade, "timestamp")
+        if price <= 0 or quantity <= 0 or time_ms <= 0:
+            raise ValueError(f"its price is {price}, its quantity {quantity} and its time {time_ms}")
         fee_token, fee_amount = cls._extract_fee_token_and_amount(trade, quote_asset)
-        if not fee_amount.is_finite():
-            raise ValueError(f"its fee is {fee_amount}")
-        timestamp = float(trade["timestamp"]) * 1e-3
-        if not (math.isfinite(timestamp) and timestamp > 0):
-            raise ValueError(f"its time is {trade['timestamp']}")
-        return price, quantity, TokenAmount(amount=fee_amount, token=fee_token), timestamp
+        return price, quantity, TokenAmount(amount=fee_amount, token=fee_token), float(time_ms) * 1e-3
 
     def _trade_update_from_report(self, report: Dict[str, Any], order: InFlightOrder) -> Optional[TradeUpdate]:
         """The fill of the order that a trade report of the stream describes. None if the report cannot be used, for
@@ -2056,6 +2085,11 @@ class NonkycExchange(ExchangePyBase):
         # The tracker would keep a quantity that is too large for good. A trade it already has changes nothing. The
         # unit of the amount of a market buy is not verified, so such an order gives no bound.
         if trade_id not in order.order_fills:
+            # The tracker compares a trade only with the fills of its own order. The list has an end, the fills of the
+            # orders it still knows are complete.
+            if self._is_trade_processed(trade_id) or any(
+                    trade_id in other.order_fills for other in self._order_tracker.all_fillable_orders.values()):
+                raise ValueError("it is recorded for another order already")
             executed = order.executed_amount_base + unapplied_quantity + quantity
             is_market_buy = order.order_type is OrderType.MARKET and order.trade_type is TradeType.BUY
             if self._is_more(executed, order.amount, order.trading_pair) and not is_market_buy:
@@ -2152,8 +2186,11 @@ class NonkycExchange(ExchangePyBase):
         if not self._are_fills_missing(order, new_state, order_data):
             return
         try:
-            for trade_update in await self._fetch_trade_updates_for_order(order):
+            trade_updates = await self._fetch_trade_updates_for_order(order)
+            fills_before = set(order.order_fills)
+            for trade_update in trade_updates:
                 self._order_tracker.process_trade_update(trade_update)
+            self._mark_new_fills_processed(order, fills_before)
         except asyncio.CancelledError:
             raise
         except Exception as request_error:
@@ -2188,12 +2225,34 @@ class NonkycExchange(ExchangePyBase):
             return []
         return await self._fetch_trade_updates_for_order(order)
 
+    async def _update_orders_fills(self, orders: List[InFlightOrder]):
+        fills_before = {order.client_order_id: set(order.order_fills) for order in orders}
+        try:
+            await super()._update_orders_fills(orders)
+        finally:
+            for order in orders:
+                self._mark_new_fills_processed(order, fills_before[order.client_order_id])
+
+    def _mark_new_fills_processed(self, order: InFlightOrder, fills_before: set):
+        """After a request for the trades of one order: no other order may get them any more. The old fills are left
+        out, because one that has left the list already would push a newer one out of it."""
+        for trade_id in order.order_fills:
+            if trade_id not in fills_before:
+                self._mark_trade_processed(trade_id)
+
+    async def _cancel_lost_orders(self):
+        # The first step of a round of the loop of the lost orders. The answer to a cancel can lead to a request for
+        # trades too. _update_lost_orders_status is the second step and ends the round.
+        _lost_orders_round_budget.set(_TradePageBudget())
+        await super()._cancel_lost_orders()
+
     async def _update_lost_orders_status(self):
-        token = _lost_orders_round_budget.set(_TradePageBudget())
+        if _lost_orders_round_budget.get() is None:
+            _lost_orders_round_budget.set(_TradePageBudget())
         try:
             await super()._update_lost_orders_status()
         finally:
-            _lost_orders_round_budget.reset(token)
+            _lost_orders_round_budget.set(None)
 
     async def _fetch_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         """The fills of the order that the pages left of this cycle contain. What was not read is asked for in the next
@@ -2242,13 +2301,18 @@ class NonkycExchange(ExchangePyBase):
                     except Exception as row_error:
                         self._set_trade_row_aside(trade, row_error)
 
+            if str(order.exchange_order_id) != exchange_order_id:
+                # Meanwhile the id was put in doubt. These may be the trades of another order.
+                self._order_fill_walks.pop(order.client_order_id, None)
+                return []
+
         # While the pages are read, the stream can deliver other fills of the order. So the quantities are compared with
         # what is left of it only now. Nothing waits from here on until the caller has applied the fills.
         trade_updates: Dict[str, TradeUpdate] = {}
         for trade, resolved_pair in rows:
             try:
-                # New trades push the others down, so a page can repeat rows. The tracker skips the trades that the order
-                # already has (dedupe by exchange trade id).
+                # New trades push the others down, so a page can repeat rows. The tracker skips the trades that the
+                # order already has (dedupe by exchange trade id).
                 if self._read_id(trade, "id") in trade_updates:
                     continue
                 unapplied_quantity = sum(
@@ -2263,17 +2327,53 @@ class NonkycExchange(ExchangePyBase):
     def _repair_unknown_exchange_order_id(self, tracked_order: InFlightOrder, exchange_order_id: Any) -> None:
         """NKC-1(b): overwrite the "UNKNOWN" placement sentinel with the real exchange id carried by
         a later WS/REST update. InFlightOrder.update_with_order_update only repairs a None id, so
-        the sentinel would otherwise stick forever and keep poisoning the REST status poll."""
+        the sentinel would otherwise stick forever and keep poisoning the REST status poll.
+
+        A None id is set here too. The tracker sets it only later, in a task of its own, and never for a lost order.
+        Until then nobody could see that the next message, or the answer to the creation, names another id."""
         if exchange_order_id is None:
             return
         exchange_order_id = str(exchange_order_id)
         if not exchange_order_id or exchange_order_id == self.UNKNOWN_EXCHANGE_ORDER_ID:
             return
-        if tracked_order.exchange_order_id == self.UNKNOWN_EXCHANGE_ORDER_ID:
+        if tracked_order.exchange_order_id is None:
             tracked_order.update_exchange_order_id(exchange_order_id)
+        elif tracked_order.exchange_order_id == self.UNKNOWN_EXCHANGE_ORDER_ID:
+            tracked_order.update_exchange_order_id(exchange_order_id)
+            # The recorder tells the connector about an order when it is created, and this one was created without its
+            # id. A trade that comes after the tracker has forgotten the order would look like one of somebody else.
+            self._exchange_order_ids[exchange_order_id] = tracked_order.client_order_id
             self.logger().info(
                 f"Repaired exchange order id for {tracked_order.client_order_id}: "
                 f"{self.UNKNOWN_EXCHANGE_ORDER_ID} -> {exchange_order_id}")
+
+    def _doubt_exchange_order_id(self, order: InFlightOrder, other_id: str):
+        """Two sources name different exchange ids for the order, and nobody can say which of them is wrong. With a
+        wrong id every right message would be ignored, and trades of another order would be taken for its own. So the id
+        counts as unknown again: it is looked up by the client order id, unless the next message names it before."""
+        self.logger().warning(
+            f"Order {order.client_order_id} has the exchange order id {order.exchange_order_id}, but {other_id} is "
+            f"named for it too. The id is looked up by the client order id.")
+        if self._exchange_order_ids.get(order.exchange_order_id) == order.client_order_id:
+            del self._exchange_order_ids[order.exchange_order_id]
+        self._order_fill_walks.pop(order.client_order_id, None)
+        order.update_exchange_order_id(self.UNKNOWN_EXCHANGE_ORDER_ID)
+
+    async def _exchange_order_id_after_creation(self, order: InFlightOrder, answer: Dict[str, Any]) -> str:
+        """The exchange id of the order once its creation is answered. A message of the stream can have come first and
+        named another id, and the answer can name none, or the one of another order."""
+        try:
+            exchange_order_id = await self._read_exchange_order_id(order, answer)
+            if order.exchange_order_id in (None, "", self.UNKNOWN_EXCHANGE_ORDER_ID, exchange_order_id):
+                self._repair_unknown_exchange_order_id(order, exchange_order_id)
+                self._note_reported_execution(order, answer)
+            else:
+                self._doubt_exchange_order_id(order, exchange_order_id)
+        except Exception as reason:
+            self.logger().warning(
+                f"The answer to the creation of order {order.client_order_id} does not say its exchange order id "
+                f"({reason!r}): {answer}")
+        return order.exchange_order_id or self.UNKNOWN_EXCHANGE_ORDER_ID
 
     async def _resolve_unknown_exchange_order_id(self, order: InFlightOrder) -> Optional[str]:
         """NKC-1(c): resolve an order stuck on the "UNKNOWN" placement sentinel to its real exchange
@@ -2355,9 +2455,6 @@ class NonkycExchange(ExchangePyBase):
 
         raw_status = updated_order_data["status"]
         new_state = self._order_state_for_status(raw_status, tracked_order.client_order_id, "rest")
-        if new_state in self._FINAL_ORDER_STATES and tracked_order.exchange_order_id is None:
-            # Its fills cannot be found without the id, and the tracker does not store it for a lost order.
-            tracked_order.update_exchange_order_id(str(updated_order_data["id"]))
         await self._recover_missing_fills(tracked_order, new_state, updated_order_data)
         new_state = self._state_unless_fills_missing(tracked_order, new_state, updated_order_data)
 
