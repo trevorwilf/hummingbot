@@ -333,8 +333,8 @@ class StrategyV2Base(StrategyPyBase):
         self._stopped_executors: Dict[str, List] = {}
         # How each controller has booked its last fills, by controller ID (see ControllerBase.finish)
         self.controller_bookings: Dict[str, Dict[str, Any]] = {}
-        # What these bookings go by, by controller ID (see _read_stopped_executors)
-        self._booked_reports: Dict[str, Tuple[List[ExecutorInfo], List[Dict[str, str]], List[str]]] = {}
+        # What these bookings go by, by controller ID (see _read_what_to_book)
+        self._booked_reports: Dict[str, Tuple[List[ExecutorInfo], List[Dict[str, Any]], List[str], Any]] = {}
         self.mqtt_enabled = False
         self._pub: Optional[ETopicPublisher] = None
 
@@ -445,11 +445,25 @@ class StrategyV2Base(StrategyPyBase):
     def is_startup_ready(self) -> bool:
         return self._startup_gate.is_set()
 
+    def begin_stop(self):
+        """
+        From now on no new action is carried out, and a running executor places no order. TradingCore calls this in the
+        moment in which a stop is asked for, because on_stop() begins later: in a task of its own, and after a stop that
+        is still running. It can be called again.
+        """
+        self._is_stop_triggered = True
+        if self.listen_to_executor_actions_task:
+            self.listen_to_executor_actions_task.cancel()
+        # An executor that has no order at this moment would place one before the orchestrator stops it
+        for executors in self.executor_orchestrator.active_executors.values():
+            for executor in executors:
+                executor.is_paused = True
+
     async def on_stop(self):
         """
         Called when the strategy is stopped. Every step relies on the ones before it:
 
-        1. From the first moment on, no new action is carried out, and a running executor places no order.
+        1. From the first moment on, no new action is carried out, and a running executor places no order (begin_stop).
         2. The control loop of every controller ends.
         3. The executors stop, and their orders are cancelled.
         4. Every controller gets the final information about its executors, and books what they have filled.
@@ -458,14 +472,7 @@ class StrategyV2Base(StrategyPyBase):
         A stop can be interrupted before it has finished. The next one calls this again, and it does what is left.
         An order can still fill after this, until its connector is gone (see book_late_fills).
         """
-        self._is_stop_triggered = True
-        if self.listen_to_executor_actions_task:
-            self.listen_to_executor_actions_task.cancel()
-        # An executor that has no order at this moment would place one while the control loops of the controllers end
-        for executors in self.executor_orchestrator.active_executors.values():
-            for executor in executors:
-                executor.is_paused = True
-
+        self.begin_stop()
         await self._end_control_loops()
 
         # Executors may still need to place position-closing orders during shutdown.
@@ -567,8 +574,8 @@ class StrategyV2Base(StrategyPyBase):
         for controller_id, controller in list(self.controllers.items()):
             if controller_id in self.controller_bookings:
                 continue
-            reports = self._booked_reports[controller_id] = self._read_stopped_executors(controller_id)
-            executors_info, unresolved_orders, errors = reports
+            reports = self._booked_reports[controller_id] = self._read_what_to_book(controller_id, controller)
+            executors_info, unresolved_orders, errors, _ = reports
             errors = list(errors) if controller.keeps_books else []
             try:
                 booking = controller.finish(executors_info, unresolved_orders)
@@ -586,8 +593,8 @@ class StrategyV2Base(StrategyPyBase):
         """
         An order can fill until its connector is gone: while the rest of the orders are cancelled, and while the
         connectors are closed. TradingCore calls this after each of these steps. It brings the rows of the executors and
-        their positions up to date, and every controller that has finished and keeps books repeats its booking, if its
-        executors report something new. Without that, this changes nothing.
+        their positions up to date, and every controller that has finished and keeps books repeats its booking, if there
+        is something new for it. Without that, this changes nothing.
         """
         self.executor_orchestrator.store_late_fills()
         for controller_id, controller in list(self.controllers.items()):
@@ -595,11 +602,11 @@ class StrategyV2Base(StrategyPyBase):
             # If an executor could not be read, nobody knows how much of it is booked. That is in the result already.
             if not controller.keeps_books or earlier_reports is None or earlier_reports[2]:
                 continue
-            reports = self._read_stopped_executors(controller_id)
+            reports = self._read_what_to_book(controller_id, controller)
             if reports == earlier_reports:
                 continue
             self._booked_reports[controller_id] = reports
-            executors_info, unresolved_orders, errors = reports
+            executors_info, unresolved_orders, errors, _ = reports
             earlier = booking = self.controller_bookings[controller_id]
             reasons = [earlier["reason"], *errors]
             if not errors:
@@ -620,9 +627,14 @@ class StrategyV2Base(StrategyPyBase):
         """Nothing can fill any more, because the connectors are gone. TradingCore calls this at the end of a stop."""
         self.executor_orchestrator.stop_awaiting_late_fills()
 
-    def _read_stopped_executors(self, controller_id: str) -> Tuple[List[ExecutorInfo], List[Dict[str, str]], List[str]]:
-        """What the executors of a controller report, which of their orders can still fill, and who cannot be read."""
-        executors_info, unresolved_orders, errors = [], [], []
+    def _read_what_to_book(
+            self, controller_id: str, controller: ControllerBase
+    ) -> Tuple[List[ExecutorInfo], List[Dict[str, Any]], List[str], Any]:
+        """
+        What the executors of a controller report, which of their orders can still fill, what cannot be read, and what
+        the controller itself knows of the orders of an earlier run.
+        """
+        executors_info, unresolved_orders, errors, earlier_orders = [], [], [], None
         for executor in self._stopped_executors.get(controller_id, []):
             try:
                 executor._attach_missed_orders()  # it also takes note of a fill that came after the executor ended
@@ -633,10 +645,16 @@ class StrategyV2Base(StrategyPyBase):
                     f"What executor {executor.config.id} of controller {controller_id} has filled cannot be read.",
                     exc_info=True)
                 errors.append(f"executor {executor.config.id} cannot be read: {e!r}")
-        return executors_info, unresolved_orders, errors
+        try:
+            earlier_orders = controller.read_earlier_orders()
+        except Exception as e:
+            self.logger().error(
+                f"The orders of an earlier run of controller {controller_id} cannot be read.", exc_info=True)
+            errors.append(f"the orders of an earlier run cannot be read: {e!r}")
+        return executors_info, unresolved_orders, errors, earlier_orders
 
     @staticmethod
-    def _orders_left_open(executor) -> List[Dict[str, str]]:
+    def _orders_left_open(executor) -> List[Dict[str, Any]]:
         """The orders of an executor that can still fill, each with what is known to have filled of it."""
         order = getattr(executor, "_order", None)  # the one order that an order executor has at a time
         left_open = []
@@ -649,6 +667,7 @@ class StrategyV2Base(StrategyPyBase):
                     "executor_id": executor.config.id,
                     "filled_base": str(known.executed_amount_base),
                     "filled_quote": str(known.executed_amount_quote),
+                    "trade_ids": [] if known.order is None else list(known.order.order_fills),
                 })
         return left_open
 
@@ -1161,7 +1180,8 @@ class StrategyV2Base(StrategyPyBase):
 
     def store_actions_proposal(self) -> List[StoreExecutorAction]:
         """
-        Create a list of actions to store the executors that have been stopped.
+        Create a list of actions to store the executors that have been stopped. One that its controller still has to book
+        waits: once it is stored, no report has it any more.
         """
         potential_executors_to_store = self.filter_executors(
             executors=self.get_all_executors(),
@@ -1169,8 +1189,21 @@ class StrategyV2Base(StrategyPyBase):
         sorted_executors = sorted(potential_executors_to_store, key=lambda x: x.timestamp, reverse=True)
         if len(sorted_executors) > self.closed_executors_buffer:
             return [StoreExecutorAction(executor_id=executor.id, controller_id=executor.controller_id) for executor in
-                    sorted_executors[self.closed_executors_buffer:]]
+                    sorted_executors[self.closed_executors_buffer:] if self._is_booked(executor)]
         return []
+
+    def _is_booked(self, executor: ExecutorInfo) -> bool:
+        """False if the controller keeps books and they lack something of this executor, or if it cannot say so."""
+        controller = self.controllers.get(executor.controller_id)
+        if controller is None or not controller.keeps_books:
+            return True
+        try:
+            return bool(controller.has_booked(executor))
+        except Exception:
+            self.logger().error(
+                f"Controller {executor.controller_id} cannot say whether it has booked executor {executor.id}. The "
+                f"executor stays in the reports.", exc_info=True)
+            return False
 
     def get_executors_by_controller(self, controller_id: str) -> List[ExecutorInfo]:
         """Get executors for a specific controller from the unified reports."""

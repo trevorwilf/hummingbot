@@ -6,7 +6,7 @@ import uuid
 from collections import deque
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import PositionAction, PositionMode, PriceType, TradeType
@@ -813,12 +813,13 @@ class ExecutorOrchestrator:
                 self.logger().error(
                     f"What executor {executor_id} traded at last is missing from the stored positions.", exc_info=error)
             self._stored_positions = dict(self.positions_held)
-            self.store_all_positions()
+            not_stored = self.store_all_positions()
             for controller_id, executors_list in late_executors.items():
                 for executor in executors_list:
                     try:
                         MarketsRecorder.get_instance().store_or_update_executor(executor)
-                        self._stored_orders[self._executor_id(executor)] = executor._held_position_orders
+                        if controller_id not in not_stored:  # the next call tries both again
+                            self._stored_orders[self._executor_id(executor)] = executor._held_position_orders
                     except Exception:
                         self.logger().error(
                             f"Failed to store what executor {self._executor_id(executor)} for controller "
@@ -897,11 +898,17 @@ class ExecutorOrchestrator:
         """The price a position is valued at, or None if there is none."""
         return self._get_market_price(position.connector_name, position.trading_pair)
 
-    def store_all_positions(self):
+    def store_all_positions(self) -> Set[str]:
         """
-        Store or update all positions in the database. There is no second try, so the log names what a
-        position that cannot be written says.
+        Store or update all positions in the database. At a stop there is no second try, unless a late fill
+        brings one, so the log names what a position that cannot be written says.
+
+        :return: The IDs of the controllers with such a position.
         """
+        not_stored = set()
+        now = self.strategy.current_timestamp
+        if not math.isfinite(now):
+            now = time.time()  # the clock has let go of the strategy already, and a fill came after that
         for controller_id, positions_list in self.positions_held.items():
             if controller_id is None:
                 self.logger().warning(f"Skipping {len(positions_list)} position(s) with no controller_id")
@@ -937,7 +944,7 @@ class ExecutorOrchestrator:
                         connector_name=position_summary.connector_name,
                         trading_pair=position_summary.trading_pair,
                         side=side.name,
-                        timestamp=int(self.strategy.current_timestamp * 1e3),
+                        timestamp=int(now * 1e3),
                         volume_traded_quote=position_summary.volume_traded_quote,
                         amount=position_summary.amount,
                         breakeven_price=position_summary.breakeven_price,
@@ -949,6 +956,7 @@ class ExecutorOrchestrator:
                     stored_id = MarketsRecorder.get_instance().update_or_store_position(position_record)
                     position.stored_id = stored_id or row_id
                 except Exception:
+                    not_stored.add(controller_id)
                     self.logger().error(
                         f"Failed to store position {position.connector_name}.{position.trading_pair} "
                         f"for controller {controller_id}. Not stored: net amount {position.net_amount_base} at "
@@ -958,6 +966,7 @@ class ExecutorOrchestrator:
 
         # Clear all positions after storing (avoid modifying list while iterating)
         self.positions_held.clear()
+        return not_stored
 
     def store_all_executors(self):
         """Store every executor and drop it. There is no second try, so the log names each one that is not stored."""

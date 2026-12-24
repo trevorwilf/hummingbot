@@ -69,7 +69,7 @@ class StopRecord:
     # How each controller has booked its last fills, by controller ID. The result is "booked", "nothing_to_book", or
     # "failed" with a reason. unresolved_orders are those that could still be open when it booked last, which is again
     # after each of the later steps in which an order has filled or ended, until the connectors are gone. What they fill
-    # after that is not in the books. unavailable_fees, if there are any, names the executors with an estimated fee.
+    # after that is not in the books yet. unavailable_fees, if there are any, names the executors with an estimated fee.
     bookings: Dict[str, Any] = field(default_factory=dict)
     # What went wrong, by the step in which it did
     errors: Dict[str, str] = field(default_factory=dict)
@@ -778,6 +778,15 @@ class TradingCore:
         self.stop_count += 1
         self._announced_stops.add(stop)
         stop.add_done_callback(self._announced_stops.discard)
+        self._begin_strategy_stop()
+
+    def _begin_strategy_stop(self):
+        """The strategy places no order any more from here on, although its stop hook is called later."""
+        if isinstance(self.strategy, StrategyV2Base):
+            try:
+                self.strategy.begin_stop()
+            except Exception as e:  # the hook does the same again
+                self.logger().error(f"The strategy cannot be told that the stop has begun: {e}", exc_info=True)
 
     @asynccontextmanager
     async def stopping(self) -> AsyncIterator[StopRecord]:
@@ -788,6 +797,7 @@ class TradingCore:
         if asyncio.current_task() not in self._announced_stops:
             self.stop_count += 1
         self._stop_requests += 1
+        self._begin_strategy_stop()  # not every stop is announced, and a start can have made the strategy since
         try:
             async with self._stop_lock:
                 if self.stop_record is None:

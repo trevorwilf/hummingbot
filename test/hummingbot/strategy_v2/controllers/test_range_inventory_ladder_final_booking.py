@@ -32,6 +32,7 @@ from hummingbot.connector.client_order_tracker import ClientOrderTracker  # noqa
 from hummingbot.connector.exchange_base import ExchangeBase  # noqa: E402
 from hummingbot.connector.markets_recorder import MarketsRecorder  # noqa: E402
 from hummingbot.connector.trading_rule import TradingRule  # noqa: E402
+from hummingbot.core.clock import Clock, ClockMode  # noqa: E402
 from hummingbot.core.data_type.cancellation_result import CancellationResult  # noqa: E402
 from hummingbot.core.data_type.common import OrderType, TradeType  # noqa: E402
 from hummingbot.core.data_type.in_flight_order import (  # noqa: E402
@@ -241,6 +242,31 @@ class LadderStopTestCase(IsolatedAsyncioWrapperTestCase):
             await ladder.update_processed_data()  # it reads its files, or makes them
         return ladders[0]
 
+    async def leave_an_order_open(self, ladder_id="ladder"):
+        """A run that ends with an open order. 0.4 of it has filled and is booked."""
+        self.refill_wallet()
+        await self.start_bot(ladder_id)
+        await self.a_rung(ladder_id)
+        self.exchange.fill("OID-1", "0.4")
+        await self.stop_without_an_answer()
+        self.assert_on_disk("0.4", "259.96", fills=1, ladder_id=ladder_id)
+
+    async def restart_bot(self, ladder_id="ladder", prepare=lambda ladder: None) -> RangeInventoryLadderController:
+        """The next run. Its connector takes over the orders that the run before has left open."""
+        tracker, placed = self.exchange.tracker, self.exchange.placed
+        saved = {order_id: order.to_json() for order_id, order in tracker.all_updatable_orders.items()}
+
+        def take_over(ladder):
+            self.exchange.placed.update(placed)  # no other order gets the same ID
+            self.exchange.tracker.restore_tracking_states(saved)
+            prepare(ladder)
+
+        return await self.start_bot(ladder_id, prepare=take_over)
+
+    def without_a_price(self, ladder):
+        """For start_bot: the ladder waits for a price, and reads its files only then."""
+        self.exchange.get_price_by_type = lambda trading_pair, price_type: Decimal("NaN")
+
     def a_ladder(self, ladder_id) -> RangeInventoryLadderController:
         ladder = RangeInventoryLadderController(
             RangeInventoryLadderConfig(
@@ -428,12 +454,14 @@ class TestWhatTheLadderBooks(LadderStopTestCase):
         self.assertEqual(before, self.files())
 
     async def test_a_fee_that_cannot_be_converted_is_named(self):
-        """The books need a number. It is the estimate of the ladder, but not less than the known part of the fee."""
+        """The books need a number. It is the estimate of the ladder, but not less than the known part of the fee. The
+        state goes on saying which numbers are not the whole fee, also after the next run."""
         unknown, known = TokenAmount("SOL", Decimal("0.001")), TokenAmount("USDT", Decimal("0.04"))
-        for ladder_id, fee_rate, fee, quote in (
-                ("nothing-is-known", "0.01", [unknown], "259.6"),
-                ("a-part-is-known", "0.01", [unknown, known], "259.6"),
-                ("there-is-no-estimate", "0", [unknown, known], "259.96"),
+        for ladder_id, fee_rate, fee, quote, booked_fee in (
+                ("nothing-is-known", "0.01", [unknown], "259.6", "0.4"),
+                ("a-part-is-known", "0.01", [unknown, known], "259.6", "0.4"),
+                ("there-is-no-estimate", "0", [unknown, known], "259.96", "0.04"),
+                ("nothing-is-known-or-estimated", "0", [unknown], "260", "0"),
         ):
             with self.subTest(ladder_id), \
                     patch.object(TradeFeeBase, "_get_exchange_rate", side_effect=ValueError("no rate")):
@@ -450,6 +478,19 @@ class TestWhatTheLadderBooks(LadderStopTestCase):
                     {ladder_id: {**BOOKED, "unavailable_fees": [executor.config.id]}},
                     self.strategy.controller_bookings)
                 self.assert_on_disk("0.4", quote, fills=1, ladder_id=ladder_id)
+                before = self.files(ladder_id)
+                self.assertEqual(
+                    {**NOTHING_TO_BOOK, "unavailable_fees": [executor.config.id]},
+                    ladder.book_late_fills(ladder.executors_info, ladder.unresolved_orders))
+                self.assertEqual(before, self.files(ladder_id))
+
+                for _ in range(2):
+                    fees = self.read(ladder_id)[0]["unavailable_fees"]
+                    self.assertEqual(
+                        {executor.config.id: Decimal(booked_fee)}, {key: Decimal(value) for key, value in fees.items()})
+                    await self.start_bot(ladder_id)
+                    await self.strategy.on_stop()
+                    self.assertEqual({ladder_id: NOTHING_TO_BOOK}, self.strategy.controller_bookings)
 
     async def test_what_was_booked_before_the_stop_is_not_booked_again(self):
         ladder = await self.start_bot()
@@ -515,6 +556,35 @@ class TestWhatTheLadderBooks(LadderStopTestCase):
         self.assertEqual({"ladder": BOOKED}, self.strategy.controller_bookings)
         self.assert_on_disk("0.5", "249.92", fills=2)
 
+    async def test_an_executor_is_archived_only_when_the_ladder_has_booked_it(self):
+        """No report has it after that. A ladder that was stopped alone does not book what fills after its own stop."""
+        for ladder_id, is_stopped_alone in (("runs", False), ("stopped-alone", True)):
+            with self.subTest(ladder_id):
+                self.refill_wallet()
+                ladder = await self.start_bot(ladder_id)
+                executor = await self.a_rung(ladder_id)
+                if is_stopped_alone:
+                    ladder.stop()
+                    await self.wait_until(ladder.control_loop_task.done)
+                executor.early_stop()
+                await self.wait_until(lambda: executor.is_closed)
+                self.exchange.fill("OID-1", "0.4")
+                self.strategy.update_executors_info()
+                if not is_stopped_alone:
+                    await ladder.update_processed_data()
+
+                self.strategy.closed_executors_buffer = 0
+                self.strategy._set_current_timestamp(2000.0)  # it does not wait for a late fill any more
+                orchestrator = self.strategy.executor_orchestrator
+                orchestrator.execute_actions(self.strategy.store_actions_proposal())
+
+                self.assertEqual([executor] if is_stopped_alone else [], orchestrator.active_executors[ladder_id])
+                await self.strategy.on_stop()
+                self.assertEqual(
+                    {ladder_id: BOOKED if is_stopped_alone else NOTHING_TO_BOOK}, self.strategy.controller_bookings)
+                self.assert_on_disk("0.4", "259.96", fills=1, ladder_id=ladder_id)
+                self.assert_in_the_database(ladder_id, "0.4")
+
 
 class TestAnOrderThatIsLeftOpen(LadderStopTestCase):
     async def test_its_partial_fill_is_booked_and_the_next_start_names_it(self):
@@ -528,7 +598,7 @@ class TestAnOrderThatIsLeftOpen(LadderStopTestCase):
         self.assertEqual(("booked", None), (booking["result"], booking["reason"]))
         self.assertEqual(
             [{"connector": "binance", "order_id": "OID-1", "executor_id": "rung of ladder",
-              "filled_base": Decimal("0.4"), "filled_quote": Decimal("40"),
+              "filled_base": Decimal("0.4"), "filled_quote": Decimal("40"), "trade_ids": ["T1-OID-1"],
               "booked_base": Decimal("0.4"), "booked_quote": Decimal("40"), "booked_fees": Decimal("0.04")}],
             self.with_numbers(booking["unresolved_orders"]))
         self.assert_on_disk("0.4", "259.96", fills=1)
@@ -627,6 +697,147 @@ class TestAnOrderThatIsLeftOpen(LadderStopTestCase):
         self.assertEqual("booked", first["result"])
         self.assertEqual({**first, "result": "nothing_to_book"}, second)
         self.assertEqual(before, self.files())
+
+
+class TestAnOrderOfTheRunBefore(LadderStopTestCase):
+    """The connector takes over an order that was left open, and no executor has it. What it fills is booked when the
+    bot stops, under the executor that it had. TestTheRecordOfTheStop has the later steps of a stop."""
+
+    async def test_a_sale(self):
+        ladder = await self.start_bot()
+        purchase = await self.a_rung()
+        self.exchange.fill("OID-1", "1")
+        self.exchange.update("OID-1", OrderState.FILLED)
+        await self.wait_until(lambda: purchase.is_closed)
+        await self.a_cycle(ladder)
+        await self.a_rung(side=TradeType.SELL)
+        self.exchange.fill("OID-2", "0.4")
+        await self.stop_without_an_answer()
+        self.assert_on_disk("0.6", "239.92", fills=2)
+
+        await self.restart_bot()
+        self.exchange.fill("OID-2", "0.2")
+        await self.strategy.on_stop()
+
+        self.assertEqual("booked", self.strategy.controller_bookings["ladder"]["result"])
+        self.assert_on_disk("0.4", "259.88", fills=3)
+
+    async def test_a_fee_that_cannot_be_converted(self):
+        await self.leave_an_order_open()
+        await self.restart_bot()
+        self.exchange.fee = [TokenAmount("SOL", Decimal("0.001"))]
+
+        with patch.object(TradeFeeBase, "_get_exchange_rate", side_effect=ValueError("no rate")):
+            self.exchange.fill("OID-1", "0.2")
+            await self.strategy.on_stop()
+
+        self.assertEqual(["rung of ladder"], self.strategy.controller_bookings["ladder"]["unavailable_fees"])
+        self.assert_on_disk("0.6", "239.76", fills=2)  # the estimate is 1% of 20 USDT
+        self.assertEqual({"rung of ladder": Decimal("0.24")}, {
+            key: Decimal(value) for key, value in self.read()[0]["unavailable_fees"].items()})
+
+    async def test_a_loss_that_the_ledger_has_taken_from_the_wallet_is_not_booked_again(self):
+        """While the bot runs, the order costs money that no executor accounts for. If the wallet has nothing else, the
+        ladder corrects its ledger. The credit for that can expire long before the order is booked."""
+        for ladder_id, expiry in (("credit", 600), ("no-credit-any-more", 0)):
+            with self.subTest(ladder_id):
+                def prepare(ladder):
+                    self.wallet["USDT"] = Decimal("259.96")
+                    ladder.config.ledger_overclaim_reanchor_seconds = 0
+                    ladder.config.reanchor_offset_expiry_seconds = expiry
+
+                await self.leave_an_order_open(ladder_id)
+                ladder = await self.restart_bot(ladder_id, prepare)
+                self.exchange.fill("OID-1", "0.2")
+                for _ in range(2):
+                    await self.a_cycle(ladder)
+                state, _ = self.read(ladder_id)
+                self.assertEqual(("0.4", "239.92"), (state["owned_base"], state["owned_quote"]))
+
+                await self.strategy.on_stop()
+
+                self.assertEqual("booked", self.strategy.controller_bookings[ladder_id]["result"])
+                self.assert_on_disk("0.6", "239.92", fills=2, ladder_id=ladder_id)
+
+    async def test_a_fund_that_is_seeded_again_does_not_have_it(self):
+        """The new fund is made from the balance that is available, so neither the money in the order nor what it buys
+        is a part of it. The order is still named."""
+        await self.leave_an_order_open()
+        left_open, = self.strategy.controller_bookings["ladder"]["unresolved_orders"]
+        del left_open["trade_ids"]
+
+        for _ in range(2):
+            await self.restart_bot(
+                prepare=lambda ladder: setattr(ladder.config, "reseed_fund_from_wallet_once", True))
+            self.exchange.fill("OID-1", "0.2")
+            await self.strategy.on_stop()
+
+            self.assertEqual(
+                {"ladder": {**NOTHING_TO_BOOK, "unresolved_orders": [left_open]}}, self.strategy.controller_bookings)
+            state, _ = self.read()
+            self.assertEqual(
+                (0, 300, [left_open]),
+                (Decimal(state["owned_base"]), Decimal(state["owned_quote"]), state["unresolved_orders"]))
+
+    async def test_an_entry_that_cannot_be_read_is_set_aside(self):
+        await self.leave_an_order_open()
+        state, _ = self.read()
+        unreadable = {"order_id": "OID-9", "filled_base": "?"}
+        state["unresolved_orders"].append(unreadable)
+        (self.directory / "ladder.json").write_text(json.dumps(state))
+
+        with self.assertLogs(RangeInventoryLadderController.logger(), "ERROR") as logs:
+            await self.restart_bot()
+        self.assertEqual(1, len([line for line in logs.output if "OID-9" in line]))
+        self.exchange.fill("OID-1", "0.2")
+        await self.strategy.on_stop()
+
+        state, _ = self.read()
+        self.assertEqual(["OID-1"], [order["order_id"] for order in state["unresolved_orders"]])
+        self.assertEqual([unreadable], state["unreadable_orders"])
+        self.assert_on_disk("0.6", "239.92", fills=2)
+
+    async def test_a_ladder_that_never_had_a_price_books_it_too(self):
+        """It has not read its state before the stop. The connector can have let go of the order by then."""
+        for ladder_id, left_open in (("still-open", ["OID-1"]), ("gone", [])):
+            with self.subTest(ladder_id):
+                await self.leave_an_order_open(ladder_id)
+                await self.restart_bot(ladder_id, prepare=self.without_a_price)
+                await self.sleep(0.01)  # its control loop begins
+                self.exchange.fill("OID-1", "0.2")
+                if not left_open:
+                    await self.exchange.update("OID-1", OrderState.CANCELED)
+                    self.exchange.tracker._cached_orders.clear()
+
+                await self.strategy.on_stop()
+
+                booking = self.strategy.controller_bookings[ladder_id]
+                self.assertEqual(("booked", None), (booking["result"], booking["reason"]))
+                self.assertEqual(left_open, [order["order_id"] for order in booking["unresolved_orders"]])
+                self.assertEqual(booking["unresolved_orders"], self.read(ladder_id)[0]["unresolved_orders"])
+                self.assert_on_disk("0.6", "239.92", fills=2, ladder_id=ladder_id)
+
+    async def test_a_state_that_cannot_be_read_at_the_stop(self):
+        """It stays where it is. The next start sets it aside, as it always did."""
+        await self.leave_an_order_open()
+        _, journal = self.files()
+        (self.directory / "ladder.json").write_bytes(b"{broken")
+        await self.start_bot(prepare=self.without_a_price)
+
+        await self.strategy.on_stop()
+
+        booking = self.strategy.controller_bookings["ladder"]
+        self.assertEqual(("failed", []), (booking["result"], booking["unresolved_orders"]))
+        self.assertIn("the state could not be read (JSONDecodeError(", booking["reason"])
+        self.assertEqual([b"{broken", journal], self.files())
+
+    async def test_a_new_ladder_that_never_had_a_price(self):
+        await self.start_bot(prepare=self.without_a_price)
+
+        await self.strategy.on_stop()
+
+        self.assertEqual({"ladder": NOTHING_TO_BOOK}, self.strategy.controller_bookings)
+        self.assertEqual([], list(self.directory.iterdir()))
 
 
 class TestTheStepsOfAStop(LadderStopTestCase):
@@ -897,14 +1108,23 @@ class TestTheRecordOfTheStop(LadderStopTestCase):
         """A core that runs the strategy, and a ladder with an open order."""
         self.refill_wallet()
         await self.start_bot(ladder_id)
+        core = self.a_core()
+        self.executor = await self.a_rung(ladder_id)
+        return core
+
+    def a_core(self) -> TradingCore:
+        """Its clock does not tick. But when it lets go of the strategy, that one has no time any more, as always."""
         with patch("hummingbot.core.gateway.gateway_http_client.GatewayHttpClient.start_monitor"):
             core = TradingCore(ClientConfigMap(), Path("no_scripts"))
         core._gateway_monitor = None
         core.KILL_TIMEOUT = core.CANCEL_CONFIRMATION_TIMEOUT = core.LATE_FILLS_TIMEOUT = 0.2
         core.connector_manager.connectors["binance"] = self.exchange
+        core.clock = Clock(ClockMode.REALTIME)
+        core.clock.add_iterator(self.exchange)
+        core.clock.add_iterator(self.strategy)
+        core.clock.__enter__()
         core.strategy = self.strategy
         core._strategy_running = True
-        self.executor = await self.a_rung(ladder_id)
         return core
 
     def assert_recorded(self, core, booking, base, quote, fills, ladder_id="ladder"):
@@ -940,19 +1160,6 @@ class TestTheRecordOfTheStop(LadderStopTestCase):
 
     async def test_a_fill_after_the_strategy_has_stopped(self):
         """The ladder books it all the same, once, and its rows in the database have it too."""
-        def while_the_core_cancels_the_order(core):
-            """The strategy got no answer, so it has left the order open."""
-            self.exchange.on_cancel = self.exchange.ignore
-            self.strategy.max_executors_close_attempts = 2
-            cancel_all = self.exchange.cancel_all
-
-            async def cancel_all_with_an_answer(timeout):
-                self.assertEqual("OID-1", self.the_booking(core)["unresolved_orders"][0]["order_id"])
-                self.exchange.on_cancel = self.exchange.fill_some_and_confirm
-                return await cancel_all(timeout)
-
-            self.exchange.cancel_all = cancel_all_with_an_answer
-
         def while_the_core_waits_for_late_fills(core):
             close_down = core.close_down
 
@@ -971,7 +1178,8 @@ class TestTheRecordOfTheStop(LadderStopTestCase):
             self.exchange.on_closing = fill
 
         for prepare in (
-                while_the_core_cancels_the_order, while_the_core_waits_for_late_fills, while_the_connector_is_closed):
+                self.fill_while_the_core_cancels_the_order, while_the_core_waits_for_late_fills,
+                while_the_connector_is_closed):
             with self.subTest(prepare.__name__):
                 ladder_id = prepare.__name__
                 core = await self.start_core(ladder_id)
@@ -985,10 +1193,145 @@ class TestTheRecordOfTheStop(LadderStopTestCase):
                 self.assertNotIn(  # the connector is gone, and the executor may go too
                     self.executor._fill_order_forwarder, self.exchange.get_listeners(MarketEvent.OrderFilled))
 
+    def fill_while_the_core_cancels_the_order(self, core):
+        """The strategy gets no answer, so it leaves the order open."""
+        self.exchange.on_cancel = self.exchange.ignore
+        self.strategy.max_executors_close_attempts = 2
+        cancel_all = self.exchange.cancel_all
+
+        async def cancel_all_with_an_answer(timeout):
+            self.assertEqual("OID-1", self.the_booking(core)["unresolved_orders"][0]["order_id"])
+            self.exchange.on_cancel = self.exchange.fill_some_and_confirm
+            return await cancel_all(timeout)
+
+        self.exchange.cancel_all = cancel_all_with_an_answer
+
     @staticmethod
     def the_booking(core):
         booking, = core.stop_record.bookings.values()
         return booking
+
+    async def test_a_position_that_cannot_be_written_the_first_time(self):
+        """The next step of the stop tries it again, so its row does not say less than the trades."""
+        core = await self.start_core()
+        self.fill_while_the_core_cancels_the_order(core)
+        recorder, attempts = MarketsRecorder.get_instance(), []
+        store = recorder.update_or_store_position
+
+        def store_the_second_time(position):
+            attempts.append(position.amount)
+            if len(attempts) == 1:
+                raise OSError("the database is locked")
+            return store(position)
+
+        with patch.object(recorder, "update_or_store_position", store_the_second_time):
+            self.assertTrue(await core.shutdown())
+
+        self.assertEqual([Decimal("0.4")] * 2, attempts)
+        self.assert_recorded(core, BOOKED, "0.4", "259.96", fills=1)
+        self.assert_in_the_database("ladder", "0.4")
+
+    async def test_what_an_order_of_the_run_before_fills_is_booked_once(self):
+        """Whenever that is. The run before has booked 0.4 of it, and no executor has it now."""
+        def fill():
+            self.exchange.fill("OID-1", "0.2")
+
+        def while_the_bot_runs(core):
+            fill()
+
+        def while_the_core_cancels_it(core):
+            self.exchange.on_cancel = lambda order_id: (fill(), self.exchange.confirm(order_id))
+
+        def while_the_core_waits_for_late_fills(core):
+            close_down = core.close_down
+
+            async def close_down_with_a_late_fill():
+                asyncio.get_running_loop().call_later(0.05, fill)
+                await close_down()
+
+            core.close_down = close_down_with_a_late_fill
+
+        def while_the_connector_is_closed(core):
+            self.exchange.on_closing = fill
+
+        for prepare in (while_the_bot_runs, while_the_core_cancels_it, while_the_core_waits_for_late_fills,
+                        while_the_connector_is_closed):
+            with self.subTest(prepare.__name__):
+                ladder_id = prepare.__name__
+                await self.leave_an_order_open(ladder_id)
+                await self.restart_bot(ladder_id)
+                core = self.a_core()
+                prepare(core)
+
+                self.assertTrue(await core.shutdown())
+
+                self.assertEqual([], core.stop_record.to_dict()["errors"])
+                self.assert_recorded(core, BOOKED, "0.6", "239.92", fills=2, ladder_id=ladder_id)
+
+                await self.start_bot(ladder_id)
+                await self.strategy.on_stop()
+                self.assertEqual({ladder_id: NOTHING_TO_BOOK}, self.strategy.controller_bookings)
+                self.assert_on_disk("0.6", "239.92", fills=2, ladder_id=ladder_id)
+
+    async def test_an_order_that_stays_open_for_several_runs(self):
+        await self.leave_an_order_open()
+        for amount, base, quote, trades in (
+                ("0.2", "0.6", "239.92", ["T1-OID-1", "T2-OID-1"]),
+                ("0.1", "0.7", "229.88", ["T1-OID-1", "T2-OID-1", "T3-OID-1"])):
+            await self.restart_bot()
+            core = self.a_core()
+            self.exchange.on_cancel = self.exchange.ignore
+            self.exchange.fill("OID-1", amount)
+
+            self.assertTrue(await core.shutdown())
+
+            booking = self.the_booking(core)
+            self.assertEqual(("booked", None), (booking["result"], booking["reason"]))
+            fees = Decimal("0.04") * len(trades)
+            self.assertEqual(
+                [{"connector": "binance", "order_id": "OID-1", "executor_id": "rung of ladder", "trade_ids": trades,
+                  "filled_base": Decimal(base), "filled_quote": Decimal(base) * 100,
+                  "booked_base": Decimal(base), "booked_quote": Decimal(base) * 100, "booked_fees": fees}],
+                self.with_numbers(booking["unresolved_orders"]))
+            self.assert_recorded(core, booking, base, quote, fills=len(trades))
+
+    async def test_no_order_is_placed_once_a_stop_was_asked_for(self):
+        """The stop begins in a task of its own, and after another one that still runs. Until then an executor that has
+        no order yet does not place it, and one whose order has just failed does not place another one."""
+        for ladder_id, is_announced in (("announced", True), ("not-announced", False)):
+            with self.subTest(ladder_id):
+                core = await self.start_core(ladder_id)
+                await core._stop_lock.acquire()  # the other stop
+                stop = asyncio.ensure_future(core.shutdown())
+                self.strategy.executor_orchestrator.execute_action(self.an_action(ladder_id, "too late"))
+                if is_announced:
+                    core.announce_stop(stop)
+                self.exchange.update("OID-1", OrderState.FAILED)
+
+                await self.sleep(0.3)  # an executor looks for something to do every 0.05 seconds
+
+                self.assertEqual(["OID-1"], list(self.exchange.placed))
+                core._stop_lock.release()
+                self.assertTrue(await stop)
+                self.assertEqual(["OID-1"], list(self.exchange.placed))
+                self.assert_recorded(core, NOTHING_TO_BOOK, "0", "300", fills=0, ladder_id=ladder_id)
+
+    async def test_a_stop_goes_on_if_the_strategy_cannot_be_told_at_first(self):
+        core = await self.start_core()
+        self.exchange.on_cancel = self.exchange.fill_some_and_confirm
+        begin_stop, errors = self.strategy.begin_stop, [RuntimeError("broken")]
+
+        def begin_the_second_time():
+            if errors:
+                raise errors.pop()
+            begin_stop()
+
+        self.strategy.begin_stop = begin_the_second_time
+
+        self.assertTrue(await core.shutdown())
+
+        self.assertEqual([], errors)
+        self.assert_recorded(core, BOOKED, "0.4", "259.96", fills=1)
 
     async def test_a_booking_that_fails(self):
         """The user is told, but another stop could not repair it."""

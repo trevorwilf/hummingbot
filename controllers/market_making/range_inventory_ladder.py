@@ -7,6 +7,7 @@ import tempfile
 import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import Field, field_validator, model_validator
@@ -1773,6 +1774,15 @@ class RangeInventoryLadderController(ControllerBase):
         self._last_state_error: str = ""  # why the last commit that failed did so
         # The executors whose whole fee the final booking could not know, so that it took an estimate.
         self._unavailable_fees: List[str] = []
+        # The orders that an earlier run has left open, by order ID: their entries in the state, and the
+        # connector's own orders, which go on adding up what they fill (see _take_over_orders_left_open).
+        self._earlier_orders: Dict[str, Dict[str, Any]] = {}
+        self._earlier_in_flight_orders: Dict[str, Any] = {}
+        self._order_tracker = None  # of the connector
+        # What is known of the fee of each of their new fills in quote, and whether that is all of it.
+        self._earlier_fees: Dict[Tuple[str, str], Tuple[Decimal, bool]] = {}
+        # What this run has used of the re-anchor offsets, in quote and in base (see _unused_cuts).
+        self._used_offsets: Tuple[Decimal, Decimal] = (Decimal("0"), Decimal("0"))
 
         # Same-pair orders present in the connector but absent from this controller's live
         # executors are an ownership break, not spare wallet inventory. This is the exact
@@ -2775,6 +2785,26 @@ class RangeInventoryLadderController(ControllerBase):
         else:
             self._state = {}
 
+        self._adopt_loaded_state()
+
+    def _load_state_at_the_stop(self) -> Optional[str]:
+        """The bot is being stopped before the first cycle of this ladder, for example because there was no
+        price. The state can name orders of an earlier run, so it is read all the same. Returns why that is
+        not possible, or None. The file stays where it is then: the next start sets it aside and says so."""
+        try:
+            if not self.state_path.exists():
+                return None  # it has never run, so there is nothing to book
+            with self.state_path.open("r", encoding="utf-8") as f:
+                state = self._validate_loaded_state(json.load(f))
+        except Exception as e:
+            self.logger().error(f"{self.config.id}: the state cannot be read at the stop", exc_info=True)
+            return f"the state could not be read ({e!r})"
+        state.pop("migrated_from_schema_version", None)
+        self._state = state
+        self._adopt_loaded_state()
+        return None
+
+    def _adopt_loaded_state(self) -> None:
         self._state_loaded = True
         # hbpurse P5 (CDX-R07): seed the carried-prune drift running total from the persisted state
         # key so the reported total survives restart (the derived `drift` from the purse records is
@@ -2782,6 +2812,7 @@ class RangeInventoryLadderController(ControllerBase):
         self._carried_prune_drift_quote_cum = self._d(
             self._state.get("carried_prune_drift_quote_cum"), "0"
         )
+        self._take_over_orders_left_open()
         self._report_orders_left_open()
 
     def _report_orders_left_open(self) -> None:
@@ -2792,9 +2823,94 @@ class RangeInventoryLadderController(ControllerBase):
             return
         self.logger().warning(
             f"{self.config.id}: these orders could still be open when the bot was stopped last. What they "
-            f"have filled after that is not in the ledger: {orders!r}"
+            f"have filled after that is not in the ledger. It is booked when the bot stops, as far as the "
+            f"connector still follows the orders: {orders!r}"
         )
         self._emit_structured("range_ladder_orders_left_open", orders=orders)
+
+    def _take_over_orders_left_open(self) -> None:
+        """Keep the orders at hand that the state names. The entries stay as they are during this run: what
+        the final booking adds to them is always the difference to the end of the run before."""
+        self._earlier_orders = {}
+        unreadable = []
+        entries = self._state.get("unresolved_orders") or []
+        for entry in entries if isinstance(entries, list) else [entries]:
+            try:
+                for key in ("filled_base", "filled_quote", "booked_base", "booked_quote", "booked_fees"):
+                    _safe_decimal(entry[key], key)
+                if not all(isinstance(entry[key], str) for key in ("connector", "order_id", "executor_id")):
+                    raise ValueError("an ID is not a string")
+                if not isinstance(entry.get("trade_ids", []), list):
+                    raise ValueError("trade_ids is not a list")
+                self._earlier_orders[entry["order_id"]] = entry
+            except (KeyError, TypeError, ValueError):
+                self.logger().error(
+                    f"{self.config.id}: an order that was left open cannot be read and is set aside: {entry!r}",
+                    exc_info=True)
+                unreadable.append(entry)
+        if unreadable:
+            # The final booking replaces the list of the orders, so they move to one of their own. The next
+            # write of the state has both.
+            self._state = {
+                **self._state, "unresolved_orders": list(self._earlier_orders.values()),
+                "unreadable_orders": [*(self._state.get("unreadable_orders") or []), *unreadable]}
+        self._find_earlier_orders()
+
+    async def on_start(self):
+        """The connector has taken over the orders of the run before by now. The state, which says which of
+        them are ours, is read with the first price. The connector can have let go of an order by then."""
+        await super().on_start()
+        self._find_order_tracker()
+
+    def _find_order_tracker(self) -> None:
+        if self._order_tracker is not None:
+            return
+        try:
+            tracker = self.market_data_provider.get_connector(self.config.connector_name)._order_tracker
+            self._earlier_in_flight_orders = dict(tracker.all_fillable_orders)
+            self._order_tracker = tracker
+        except Exception:  # it has none, or there is no such connector
+            self.logger().debug(f"{self.config.id}: the orders of the connector cannot be read", exc_info=True)
+
+    def _find_earlier_orders(self) -> None:
+        """Get the connector's own orders. They stay readable when the connector has let go of them, or is
+        gone itself at the end of a stop."""
+        if self._earlier_orders:
+            self._find_order_tracker()
+        if self._order_tracker is None:
+            return
+        for order_id in self._earlier_orders:
+            if order_id not in self._earlier_in_flight_orders:
+                order = self._order_tracker.all_fillable_orders.get(order_id)
+                if order is not None:
+                    self._earlier_in_flight_orders[order_id] = order
+
+    def _new_fills(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        """What an order of an earlier run has filled since that run ended, by trade ID. An entry without
+        trade IDs is only named (see _maybe_reseed_fund)."""
+        order = self._earlier_in_flight_orders.get(entry["order_id"])
+        known = entry.get("trade_ids")
+        if order is None or known is None:
+            return {}
+        return {trade_id: fill for trade_id, fill in order.order_fills.items() if trade_id not in known}
+
+    def _with_new_fills(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        """The entry with everything that the order is known to have filled by now."""
+        fills = self._new_fills(entry)
+        if not fills:
+            return entry
+        return {
+            **entry,
+            "filled_base": str(self._d(entry["filled_base"]) + sum(f.fill_base_amount for f in fills.values())),
+            "filled_quote": str(self._d(entry["filled_quote"]) + sum(f.fill_quote_amount for f in fills.values())),
+            "trade_ids": [*entry["trade_ids"], *fills],
+        }
+
+    def read_earlier_orders(self) -> List[Tuple[Dict[str, Any], bool]]:
+        """The orders that an earlier run has left open, and whether the connector still follows them."""
+        self._find_earlier_orders()
+        return [(self._with_new_fills(entry), self._is_still_tracked(entry["order_id"]))
+                for entry in self._earlier_orders.values()]
 
     def _ensure_state_owner_marker(self):
         """First-save sidecar `<state>.owner` marker (controller id + PID + start timestamp).
@@ -4427,30 +4543,90 @@ class RangeInventoryLadderController(ControllerBase):
                 mutations[ts_key] = float(now)
         return mutations
 
-    def _orders_left_open(self, progress: Any) -> List[Dict[str, str]]:
+    def _orders_left_open(self, progress: Any) -> List[Dict[str, Any]]:
         """The orders that the stop of the bot could not resolve, each with what `progress` (see
         booked_fill_progress) has of its executor. An order that an earlier stop has left open is still
-        one of them as long as the connector follows it. No executor of this run has it, so it keeps
-        what was known of it then."""
+        one of them as long as the connector follows it. `progress` has its executor only if the order
+        has filled since."""
         progress = progress if isinstance(progress, dict) else {}
-        orders = []
-        for order in self.unresolved_orders:
-            entry = progress.get(order["executor_id"]) or {}
-            orders.append({**order, **{f"booked_{key}": str(entry.get(key, "0"))
-                                       for key in ("base", "quote", "fees")}})
-        of_this_run = {order["executor_id"] for order in orders} | {executor.id for executor in self.executors_info}
-        orders.extend(order for order in self._state.get("unresolved_orders") or []
-                      if order["executor_id"] not in of_this_run and self._is_still_tracked(order))
-        return orders
+        orders = list(self.unresolved_orders)
+        orders.extend(self._with_new_fills(entry) for entry in self._earlier_orders.values()
+                      if self._is_still_tracked(entry["order_id"]))
+        left_open = []
+        for order in orders:
+            booked = progress.get(order["executor_id"]) or {}
+            left_open.append({**order, **{f"booked_{key}": str(booked.get(key, order.get(f"booked_{key}", "0")))
+                                          for key in ("base", "quote", "fees")}})
+        return left_open
 
-    def _is_still_tracked(self, order: Dict[str, str]) -> bool:
+    def _is_still_tracked(self, order_id: str) -> bool:
         """Whether the connector still follows an order from before this run: it takes over the open and
         the lost ones when it starts. If the connector cannot say so, nobody has resolved the order."""
-        try:
-            tracker = self.market_data_provider.get_connector(order["connector"])._order_tracker
-            return order["order_id"] in tracker.all_updatable_orders
-        except Exception:
-            return True
+        return self._order_tracker is None or order_id in self._order_tracker.all_updatable_orders
+
+    def _executors_of_earlier_orders(self, progress: Dict[str, Dict[str, str]]) -> List[SimpleNamespace]:
+        """The orders of an earlier run that have filled since it ended, each in the form of the executor
+        that it had then. Like those of an executor its amounts are cumulative: they start with what was
+        booked by the end of that run, and `progress` gets that too. A fee is converted by the rule of the
+        executors. One that cannot be converted gets the estimate of the ladder, but not less than the
+        known part of it."""
+        from hummingbot.strategy_v2.executors.executor_base import ExecutorBase  # it needs the strategy
+
+        self._find_earlier_orders()
+        executors = []
+        for entry in self._earlier_orders.values():
+            fills = self._new_fills(entry)
+            if not fills:
+                continue
+            executor_id = entry["executor_id"]
+            order = self._earlier_in_flight_orders[entry["order_id"]]
+            price = self._safe_order_decimal(order, "price") or Decimal("0")
+            base = sum((fill.fill_base_amount for fill in fills.values()), Decimal("0"))
+            quote = sum((fill.fill_quote_amount for fill in fills.values()), Decimal("0"))
+            for trade_id, fill in fills.items():  # once, because the rate can be another one in the next pass
+                if (order.client_order_id, trade_id) not in self._earlier_fees:
+                    self._earlier_fees[order.client_order_id, trade_id] = ExecutorBase._convert_fee(
+                        order, fill, to_quote=True)
+            converted = [self._earlier_fees[order.client_order_id, trade_id] for trade_id in fills]
+            fees = sum((fee for fee, _ in converted), Decimal("0"))
+            if not all(is_complete for _, is_complete in converted):
+                fees = max(fees, quote * Decimal(self.config.fee_rate))
+                self._unavailable_fees.append(executor_id)
+            progress.setdefault(executor_id, {key: entry[f"booked_{key}"] for key in ("base", "quote", "fees")})
+            executors.append(SimpleNamespace(
+                id=executor_id,
+                config=SimpleNamespace(
+                    level_id=order.level_id or entry["order_id"], side=order.trade_type, price=price),
+                custom_info={
+                    "filled_amount_base": self._d(entry["booked_base"]) + base,
+                    "filled_amount_quote": self._d(entry["booked_quote"]) + quote,
+                    "cum_fees_quote": self._d(entry["booked_fees"]) + fees,
+                },
+                first_fill_timestamp=min(fill.fill_timestamp for fill in fills.values()),
+            ))
+        return executors
+
+    def _unused_cuts(self, since: float, offsets: Tuple[Decimal, Decimal]) -> List[Decimal]:
+        """What the re-anchors since then have taken off the ledger, in quote and in base, apart from what
+        this run has used of it and what `offsets` still has. An offset expires, because a fill is booked a
+        moment after it. An order of an earlier run is booked only at the stop, and if a re-anchor has
+        already deducted what it has cost, that must not be deducted once more."""
+        events = [event for event in self._state.get("reanchor_events") or [] if float(event.get("ts") or 0) >= since]
+        return [
+            max(Decimal("0"), sum((max(Decimal("0"), self._d(event.get(f"old_owned_{asset}"))
+                                       - self._d(event.get(f"new_owned_{asset}"))) for event in events),
+                                  Decimal("0")) - used - offset)
+            for asset, offset, used in zip(("quote", "base"), offsets, self._used_offsets)]
+
+    def has_booked(self, executor_info: ExecutorInfo) -> bool:
+        """A ladder that was stopped while the bot runs on books nothing until it is started again or the
+        bot stops. Until then the strategy has to keep an executor that has filled something since."""
+        if getattr(executor_info.config, "level_id", None) is None:
+            return True  # not ours, so it is never booked
+        base_asset, quote_asset = split_hb_trading_pair(self.config.trading_pair)
+        filled = self._sample_order_execution(executor_info, quote_asset, base_asset)
+        booked = (self._state.get("booked_fill_progress") or {}).get(executor_info.id) or {}
+        return all(amount <= self._d(booked.get(key), "0") for key, amount in zip(("base", "quote", "fees"), filled))
 
     def _write_purse_at_last(self) -> Optional[str]:
         """The last chance of this run to write what the purse journal lacks. Returns why it still
@@ -4463,7 +4639,9 @@ class RangeInventoryLadderController(ControllerBase):
                 self._purse is not None and self._purse.loaded and self._purse.dirty)
 
         reason = self._purse_degraded_reason
-        if is_incomplete() and self._purse_last_ref_price > Decimal("0"):
+        # A new journal, or a new epoch in it, needs a price. One that the state knows of is only read.
+        can_adopt = self._purse_last_ref_price > Decimal("0") or self._state.get("purse_initialized") is True
+        if is_incomplete() and can_adopt:
             self._ensure_purse(self._purse_last_ref_price)
             reason = self._purse_degraded_reason or reason
         if refused or is_incomplete():
@@ -4485,7 +4663,9 @@ class RangeInventoryLadderController(ControllerBase):
 
         is_final: the bot is being stopped and every executor has ended. The orders that could not
         be resolved are then kept in the same commit under "unresolved_orders" (OPTIONAL as well),
-        in place of those of the stop before that are resolved now.
+        in place of those of the stop before that are resolved now. What such an order of the stop
+        before has filled since is booked too. The executors for whose fee the ledger has an estimate
+        are kept under "unavailable_fees" (OPTIONAL), each with the fee that was booked.
         """
         if not self._state.get("initialized"):
             return
@@ -4554,7 +4734,14 @@ class RangeInventoryLadderController(ControllerBase):
         purse_fees_delta = Decimal("0")
         purse_fills = 0
 
-        for executor in self.executors_info:
+        earlier_executors = self._executors_of_earlier_orders(progress) if is_final else []
+        earlier_ids = {executor.id for executor in earlier_executors}
+        cut_quote = cut_base = used_quote = used_base = Decimal("0")
+        if earlier_executors:
+            cut_quote, cut_base = self._unused_cuts(
+                min(executor.first_fill_timestamp for executor in earlier_executors), (offset_quote, offset_base))
+
+        for executor in [*self.executors_info, *earlier_executors]:
             level_id = getattr(executor.config, "level_id", None)
             if level_id is None:
                 continue  # not ours
@@ -4608,6 +4795,11 @@ class RangeInventoryLadderController(ControllerBase):
                     offset_quote -= offset_quote_consumed
                     quote_debit -= offset_quote_consumed
                     offset_dirty = True
+                if eid in earlier_ids:
+                    already_cut = min(quote_debit, cut_quote)
+                    cut_quote -= already_cut
+                    quote_debit -= already_cut
+                    offset_quote_consumed += already_cut
                 owned_base += d_base
                 owned_quote -= quote_debit
                 self._booked_buy_fill_this_cycle = True
@@ -4622,6 +4814,11 @@ class RangeInventoryLadderController(ControllerBase):
                     offset_base -= offset_base_consumed
                     base_debit -= offset_base_consumed
                     offset_dirty = True
+                if eid in earlier_ids:
+                    already_cut = min(base_debit, cut_base)
+                    cut_base -= already_cut
+                    base_debit -= already_cut
+                    offset_base_consumed += already_cut
                 owned_base -= base_debit
                 owned_quote += (d_quote - d_fees)
                 self._booked_sell_fill_this_cycle = True
@@ -4631,6 +4828,8 @@ class RangeInventoryLadderController(ControllerBase):
                 purse_fills += 1
             else:
                 continue  # unknown side -- do not book
+            used_quote += offset_quote_consumed
+            used_base += offset_base_consumed
 
             # hbpurse P3 (F20): surface a non-dust clamp truncation in LEGACY budgeting
             # (ledger_funded_budgets=False), where owned_* is NOT the budget source, so a
@@ -4724,11 +4923,19 @@ class RangeInventoryLadderController(ControllerBase):
 
         left_open = self._orders_left_open(progress) if is_final else []
         is_left_open_new = is_final and left_open != (self._state.get("unresolved_orders") or [])
+        # The ledger keeps the estimate for good, so the executors of the stops before stay in there.
+        old_fees = self._state.get("unavailable_fees")
+        unavailable_fees = dict(old_fees) if isinstance(old_fees, dict) else {}
+        if is_final:
+            unavailable_fees.update({eid: None for eid in self._unavailable_fees})
+            unavailable_fees = {eid: (progress.get(eid) or {}).get("fees", fees)
+                                for eid, fees in unavailable_fees.items()}
+        is_fee_new = is_final and unavailable_fees != (old_fees or {})
         # Nothing comes after the final pass, so it also tries a commit again that has failed before.
         is_last_try = is_final and self._accounting_degraded
 
         if (changed or pruned_ids or reseed_priming or offset_dirty or uncommitted_lost
-                or is_left_open_new or is_last_try):
+                or is_left_open_new or is_fee_new or is_last_try):
             # Keep the legacy cumulative marker unchanged for retirement of durable progress.
             # Only an observed, uncommitted delta establishes a quantifiable loss. Persist that
             # addition in the same commit as the prune so it survives restart exactly once.
@@ -4752,6 +4959,8 @@ class RangeInventoryLadderController(ControllerBase):
                 booking_mutations["carried_prune_drift_quote_cum"] = str(new_carried_cum)
             if is_left_open_new:
                 booking_mutations["unresolved_orders"] = left_open
+            if is_fee_new:
+                booking_mutations["unavailable_fees"] = unavailable_fees
             committed = self._commit_state(booking_mutations, reason="fill_booking")
             if not committed:
                 # Degraded: owned_*/progress/offsets and _reseed_just_applied stay at their prior
@@ -4768,6 +4977,7 @@ class RangeInventoryLadderController(ControllerBase):
                     self._uncommitted_fill_actuals[eid] = dict(progress[eid])
                 return
             # The baseline (priming) or the booked deltas are now durable.
+            self._used_offsets = (self._used_offsets[0] + used_quote, self._used_offsets[1] + used_base)
             if reseed_priming:
                 self._reseed_just_applied = False
             # hbpurse P5 (CDX-R07): the drift running total is now durable in state -> mirror it
@@ -4925,7 +5135,7 @@ class RangeInventoryLadderController(ControllerBase):
         self._book_at_the_stop()
 
     def book_late_fills(self, executors_info: List[ExecutorInfo],
-                        unresolved_orders: List[Dict[str, str]]) -> Dict[str, Any]:
+                        unresolved_orders: List[Dict[str, Any]]) -> Dict[str, Any]:
         """The booking of on_stop once more. The amounts of an executor are cumulative, so only what
         it has filled since is booked."""
         self.executors_info = executors_info
@@ -4939,36 +5149,12 @@ class RangeInventoryLadderController(ControllerBase):
         is_final = self.unresolved_orders is not None
         failures: List[str] = []
         try:
-            if not self._state.get("initialized"):
-                return
-            self._emit_structured("range_ladder_stop_book_pass_started")
-            self._book_fills_from_orders(is_final)
-            if is_final and self._accounting_degraded:
-                self._book_fills_from_orders(is_final)  # there is no next cycle that would try again
-            if is_final and self._accounting_degraded:
-                failures.append(f"the state could not be written ({self._last_state_error})")
-            # hbpurse P5 (CDX-R05): a stop-path drift reanchor already gets its per-event checkpoint
-            # inside _purse_append_record; drain any DEFERRED checkpoint intent (a strict wallet read
-            # that failed mid-pass) before the final save so the stop observation is not dropped.
-            if self._purse_checkpoint_due:
-                self._append_wallet_checkpoint(self._purse_last_ref_price,
-                                               self.market_data_provider.time())
-            # Flush any purse content the booking produced but could not persist (the state
-            # committed inside booking; the purse rollup may still be dirty). A degraded purse
-            # retains the delta in memory for the next resume's drift reconciliation.
-            if self._purse is not None and self._purse.loaded and self._purse.dirty \
-                    and not self._purse_degraded:
-                self._purse_try_save()
-            if is_final:
-                purse_failure = self._write_purse_at_last()
-                if purse_failure is not None:
-                    failures.append(purse_failure)
-            self._emit_structured(
-                "range_ladder_stop_book_pass_complete",
-                owned_quote=str(self._d(self._state.get("owned_quote"), "0")),
-                owned_base=str(self._d(self._state.get("owned_base"), "0")),
-                purse_degraded=self._purse_degraded,
-            )
+            if is_final and not self._state_loaded:
+                load_failure = self._load_state_at_the_stop()
+                if load_failure is not None:
+                    failures.append(load_failure)
+            if self._state.get("initialized"):
+                self._book_and_save(is_final, failures)
         except Exception as e:
             self.logger().error(
                 f"{self.config.id}: stop-path final booking pass failed", exc_info=True
@@ -4984,7 +5170,8 @@ class RangeInventoryLadderController(ControllerBase):
             if self.final_booking["unresolved_orders"]:
                 self.logger().warning(
                     f"{self.config.id}: these orders can still be open, and the bot is being stopped. What they "
-                    f"fill after that is not in the ledger: {self.final_booking['unresolved_orders']!r}"
+                    f"fill after that is not in the ledger before the bot has run and stopped again: "
+                    f"{self.final_booking['unresolved_orders']!r}"
                 )
             if self._unavailable_fees:
                 self.final_booking["unavailable_fees"] = self._unavailable_fees
@@ -4992,6 +5179,37 @@ class RangeInventoryLadderController(ControllerBase):
                     f"{self.config.id}: the whole fee of these executors is not available, because a part of it "
                     f"cannot be converted. The ledger has an estimate for it: {self._unavailable_fees!r}"
                 )
+
+    def _book_and_save(self, is_final: bool, failures: List[str]) -> None:
+        """Book, and write the state and the purse. `failures` gets what could not be written."""
+        self._emit_structured("range_ladder_stop_book_pass_started")
+        self._book_fills_from_orders(is_final)
+        if is_final and self._accounting_degraded:
+            self._book_fills_from_orders(is_final)  # there is no next cycle that would try again
+        if is_final and self._accounting_degraded:
+            failures.append(f"the state could not be written ({self._last_state_error})")
+        # hbpurse P5 (CDX-R05): a stop-path drift reanchor already gets its per-event checkpoint
+        # inside _purse_append_record; drain any DEFERRED checkpoint intent (a strict wallet read
+        # that failed mid-pass) before the final save so the stop observation is not dropped.
+        if self._purse_checkpoint_due:
+            self._append_wallet_checkpoint(self._purse_last_ref_price,
+                                           self.market_data_provider.time())
+        # Flush any purse content the booking produced but could not persist (the state
+        # committed inside booking; the purse rollup may still be dirty). A degraded purse
+        # retains the delta in memory for the next resume's drift reconciliation.
+        if self._purse is not None and self._purse.loaded and self._purse.dirty \
+                and not self._purse_degraded:
+            self._purse_try_save()
+        if is_final:
+            purse_failure = self._write_purse_at_last()
+            if purse_failure is not None:
+                failures.append(purse_failure)
+        self._emit_structured(
+            "range_ladder_stop_book_pass_complete",
+            owned_quote=str(self._d(self._state.get("owned_quote"), "0")),
+            owned_base=str(self._d(self._state.get("owned_base"), "0")),
+            purse_degraded=self._purse_degraded,
+        )
 
     def _update_ledger_from_completed_executors(self):
         """Deprecated v12 name; thin alias for the v13 per-order booking. Kept so any external
@@ -5147,6 +5365,15 @@ class RangeInventoryLadderController(ControllerBase):
             "last_global_refresh_ts": self._last_global_refresh_ts,
             "global_refresh_remaining_s": global_remaining,
         }
+
+    def _without_trade_ids(self) -> Dict[str, Any]:
+        """The change of the state by which a re-seed parts with the orders of an earlier run. The new fund is
+        made from the available balance, so it has neither the money in such an order nor what the order has
+        bought. The state goes on naming the order, but the final booking does not book its fills."""
+        if not self._earlier_orders:
+            return {}
+        return {"unresolved_orders": [{key: value for key, value in entry.items() if key != "trade_ids"}
+                                      for entry in self._earlier_orders.values()]}
 
     def _maybe_reseed_fund(self, reference_price: Decimal):
         """v13 Part C: guarded, one-shot managed-fund re-seed from the CURRENT wallet.
@@ -5316,11 +5543,13 @@ class RangeInventoryLadderController(ControllerBase):
                 "reanchor_offset_quote": "0",
                 "reanchor_offset_base": "0",
                 "last_reseed_token": reseed_token,
+                **self._without_trade_ids(),
             },
             reason="reseed",
         )
         if not committed:
             return  # save failed -> token NOT consumed; the reseed retries next cycle.
+        self._take_over_orders_left_open()
 
         # Next booking pass re-baselines open orders to their current cumulative WITHOUT booking,
         # so already-realized fills (already reflected in the re-seeded wallet) are not re-booked.
