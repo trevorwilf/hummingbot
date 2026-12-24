@@ -70,6 +70,17 @@ printf '%s\0' "@TOOL@" "$@" > "@FOLDER@/calls/$(printf '%04d' "${#seen[@]}")"
 
 # "docker image ls" and "docker ps" print nothing: there is no such image, and no container runs.
 _DOCKER = _RECORD + r'''
+# Answers a --format template: fill TEMPLATE FIELD VALUE [FIELD VALUE ...]. A field that has no value here is an error.
+fill() {
+  local text="$1"
+  shift
+  while [ $# -gt 0 ]; do
+    text=${text//"$1"/"$2"}
+    shift 2
+  done
+  case "$text" in *'{{'*) echo "the stand-in cannot fill the template: $text" >&2; return 1 ;; esac
+  printf '%s' "$text"
+}
 @SPECIAL@
 case "$1" in
   build)
@@ -86,11 +97,28 @@ case "$1" in
     printf '%s' "@IMAGE_ID@" > "$id_file"
     ;;
   run)
+    # Only what comes before the image is for Docker. Without --interactive the container gets no standard input.
+    image="none"
+    interactive="no"
+    for argument in "$@"; do
+      case "$argument" in
+        --interactive) interactive="yes" ;;
+        "@IMAGE_ID@") image="$argument"; break ;;
+      esac
+    done
+    if [ "$image" = "none" ]; then echo "the stand-in has only the image that was built" >&2; exit 125; fi
     case "$*" in
       *version_info*) echo "3.13" ;;
+      *"--entrypoint /opt/conda/bin/conda @IMAGE_ID@ list --name hummingbot --export")
+        printf '%s\n' "# platform: linux-64" "python=3.13.9=h1" "aiohttp=3.13.5=py313" \
+          "psycopg2-binary=2.9.11=pypi_0" ;;
       *--export*)
-        printf '%s\n' "# platform: linux-64" "python=3.13.9=h1" "aiohttp=3.13.5=py313" "psycopg2-binary=2.9.11=pypi_0" ;;
-      *hbx-wheel*) cat > "@FOLDER@/stdin.tar"; cat "@FOLDER@/wheel.tar" ;;
+        # Any other environment, such as the base of conda, has other packages than the bot.
+        printf '%s\n' "# platform: linux-64" "conda=26.4.2=py313" "python=3.13.9=h1" ;;
+      *hbx-wheel*)
+        if [ "$interactive" = "no" ]; then echo "tar: This does not look like a tar archive" >&2; exit 2; fi
+        cat > "@FOLDER@/stdin.tar"
+        cat "@FOLDER@/wheel.tar" ;;
     esac
     ;;
   save) echo "the image as a file" ;;
@@ -107,6 +135,59 @@ fi
 if [ -n "@REAL_GIT@" ]; then exec "@REAL_GIT@" get-tar-commit-id; fi
 head -c 1024 | tail -c +513 | tr -d '\0' | sed -n 's/^52 comment=\([0-9a-f]\{40\}\)$/\1/p' | grep .
 '''
+
+# Every container has its mount at the same place inside. The answer comes from the template that the script sends, so a
+# script that asks for that place instead of the folder of this computer gets another answer.
+_CONTAINERS = r'''
+case "$1 $2" in
+  "ps --quiet") printf '%s\n' @IDS@; exit 0 ;;
+  "inspect --format")
+    begin='{{range .Mounts}}'
+    end='{{end}}'
+    case "$3" in "$begin"*"$end") ;; *) echo "this is no list of mounts: $3" >&2; exit 1 ;; esac
+    line=${3#"$begin"}
+    line=${line%"$end"}
+    shift 3
+    for id in "$@"; do
+      case "$id" in
+@CASES@
+        *) echo "no such container: $id" >&2; exit 1 ;;
+      esac
+      for folder in "${folders[@]}"; do
+        fill "$line" '{{$.Name}}' "/$name" '{{.Source}}' "$folder" '{{.Destination}}' "/home/hummingbot/controllers" \
+          '{{"\t"}}' $'\t' '{{"\n"}}' $'\n' || exit 1
+      done
+      echo
+    done
+    exit 0 ;;
+esac
+'''
+
+_LABELLED_IMAGE = r'''
+case "$1 $2" in
+  "image ls") echo 0123456789ab; exit 0 ;;
+  "image inspect")
+    fill "$4" '{{index .Config.Labels "nonkyc.hummingbot_commit"}}' "@COMMIT@" \
+      '{{index .Config.Labels "nonkyc.controllers_manifest_sha256"}}' "@MANIFEST@" || exit 1
+    echo
+    exit 0 ;;
+esac
+'''
+
+
+def running_containers(*containers):
+    """Shell code for the stand-in: these containers run. Each is a name and the folders of this computer it mounts."""
+    ids = [f"1111aaaa{number:04d}" for number in range(len(containers))]
+    cases = []
+    for container_id, (name, *folders) in zip(ids, containers):
+        mounted = " ".join(f'"{folder}"' for folder in folders)
+        cases.append(f'        {container_id}) name="{name}"; folders=({mounted}) ;;')
+    return _CONTAINERS.replace("@IDS@", " ".join(ids)).replace("@CASES@", "\n".join(cases))
+
+
+def labelled_image(commit, manifest):
+    """Shell code for the stand-in: every image that is asked for is there and has these two labels."""
+    return _LABELLED_IMAGE.replace("@COMMIT@", commit).replace("@MANIFEST@", manifest)
 
 
 class StandIns:

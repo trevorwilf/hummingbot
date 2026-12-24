@@ -88,7 +88,8 @@ Usage: bash build_hummingbot_nonkyc.sh --archive FILE --commit ID --archive-sha2
                          manifest of the image (without it: a new temporary folder)
   --python X.Y           the Python version of the bot (default: $PYTHON_VERSION)
   --package-list FILE    the package list of an earlier build; refuse an image that differs
-  --save FILE            also write the image to FILE and its checksum to FILE.sha256
+  --save FILE            also write the image to FILE, outside of the build folder, and its
+                         checksum to FILE.sha256
   --no-cache             build every layer again
 EOF
 }
@@ -270,7 +271,14 @@ if [ -z "$BUILD_DIR" ]; then
   BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hummingbot-nonkyc-build.XXXXXX")" || die "Cannot create a temporary folder."
 else
   mkdir -p "$BUILD_DIR" || die "Cannot create the folder $BUILD_DIR."
-  [ -z "$(ls -A "$BUILD_DIR")" ] || die "--build-dir has to be a new or an empty folder: $BUILD_DIR"
+  build_dir_files="$(ls -A "$BUILD_DIR")" || die "Cannot read the folder $BUILD_DIR. Nothing was built."
+  [ -z "$build_dir_files" ] || die "--build-dir has to be a new or an empty folder: $BUILD_DIR"
+fi
+# Making the build folder can have made a folder of the name in --save: that folder itself, or one above it.
+# And in the build folder the image could take the name of a file that this script makes.
+if [ -n "$SAVE_FILE" ]; then
+  [[ ! -e "$SAVE_FILE" && ! "$(dirname "$SAVE_FILE")" -ef "$BUILD_DIR" ]] \
+    || die "--save needs a file outside of --build-dir, and no folder above it: $SAVE_FILE"
 fi
 SRC_DIR="$BUILD_DIR/src"
 PACKAGES_FILE="$BUILD_DIR/$IMAGE_FILE_NAME.packages.txt"
@@ -362,6 +370,7 @@ if [ -n "$PACKAGE_LIST" ]; then
   ok "The packages are those of $PACKAGE_LIST"
 fi
 
+PACKAGES_SHA256="$(sha256_of "$PACKAGES_FILE")" || die "Cannot read $PACKAGES_FILE. The image got no name."
 cat > "$MANIFEST_FILE" <<EOF || die "Cannot write $MANIFEST_FILE. The image got no name."
 image=$IMAGE
 image_id=$IMAGE_ID
@@ -370,7 +379,7 @@ archive_sha256=${ARCHIVE_SHA256,,}
 base_image=$BASE_IMAGE@$BASE_DIGEST
 python=$PYTHON_VERSION
 controllers_manifest_sha256=$CONTROLLERS_MANIFEST_SHA256
-packages_sha256=$(sha256_of "$PACKAGES_FILE")
+packages_sha256=$PACKAGES_SHA256
 EOF
 
 docker tag "$IMAGE_ID" "$IMAGE" || die "Docker could not name the image $IMAGE_ID."
@@ -378,10 +387,11 @@ ok "Image: $IMAGE"
 
 if [ -n "$SAVE_FILE" ]; then
   log "Writing the image to $SAVE_FILE"
+  # With -T, a folder that has the name by now is an error. Without it the file would land inside that folder.
   if ! { docker save "$IMAGE" > "$SAVE_FILE.part" \
            && saved_sha256="$(sha256_of "$SAVE_FILE.part")" \
            && printf '%s  %s\n' "$saved_sha256" "$(basename "$SAVE_FILE")" > "$SAVE_FILE.sha256" \
-           && mv "$SAVE_FILE.part" "$SAVE_FILE"; }; then
+           && mv -T "$SAVE_FILE.part" "$SAVE_FILE"; }; then
     rm -f "$SAVE_FILE.part" "$SAVE_FILE.sha256"
     die "The image $IMAGE is built and checked, but it could not be written to $SAVE_FILE. Do not build again. Write it with 'docker save' and take the file's SHA-256."
   fi

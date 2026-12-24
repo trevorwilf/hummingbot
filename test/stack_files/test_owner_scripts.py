@@ -4,6 +4,7 @@ Every test runs a whole script. Only `docker` and `git` are stand-ins, see stand
 sha256sum and cmp, is real.
 """
 
+import os
 import re
 import subprocess
 import tarfile
@@ -29,8 +30,10 @@ from test.stack_files.stand_ins import (
     build_image,
     controllers_of,
     copy_controllers,
+    labelled_image,
     manifest_of,
     read_tree,
+    running_containers,
     sha256,
     source_tree,
     write_tree,
@@ -65,13 +68,66 @@ def steps_with_a_forbidden_network(dockerfile):
     return faults
 
 
+def run_options(call):
+    """Split a `docker run` into its options, and the image with what follows it: the arguments of the program."""
+    options, rest = [], call[2:]
+    while rest and rest[0].startswith("-"):
+        size = 2 if rest[0] in ("--network", "--entrypoint", "--name") else 1
+        options.append(rest[:size])
+        rest = rest[size:]
+    return options, rest
+
+
 def runs_with_a_network(calls):
-    return [call for call in calls if call[1] == "run" and "--network none" not in " ".join(call)]
+    """Every `docker run` that is not cut off by exactly one `--network none` in front of the image that was built."""
+    faults = []
+    for call in calls:
+        if call[1] == "run":
+            options, rest = run_options(call)
+            networks = [option for option in options if option[0].startswith("--net")]
+            if networks != [["--network", "none"]] or rest[:1] != [IMAGE_ID]:
+                faults.append(call)
+    return faults
+
+
+def names_given_by_a_build(calls):
+    """Every argument of a `docker build` that gives a name. Only `docker tag` may do that, after the checks."""
+    return [
+        argument for call in calls if call[1] == "build" for argument in call[2:]
+        if re.match(r"--(tag|output)(=|$)|-(?!-)\w*[to]", argument) or IMAGE in argument
+    ]
 
 
 def fail_when(words, message="no space left on device"):
     """Shell code for the stand-in: the Docker command whose arguments match `words` fails."""
     return f'case "$*" in {words}) echo "{message}" >&2; exit 1 ;; esac'
+
+
+def checksum_fails_for(start):
+    """A stand-in for sha256sum: it cannot read the file that starts with these characters."""
+    return (
+        '#!/bin/bash\ncat > "@FOLDER@/input"\n'
+        f'if [ "$(head -c {len(start)} "@FOLDER@/input")" = "{start}" ]; then\n'
+        '  echo "input/output error" >&2\n  exit 1\nfi\n'
+        'exec /usr/bin/sha256sum < "@FOLDER@/input"\n'
+    )
+
+
+def listing_fails_in(folder):
+    """A stand-in for find: in the folder with this name it ends with an error, after it has already named files."""
+    return (
+        '#!/bin/bash\n/usr/bin/find "$@" || exit 1\n'
+        f'case "$PWD" in *"{folder}") echo "input/output error" >&2; exit 1 ;; esac\n'
+    )
+
+
+def link_folder(link, target):
+    """A link to a folder. Windows makes a junction without special rights, and bash takes it for a link as well."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
 
 
 @unittest.skipIf(BASH is None, "no working bash available")
@@ -211,6 +267,36 @@ class TestBuildRefusals(unittest.TestCase):
         self.assertEqual({"notes.txt": b"mine"}, read_tree(stand_ins.folder / "build"))
         self.assertNotIn("build", stand_ins.docker_commands())
 
+    def test_a_build_folder_that_cannot_be_read(self):
+        # A list that failed is empty too, but the folder can have the manifest of an earlier image.
+        stand_ins = StandIns(self)
+        earlier = {"hummingbot-nonkyc-a1b2c3d4e5f6.manifest.txt": b"an earlier image\n"}
+        write_tree(stand_ins.folder / "build", earlier)
+        stand_ins.tool("ls", '#!/bin/bash\necho "input/output error" >&2\nexit 2\n')
+        result = build_image(stand_ins)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("Cannot read the folder", result.stderr)
+        self.assertEqual(earlier, read_tree(stand_ins.folder / "build"))
+        self.assertNotIn("build", stand_ins.docker_commands())
+
+    def test_a_file_for_the_image_in_the_build_folder(self):
+        for reason, name, build_dir in (
+            ("the build folder itself", "build", "build"),
+            ("a folder above it, which is made together with it", "images", "images/build"),
+            ("a file that the build writes", "build/hummingbot-nonkyc-a1b2c3d4e5f6.manifest.txt", "build"),
+            ("the folder of the source", "build/src", "build"),
+        ):
+            with self.subTest(reason=reason):
+                stand_ins = StandIns(self)
+                saved, build = stand_ins.folder / name, stand_ins.folder / build_dir
+                if saved.parent == build:
+                    build.mkdir()
+                result = build_image(stand_ins, "--save", saved.as_posix(), changes={"--build-dir": build.as_posix()})
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("--save needs a file outside of --build-dir", result.stderr)
+                self.assertEqual({}, read_tree(build))
+                self.assertNotIn("build", stand_ins.docker_commands())
+
     def test_a_source_that_cannot_give_a_right_image(self):
         start = "bin/hummingbot_quickstart.py"
         dockerfile = source_tree()["Dockerfile"]
@@ -258,16 +344,15 @@ class TestBuild(unittest.TestCase):
         build, tag, save = (
             next(call for call in stand_ins.calls("docker") if call[1] == name) for name in ("build", "tag", "save")
         )
-        self.assertFalse({"--tag", "-t"} & set(build))
+        self.assertEqual([], names_given_by_a_build([build]))
+        for words in (["--tag", IMAGE], [f"--tag={IMAGE}"], ["-t", "bot"], ["-tbot"], ["--output=type=image,name=bot"]):
+            self.assertTrue(names_given_by_a_build([["docker", "build", *words, "."]]), words)
         self.assertEqual(["docker", "tag", IMAGE_ID, IMAGE], tag)
         self.assertEqual(["docker", "save", IMAGE], save)
         for call in stand_ins.calls("docker"):
             for argument in call:
                 self.assertNotIn("latest", argument)
                 self.assertFalse(argument.startswith("hummingbot/"), argument)
-        for call in stand_ins.calls("docker"):
-            if call[1] == "run":
-                self.assertIn(IMAGE_ID, call)
 
         # The file for the NAS and its checksum, in the form that `sha256sum -c` reads.
         self.assertEqual(b"the image as a file\n", saved.read_bytes())
@@ -291,7 +376,15 @@ class TestBuild(unittest.TestCase):
         self.assertTrue(any("setup.py" in step for step in steps_with_a_forbidden_network(original)))
         for step in ("pip install wheel; python3 setup.py build_ext", "pip install -e .", "rm -rf build && bin/hbot"):
             self.assertEqual([f"RUN {step}"], steps_with_a_forbidden_network(f"RUN {step}\n"))
-        self.assertTrue(runs_with_a_network([["docker", "run", "--rm", IMAGE_ID]]))
+        for words in (
+            [IMAGE_ID, "python"],
+            [IMAGE_ID, "python", "--network", "none"],
+            ["--entrypoint", "python", IMAGE_ID, "--network", "none"],
+            ["--network", "bridge", IMAGE_ID],
+            ["--network", "none", "--network", "bridge", IMAGE_ID],
+            ["--network", "none", "another image", IMAGE_ID],
+        ):
+            self.assertTrue(runs_with_a_network([["docker", "run", "--rm", *words]]), words)
 
     def test_the_base_image_is_taken_by_its_digest(self):
         stand_ins = StandIns(self)
@@ -385,8 +478,32 @@ class TestBuild(unittest.TestCase):
                 self.assertNotEqual(0, result.returncode)
                 self.assertRegex(result.stderr, r"(No image got a name|It got no name|The image got no name)")
                 self.assertFalse({"tag", "save"} & set(stand_ins.docker_commands()))
+                self.assertEqual([], names_given_by_a_build(stand_ins.calls("docker")))
                 self.assertEqual([], stand_ins.forbidden_commands())
                 self.assertFalse(saved.exists())
+
+    def test_a_checksum_that_cannot_be_computed_gives_no_name(self):
+        # The image has the hash of the controllers, its manifest the one of the packages. Neither may be wrong.
+        for reason, start, message in (
+            ("a controller", "class Ladder:", "Cannot read every controller"),
+            ("the package list", "aiohttp==", "packages.txt. The image got no name"),
+        ):
+            with self.subTest(reason=reason):
+                stand_ins = StandIns(self)
+                stand_ins.tool("sha256sum", checksum_fails_for(start))
+                result = build_image(stand_ins)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(reason == "the package list", "build" in stand_ins.docker_commands())
+                self.assertNotIn("tag", stand_ins.docker_commands())
+
+    def test_controllers_that_cannot_all_be_listed_give_no_image(self):
+        stand_ins = StandIns(self)
+        stand_ins.tool("find", listing_fails_in("/src/controllers"))
+        result = build_image(stand_ins)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("Cannot read every controller", result.stderr)
+        self.assertNotIn("build", stand_ins.docker_commands())
 
     def test_a_file_that_cannot_be_written_leaves_the_checked_image(self):
         stand_ins = StandIns(self, docker='if [ "$1" = save ]; then echo "a part"; exit 1; fi')
@@ -396,6 +513,16 @@ class TestBuild(unittest.TestCase):
         self.assertIn(f"The image {IMAGE} is built and checked", result.stderr)
         self.assertEqual([], list(stand_ins.folder.glob("bot image.tar*")))
         self.assertEqual([], stand_ins.forbidden_commands())
+
+    def test_a_folder_that_took_the_name_of_the_file_is_an_error(self):
+        # A plain mv would put the image into the folder under its temporary name and report success.
+        stand_ins = StandIns(self, docker='if [ "$1" = save ]; then mkdir "@FOLDER@/bot image.tar"; fi')
+        saved = stand_ins.folder / "bot image.tar"
+        result = build_image(stand_ins, "--save", saved.as_posix())
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn(f"The image {IMAGE} is built and checked", result.stderr)
+        self.assertEqual([saved], list(stand_ins.folder.glob("bot image.tar*")))
+        self.assertEqual([], list(saved.iterdir()))
 
     def test_a_file_that_exists_is_not_overwritten(self):
         for name in ("bot image.tar", "bot image.tar.sha256"):
@@ -446,11 +573,12 @@ class TestEnginePackage(unittest.TestCase):
         self.assertEqual(0, build_engine_package(stand_ins).returncode)
         self.assertEqual(["build", "run"], stand_ins.docker_commands())
         self.assertEqual([], runs_with_a_network(stand_ins.calls("docker")))
-        container = stand_ins.calls("docker")[1]
-        self.assertEqual("hbx-wheel", container[container.index("--name") + 1])
-        self.assertIn("--rm", container)
-        self.assertFalse({"-v", "--volume", "--mount"} & set(container))
-        self.assertRegex(container[-1], r"(?m)^pip wheel --no-deps --no-build-isolation ")
+        # The source goes in through the standard input, which Docker only connects with --interactive. The container
+        # runs the image with the build tools and sees no folder of this computer.
+        options, program = run_options(stand_ins.calls("docker")[1])
+        self.assertCountEqual([["--rm"], ["--interactive"], ["--network", "none"], ["--name", "hbx-wheel"]], options)
+        self.assertEqual([IMAGE_ID, "sh", "-c"], program[:-1])
+        self.assertRegex(program[-1], r"(?m)^pip wheel --no-deps --no-build-isolation ")
         # The step with a network installs the build tools and sees no code of the bot.
         tools = (stand_ins.folder / "Dockerfile.used").read_text(encoding="utf-8")
         self.assertEqual([f"FROM python@{BASE_DIGEST}"], re.findall(r"^FROM .*$", tools, re.M))
@@ -554,16 +682,6 @@ class TestCopyingControllers(unittest.TestCase):
     def _backups(self, dest):
         return {name.split("/", 1)[1]: data for name, data in read_tree(dest).items() if name.startswith(".backup-")}
 
-    @staticmethod
-    def _running(name, folder):
-        """Shell code for the stand-in: one container runs and has `folder` mounted."""
-        return (
-            'case "$1 $2" in\n'
-            '  "ps --quiet") echo 1111aaaa2222; exit 0 ;;\n'
-            f'  "inspect --format") printf \'/%s\\t%s\\n\\n\' "{name}" "{folder}"; exit 0 ;;\n'
-            'esac'
-        )
-
     def test_a_copy(self):
         stand_ins = StandIns(self)
         source, dest = self._folders(stand_ins)
@@ -592,31 +710,66 @@ class TestCopyingControllers(unittest.TestCase):
             ("one inside it", "/market_making"),
         ):
             with self.subTest(mounts=reason):
-                stand_ins = StandIns(self)
-                source, dest = self._folders(stand_ins)
-                stand_ins = StandIns(self, docker=self._running("ladder-bot-1", dest.as_posix() + place))
+                first = StandIns(self)
+                source, dest = self._folders(first)
+                # Three containers run. Only the second one has the destination, and as its second mount.
+                stand_ins = StandIns(self, docker=running_containers(
+                    ("database", "/somewhere/data"),
+                    ("ladder-bot-1", "/somewhere/logs", dest.as_posix() + place),
+                    ("broker", "/somewhere/broker"),
+                ))
                 result = copy_controllers(stand_ins, source, dest)
                 self.assertNotEqual(0, result.returncode)
-                self.assertIn("ladder-bot-1", result.stderr)
+                self.assertIn("have the destination mounted: ladder-bot-1. Stop them first", result.stderr)
                 self.assertEqual(self.DEST, read_tree(dest))
-                self.assertEqual("1111aaaa2222", stand_ins.calls("docker")[-1][-1])
-                self.assertEqual([], stand_ins.forbidden_commands())
+                self.assertEqual(["image ls", "ps", "inspect"], stand_ins.docker_commands())
 
     def test_a_container_that_does_not_see_the_destination_is_no_obstacle(self):
         first = StandIns(self)
         source, dest = self._folders(first)
         # A sibling whose name starts the same way is another folder.
         write_tree(dest.parent / "controllers_old", {"x.py": b""})
-        stand_ins = StandIns(self, docker=self._running("database", dest.as_posix() + "_old"))
+        stand_ins = StandIns(self, docker=running_containers(("database", dest.as_posix() + "_old")))
         result = copy_controllers(stand_ins, source, dest)
         self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["image ls", "ps", "inspect"], stand_ins.docker_commands())
+
+    def test_a_linked_folder_at_the_destination_blocks_the_copy(self):
+        # The running bot has the other tree mounted, so the search for running containers rightly finds nothing.
+        first = StandIns(self)
+        source, dest = self._folders(first)
+        other = write_tree(first.folder / "the other stack", {"market_making/ladder.py": b"b = 1\n"})
+        dest = write_tree(first.folder / "linked" / "controllers", {"aaa.py": b"a = 1\n"})
+        link_folder(dest / "market_making", other / "market_making")
+        stand_ins = StandIns(self, docker=running_containers(("ladder-bot-1", other.as_posix())))
+        result = copy_controllers(stand_ins, source, dest)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("The folder market_making at the destination is a link", result.stderr)
+        self.assertEqual({"market_making/ladder.py": b"b = 1\n"}, read_tree(other))
+        self.assertEqual(["aaa.py", "market_making"], sorted(path.name for path in dest.iterdir()))
+        self.assertEqual(b"a = 1\n", (dest / "aaa.py").read_bytes())
+
+    def test_a_folder_that_cannot_be_listed_is_an_error(self):
+        for reason, folder, message in (
+            ("the source", "/src/controllers", "Cannot read every controller"),
+            ("the destination", "/api bots/controllers", "Cannot list every file"),
+        ):
+            with self.subTest(reason=reason):
+                stand_ins = StandIns(self)
+                source, dest = self._folders(stand_ins)
+                stand_ins.tool("find", listing_fails_in(folder))
+                result = copy_controllers(stand_ins, source, dest)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn(message, result.stderr)
+                if reason == "the source":
+                    self.assertEqual(self.DEST, read_tree(dest))
 
     def test_docker_that_does_not_answer_blocks_the_copy(self):
         for command in ("image*", "ps*", "inspect*"):
             with self.subTest(command=command):
                 first = StandIns(self)
                 source, dest = self._folders(first)
-                docker = fail_when(command, "cannot connect") + "\n" + self._running("bot", "/somewhere")
+                docker = fail_when(command, "cannot connect") + "\n" + running_containers(("bot", "/somewhere"))
                 result = copy_controllers(StandIns(self, docker=docker), source, dest)
                 self.assertNotEqual(0, result.returncode)
                 self.assertIn("Nothing was changed", result.stderr)
@@ -638,13 +791,14 @@ class TestCopyingControllers(unittest.TestCase):
         stand_ins.tool("mv", self.LADDER_FAILS)
         result = copy_controllers(stand_ins, source, dest)
         self.assertNotEqual(0, result.returncode)
-        self.assertIn("stopped at market_making/ladder.py", result.stderr)
+        self.assertIn("stopped at market_making/ladder.py, after 2 of 4 file(s)", result.stderr)
         self.assertIn("Nothing was put back", result.stderr)
         self.assertIn(".backup-", result.stderr)
-        # The file is whole and old, no temporary file is left, and every original was saved before the first copy.
-        left = self._without_backups(dest)
-        self.assertEqual(self.DEST["market_making/ladder.py"], left["market_making/ladder.py"])
-        self.assertLessEqual(set(left), set(self.SOURCE) | set(self.DEST))
+        # The two files before it are the new ones and stay. The file itself is whole and old, the one after it was not
+        # reached, and no temporary file is left. Every original was saved before the first copy.
+        copied = {name: self.SOURCE[name] for name in ("__init__.py", "aaa.py")}
+        self.assertNotEqual(self.DEST["aaa.py"], copied["aaa.py"])
+        self.assertEqual({**self.DEST, **copied}, self._without_backups(dest))
         self.assertEqual({name: self.DEST[name] for name in ("aaa.py", "market_making/ladder.py")}, self._backups(dest))
         # Running it again finishes the copy.
         stand_ins.tool("mv", '#!/bin/bash\nexec /bin/mv "$@"\n')
@@ -660,6 +814,18 @@ class TestCopyingControllers(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("No controller was changed", result.stderr)
         self.assertEqual(self.DEST, self._without_backups(dest))
+
+    def test_a_destination_that_is_up_to_date_is_left_untouched(self):
+        stand_ins = StandIns(self)
+        source, dest = self._folders(stand_ins)
+        self.assertEqual(0, copy_controllers(stand_ins, source, dest).returncode)
+        before = read_tree(dest)
+        # A second run has nothing to replace, also not the manifest, which it would have to save first.
+        stand_ins.tool("mv", '#!/bin/bash\necho "no space left on device" >&2\nexit 1\n')
+        result = copy_controllers(stand_ins, source, dest)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("already up to date", result.stdout)
+        self.assertEqual(before, read_tree(dest))
 
     def test_check_compares_and_changes_nothing(self):
         stand_ins = StandIns(self)
@@ -680,7 +846,7 @@ class TestCopyingControllers(unittest.TestCase):
                     target.write_bytes(change[1])
                 before = read_tree(dest)
                 # A running bot is no obstacle, because nothing is written.
-                checking = StandIns(self, docker=self._running("ladder-bot-1", dest.as_posix()))
+                checking = StandIns(self, docker=running_containers(("ladder-bot-1", dest.as_posix())))
                 result = copy_controllers(checking, source, dest, "--check")
                 self.assertEqual(change is None, result.returncode == 0, result.stderr)
                 if named:
@@ -692,18 +858,29 @@ class TestCopyingControllers(unittest.TestCase):
 
     def test_the_image_of_the_commit_tells_whether_the_source_is_right(self):
         right = sha256(manifest_of(self.SOURCE).encode("utf-8"))
-        for label, accepted in ((right, True), ("0" * 64, False)):
-            with self.subTest(accepted=accepted):
-                stand_ins = StandIns(self, docker=(
-                    f'case "$1 $2" in "image ls") echo 1234; exit 0 ;; "image inspect") echo {label}; exit 0 ;; esac'
-                ))
-                source, dest = self._folders(stand_ins)
-                result = copy_controllers(stand_ins, source, dest)
-                self.assertEqual(accepted, result.returncode == 0, result.stderr)
-                self.assertEqual(IMAGE, stand_ins.calls("docker")[1][-1])
-                if not accepted:
-                    self.assertIn(f"does not have the controllers of {IMAGE}", result.stderr)
-                    self.assertEqual(self.DEST, read_tree(dest))
+        # The name of the image has only the first 12 digits of the commit, so this commit has the same one.
+        neighbour = COMMIT[:12] + "0" * 28
+        for reason, commit, manifest, message in (
+            ("the right one", COMMIT, right, None),
+            ("other controllers", COMMIT, "0" * 64, f"does not have the controllers of {IMAGE}"),
+            ("another commit", neighbour, right, f"made from commit {neighbour}, not from {COMMIT}"),
+            ("an image without the labels", "", "", "made from commit"),
+        ):
+            for option in ((), ("--check",)):
+                with self.subTest(reason=reason, option=option):
+                    stand_ins = StandIns(self, docker=labelled_image(commit, manifest))
+                    source, dest = self._folders(stand_ins)
+                    result = copy_controllers(stand_ins, source, dest, *option)
+                    self.assertEqual(IMAGE, stand_ins.calls("docker")[1][-1])
+                    if message:
+                        self.assertNotEqual(0, result.returncode)
+                        self.assertIn(message, result.stderr)
+                    else:
+                        # The check that follows finds the old controllers. The copy replaces them.
+                        self.assertEqual(not option, result.returncode == 0, result.stderr)
+                        self.assertIn(f"has the controllers of {IMAGE}", result.stdout)
+                    if message or option:
+                        self.assertEqual(self.DEST, read_tree(dest))
 
     def test_the_other_arguments(self):
         for changes, message in (

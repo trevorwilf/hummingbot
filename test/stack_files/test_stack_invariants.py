@@ -601,21 +601,38 @@ class TestVpnNetworkRule(unittest.TestCase):
                     self.assertEqual(["hbnet-us"], service.get("networks"))
 
 
+def entries_for(variable, entries):
+    """The entries of an environment list for one variable. Without a value, Compose takes the one of the host."""
+    return [str(entry) for entry in entries if str(entry).partition("=")[0].strip() == variable]
+
+
 class TestLoginBypassIsOff(unittest.TestCase):
     """The owner forces the login bypass of the API off on the NAS."""
+
+    # Exactly once: with two entries the last one would count.
+    REQUIRED = {
+        "HBOT_API_DEBUG_MODE": ["HBOT_API_DEBUG_MODE=false"],
+        "HBOT_API_DEPLOYMENT": ["HBOT_API_DEPLOYMENT=nas"],
+    }
 
     def test_debug_mode_is_the_literal_false_and_the_deployment_is_nas(self):
         for stack in STACKS:
             for name, service in load_stack(stack)["services"].items():
-                entries = [str(entry) for entry in service.get("environment", [])]
+                entries = service.get("environment", [])
                 with self.subTest(stack=stack.name, service=name):
                     if name == API_SERVICE:
-                        # Exactly once: with two entries the last one would count.
-                        for entry in ("HBOT_API_DEBUG_MODE=false", "HBOT_API_DEPLOYMENT=nas"):
-                            key = entry.split("=")[0] + "="
-                            self.assertEqual([entry], [found for found in entries if found.startswith(key)])
+                        for variable, required in self.REQUIRED.items():
+                            self.assertEqual(required, entries_for(variable, entries))
                     else:
-                        self.assertFalse([entry for entry in entries if "DEBUG_MODE" in entry])
+                        self.assertFalse([entry for entry in entries if "DEBUG_MODE" in str(entry)])
+
+    def test_the_check_finds_an_entry_that_would_take_its_place(self):
+        for stack in STACKS:
+            entries = service_of(stack, API_SERVICE)["environment"]
+            for variable, required in self.REQUIRED.items():
+                for added in (variable, f"{variable}=", f"{variable}=${{{variable}}}", f"{variable} =true"):
+                    with self.subTest(stack=stack.name, added=added):
+                        self.assertNotEqual(required, entries_for(variable, [*entries, added]))
 
 
 class TestImages(unittest.TestCase):
@@ -1170,8 +1187,9 @@ class TestControllersManifestBehaviour(unittest.TestCase):
     Every expected value is derived from the CDX-010 spec ("sorted
     `sha256<2 spaces>relative/path` lines over the synced set") and computed
     independently in Python -- never captured by running the implementation.
-    HB-6.2 moved the functions into sync_controllers.sh, unchanged. The build
-    script reads them from there.
+    HB-6.2 moved the functions into sync_controllers.sh. The build script reads them
+    from there. The manifest is the same; new is only that a file or a folder that
+    cannot be read stops the script.
     """
 
     FILES = {
