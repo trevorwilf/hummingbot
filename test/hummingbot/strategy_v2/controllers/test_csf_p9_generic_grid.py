@@ -16,9 +16,6 @@ Covers:
 - GEN-11: quantum_grid_allocator falls back to config.grid_range when ta.bbands
   returns None or the width is not finite/positive; runtime GridExecutorConfig
   construction with degenerate geometry is skipped fail-closed instead of raising.
-- GEN-17: lp_rebalancer captures closed-position amounts on EVERY termination of the
-  tracked executor (not just rebalance-initiated ones) so replacements are clamped
-  to what the closed position actually returned.
 """
 import asyncio
 from decimal import Decimal
@@ -29,13 +26,11 @@ import pandas as pd
 from pydantic import ValidationError
 
 from controllers.generic.grid_strike import GridStrike, GridStrikeConfig
-from controllers.generic.lp_rebalancer.lp_rebalancer import LPRebalancer, LPRebalancerConfig
 from controllers.generic.multi_grid_strike import GridConfig, MultiGridStrike, MultiGridStrikeConfig
 from controllers.generic.quantum_grid_allocator import QGAConfig, QuantumGridAllocator
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecutorConfig
-from hummingbot.strategy_v2.executors.lp_executor.data_types import LPExecutorConfig
 from hummingbot.strategy_v2.executors.position_executor.data_types import TripleBarrierConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
@@ -632,103 +627,3 @@ class TestQuantumGridAllocatorFallbacks(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(Decimal("100"), action.executor_config.start_price)
         # BUY limit sits below start by limit_price_spread
         self.assertLess(action.executor_config.limit_price, Decimal("100"))
-
-
-class TestLPRebalancerClosedAmountCapture(IsolatedAsyncioWrapperTestCase):
-    """GEN-17."""
-
-    def _make_controller(self):
-        config = LPRebalancerConfig(
-            id="test-lp-rebalancer",
-            connector_name="meteora/clmm",
-            trading_pair="SOL-USDC",
-            pool_address="pool123",
-            total_amount_quote=Decimal("50"),
-            side=1,  # BUY
-        )
-        market_data_provider = MagicMock(spec=MarketDataProvider)
-        market_data_provider.time = MagicMock(return_value=1000.0)
-        market_data_provider.get_balance = MagicMock(return_value=Decimal("100"))
-        controller = LPRebalancer(
-            config=config,
-            market_data_provider=market_data_provider,
-            actions_queue=AsyncMock(spec=asyncio.Queue),
-        )
-        controller._pool_price = Decimal("150")
-        # CDX-006: creation now requires a fresh price timestamp (mdp.time() == 1000.0)
-        controller._pool_price_timestamp = 1000.0
-        return controller
-
-    def _terminated_lp_executor(self, executor_id="lp1", custom_info=None):
-        executor_config = LPExecutorConfig(
-            timestamp=1000.0,
-            connector_name="meteora/clmm",
-            trading_pair="SOL-USDC",
-            pool_address="pool123",
-            lower_price=Decimal("140"),
-            upper_price=Decimal("160"),
-            quote_amount=Decimal("50"),
-            side=1,
-        )
-        return ExecutorInfo(
-            id=executor_id,
-            timestamp=1000.0,
-            type="lp_executor",
-            status=RunnableStatus.TERMINATED,
-            config=executor_config,
-            net_pnl_pct=Decimal("0"),
-            net_pnl_quote=Decimal("0"),
-            cum_fees_quote=Decimal("0"),
-            filled_amount_quote=Decimal("0"),
-            is_active=False,
-            is_trading=False,
-            custom_info=custom_info or {},
-            close_type=CloseType.FAILED,
-            close_timestamp=1000.0,
-        )
-
-    def test_failure_termination_clamps_replacement_size(self):
-        # Would-have-caught: old code captured amounts only when _pending_rebalance
-        # was set, so a failure-terminated executor recreated at the full configured
-        # size even though the closed position returned less.
-        controller = self._make_controller()
-        controller._current_executor_id = "lp1"
-        controller._pending_rebalance = False
-        controller.executors_info = [self._terminated_lp_executor(custom_info={
-            "base_amount": "0", "quote_amount": "10", "base_fee": "0", "quote_fee": "0.2"})]
-
-        actions = controller.determine_executor_actions()
-
-        self.assertEqual(1, len(actions))
-        executor_config = actions[0].executor_config
-        self.assertEqual(Decimal("10.2"), executor_config.quote_amount)
-
-    def test_zero_amount_termination_keeps_configured_size(self):
-        # An executor that never opened a position reports all-zero amounts — the
-        # replacement must use the configured total, not clamp to zero.
-        controller = self._make_controller()
-        controller._current_executor_id = "lp1"
-        controller._pending_rebalance = False
-        controller.executors_info = [self._terminated_lp_executor(custom_info={
-            "base_amount": "0", "quote_amount": "0", "base_fee": "0", "quote_fee": "0"})]
-
-        actions = controller.determine_executor_actions()
-
-        self.assertEqual(1, len(actions))
-        executor_config = actions[0].executor_config
-        self.assertEqual(Decimal("50"), executor_config.quote_amount)
-
-    def test_rebalance_termination_still_clamps(self):
-        # Regression: the original rebalance-initiated capture keeps working.
-        controller = self._make_controller()
-        controller._current_executor_id = "lp1"
-        controller._pending_rebalance = True
-        controller._pending_rebalance_side = 1
-        controller.executors_info = [self._terminated_lp_executor(custom_info={
-            "base_amount": "0", "quote_amount": "30", "base_fee": "0", "quote_fee": "1"})]
-
-        actions = controller.determine_executor_actions()
-
-        self.assertEqual(1, len(actions))
-        executor_config = actions[0].executor_config
-        self.assertEqual(Decimal("31"), executor_config.quote_amount)

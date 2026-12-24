@@ -38,13 +38,12 @@ upstream v2.18.0, and the staged merge. A test that fails on the merge is:
 
 ## Quarantined tests by phase
 
-The labels HB-1.2 and HB-1.3 in this file and in `test/upgrade_quarantine.txt` are one behind the task brief: the
-brief clears the retired controllers in HB-1.3 and the fee conversion in HB-1.4. The 46 tests first listed here as
-HB-1.1 were cleared by the brief's HB-1.2; see "Cleared tests" below.
+The label HB-1.3 in this file and in `test/upgrade_quarantine.txt` is one behind the task brief: the brief clears the
+fee conversion in HB-1.4. The 46 tests first listed here as HB-1.1 were cleared by the brief's HB-1.2, and the 34
+first listed as HB-1.2 by the brief's HB-1.3; see "Cleared tests" below.
 
 | Phase | Clears | Pre-existing at fork tip | Fails in upstream alone | New in the merge | Total |
 |---|---|---|---|---|---|
-| HB-1.2 | Retired controllers and carried fixes | 0 | 0 | 34 | 34 |
 | HB-1.3 | Fee conversion and fill recording | 0 | 0 | 1 | 1 |
 | HB-2.1 | Rate lookup contract | 0 | 0 | 4 | 4 |
 | HB-2.2 | OrderExecutor resolution and retries | 0 | 0 | 6 | 6 |
@@ -52,7 +51,7 @@ HB-1.1 were cleared by the brief's HB-1.2; see "Cleared tests" below.
 | HB-3.1 | PositionExecutor | 0 | 0 | 5 | 5 |
 | HB-3.2 | Grid, DCA, XEMM, arbitrage, simulator | 0 | 0 | 4 | 4 |
 | HB-3.3 | Orchestrator and strategy base | 0 | 0 | 3 | 3 |
-| **All** | | 0 | 0 | 59 | 59 |
+| **All** | | 0 | 0 | 25 | 25 |
 
 ## Not run by the gate at all
 
@@ -62,6 +61,7 @@ HB-1.1 were cleared by the brief's HB-1.2; see "Cleared tests" below.
 - `test/hummingbot/cli/test_engine.py` and `test/hummingbot/client/test_runner.py` (new in upstream v2.18.0): they need the Unix-only `grp` module. They are run inside the built Linux image at rehearsal.
 - The top-level `tests/` folder (9 older files): 22 of its tests already fail at the fork tip because they need untracked local config files or attributes that no longer exist. HB-1.1 decides whether to repair or retire it.
 - `patches/unapplied/test_hbstratfix_p5_pmm_mister.py.txt` (24 tests): tests the retired `pmm_mister` hardening.
+- The four other `.py.txt` files in `patches/unapplied/` (42 tests): the eight classes the brief's HB-1.3 retired; see "Cleared tests" below.
 
 ## Notes for the phases
 
@@ -137,9 +137,19 @@ No test was retired, skipped or loosened, and none is left for the Linux image a
 | `test/hummingbot/strategy/utils/test_utils.py::StrategyUtilsTests::test_order_age` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 2 != 1640003199 |
 | `test/stack_files/test_stack_invariants.py::TestProvenanceBlockBehaviour::test_provenance_falls_back_to_md5_when_sha256sum_unavailable` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 'services/docker_service.py md5:56cbb5968b61c00e4343f48cdcc5fef3' not found in '[provenance] i |
 
-## Full list
+### Cleared by the brief's HB-1.3, the fork's tests of two retired controllers (34)
 
-### HB-1.2 Retired controllers and carried fixes
+The upgrade takes upstream's `pmm_mister` and `lp_rebalancer`, so the fork's tests of its own hardening of them are
+retired, not repaired. Eight classes moved out of the test tree, unchanged. They hold 42 tests: the 34 below, and 8
+that were never quarantined. All 42 are listed in `upgrade/retired_tests.txt`. Every other class in the four files is
+still collected.
+
+| Classes | Tests (quarantined) | From `test/hummingbot/strategy_v2/controllers/` | Kept in `patches/unapplied/` |
+|---|---|---|---|
+| `TestPMMisterCooldownLedger` | 7 (7) | `test_hbstratfix_p4_trade_ledger.py` | `test_hbstratfix_p4_trade_ledger_pmm_mister.py.txt` |
+| `TestPMMisterGlobalTpSl`, `TestPMMisterPriceHandling` | 11 (10) | `test_csf_p8_generic_money.py` | `test_csf_p8_generic_money_pmm_mister.py.txt` |
+| `TestLPRebalancerClosedAmountCapture` | 3 (3) | `test_csf_p9_generic_grid.py` | `test_csf_p9_generic_grid_lp_rebalancer.py.txt` |
+| `TestLPRebalancerConfigValidation`, `TestLPRebalancerFailureBreaker`, `TestLPRebalancerStalePrice`, `TestLPRebalancerStateOnFail` | 21 (14) | `test_hbstratfix_p8_lp_arb_price.py` | `test_hbstratfix_p8_lp_arb_price_lp_rebalancer.py.txt` |
 
 | Test | Class | Why | First line of the failure |
 |---|---|---|---|
@@ -177,6 +187,8 @@ No test was retired, skipped or loosened, and none is left for the Linux image a
 | `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStateOnFail::test_failed_create_preserves_closed_amount_clamp` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: Decimal('10.2') != Decimal('50') |
 | `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStateOnFail::test_failed_create_preserves_rebalance_side` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | AssertionError: Lists differ: [] != [CreateExecutorAction(controller_id='test-[692 chars]one)] |
 | `test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStateOnFail::test_intent_and_clamp_consumed_on_executor_observation` | new in the merge | Tests the fork's hardening of a retired controller, or builds a config upstream now validates more strictly. | pydantic_core._pydantic_core.ValidationError: 1 validation error for LPExecutorConfig |
+
+## Full list
 
 ### HB-1.3 Fee conversion and fill recording
 

@@ -12,9 +12,6 @@ Covers:
   transient bot-wide executors_info buffer — the cap survives buffer eviction
   (co-deployed churn) and bot restarts; never-filled executors no longer count;
   the same-side cooldown takes the max of the buffer reference and the ledger.
-- pmm_mister: the per-level cooldown keeps holding after the level's executors
-  are evicted from the buffer or the bot restarts (ledger floor + ledger-known
-  level union in analyze_all_levels), and releases once the cooldown elapses.
 
 Expected values in these tests are derived from the finding/spec
 (HBSTRAT_FINDINGS.md CDX-011/CLA-305 and the Phase 4 fix contract), not from
@@ -32,7 +29,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from controllers._shared.trade_ledger import TradeLedger
 from controllers.directional_trading.ema_regime_hold_v1 import EMARegimeHoldV1, EMARegimeHoldV1Config
 from controllers.directional_trading.mean_reversion_bb_rsi_v1 import MeanReversionBBRSIV1, MeanReversionBBRSIV1Config
-from controllers.generic.pmm_mister import PMMister, PMMisterConfig
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.strategy_v2.controllers.directional_trading_controller_base import DirectionalTradingControllerBase
@@ -546,134 +542,6 @@ class TestEMARegimeHoldCooldownLedger(IsolatedAsyncioWrapperTestCase):
         await controller.update_processed_data()
         self.assertEqual(1, controller._trade_ledger.count_fills_since(0.0))
         self.assertEqual(self.NOW, controller._trade_ledger.last_fill_timestamp())
-
-
-class TestPMMisterCooldownLedger(IsolatedAsyncioWrapperTestCase):
-    """CDX-011 / CLA-305 wiring in pmm_mister: per-level cooldown durability."""
-
-    def _make_config(self, **overrides):
-        kwargs = dict(
-            id="pmm-mister-ledger-test",
-            connector_name="nonkyc",
-            trading_pair="XMR-USDT",
-            total_amount_quote=Decimal("1000"),
-            # pass explicitly — pydantic v2 does not run "before" validators on
-            # defaults, so string defaults would reach the controller unparsed
-            buy_spreads="0.0005",
-            sell_spreads="0.0005",
-            buy_amounts_pct="1",
-            sell_amounts_pct="1",
-            buy_cooldown_time=60,
-            sell_cooldown_time=60,
-        )
-        kwargs.update(overrides)
-        return PMMisterConfig(**kwargs)
-
-    def _make_controller(self, config=None, now=1000.0):
-        config = config or self._make_config()
-        market_data_provider = MagicMock(spec=MarketDataProvider)
-        market_data_provider.time = MagicMock(return_value=now)
-        market_data_provider.quantize_order_amount = MagicMock(
-            side_effect=lambda connector, pair, amount: amount)
-        controller = PMMister(
-            config=config,
-            market_data_provider=market_data_provider,
-            actions_queue=AsyncMock(spec=asyncio.Queue),
-        )
-        return controller
-
-    def _record_level_fill(self, controller, level_id, side, fill_time):
-        executor = make_executor_info(f"fill-{level_id}", side, level_id=level_id,
-                                      filled_amount_quote=Decimal("25"),
-                                      timestamp=fill_time, close_timestamp=fill_time,
-                                      status=RunnableStatus.TERMINATED)
-        controller._trade_ledger.observe_executors([executor], now=fill_time)
-
-    def _set_processed_data(self, controller):
-        controller.processed_data = {
-            "reference_price": Decimal("100"),
-            "current_base_pct": Decimal("0.5"),
-        }
-
-    def test_level_cooldown_survives_buffer_eviction(self):
-        controller = self._make_controller(now=1030.0)
-        self._record_level_fill(controller, "buy_0", TradeType.BUY, fill_time=1000.0)
-        controller.executors_info = []  # evicted by co-deployed churn
-        self._set_processed_data(controller)
-
-        levels = controller.get_levels_to_execute()
-        # 30s since the fill < 60s cooldown: buy_0 must still be held back even
-        # though no executor for it survives in the buffer.
-        self.assertNotIn("buy_0", levels)
-        self.assertIn("sell_0", levels)
-
-    def test_level_cooldown_releases_after_expiry(self):
-        controller = self._make_controller(now=1061.0)
-        self._record_level_fill(controller, "buy_0", TradeType.BUY, fill_time=1000.0)
-        controller.executors_info = []
-        self._set_processed_data(controller)
-
-        levels = controller.get_levels_to_execute()
-        # 61s since the fill > 60s cooldown: the gate must open again.
-        self.assertIn("buy_0", levels)
-        self.assertIn("sell_0", levels)
-
-    def test_level_cooldown_survives_restart(self):
-        config = self._make_config(id="pmm-mister-restart-test")
-        first_life = self._make_controller(config, now=1000.0)
-        self._record_level_fill(first_life, "buy_0", TradeType.BUY, fill_time=1000.0)
-
-        second_life = self._make_controller(config, now=1030.0)
-        self._set_processed_data(second_life)
-        analysis = second_life._analyze_by_level_id("buy_0")
-        self.assertEqual(1000.0, analysis["open_order_last_update"])
-        self.assertNotIn("buy_0", second_life.get_levels_to_execute())
-
-    def test_analyze_by_level_id_takes_max_of_buffer_and_ledger(self):
-        controller = self._make_controller(now=1030.0)
-        self._record_level_fill(controller, "buy_0", TradeType.BUY, fill_time=1000.0)
-        # A buffered FILLED executor with a NEWER open_order_last_update must win...
-        # (CLA-301, Phase 5: only executors with fills arm the cooldown, so the
-        # buffered reference must carry a fill to count at all.)
-        buffered = make_executor_info("buffered", TradeType.BUY, level_id="buy_0",
-                                      filled_amount_quote=Decimal("25"),
-                                      timestamp=1010.0)
-        buffered.custom_info["open_order_last_update"] = 1020.0
-        controller.executors_info = [buffered]
-        self.assertEqual(1020.0, controller._analyze_by_level_id("buy_0")["open_order_last_update"])
-        # ...and an OLDER one must not drag the ledger floor down.
-        buffered.custom_info["open_order_last_update"] = 900.0
-        self.assertEqual(1000.0, controller._analyze_by_level_id("buy_0")["open_order_last_update"])
-
-    def test_cooldown_status_display_survives_eviction(self):
-        controller = self._make_controller(now=1030.0)
-        self._record_level_fill(controller, "buy_0", TradeType.BUY, fill_time=1000.0)
-        controller.executors_info = []
-        status = controller._calculate_cooldown_status(1030.0)
-        self.assertTrue(status["buy"]["active"])
-        self.assertEqual(30.0, status["buy"]["remaining_time"])
-        self.assertFalse(status["sell"]["active"])
-
-    async def test_update_processed_data_observes_fills(self):
-        controller = self._make_controller(now=2000.0)
-        controller.market_data_provider.get_price_by_type = MagicMock(return_value=Decimal("100"))
-        controller.executors_info = [
-            make_executor_info("live-fill", TradeType.BUY, level_id="buy_0",
-                               filled_amount_quote=Decimal("25"), timestamp=1990.0)
-        ]
-        await controller.update_processed_data()
-        self.assertEqual(1, controller._trade_ledger.count_fills_since(0.0))
-        self.assertEqual(2000.0, controller._trade_ledger.last_fill_timestamp(level_id="buy_0"))
-
-    async def test_fills_recorded_even_when_price_unavailable(self):
-        controller = self._make_controller(now=2000.0)
-        controller.market_data_provider.get_price_by_type = MagicMock(return_value=None)
-        controller.executors_info = [
-            make_executor_info("outage-fill", TradeType.SELL, level_id="sell_0",
-                               filled_amount_quote=Decimal("12"), timestamp=1990.0)
-        ]
-        await controller.update_processed_data()  # early-returns on no price
-        self.assertEqual(1, controller._trade_ledger.count_fills_since(0.0))
 
 
 if __name__ == "__main__":
