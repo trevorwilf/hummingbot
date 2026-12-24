@@ -66,6 +66,35 @@ strict-JSON guarantees are kept.
 | `test/hummingbot/remote_iface/test_mqtt.py` | 2 | Fork side: fixtures set `trading_core.strategy`, which the merged `mqtt.py` reads. |
 | `test/mock/mock_mqtt_server.py` | 2 | Fork side (docstrings only differ). |
 
+### Audit of HB-4.1
+
+Like the audits below, this one had no access to the Git history. It read the five files of the table as one contract.
+The code is in `hummingbot/remote_iface/mqtt.py`, unless another file is named.
+
+| Part of the contract | Staged files | Verdict |
+|---|---|---|
+| Strict JSON | Every payload goes through `mqtt_serialize`: a number that is not finite becomes `null`, an enum key becomes its name. | Right, but the forwarder of the market events made a `float` of every `Decimal` before that, which raises an error for a signaling NaN, so the event was lost. Changed in HB-4.1: it uses the same rule. The fake broker read with `ujson`, which accepts a bare `NaN`, and took a payload that was never encoded. It reads strictly now and refuses anything but text or bytes. |
+| Reply envelope | `_wrap_response`: `header` with an empty `reply_to`, the time, `json`, `utf8` and the literal agent value, and `data` with the fields of the reply. | Right. No change. |
+| Correlation | A reply goes to the topic that its own request names in `reply_to`. Commands run in worker threads, so a slow one does not hold up the next. | Right. A test with two requests that are open at the same time proves it. |
+| Status codes | 200 and 400, from `messages.py`. A request that cannot be parsed gets a log line and no reply, as before. | Right. No change. |
+| Fields of the status, stop and heartbeat messages | `status`, `msg` and `data`; `status` and `msg`; `ts` in microseconds. | Right. A contract test pins them now. It allows more fields. |
+| Synchronous stop | `_on_cmd_stop` did not pass `skip_order_cancellation` on, and a timeout was reported as one of the start command. | **Two defects from before the merge.** Changed in HB-4.1: both modes honour the flag, and the default is to cancel. The message names the stop and says that it was interrupted. |
+| Reconnecting | One loop connects again after five seconds and renews the subscriptions. What was published in between waits in a queue. | Right. A test proves both. |
+| Empty broker credentials | `_create_client` turns an empty user name or password into `None`. | Right. Every test replaced this method. One calls it now. |
+| Starting and stopping the bridge | `hummingbot/client/command/mqtt_command.py`: with `mqtt_autostart`, a start that fails tries again after ten seconds, without a gateway in between. | **A defect from before the merge.** Such a start went on after `mqtt stop` and opened the bridge again, and after `mqtt restart` or `mqtt start` it replaced the gateway that had just connected. Changed in HB-4.1: a stop or a newer start ends it. |
+
+### Stored records, audited in HB-4.1
+
+`hummingbot/connector/markets_recorder.py`, `hummingbot/model/` and `hummingbot/strategy_v2/models/executors_info.py`. The
+schema is unchanged.
+
+| What | Staged files | Verdict |
+|---|---|---|
+| Executor records | `Executors.to_executor_info` builds the configuration again, so the new rules of upstream also judge what an older build has stored. | Records of the fork load with every field unchanged, and the new fields take their defaults. **One rejected record kept the strategy from starting.** Changed in HB-4.1: `MarketsRecorder` sets it aside with a log line and loads the others. |
+| Positions, orders, fills and the orders that were still tracked | No rule is applied when they are read. | Right. No change. |
+| Exchange order IDs that a connector gets at the start | The 2,000 oldest orders of the configuration and the market. A connector records a fill that it has missed only for an order it knows. | **A defect from before the merge.** With more than 2,000 orders in the database, the newest were missing after a restart, and such a fill of one of them was not recorded. Changed in HB-4.1: the connector gets the 2,000 orders that changed last and those that have not ended. |
+| Liquidity executor records of the fork | They have no `lp_provider`, which upstream requires. | They are set aside. The owner does not run this executor. |
+
 ## Order executor (audited in HB-2.2 and HB-2.3; owner decisions D2 and D4)
 
 `hummingbot/strategy_v2/executors/order_executor/order_executor.py`, 6 hunks:
@@ -229,7 +258,7 @@ Like the audit of HB-3.2, this one had no access to the Git history. "Changed by
 | Fork (3be11a1cc) | The MQTT publisher is armed at the start and on every tick, also for a new bridge. | Kept, called from `start` and `on_tick` | Right. No change. |
 | Fork (9cc64e872, 2bbcf3c23) | A broken controller file is skipped, and one controller without candles does not stop the others. | Kept | Right. No change. |
 | Upstream | `tick`: the initial positions are created when the connectors are ready, and nothing trades in that tick. | Upstream | Right for the first try. `tick` tries again now, before `on_tick`, for a market without a price. Changed in HB-3.3. |
-| Upstream | `on_stop`: controllers first, then the queue of actions, then the markets are registered again if the teardown was faster, then the executors, and only after them the prices. | Upstream | Right. The executors and positions are stored while prices and markets are still there. The second `store_all_executors` finds nothing to do. No change. |
+| Upstream | `on_stop`: controllers first, then the queue of actions, then the markets are registered again if the teardown was faster, then the executors, and only after them the prices. | Upstream | Right. The executors and positions are stored while prices and markets are still there. The second `store_all_executors` finds nothing to do. But the ladder booked its last fills before its orders were cancelled. The stop now ends the control loops first, waits for them, and lets every controller book after the executors have stopped and before the prices do. Changed in HB-4.3. |
 | Both | Status display and reports | Fees in a column of their own | Right. `update_executors_info` keeps the last reports if new ones cannot be made. No change. |
 
 ## Tests (audited in HB-3.1 and HB-3.2)

@@ -1,10 +1,12 @@
 import asyncio
 import threading
+import time
+import uuid
 from decimal import Decimal
 from test.mock.mock_mqtt_server import FakeMQTTBroker
-from typing import Awaitable
+from typing import Any, Awaitable, Dict
 from unittest import TestCase
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from async_timeout import timeout
 
@@ -16,9 +18,12 @@ from hummingbot.connector.test_support.mock_paper_exchange import MockPaperExcha
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.limit_order import LimitOrder
 from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent, OrderExpiredEvent, SellOrderCreatedEvent
+from hummingbot.core.trading_core import StopRecord
+from hummingbot.core.utils.async_utils import call_sync
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 from hummingbot.remote_iface.mqtt import MQTTGateway, MQTTMarketEventForwarder
+from hummingbot.strategy_v2.models.executors import CloseType
 
 
 class RemoteIfaceMQTTTests(TestCase):
@@ -970,3 +975,250 @@ class RemoteIfaceMQTTTests(TestCase):
         pub2.send("test/c/d", test_msg)
         self.async_run_with_timeout(self.wait_for_rcv('test/c/d'), timeout=10)
         self.assertTrue(self.is_msg_received('test/c/d'))
+
+    def request(self, uri: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Sends a command and returns the whole reply. Every request has a reply topic of its own."""
+        reply_to = f"test_reply/{uuid.uuid4().hex}"
+        self.fake_mqtt_broker.publish_to_subscription(self.get_topic_for(uri), data, reply_to=reply_to)
+        self.async_run_with_timeout(self.wait_for_rcv(reply_to), timeout=10)
+        reply, = self.fake_mqtt_broker.received_msgs[reply_to]
+        return reply
+
+    async def wait_until(self, condition):
+        async with timeout(3):
+            while not condition():
+                await asyncio.sleep(0.05)
+
+    def assert_fields(self, expected: Dict[str, Any], message: Dict[str, Any]):
+        """The message has these fields, with these values and types. It may have more."""
+        actual = {name: message.get(name, "the field is missing") for name in expected}
+        self.assertEqual({name: (type(value), value) for name, value in expected.items()},
+                         {name: (type(value), value) for name, value in actual.items()})
+
+    def test_mqtt_command_stop_honours_skip_order_cancellation(self):
+        """In both modes. The orders are cancelled unless the request says otherwise."""
+        self.hbapp.trading_core.connector_manager.connectors.clear()
+        self.start_mqtt()
+        for async_backend in (0, 1):
+            for request, cancellations in (
+                    ({}, 1),
+                    ({'skip_order_cancellation': False}, 1),
+                    ({'skip_order_cancellation': True}, 0),
+            ):
+                with self.subTest(async_backend=async_backend, request=request), \
+                        patch.object(self.hbapp, "notify") as notify_mock, \
+                        patch.object(self.hbapp.trading_core, "cancel_outstanding_orders",
+                                     new_callable=AsyncMock) as cancel_mock:
+                    reply = self.request(self.STOP_URI, {'async_backend': async_backend, **request})
+                    self.assertEqual({'status': 200, 'msg': ''}, reply['data'])
+
+                    stopped = call("Hummingbot stopped.")
+                    if async_backend:  # the reply does not wait for the stop
+                        self.async_run_with_timeout(
+                            self.wait_until(lambda: stopped in notify_mock.call_args_list), timeout=10)
+                    self.assertIn(stopped, notify_mock.call_args_list)
+                    self.assertEqual(cancellations, cancel_mock.await_count)
+
+    def test_mqtt_command_stop_that_times_out_is_reported_as_what_it_is(self):
+        """The message names the stop, and says that it does not go on."""
+        interrupted = []
+        timeouts = []
+
+        async def slow_stop_loop(skip_order_cancellation=False):
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                interrupted.append(True)
+                raise
+
+        def impatient_call_sync(coro, loop, timeout):
+            timeouts.append(timeout)
+            return call_sync(coro, loop=loop, timeout=0.1)
+
+        self.start_mqtt()
+        with patch.object(self.hbapp, "stop_loop", slow_stop_loop), \
+                patch("hummingbot.remote_iface.mqtt.call_sync", impatient_call_sync):
+            reply = self.request(self.STOP_URI, {'async_backend': 0})
+
+        self.assertEqual(
+            {'status': 400,
+             'msg': 'Hummingbot stop command timed out after 30 seconds. The stop was interrupted before it finished: '
+                    'the strategy may still be running and orders may still be open.'},
+            reply['data'])
+        self.assertEqual([30], timeouts)
+        self.assertEqual([True], interrupted)
+
+    @patch("hummingbot.client.command.stop_command.StopCommand.stop_loop", new_callable=AsyncMock, return_value=None)
+    @patch("hummingbot.client.command.status_command.StatusCommand.strategy_status", new_callable=AsyncMock,
+           return_value="the status text")
+    def test_status_stop_and_heartbeat_keep_their_fields(self, _, __):
+        """The contract with the API, which reads these fields. A field may be added, but none may change."""
+        self.start_mqtt()
+        for uri, request, strategy, expected in (
+                (self.STATUS_URI, {}, None,
+                 {'status': 400, 'msg': 'No strategy is currently running!', 'data': ''}),
+                (self.STATUS_URI, {'async_backend': 0}, None,
+                 {'status': 400, 'msg': 'No strategy is currently running!', 'data': ''}),
+                (self.STATUS_URI, {}, {}, {'status': 200, 'msg': '', 'data': ''}),
+                (self.STATUS_URI, {'async_backend': 0}, {}, {'status': 200, 'msg': 'the status text', 'data': ''}),
+                (self.STOP_URI, {}, None, {'status': 200, 'msg': ''}),
+                (self.STOP_URI, {'async_backend': 0}, None, {'status': 200, 'msg': ''}),
+        ):
+            with self.subTest(uri=uri, request=request, strategy=strategy):
+                self.hbapp.trading_core.strategy = strategy
+                reply = self.request(uri, request)
+                self.hbapp.trading_core.strategy = None
+
+                self.assert_fields(expected, reply['data'])
+                self.assert_fields(
+                    {'reply_to': '', 'content_type': 'json', 'encoding': 'utf8', 'agent': 'commlib'}, reply['header'])
+                self.assertIs(int, type(reply['header']['timestamp']))
+                self.assertAlmostEqual(time.time(), reply['header']['timestamp'] / 1e3, delta=60)
+
+        heartbeat_topic = f"hbot/{self.instance_id}/hb"
+        self.async_run_with_timeout(self.wait_for_rcv(heartbeat_topic), timeout=10)
+        heartbeat = self.fake_mqtt_broker.received_msgs[heartbeat_topic][0]
+        self.assertIs(int, type(heartbeat['ts']))
+        self.assertAlmostEqual(time.time(), heartbeat['ts'] / 1e6, delta=60)
+
+    @patch("hummingbot.client.command.status_command.StatusCommand.strategy_status", new_callable=AsyncMock,
+           return_value="the status text")
+    def test_status_says_how_far_the_stop_has_come(self, _):
+        """The code and the text stay as they are. The fields come with the first stop."""
+        trading_core = self.hbapp.trading_core
+        trading_core.connector_manager.connectors.clear()
+        self.start_mqtt()
+        no_strategy = {'status': 400, 'msg': 'No strategy is currently running!', 'data': ''}
+        self.assertEqual(no_strategy, self.request(self.STATUS_URI, {})['data'])
+
+        order = {'connector': 'nonkyc', 'order_id': 'OID1'}
+        trading_core.stop_record = StopRecord(
+            bot_run_id='run 1', cancel_failures=[{**order, 'reason': 'failed'}], in_flight_orders=[order],
+            errors={'A step': 'an error'})
+        stop_fields = {
+            'bot_run_id': 'run 1', 'stop_complete': False, 'cancel_failures': [{**order, 'reason': 'failed'}],
+            'in_flight_orders': [order], 'errors': ['A step: an error'], 'bookings': {}}
+        trading_core.strategy = {}  # its stop hook is still running
+        self.assertEqual({'status': 200, 'msg': 'the status text', 'data': '', **stop_fields},
+                         self.request(self.STATUS_URI, {'async_backend': 0})['data'])
+        trading_core.strategy = None  # its orders are being cancelled
+        self.assertEqual({**no_strategy, **stop_fields}, self.request(self.STATUS_URI, {})['data'])
+
+        with patch.object(self.hbapp, "notify"):
+            reply = self.request(self.STOP_URI, {'async_backend': 0})
+        self.assertEqual({'status': 200, 'msg': ''}, reply['data'])
+        self.assertEqual({**no_strategy, **stop_fields, 'stop_complete': True},
+                         self.request(self.STATUS_URI, {})['data'])
+
+    @patch("hummingbot.client.command.status_command.StatusCommand.strategy_status", new_callable=AsyncMock)
+    def test_each_reply_goes_to_the_topic_of_its_request(self, strategy_status_mock: AsyncMock):
+        """Also when the second request is answered first."""
+        started = []
+        first_may_end = asyncio.Event()
+
+        async def strategy_status():
+            started.append(True)
+            if len(started) == 1:
+                await first_may_end.wait()
+                return "first"
+            return "second"
+
+        strategy_status_mock.side_effect = strategy_status
+        self.hbapp.trading_core.strategy = {}
+        self.start_mqtt()
+        topic, request = self.get_topic_for(self.STATUS_URI), {'async_backend': 0}
+
+        self.fake_mqtt_broker.publish_to_subscription(topic, request, reply_to="caller/first")
+        self.async_run_with_timeout(self.wait_until(lambda: started), timeout=10)
+        self.fake_mqtt_broker.publish_to_subscription(topic, request, reply_to="caller/second")
+        self.async_run_with_timeout(self.wait_for_rcv("caller/second"), timeout=10)
+        self.assertNotIn("caller/first", self.fake_mqtt_broker.received_msgs)
+        first_may_end.set()
+        self.async_run_with_timeout(self.wait_for_rcv("caller/first"), timeout=10)
+
+        for caller in ("first", "second"):
+            reply, = self.fake_mqtt_broker.received_msgs[f"caller/{caller}"]
+            self.assertEqual({'status': 200, 'msg': caller, 'data': ''}, reply['data'])
+        self.hbapp.trading_core.strategy = None
+
+    def test_what_is_published_while_disconnected_arrives_after_the_reconnect(self):
+        """The broker has forgotten the subscriptions by then, so the gateway makes them again."""
+        self.gateway._reconnect_interval = 1.0
+        self.start_mqtt()
+        self.async_run_with_timeout(self.wait_for_subscriptions(len(self.command_topics) + 1), timeout=10)
+        subscriptions = dict(self.fake_mqtt_broker.subscriptions)
+
+        self.fake_mqtt_broker.inject_disconnect()
+        self.async_run_with_timeout(
+            self.wait_for_logged(
+                "WARNING",
+                "MQTT bridge disconnected: Simulated broker disconnect. Reconnecting in 1.0s."),
+            timeout=10)
+        self.assertFalse(self.gateway.health)
+        self.fake_mqtt_broker.subscriptions.clear()
+        topic = f"hbot/{self.instance_id}/published_while_disconnected"
+        self.gateway.publish(topic, {"msg": "still here"})
+
+        self.async_run_with_timeout(self.wait_for_rcv(topic, "still here"), timeout=10)
+        self.assertEqual(subscriptions, self.fake_mqtt_broker.subscriptions)
+        reply = self.request(self.STATUS_URI, {})
+        self.assertEqual({'status': 400, 'msg': 'No strategy is currently running!', 'data': ''}, reply['data'])
+
+    def test_empty_broker_credentials_still_connect(self):
+        """An empty user name means that the broker has none. aiomqtt wants None for that, not an empty text."""
+        def create_client(*_, **__):
+            return self.fake_mqtt_broker.create_client()
+
+        self.create_client_patcher.stop()  # the real method runs here
+        with patch('hummingbot.remote_iface.mqtt.aiomqtt.Client', side_effect=create_client) as client_mock:
+            self.assertEqual(("", ""), (self.client_config_map.mqtt_bridge.mqtt_username,
+                                        self.client_config_map.mqtt_bridge.mqtt_password))
+            self.start_mqtt()
+            self.async_run_with_timeout(self.wait_for_connected(), timeout=10)
+            self.assertTrue(self.gateway.health)
+            self.assertIsNone(client_mock.call_args.kwargs['username'])
+            self.assertIsNone(client_mock.call_args.kwargs['password'])
+
+            self.client_config_map.mqtt_bridge.mqtt_username = "throwaway-user"
+            self.client_config_map.mqtt_bridge.mqtt_password = "throwaway-word"
+            MQTTGateway(self.hbapp)._create_client()
+            self.assertEqual("throwaway-user", client_mock.call_args.kwargs['username'])
+            self.assertEqual("throwaway-word", client_mock.call_args.kwargs['password'])
+
+    def test_every_message_is_strict_json(self):
+        """The fake broker reads like the consumers do: a bare NaN is an error, and so is a payload without encoding."""
+        with self.assertRaises(ValueError):
+            self.fake_mqtt_broker._record("some/topic", '{"value": NaN}')
+        with self.assertRaises(TypeError):
+            self.fake_mqtt_broker._record("some/topic", {"value": 1.5})
+        self.assertEqual({}, self.fake_mqtt_broker.received_msgs)
+
+        self.start_mqtt()
+        topic = f"hbot/{self.instance_id}/numbers"
+        self.gateway.publish(topic, {
+            "nan": float("nan"),
+            "infinite": [float("inf"), Decimal("-Infinity"), Decimal("sNaN")],
+            "finite": Decimal("1.5"),
+            "counts": {CloseType.POSITION_HOLD: 2},
+        })
+        self.async_run_with_timeout(self.wait_for_rcv(topic), timeout=10)
+        self.assertEqual(
+            {"nan": None, "infinite": [None, None, None], "finite": 1.5, "counts": {"POSITION_HOLD": 2}},
+            self.fake_mqtt_broker.received_msgs[topic][0])
+
+    def test_a_market_event_with_a_number_that_is_not_finite_is_sent(self):
+        """The event is prepared before it is serialized, and must not be lost there."""
+        self.start_mqtt()
+        topic = f"hbot/{self.instance_id}/events"
+        prices = [Decimal("sNaN"), Decimal("NaN"), Decimal("Infinity"), Decimal("100.5")]
+        for number, price in enumerate(prices):
+            self.test_market.trigger_event(MarketEvent.BuyOrderCreated, BuyOrderCreatedEvent(
+                1671819499, OrderType.LIMIT, "HBOT-USDT", Decimal("1.5"), price, f"HBOT_{number}", 1671819499.0))
+
+        self.async_run_with_timeout(
+            self.wait_until(lambda: len(self.fake_mqtt_broker.received_msgs.get(topic, [])) == len(prices)), timeout=10)
+        self.assertEqual(
+            [("BuyOrderCreated", "HBOT_0", 1.5, None), ("BuyOrderCreated", "HBOT_1", 1.5, None),
+             ("BuyOrderCreated", "HBOT_2", 1.5, None), ("BuyOrderCreated", "HBOT_3", 1.5, 100.5)],
+            [(event["type"], event["data"]["order_id"], event["data"]["amount"], event["data"]["price"])
+             for event in self.fake_mqtt_broker.received_msgs[topic]])

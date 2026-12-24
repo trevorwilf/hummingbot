@@ -3,12 +3,13 @@ import importlib
 import inspect
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from pydantic import ConfigDict, Field, field_validator
 
 from hummingbot.client.config.config_data_types import BaseClientModel
 from hummingbot.core.data_type.common import MarketDict, PositionAction, PriceType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
@@ -214,10 +215,17 @@ class ControllerBase(RunnableBase):
     )
     """
 
+    # Whether on_stop() books fills. The strategy then waits a moment for late ones before it calls finish(), and calls
+    # book_late_fills() for those that come even later.
+    keeps_books: bool = False
+
     def __init__(self, config: ControllerConfigBase, market_data_provider: MarketDataProvider,
                  actions_queue: asyncio.Queue, update_interval: float = 1.0):
         super().__init__(update_interval=update_interval)
         self.config = config
+        # Both are set by finish(). As long as unresolved_orders is None, the bot itself is not being stopped.
+        self.unresolved_orders: Optional[List[Dict[str, Any]]] = None
+        self.final_booking: Dict[str, Any] = {}
         self.executors_info: List[ExecutorInfo] = []
         self.positions_held: List[PositionSummary] = []
         self.performance_report: Optional[PerformanceReport] = None
@@ -236,8 +244,75 @@ class ControllerBase(RunnableBase):
             self.terminated.clear()
             self._status = RunnableStatus.RUNNING
             self.executors_update_event.set()
-            safe_ensure_future(self.control_loop())
+            self.control_loop_task = safe_ensure_future(self.control_loop())
         self.initialize_candles()
+
+    def finish(self, executors_info: List[ExecutorInfo], unresolved_orders: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """
+        The end of the controller when the bot stops. The strategy calls this once, whichever way the control loop has
+        ended: after every executor has stopped, and as long as the market data provider still works. on_stop() is the
+        hook for it. One that books fills replaces final_booking.
+
+        A controller that is stopped while the bot runs, for example by its kill switch, can be started again. Its
+        control loop calls on_stop() then, as it always did, and this still follows when the bot stops.
+
+        :param executors_info: The executors with everything they have filled, also those that were stopped by force.
+        :param unresolved_orders: The orders that can still be open, by connector, order_id and executor_id, each with
+            what is known to have filled of it: filled_base, filled_quote, and the trade_ids of these fills.
+        :return: For the record of the stop: the result, which is "booked", "nothing_to_book" or "failed", the reason
+            if it has failed, and the unresolved orders.
+        """
+        self.executors_info = executors_info
+        self.unresolved_orders = unresolved_orders
+        self.final_booking = {"result": "nothing_to_book", "reason": None, "unresolved_orders": unresolved_orders}
+        self.on_stop()
+        return self.final_booking
+
+    def book_late_fills(self, executors_info: List[ExecutorInfo],
+                        unresolved_orders: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """
+        Book again, because the executors report something else than they did when finish() was called. An exchange can
+        report a trade, or the end of an order, until its connector is gone. on_stop() is not called again. A controller
+        that keeps books overrides this, and it must not count anything twice.
+
+        :param executors_info: All of the executors, as finish() gets them.
+        :param unresolved_orders: The orders that can still be open now.
+        :return: The same as finish().
+        """
+        raise NotImplementedError
+
+    def read_earlier_orders(self) -> Any:
+        """
+        What the controller knows of orders that an earlier run has left open. No executor of this run has them. When
+        the answer is not the same any more, the strategy calls book_late_fills(), as it does for the executors. Only a
+        controller that keeps books, and that books such orders, overrides this.
+        """
+        return None
+
+    def get_earlier_orders(self) -> List[Tuple[str, InFlightOrder]]:
+        """
+        The connector's own objects for these orders, each with the ID of the executor that it had. The strategy brings
+        the rows of these executors and their position up to date with them.
+        """
+        return []
+
+    def fee_of_earlier_fill(self, order: InFlightOrder, fill: TradeUpdate, to_quote: bool) -> Tuple[Decimal, bool]:
+        """
+        What is known of the fee of a fill of such an order, in its quote or its base asset, and whether that is all of
+        it. A controller that has such orders overrides this, so that the rows and its books have the same fee.
+        """
+        raise NotImplementedError
+
+    def stop_awaiting_late_fills(self) -> None:
+        """Nothing can fill any more, because the connectors are gone. One that listens to a connector ends that here."""
+
+    def has_booked(self, executor_info: ExecutorInfo) -> bool:
+        """
+        Whether the books have everything that this executor has filled. The strategy asks only a controller that keeps
+        books. As long as the answer is no, it does not let go of an executor that has ended. After a yes it can do so at
+        once, and no report has the executor any more.
+        """
+        return True
 
     def set_startup_gate(self, gate: asyncio.Event):
         self._startup_gate = gate

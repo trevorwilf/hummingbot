@@ -18,7 +18,7 @@ import os
 import signal
 import sys
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set
 
 from hummingbot.cli import bot
 from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
@@ -72,6 +72,10 @@ async def _write_snapshot(hb: HummingbotApplication, name: str, *, running: bool
     except Exception:
         snapshot["engine"] = None
     snapshot["format_status"] = await _format_status_text(hb)
+    stop_record = hb.trading_core.stop_record
+    if stop_record is not None:
+        # What the status reply says over MQTT, which this engine does not have
+        snapshot["stop"] = stop_record.to_dict()
     if running:
         snapshot["balances"] = await _collect_balances(hb)
     bot.write_status(snapshot)
@@ -86,9 +90,17 @@ async def _serve(hb: HummingbotApplication, name: str) -> None:
     stop_event = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop_event.set)
-    loop.add_signal_handler(
-        signal.SIGUSR1,
-        lambda: loop.create_task(_write_snapshot(hb, name, running=True)))
+    requested_snapshots: Set[asyncio.Task] = set()
+    has_ended = False
+
+    def write_requested_snapshot():
+        if has_ended:
+            return
+        task = loop.create_task(_write_snapshot(hb, name, running=True))
+        requested_snapshots.add(task)
+        task.add_done_callback(requested_snapshots.discard)
+
+    loop.add_signal_handler(signal.SIGUSR1, write_requested_snapshot)
 
     # Initial snapshot so `hbot start` can detect readiness.
     await _write_snapshot(hb, name, running=True)
@@ -101,9 +113,17 @@ async def _serve(hb: HummingbotApplication, name: str) -> None:
         except Exception:
             logging.getLogger().error("Error during graceful stop.", exc_info=True)
         try:
+            # Goes on with the record of stop_loop, and does what that has not done.
             await hb.trading_core.shutdown()
         except Exception:
             logging.getLogger().error("Error during shutdown.", exc_info=True)
+        # A requested snapshot must not replace the last one, whether it still waits for a balance or the loop has yet to
+        # call the handler for it. The signal keeps its handler, because without one it ends the process.
+        has_ended = True
+        still_writing = list(requested_snapshots)
+        for task in still_writing:
+            task.cancel()
+        await asyncio.gather(*still_writing, return_exceptions=True)
         await _write_snapshot(hb, name, running=False)
         bot.clear_pid()
 

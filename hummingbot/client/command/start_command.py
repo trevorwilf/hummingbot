@@ -54,18 +54,26 @@ class StartCommand(GatewayChainApiManager):
         if threading.current_thread() != threading.main_thread():
             self.ev_loop.call_soon_threadsafe(self.start, log_level, v2_conf)
             return
-        safe_ensure_future(self.start_check(log_level, v2_conf, is_quickstart), loop=self.ev_loop)
+        safe_ensure_future(
+            self.start_check(log_level, v2_conf, is_quickstart, stop_count=self.trading_core.stop_count),
+            loop=self.ev_loop)
 
     async def start_check(self,  # type: HummingbotApplication
                           log_level: Optional[str] = None,
                           v2_conf: Optional[str] = None,
-                          is_quickstart: Optional[bool] = False):
-
+                          is_quickstart: Optional[bool] = False,
+                          stop_count: Optional[int] = None):
+        """
+        :param stop_count: ``TradingCore.stop_count`` of the moment in which the start was asked for. This runs a moment
+            later, and the bot can have been stopped by then.
+        """
         if self._in_start_check or self.trading_core._strategy_running:
             self.notify('The bot is already running - please run "stop" first')
             return
 
         self._in_start_check = True
+        if stop_count is None:
+            stop_count = self.trading_core.stop_count
 
         if settings.required_rate_oracle:
             # If the strategy to run requires using the rate oracle to find FX rates, validate there is a rate for
@@ -101,6 +109,13 @@ class StartCommand(GatewayChainApiManager):
         elif not await self.status_check_all(notify_success=False):
             self.notify("Status checks failed. Start aborted.")
             self._in_start_check = False
+            return
+        if self.trading_core.stop_count != stop_count:
+            # That stop could not end this start, because the core does not know of it yet. Nothing waits from here on.
+            self.notify("The bot was stopped before the strategy had started. Start aborted.")
+            self._in_start_check = False
+            self.trading_core.strategy_name = None
+            self.strategy_file_name = None
             return
         init_logging("hummingbot_logs.yml",
                      self.client_config_map,

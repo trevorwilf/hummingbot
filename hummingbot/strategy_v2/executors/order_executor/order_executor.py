@@ -440,6 +440,10 @@ class OrderExecutor(ExecutorBase):
         ended by then. The orchestrator ends this too when it drops the executor.
         """
         super().unregister_events()
+        self.await_late_fills()
+
+    def await_late_fills(self):
+        """Listen for fills, although the executor has ended, until stop_awaiting_late_fills() is called."""
         for connector in self.connectors.values():
             connector.add_listener(MarketEvent.OrderFilled, self._fill_order_forwarder)
 

@@ -10,10 +10,12 @@ import time
 import uuid
 from dataclasses import replace
 from decimal import Decimal
+from functools import partial
 from shutil import move
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import pandas as pd
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
 
@@ -22,6 +24,7 @@ from hummingbot.client.config.client_config_map import MarketDataCollectionConfi
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.utils import TradeFillOrderDetails
 from hummingbot.core.data_type.common import PriceType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.event.event_forwarder import SourceInfoEventForwarder
 from hummingbot.core.event.events import (
@@ -124,6 +127,8 @@ class MarketsRecorder:
         self._market_data_collection_task: Optional[asyncio.Task] = None
         self._bot_run_id: Optional[str] = bot_run_id
         self._lifecycle_writer: Optional[LifecycleWriter] = None
+        # What could not be written about an order, by what it is: the event, and the call that writes it
+        self._missed_records: Dict[str, Tuple[Any, Callable[[], None]]] = {}
         # Internal collection of trade fills in connector will be used for remote/local history reconciliation
         for market in self._markets:
             trade_fills = self.get_trades_for_config(self._config_file_path, 2000)
@@ -131,8 +136,7 @@ class MarketsRecorder:
                                                                                tf.exchange_trade_id,
                                                                                tf.symbol) for tf in trade_fills})
 
-            exchange_order_ids = self.get_orders_for_config_and_market(self._config_file_path, market, True, 2000)
-            market.add_exchange_order_ids_from_market_recorder({o.exchange_order_id: o.id for o in exchange_order_ids})
+            market.add_exchange_order_ids_from_market_recorder(self._exchange_order_ids_that_can_fill(market))
 
         self._create_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_create_order)
         self._fill_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_fill_order)
@@ -291,8 +295,7 @@ class MarketsRecorder:
                                                          if tf.market == market.name})
 
             # Add exchange order IDs
-            exchange_order_ids = self.get_orders_for_config_and_market(self._config_file_path, market, True, 2000)
-            market.add_exchange_order_ids_from_market_recorder({o.exchange_order_id: o.id for o in exchange_order_ids})
+            market.add_exchange_order_ids_from_market_recorder(self._exchange_order_ids_that_can_fill(market))
 
             # Add event listeners
             for event_pair in self._event_pairs:
@@ -308,13 +311,11 @@ class MarketsRecorder:
             # Remove from markets list
             self._markets.remove(market)
 
-    def stop(self, stop_reason: str = "operator_stop"):
-        for market in self._markets:
-            for event_pair in self._event_pairs:
-                market.remove_listener(event_pair[0], event_pair[1])
-        if self._market_data_collection_task is not None:
-            self._market_data_collection_task.cancel()
-        # Update BotRun row with end time and stop reason
+    def write_end_of_run(self, stop_reason: str = "operator_stop"):
+        """
+        Update BotRun row with end time and stop reason. The run has ended when the bot has stopped, also if the recorder
+        stays for what a connector still reports.
+        """
         if self._bot_run_id:
             try:
                 with self._sql_manager.get_new_session() as session:
@@ -323,11 +324,23 @@ class MarketsRecorder:
                         if bot_run is not None:
                             bot_run.ended_ts_ms = int(time.time() * 1e3)
                             bot_run.stop_reason = stop_reason
-                get_structured_logger().emit("bot_run_stopped",
-                    bot_run_id=self._bot_run_id,
-                    stop_reason=stop_reason)
             except Exception as e:
+                # Without an end, the row says that the run goes on. So the recorder has not stopped, and the caller has to
+                # stop it again.
                 self.logger().warning(f"Failed to update BotRun row on stop: {e}")
+                raise
+
+    def stop(self, stop_reason: str = "operator_stop"):
+        for market in self._markets:
+            for event_pair in self._event_pairs:
+                market.remove_listener(event_pair[0], event_pair[1])
+        if self._market_data_collection_task is not None:
+            self._market_data_collection_task.cancel()
+        self.write_end_of_run(stop_reason)
+        if self._bot_run_id:
+            get_structured_logger().emit("bot_run_stopped",
+                bot_run_id=self._bot_run_id,
+                stop_reason=stop_reason)
         # Close lifecycle writer
         if self._lifecycle_writer:
             try:
@@ -355,7 +368,8 @@ class MarketsRecorder:
             session.add(position)
             session.commit()
 
-    def update_or_store_position(self, position: Position):
+    def update_or_store_position(self, position: Position) -> str:
+        """Returns the id of the row, which can be another one than the position came with."""
         with self._sql_manager.get_new_session() as session:
             # A position that was loaded from a row comes back with the id of that row, on whichever side it is now
             existing_position = session.query(Position).filter(Position.id == position.id).first()
@@ -385,7 +399,9 @@ class MarketsRecorder:
                 # Insert new position
                 session.add(position)
 
+            row_id = (existing_position or position).id  # the commit would make it read the row again
             session.commit()
+            return row_id
 
     def store_controller_config(self, controller_config: ControllerConfigBase):
         with self._sql_manager.get_new_session() as session:
@@ -406,12 +422,34 @@ class MarketsRecorder:
     def get_executors_by_controller(self, controller_id: str = None) -> List[ExecutorInfo]:
         with self._sql_manager.get_new_session() as session:
             executors = session.query(Executors).filter(Executors.controller_id == controller_id).all()
-            return [executor.to_executor_info() for executor in executors]
+            return self._to_executor_infos(executors)
 
     def get_all_executors(self) -> List[ExecutorInfo]:
         with self._sql_manager.get_new_session() as session:
             executors = session.query(Executors).all()
-            return [executor.to_executor_info() for executor in executors]
+            return self._to_executor_infos(executors)
+
+    @classmethod
+    def _to_executor_infos(cls, executors: List[Executors]) -> List[ExecutorInfo]:
+        """
+        Returns the executors that can be read. A configuration can break a rule that the build that stored it did not
+        have. Such a record is set aside with a log line: it must not cost the other records, or the start of the bot.
+        """
+        executor_infos = []
+        for executor in executors:
+            try:
+                executor_infos.append(executor.to_executor_info())
+            except Exception as e:
+                if isinstance(e, ValidationError):
+                    reason = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in e.errors())
+                else:
+                    reason = repr(e)
+                cls.logger().error(
+                    f"The stored executor {executor.id} cannot be read and is set aside: {reason}. It stays in the "
+                    f"database, but the reports leave it out: type {executor.type}, controller "
+                    f"{executor.controller_id}, close type {executor.close_type}, profit {executor.net_pnl_quote}, "
+                    f"fees {executor.cum_fees_quote}, volume {executor.filled_amount_quote}.")
+        return executor_infos
 
     def get_positions_by_ids(self, position_ids: List[str]) -> List[Position]:
         with self._sql_manager.get_new_session() as session:
@@ -444,6 +482,26 @@ class MarketsRecorder:
                 return query.all()
             else:
                 return query.limit(number_of_rows).all()
+
+    def _exchange_order_ids_that_can_fill(self, market: ConnectorBase, number_of_rows: int = 2000) -> Dict[str, str]:
+        """
+        Returns the client order ID of each exchange order ID that a fill can still arrive for. A connector records a
+        fill that it has missed only if it knows the order. These are the orders that changed last, because an old order
+        can have been cancelled a moment ago, and the orders that have not ended, however long ago they changed.
+        """
+        ended = [event.name for event in self._LIFECYCLE_EVENT_MAP]
+        order_ids: Dict[str, str] = {}
+        with self._sql_manager.get_new_session() as session:
+            changed_last: Query = (session
+                                   .query(Order.exchange_order_id, Order.id)
+                                   .filter(Order.config_file_path == self._config_file_path,
+                                           Order.market == market.display_name,
+                                           Order.exchange_order_id.isnot(None))
+                                   .order_by(Order.last_update_timestamp.desc()))
+            for query in (changed_last, changed_last.filter(Order.last_status.notin_(ended))):
+                for exchange_order_id, order_id in query.limit(number_of_rows).all():
+                    order_ids.setdefault(exchange_order_id, order_id)
+        return order_ids
 
     def get_trades_for_config(self, config_file_path: str, number_of_rows: Optional[int] = None) -> List[TradeFill]:
         with self._sql_manager.get_new_session() as session:
@@ -603,6 +661,50 @@ class MarketsRecorder:
             return None
         return timestamp_ms if 0 < timestamp_ms <= cls._MAX_BIGINT else None
 
+    @staticmethod
+    def _tracked_order(market: ConnectorBase, order_id: str) -> Optional[InFlightOrder]:
+        try:
+            tracker = market._order_tracker
+            order = tracker.all_orders.get(order_id)
+            return order if order is not None else tracker._lost_orders.get(order_id)
+        except Exception:  # not every market has an order tracker
+            return None
+
+    @staticmethod
+    def _creation_of(market: ConnectorBase, order_id: str) -> str:
+        return f"creation of order {order_id} on {market.display_name}"
+
+    def _write_or_keep(self, record: str, evt: Any, write: Callable[[], None]):
+        """
+        The order tracker reports an event of an order only once: it goes on, and the sender of an event only logs the
+        error of a listener. So what cannot be written is kept for ``write_missed_records``. A connector can still report
+        it again: NonKYC looks for trades that are not in the database in its history. What was kept from the first
+        report counts then, because the rate has changed since, and the tracker can have forgotten the order.
+
+        :param record: what is written, for the log and the error. It names the market, because two can use the same ID.
+        :param write: writes it. It can be called much later, so it has everything that belongs to the moment of the
+            event: the times, the fee at the rate of that moment, and the order, which the tracker forgets.
+        """
+        evt, write = self._missed_records.get(record, (evt, write))
+        try:
+            write()
+        except Exception:
+            self._missed_records[record] = (evt, write)
+            raise
+        self._missed_records.pop(record, None)
+
+    def write_missed_records(self):
+        """Try again, in the same order, to write what could not be written. Raises an error if a part still cannot be."""
+        missed_records, self._missed_records = self._missed_records, {}
+        for record, (evt, write) in missed_records.items():
+            try:
+                write()
+            except Exception:
+                self.logger().error(f"The {record} still cannot be written: {evt}", exc_info=True)
+                self._missed_records[record] = (evt, write)
+        if self._missed_records:
+            raise RuntimeError(f"This is not in the database: {', '.join(self._missed_records)}")
+
     def _did_create_order(self,
                           event_tag: int,
                           market: ConnectorBase,
@@ -611,15 +713,29 @@ class MarketsRecorder:
             self._ev_loop.call_soon_threadsafe(self._did_create_order, event_tag, market, evt)
             return
 
+        self._write_or_keep(self._creation_of(market, evt.order_id), evt, partial(
+            self._write_created_order, event_tag, market, evt, self._exchange_order_id_for_event(market, evt),
+            self._tracked_order(market, evt.order_id), self.db_timestamp))
+
+    def _write_created_order(self,
+                             event_tag: int,
+                             market: ConnectorBase,
+                             evt: Union[BuyOrderCreatedEvent, SellOrderCreatedEvent],
+                             exchange_order_id: Optional[str],
+                             tracked: Optional[InFlightOrder],
+                             received_timestamp_ms: int):
         base_asset, quote_asset = evt.trading_pair.split("-")
         timestamp = int(evt.creation_timestamp * 1e3)
         event_type: MarketEvent = self.market_event_tag_map[event_tag]
         trade_type_str = "BUY" if event_type == MarketEvent.BuyOrderCreated else "SELL"
-        exchange_order_id = self._exchange_order_id_for_event(market, evt)
 
         event_data = {}
         with self._sql_manager.get_new_session() as session:
             with session.begin():
+                if session.get(Order, evt.order_id) is not None:
+                    # It can never be written a second time, so it must not be kept for another try
+                    self.logger().warning(f"The {self._creation_of(market, evt.order_id)} is already recorded.")
+                    return
                 order_record: Order = Order(id=evt.order_id,
                                             config_file_path=self._config_file_path,
                                             strategy=self._strategy_name,
@@ -642,11 +758,10 @@ class MarketsRecorder:
                                                         timestamp=timestamp,
                                                         status=event_type.name,
                                                         exchange_order_id=exchange_order_id,
-                                                        received_timestamp_ms=int(time.time() * 1e3),
+                                                        received_timestamp_ms=received_timestamp_ms,
                                                         bot_run_id=self._bot_run_id)
                 # Propagate controller/executor/level IDs from in-flight order
                 try:
-                    tracked = market._order_tracker.all_orders.get(evt.order_id)
                     if tracked:
                         order_record.controller_id = getattr(tracked, 'controller_id', None)
                         order_record.executor_id = getattr(tracked, 'executor_id', None)
@@ -711,11 +826,25 @@ class MarketsRecorder:
             self._ev_loop.call_soon_threadsafe(self._did_fill_order, event_tag, market, evt)
             return
 
+        fee_in_quote = self._fee_in_quote(
+            evt.trade_fee, evt.trading_pair, evt.price, evt.amount, max_fee=self._MAX_FILL_FEE_IN_QUOTE)
+        record = f"trade {evt.exchange_trade_id} of order {evt.order_id} on {market.display_name}"
+        self._write_or_keep(record, evt, partial(
+            self._write_fill, event_tag, market, evt, fee_in_quote, self._exchange_order_id_for_event(market, evt),
+            self._tracked_order(market, evt.order_id), self.db_timestamp))
+
+    def _write_fill(self,
+                    event_tag: int,
+                    market: ConnectorBase,
+                    evt: OrderFilledEvent,
+                    fee_in_quote: Optional[Decimal],
+                    exchange_order_id: Optional[str],
+                    tracked_order: Optional[InFlightOrder],
+                    received_timestamp_ms: int):
         base_asset, quote_asset = evt.trading_pair.split("-")
-        timestamp: int = self._seconds_to_ms(evt.timestamp) or self.db_timestamp
+        timestamp: int = self._seconds_to_ms(evt.timestamp) or received_timestamp_ms
         event_type: MarketEvent = self.market_event_tag_map[event_tag]
         order_id: str = evt.order_id
-        exchange_order_id = self._exchange_order_id_for_event(market, evt)
 
         event_data = {}
         try:
@@ -741,8 +870,6 @@ class MarketsRecorder:
                                                             status=event_type.name,
                                                             exchange_order_id=exchange_order_id,
                                                             bot_run_id=self._bot_run_id)
-                    fee_in_quote = self._fee_in_quote(
-                        evt.trade_fee, evt.trading_pair, evt.price, evt.amount, max_fee=self._MAX_FILL_FEE_IN_QUOTE)
                     trade_fill_record: TradeFill = TradeFill(
                         config_file_path=self.config_file_path,
                         strategy=self.strategy_name,
@@ -762,12 +889,13 @@ class MarketsRecorder:
                         exchange_trade_id=evt.exchange_trade_id,
                         position=evt.position if evt.position else PositionAction.NIL.value,
                         exchange_order_id=exchange_order_id,
-                        received_timestamp_ms=int(time.time() * 1e3),
+                        received_timestamp_ms=received_timestamp_ms,
                         bot_run_id=self._bot_run_id,
                     )
                     # Enrich with provenance data from the in-flight order tracker
                     try:
-                        tracked_order = market._order_tracker.all_orders.get(order_id)
+                        if tracked_order is None:
+                            tracked_order = market._order_tracker.all_orders.get(order_id)
                         if tracked_order is None:
                             tracked_order = market._order_tracker._lost_orders.get(order_id)
                         trade_update = None
@@ -781,7 +909,7 @@ class MarketsRecorder:
                         if tracked_order is not None:
                             if trade_update is not None:
                                 trade_fill_record.exchange_timestamp_ms = self._seconds_to_ms(trade_update.fill_timestamp)
-                                trade_fill_record.received_timestamp_ms = getattr(trade_update, 'received_timestamp_ms', None) or int(time.time() * 1e3)
+                                trade_fill_record.received_timestamp_ms = getattr(trade_update, 'received_timestamp_ms', None) or received_timestamp_ms
                                 trade_fill_record.liquidity_role = "taker" if trade_update.is_taker else "maker"
                             # Prefer source_channel from TradeUpdate if available, else fall back to fill_sources
                             if trade_update is not None and getattr(trade_update, 'source_channel', None):
@@ -798,7 +926,7 @@ class MarketsRecorder:
                         pass  # Never let provenance enrichment break fill recording
 
                     # Enrich OrderStatus with receive timestamp
-                    order_status.received_timestamp_ms = int(time.time() * 1e3)
+                    order_status.received_timestamp_ms = received_timestamp_ms
 
                     session.add(order_status)
                     session.add(trade_fill_record)
@@ -958,15 +1086,27 @@ class MarketsRecorder:
             self._ev_loop.call_soon_threadsafe(self._update_order_status, event_tag, market, evt)
             return
 
-        timestamp: int = self.db_timestamp
         event_type: MarketEvent = self.market_event_tag_map[event_tag]
-        order_id: str = evt.order_id
-        exchange_order_id = self._exchange_order_id_for_event(market, evt)
+        # The states of the market are saved with it. If it is lost, the next start takes the order for one that is open.
+        self._write_or_keep(f"{event_type.name} of order {evt.order_id} on {market.display_name}", evt, partial(
+            self._write_order_status, event_type, market, evt.order_id, self._exchange_order_id_for_event(market, evt),
+            self._tracked_order(market, evt.order_id), self.db_timestamp))
 
+    def _write_order_status(self,
+                            event_type: MarketEvent,
+                            market: ConnectorBase,
+                            order_id: str,
+                            exchange_order_id: Optional[str],
+                            tracked: Optional[InFlightOrder],
+                            timestamp: int):
+        lc_event = None
         with self._sql_manager.get_new_session() as session:
             with session.begin():
                 order_record: Optional[Order] = session.query(Order).filter(Order.id == order_id).one_or_none()
 
+                creation = self._creation_of(market, order_id)
+                if order_record is None and creation in self._missed_records:
+                    raise RuntimeError(f"The {creation} has to be written first")
                 if order_record is not None:
                     order_record.last_status = event_type.name
                     order_record.last_update_timestamp = timestamp
@@ -977,20 +1117,13 @@ class MarketsRecorder:
                                                             timestamp=timestamp,
                                                             status=event_type.name,
                                                             exchange_order_id=exchange_order_id,
-                                                            received_timestamp_ms=int(time.time() * 1e3),
+                                                            received_timestamp_ms=timestamp,
                                                             bot_run_id=self._bot_run_id)
                     # Enrich with tracked order data if available
-                    try:
-                        tracked = market._order_tracker.all_orders.get(order_id)
-                        if tracked is None:
-                            tracked = market._order_tracker._lost_orders.get(order_id)
-                        if tracked is not None:
-                            order_status.level_id = getattr(tracked, 'level_id', None)
-                    except Exception:
-                        pass
+                    if tracked is not None:
+                        order_status.level_id = getattr(tracked, 'level_id', None)
                     session.add(order_status)
                     self.save_market_states(self._config_file_path, market, session=session)
-                    # Emit lifecycle event
                     if self._lifecycle_writer:
                         try:
                             lc_type = self._LIFECYCLE_EVENT_MAP.get(event_type, event_type.name)
@@ -1005,9 +1138,14 @@ class MarketsRecorder:
                                 executor_id=order_record.executor_id,
                                 level_id=getattr(order_record, 'level_id', None),
                             )
-                            self._lifecycle_writer.write(lc_event)
                         except Exception:
                             pass
+        # Emit lifecycle event AFTER commit, so that one that has to be written again is emitted once
+        if lc_event is not None:
+            try:
+                self._lifecycle_writer.write(lc_event)
+            except Exception:
+                pass
 
     def _did_cancel_order(self,
                           event_tag: int,

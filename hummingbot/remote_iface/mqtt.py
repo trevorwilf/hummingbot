@@ -7,6 +7,7 @@ import math
 import threading
 import time
 from collections import deque
+from concurrent.futures import Future
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -111,6 +112,19 @@ class TopicSpecs:
     EXTERNAL_EVENTS: str = '/external/event/#'
 
 
+class StatusAfterStopResponse(StatusCommandMessage.Response):
+    """
+    The status reply once a stop has begun. Before that, and after a new start, the reply does not have these fields,
+    so a reader must not need them. ``TradingCore.stop_record`` says what they mean.
+    """
+    bot_run_id: Optional[str] = None
+    stop_complete: bool = False
+    cancel_failures: List[Dict[str, str]] = []
+    in_flight_orders: List[Dict[str, str]] = []
+    errors: List[str] = []
+    bookings: Dict[str, Any] = {}
+
+
 class MQTTCommands:
     def __init__(self,
                  hb_app: "HummingbotApplication",
@@ -178,7 +192,8 @@ class MQTTCommands:
                     self._hb_app.start_check(
                         log_level=msg.log_level,
                         v2_conf=msg.v2_conf,
-                        is_quickstart=msg.is_quickstart
+                        is_quickstart=msg.is_quickstart,
+                        stop_count=self._hb_app.trading_core.stop_count
                     ),
                     loop=self._ev_loop,
                     timeout=timeout
@@ -201,14 +216,25 @@ class MQTTCommands:
                     skip_order_cancellation=msg.skip_order_cancellation
                 )
             else:
-                res = call_sync(
-                    self._hb_app.stop_loop(),
-                    loop=self._ev_loop,
-                    timeout=timeout
-                )
+                # This is not the event loop's thread, and the loop begins the stop a moment later. Another command can
+                # ask for a start in between.
+                announcement = Future()
+                self._ev_loop.call_soon_threadsafe(self._hb_app.trading_core.announce_stop, announcement)
+                try:
+                    res = call_sync(
+                        self._hb_app.stop_loop(
+                            skip_order_cancellation=msg.skip_order_cancellation
+                        ),
+                        loop=self._ev_loop,
+                        timeout=timeout
+                    )
+                finally:
+                    announcement.set_result(None)
                 response.msg = res if res is not None else ''
         except asyncio.exceptions.TimeoutError:
-            response.msg = f'Hummingbot start command timed out after {timeout} seconds'
+            # call_sync cancels stop_loop when the time is over, so the stop does not go on after this reply.
+            response.msg = (f'Hummingbot stop command timed out after {timeout} seconds. The stop was interrupted '
+                            'before it finished: the strategy may still be running and orders may still be open.')
             response.status = MQTT_STATUS_CODE.ERROR
         except Exception as e:
             response.status = MQTT_STATUS_CODE.ERROR
@@ -294,8 +320,14 @@ class MQTTCommands:
         response = StatusCommandMessage.Response()
         timeout = 30  # seconds
         try:
-            # Fork: strategy state is read from TradingCore.
-            if self._hb_app.trading_core.strategy is None:
+            # Fork: strategy state is read from TradingCore. This is not the event loop's thread, so the strategy is
+            # read first: a stop makes its record before it clears the strategy, and a reply that says that no strategy
+            # is running must have the fields of that stop.
+            strategy = self._hb_app.trading_core.strategy
+            stop_record = self._hb_app.trading_core.stop_record
+            if stop_record is not None:
+                response = StatusAfterStopResponse(**stop_record.to_dict())
+            if strategy is None:
                 response.status = MQTT_STATUS_CODE.ERROR
                 response.msg = 'No strategy is currently running!'
                 return response
@@ -472,7 +504,7 @@ class MQTTMarketEventForwarder:
         elif isinstance(val, (list, tuple)):
             return [self._primitivize_event_value(v) for v in val]
         elif isinstance(val, Decimal):
-            return float(val)
+            return _make_primitive(val)  # a number that is not finite must not cost the event
         elif isinstance(val, (DeductedFromReturnsTradeFee, AddedToCostTradeFee)):
             return self._primitivize_event_value(val.to_json())
         return val

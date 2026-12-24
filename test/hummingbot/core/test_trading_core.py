@@ -13,6 +13,7 @@ from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from hummingbot.connector.connector_metrics_collector import DummyMetricsCollector, MetricsCollector
 from hummingbot.connector.exchange_base import ExchangeBase
 from hummingbot.core.clock import Clock
+from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import MarketDict
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.core.rate_oracle.sources.failover_rate_source import DEFAULT_FAILOVER_PRIORITY, FailoverRateSource
@@ -68,6 +69,8 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
         self.mock_connector.trading_pairs = ["BTC-USDT", "ETH-USDT"]
         self.mock_connector.limit_orders = []
         self.mock_connector.cancel_all = AsyncMock(return_value=None)
+        self.mock_connector.stop_network = AsyncMock()
+        self.mock_connector.order_book_tracker = None
 
     def test_init(self):
         """Test initialization of TradingCore"""
@@ -325,11 +328,12 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
     async def test_cancel_outstanding_orders(self):
         """Test cancelling outstanding orders"""
         # Set up connectors with orders
-        mock_connector1 = Mock()
-        mock_connector1.limit_orders = [Mock(), Mock()]
-        mock_connector1.cancel_all = AsyncMock(return_value=None)
+        mock_connector1 = Mock(in_flight_orders={}, _order_tracker=Mock(lost_orders={}))
+        mock_connector1.limit_orders = [Mock(client_order_id="OID1"), Mock(client_order_id="OID2")]
+        mock_connector1.cancel_all = AsyncMock(
+            return_value=[CancellationResult("OID1", True), CancellationResult("OID2", True)])
 
-        mock_connector2 = Mock()
+        mock_connector2 = Mock(in_flight_orders={}, _order_tracker=Mock(lost_orders={}))
         mock_connector2.limit_orders = []
 
         self.trading_core.connector_manager.connectors = {
@@ -833,7 +837,7 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
         # Set up state
         self.trading_core._strategy_running = False
         self.trading_core._is_running = True
-        self.trading_core.clock = Mock()
+        clock = self.trading_core.clock = Mock()  # the core lets go of it when it stops
 
         # Add metrics collectors
         mock_collector1 = Mock(spec=MetricsCollector)
@@ -844,7 +848,7 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
         }
 
         # Set up to raise exception on one collector (to test error handling)
-        self.trading_core.clock.remove_iterator.side_effect = [Exception("Test error"), None]
+        clock.remove_iterator.side_effect = [Exception("Test error"), None]
 
         # Shutdown
         result = await self.trading_core.shutdown(skip_order_cancellation=True)
@@ -853,4 +857,4 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
         self.assertTrue(result)
         self.assertEqual(len(self.trading_core._metrics_collectors), 0)
         # Verify both collectors were attempted to be removed
-        self.assertEqual(self.trading_core.clock.remove_iterator.call_count, 2)
+        self.assertEqual(clock.remove_iterator.call_count, 2)

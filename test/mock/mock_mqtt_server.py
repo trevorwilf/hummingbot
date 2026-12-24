@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from typing import Any, Optional
 
@@ -9,20 +10,25 @@ import ujson
 _DISCONNECT = object()
 
 
+def _reject_constant(token: str):
+    raise ValueError(f"{token} is not strict JSON")
+
+
 class FakeMQTTMessage:
     """Mimics an ``aiomqtt.Message`` (``.topic`` str-able, ``.payload`` bytes).
 
     ``envelope=True`` wraps the payload in the RPC ``{header, data}`` envelope
     (for command/RPC requests); ``envelope=False`` sends the payload verbatim
-    (for plain pub/sub messages such as external events).
+    (for plain pub/sub messages such as external events). ``reply_to`` is the topic
+    that a caller listens on for the reply to this one request.
     """
 
-    def __init__(self, topic: str, payload: Any, envelope: bool = True):
+    def __init__(self, topic: str, payload: Any, envelope: bool = True, reply_to: Optional[str] = None):
         self.topic = topic
         if envelope:
             payload = {
                 'header': {
-                    'reply_to': f"test_reply/{topic}"
+                    'reply_to': reply_to or f"test_reply/{topic}"
                 },
                 'data': payload
             }
@@ -88,16 +94,19 @@ class FakeMQTTBroker:
     def _record(self, topic: str, payload: Any):
         if isinstance(payload, (bytes, bytearray)):
             payload = payload.decode('utf-8')
-        if isinstance(payload, str):
-            payload = ujson.loads(payload)
+        if not isinstance(payload, str):
+            # aiomqtt refuses a dictionary too: the sender has to encode it.
+            raise TypeError(f"The payload for {topic} is a {type(payload).__name__}, not text or bytes")
+        # The readers use a strict parser. ujson would accept a bare NaN or Infinity.
+        payload = json.loads(payload, parse_constant=_reject_constant)
         logging.info(f"\nFakeMQTT publish on\n> {topic}\n     {payload}\n")
         if not self._received_msgs.get(topic):
             self._received_msgs[topic] = []
         self._received_msgs[topic].append(payload)
 
-    def publish_to_subscription(self, topic: str, payload: Any):
+    def publish_to_subscription(self, topic: str, payload: Any, reply_to: Optional[str] = None):
         """Inject an inbound RPC request (wrapped in the {header, data} envelope)."""
-        self.incoming.put_nowait(FakeMQTTMessage(topic=topic, payload=payload))
+        self.incoming.put_nowait(FakeMQTTMessage(topic=topic, payload=payload, reply_to=reply_to))
 
     def publish_event(self, topic: str, payload: Any):
         """Inject a plain inbound pub/sub message (e.g. an external event)."""
