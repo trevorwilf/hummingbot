@@ -528,26 +528,28 @@ class TestFailures(_FillRecoveryTestCase):
 
     async def test_a_trade_of_an_order_that_cannot_be_used(self):
         # The answer about the order has a good trade too, which is recorded. The other one holds back the end of the
-        # order until a later answer has it complete.
+        # order until a later answer has it complete. It makes no difference whether its fee was paid in another asset.
         missing = object()
-        for field, values in (
-                ("side", (missing, None, "", " ", 7, True, ["buy"])),  # it says who was the taker, with the next one
-                ("triggeredBy", (missing, None, "", " ", 7, True, ["sell"])),
-                ("price", (missing, None, "abc")),
-                ("quantity", (missing, None, "abc")),
-                ("fee", (missing, None, "", "abc")),
-                ("totalWithFee", (missing, None, "", "abc", True)),
-                ("alternateFeeAsset", (missing, 7, " ")),
-                ("alternateFee", (missing, "abc", True, [])),
-                ("createdAt", (missing, None, "never")),
-                ("updatedAt", (missing, None, "never"))):
-            for value in values:
-                with self.subTest(field=field, value=value):
+        cases = [(field, value) for field, values in (
+            ("side", (missing, None, "", " ", 7, True, ["buy"])),  # it says who was the taker, with the next one
+            ("triggeredBy", (missing, None, "", " ", 7, True, ["sell"])),
+            ("price", (missing, None, "abc")),
+            ("quantity", (missing, None, "abc")),
+            ("fee", (missing, None, "", "abc", True, [])),
+            ("totalWithFee", (missing, None, "", "abc", True)),
+            ("alternateFeeAsset", (missing, 7, " ")),
+            ("alternateFee", (missing, "abc", True, [])),
+            ("createdAt", (missing, None, "never")),
+            ("updatedAt", (missing, None, "never")),
+        ) for value in values]
+        for alternate_fee in ({}, {"alternateFeeAsset": "NKC", "alternateFee": "0.5"}):
+            for field, value in cases:
+                with self.subTest(alternate_fee=alternate_fee, field=field, value=value):
                     self.exchange = _FakeNonkyc()
                     self.start_connector()
                     order = self.track(amount="10")
                     self.set_order_status("Filled", "10")
-                    good, complete = self.row("t-1", quantity="4"), self.row("t-2", quantity="6")
+                    good, complete = self.row("t-1", quantity="4"), self.row("t-2", quantity="6", **alternate_fee)
                     self.answer_the_next_order_request_with_trades(good, complete)
                     bad = self.exchange.next_order_answers[0]["trades"][1]
                     if value is missing:
@@ -566,6 +568,9 @@ class TestFailures(_FillRecoveryTestCase):
                     await self.status_cycle()
                     self.assert_recorded_once(["t-1", "t-2"])
                     self.assertFalse(order.order_fills["t-2"].is_taker)
+                    fee, = order.order_fills["t-2"].fee.flat_fees
+                    self.assertEqual(("NKC", Decimal("0.5")) if alternate_fee else ("USDT", Decimal("0.02")),
+                                     (fee.token, fee.amount))
                     self.assertEqual(1, len(self.completed.event_log))
 
     async def test_a_time_that_is_too_large_on_a_full_page(self):

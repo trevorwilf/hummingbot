@@ -68,6 +68,15 @@ class _CreationHold:
     # The number of the last balance request that was sent before the outcome was known, None until it is known.
     settled_at: Optional[int] = None
 
+    def unspent(self, order: InFlightOrder) -> Decimal:
+        """What is left of it once the recorded fills of the order are paid, with the fees that were paid in the same
+        asset."""
+        spent = Decimal("0")
+        for fill in order.order_fills.values():
+            spent += fill.fill_base_amount if order.trade_type is TradeType.SELL else fill.fill_quote_amount
+            spent += sum((fee.amount for fee in fill.fee.flat_fees if fee.token == self.asset), Decimal("0"))
+        return max(Decimal("0"), self.amount - spent)
+
 
 # Errors of a request that was never sent: there was no connection to send it on, or it was held back here.
 _NOT_SENT_ERRORS = (
@@ -103,9 +112,33 @@ class _NonkycOrderTracker(ClientOrderTracker):
         final_states = (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
         order = self.fetch_cached_order(order_update.client_order_id)
         if order is None or order.current_state not in final_states or order_update.new_state in final_states:
+            if order_update.new_state in final_states:
+                self._report_creation(order_update.client_order_id)
             await super()._process_order_update(order_update)
         elif order.exchange_order_id is None and order_update.exchange_order_id is not None:
             order.update_exchange_order_id(order_update.exchange_order_id)  # a late trade names only this id
+
+    def process_trade_update(self, trade_update: TradeUpdate):
+        self._report_creation(trade_update.client_order_id)
+        super().process_trade_update(trade_update)
+
+    def _report_creation(self, client_order_id: str):
+        """Reports an order as created before its first fill and before its end. The exchange can name an order whose
+        creation is not answered yet, or was not before a restart. The base class reports it only with an update that
+        comes after the fill, and never if the order was cancelled or has failed by then. The recorder would have a fill
+        without its order then, and nothing about the end."""
+        order = self.fetch_tracked_order(client_order_id)
+        if (order is None or order.current_state != OrderState.PENDING_CREATE
+                or order.exchange_order_id in self._connector._NO_EXCHANGE_ORDER_ID):
+            return
+        # The status "Suspended" puts an order back to PENDING_CREATE, but it is not created twice. After a restart the
+        # recorder has told the connector the exchange ids of its orders.
+        if order.processed_by_exchange_event.is_set() or order.exchange_order_id in self._connector._exchange_order_ids:
+            return
+        order.update_with_order_update(OrderUpdate(
+            client_order_id=client_order_id, trading_pair=order.trading_pair,
+            update_timestamp=order.last_update_timestamp, new_state=OrderState.OPEN))
+        self._trigger_order_creation(order, OrderState.PENDING_CREATE, OrderState.OPEN)
 
 
 class NonkycExchange(ExchangePyBase):
@@ -226,7 +259,6 @@ class NonkycExchange(ExchangePyBase):
         # Orphan exchange-order ids already warned about: a persistent orphan (e.g. an order
         # left by a previous session) otherwise re-warns at EVERY reconnect reconciliation.
         self._warned_orphan_ids: set = set()
-        self._nonce_error_cooldown_until: float = 0.0
         self._last_server_disconnect_time: float = 0.0
         self._SERVER_DISCONNECT_BACKOFF: float = 10.0
         self._balance_recheck_in_progress: bool = False
@@ -531,14 +563,6 @@ class NonkycExchange(ExchangePyBase):
                 continue
         self._external_order_holds = holds
 
-    def _on_nonce_error_detected(self):
-        """Set a short cooldown on private REST requests after nonce error."""
-        self._nonce_error_cooldown_until = time.time() + 2.0
-        self.logger().warning("Nonce error detected — private REST cooldown for 2s")
-        self._emit_structured_event("nonce_error_cooldown_started", {
-            "cooldown_s": 2.0,
-        })
-
     def _emit_structured_event(self, event_type: str, payload: dict):
         """Emit a structured JSON event to the forensic log and JSONL ledger."""
         try:
@@ -680,29 +704,10 @@ class NonkycExchange(ExchangePyBase):
         return pairs_prices
 
     def _is_request_exception_related_to_time_synchronizer(self, request_exception: Exception):
-        # True sends the request a second time and holds back the next order for a moment. No error of a request does so:
-        # a creation is sent only once, the answer that comes before the second one would be hidden from the count of the
-        # misses, and what the exchange writes about the clock is a text, which is not read. RESTAssistant raises an
-        # IOError (an OSError) for an answer, and aiohttp one of these for a lost connection. The clock is measured
-        # before every polling cycle, so a wrong one does not last.
-        if isinstance(request_exception, (aiohttp.ClientError, OSError)):
-            return False
-        error_description = str(request_exception).lower()
-        # A request TIMEOUT is a latency problem, not a clock/nonce problem. The exclusion is
-        # checked FIRST: "timeout"/"timed out" contain the substring "time" and previously
-        # triggered the 2s private-REST nonce cooldown plus a time-sync retry on every REST
-        # timeout -- compounding latency exactly during exchange slowdowns.
-        if "timeout" in error_description or "timed out" in error_description:
-            return False
-        is_time_related = (
-            "nonce" in error_description
-            or "timestamp" in error_description
-            or "clock" in error_description
-            or re.search(r"\btime\b", error_description) is not None
-        )
-        if is_time_related:
-            self._on_nonce_error_detected()
-        return is_time_related
+        # True would send the request a second time. No error does so: a creation is sent only once, the count of the
+        # misses would not see the answer that comes before the second one, and what the exchange writes about the clock
+        # is a text, which is not read. The clock is measured before every polling cycle, so a wrong one does not last.
+        return False
 
     def _is_order_not_found_during_status_update_error(self, status_update_exception: Exception) -> bool:
         return web_utils.read_error_code(status_update_exception) == str(CONSTANTS.ORDER_NOT_EXIST_ERROR_CODE)
@@ -938,16 +943,12 @@ class NonkycExchange(ExchangePyBase):
 
     async def _place_order_and_process_update(self, order: InFlightOrder, **kwargs) -> str:
         """
-        Takes what the order holds off the available balance from the moment it is sent, so that all controllers see it at
-        once. If the exchange refuses the order, or if it was not sent, the funds are given back. Otherwise the next
-        balance of the exchange replaces the value. If nobody can say whether the exchange has the order, its hold stays
-        until that is known, see _less_creation_holds.
+        Takes what the order holds off the available balance from the moment it is sent, so that all controllers see it
+        at once. If the exchange refuses the order, or if it was not sent, the funds are given back. An order that has
+        ended before its creation is answered gives back only what it has not spent. Otherwise the next balance of the
+        exchange replaces the value. If nobody can say whether the exchange has the order, its hold stays until that is
+        known, see _less_creation_holds.
         """
-        # Nonce cooldown gate
-        if time.time() < self._nonce_error_cooldown_until:
-            remaining = self._nonce_error_cooldown_until - time.time()
-            self.logger().debug(f"Nonce cooldown: waiting {remaining:.1f}s before order placement")
-            await asyncio.sleep(remaining)
         # Server disconnect backoff
         server_disconnect_age = time.time() - self._last_server_disconnect_time
         if server_disconnect_age < self._SERVER_DISCONNECT_BACKOFF:
@@ -1001,7 +1002,7 @@ class NonkycExchange(ExchangePyBase):
         try:
             exchange_order_id = await super()._place_order_and_process_update(order, **kwargs)
             # The exchange holds the funds now, or may be doing so. An order that has ended before its creation was
-            # answered holds nothing.
+            # answered holds nothing any more.
             is_held = order.current_state not in self._FINAL_ORDER_STATES
             return exchange_order_id
         except asyncio.CancelledError:
@@ -1012,10 +1013,13 @@ class NonkycExchange(ExchangePyBase):
             raise
         finally:
             self._creations_in_progress.pop(order_id, None)
-            if not is_held:
-                self._change_available_balance(hold.asset, hold.amount)
-            elif hold.amount > 0:
-                self._pre_adjusted_assets[hold.asset] = time.time()  # a balance asked for before may not have the hold
+            given_back = Decimal("0") if is_held else hold.unspent(order)
+            self._change_available_balance(hold.asset, given_back)
+            if given_back < hold.amount:
+                # A balance that was asked for before may have neither the hold nor what has filled.
+                self._pre_adjusted_assets[hold.asset] = time.time()
+                if not is_held:
+                    self._poll_notifier.set()  # only a new balance says what the fills have cost
 
     def _new_creation_hold(
             self, trading_pair: str, trade_type: TradeType, amount: Decimal, price: Optional[Decimal]) -> _CreationHold:
@@ -2466,12 +2470,13 @@ class NonkycExchange(ExchangePyBase):
 
     @classmethod
     def _check_trade_fields(cls, row: Dict[str, Any]):
-        """The same for a trade in such an answer. The fields that the row reader takes the fill from are checked there."""
+        """The same for a trade in such an answer. The other fields that the row reader takes the fill from are checked
+        there."""
         for field in ("side", "triggeredBy"):  # maker or taker
             cls._read_text(row, field)
-        for field in ("totalWithFee", "updatedAt"):
+        for field in ("fee", "totalWithFee", "updatedAt"):  # the row reader skips `fee` if the alternate one was paid
             cls._read_number(row, field)
-        missing_fields = [field for field in ("fee", "alternateFeeAsset", "alternateFee") if field not in row]
+        missing_fields = [field for field in ("alternateFeeAsset", "alternateFee") if field not in row]
         if missing_fields:
             raise ValueError(f"it has no {missing_fields}")
         if row["alternateFee"] not in (None, ""):  # there is none if the fee was paid in the quote asset

@@ -7,6 +7,7 @@ and the request for the time of the exchange never wait: they are not sent in ei
 import asyncio
 import json
 import unittest
+from decimal import Decimal
 from email.utils import formatdate
 from functools import partial
 from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_fill_recovery import NOW, PAIR, SYMBOL
@@ -20,12 +21,15 @@ from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import aiohttp
 from aioresponses import aioresponses
 from bidict import bidict
 
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS, nonkyc_web_utils as web_utils
 from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
 from hummingbot.connector.time_synchronizer import TimeSynchronizer
+from hummingbot.connector.trading_rule import TradingRule
+from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
 
@@ -416,6 +420,9 @@ class TestTheGateIsInPlace(IsolatedAsyncioWrapperTestCase):
     def setUp(self):
         super().setUp()
         self.now = 1000.0
+        self.start_connector()
+
+    def start_connector(self):
         self.ex = NonkycExchange(
             nonkyc_api_key="k", nonkyc_api_secret="s", trading_pairs=[PAIR], trading_required=False)
         self.ex._set_trading_pair_symbol_map(bidict({SYMBOL: PAIR}))
@@ -485,3 +492,62 @@ class TestTheGateIsInPlace(IsolatedAsyncioWrapperTestCase):
 
         self.assertEqual({"success": True, "id": "EX-1"}, answer)
         self.assertEqual(1, len(logs.output))
+
+    async def assert_creation(self, is_refused, read_error=None, **answer):
+        """Creates an order for 100 USDT. The exchange gives this answer, and its text cannot be read if there is a
+        `read_error`."""
+        self.start_connector()
+        self.ex._set_current_timestamp(NOW)
+        self.ex._trading_rules[PAIR] = TradingRule(
+            PAIR, min_price_increment=Decimal("0.01"), min_base_amount_increment=Decimal("0.0001"))
+        self.ex._account_available_balances["USDT"] = Decimal("1000")
+        text = aiohttp.ClientResponse.text if read_error is None else AsyncMock(side_effect=read_error)
+        with aioresponses() as mock_api, patch.object(aiohttp.ClientResponse, "text", text):
+            mock_api.post(web_utils.private_rest_url(CREATE), **answer)
+            await self.ex._create_order(
+                trade_type=TradeType.BUY, order_id="c-1", trading_pair=PAIR, amount=Decimal("10"),
+                order_type=OrderType.LIMIT, price=Decimal("10"))
+            await _UnknownOrdersTestCase.let_the_tracker_finish()
+            self.assertEqual(1, self.count_requests(mock_api))
+        available = self.ex._account_available_balances["USDT"]
+        if is_refused:
+            self.assertEqual({}, self.ex.in_flight_orders)
+            self.assertEqual({}, self.ex._creation_holds)
+            self.assertEqual(Decimal("1000"), available)
+        else:
+            self.assertEqual(self.ex.UNKNOWN_EXCHANGE_ORDER_ID, self.ex.in_flight_orders["c-1"].exchange_order_id)
+            self.assertIn("c-1", self.ex._creation_holds)
+            self.assertLessEqual(available, Decimal("900"))
+
+    async def test_the_status_of_an_answer_counts_also_if_its_text_cannot_be_read(self):
+        for read_error in (aiohttp.ClientPayloadError("Response payload is not completed"), asyncio.TimeoutError(),
+                           UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")):
+            for status, is_refused in ((401, True), (200, False), (400, False), (403, False), (500, False)):
+                with self.subTest(read_error=read_error, status=status):
+                    await self.assert_creation(is_refused, read_error, status=status, payload=error_answer(20001))
+
+            with self.subTest(read_error=read_error, status=429):
+                await self.assert_creation(False, read_error, status=429, headers={"Retry-After": "30"})
+                self.assertEqual(30, self.ex._request_gate._seconds_paused)
+
+    async def test_the_code_of_an_answer_counts_also_if_its_text_has_html(self):
+        # RESTAssistant leaves out a text with HTML in it, and the code with the text.
+        for status, code, is_refused in (
+                (400, 20001, True), (400, "10001", True), (403, 403, True), (429, 429, True), (400, 1034, True),
+                (400, 20002, False), (400, 99999, False), (500, 20001, False)):
+            with self.subTest(status=status, code=code):
+                await self.assert_creation(
+                    is_refused, status=status, payload=error_answer(code, "<html><body>Some text</body></html>"))
+                self.assertEqual(code == 1034, self.ex._request_gate.is_key_blocked)
+
+        for status, is_refused in ((400, False), (401, True), (403, False), (502, False)):
+            with self.subTest(status=status, page=True):
+                await self.assert_creation(is_refused, status=status, body="<html><body>20001</body></html>")
+
+    async def test_an_order_is_not_found_also_if_the_text_has_html(self):
+        with aioresponses() as mock_api:
+            mock_api.get(web_utils.private_rest_url(f"{ONE_ORDER}/EX-1"), status=400,
+                         payload=error_answer(20002, "<html>Order not found</html>"))
+            with self.assertRaises(IOError) as raised:
+                await self.ex._api_get(path_url=f"{ONE_ORDER}/EX-1", is_auth_required=True, limit_id=ONE_ORDER)
+        self.assertTrue(self.ex._is_order_not_found_during_status_update_error(raised.exception))

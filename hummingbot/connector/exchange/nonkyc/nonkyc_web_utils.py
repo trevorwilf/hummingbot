@@ -137,11 +137,27 @@ class RequestGate(RESTPreProcessorBase, RESTPostProcessorBase):
                 self._paused_until = max(self._paused_until, self._clock() + seconds)
                 logging.getLogger(__name__).warning(
                     f"NonKYC has received too many requests (HTTP 429). The next ones wait for {seconds:.0f} seconds.")
-        # The text stays in the response, so whoever has sent the request can still read it.
-        text = await response.text()
-        if CONSTANTS.KEY_BLOCKED_ERROR_CODE in text and read_error_code(text) == CONSTANTS.KEY_BLOCKED_ERROR_CODE:
+        try:
+            text = await response.text()  # it stays in the response, whoever has sent the request can still read it
+        except Exception as read_error:
+            if response.status < 400:
+                raise
+            # The status is known all the same, and HTTP 401 is a refusal without any text.
+            raise self._error_of_answer(
+                response, f"the text cannot be read ({type(read_error).__name__})") from read_error
+        may_have_code = response.status >= 400 or CONSTANTS.KEY_BLOCKED_ERROR_CODE in text
+        error_code = read_error_code(text) if may_have_code else None
+        if error_code == CONSTANTS.KEY_BLOCKED_ERROR_CODE:
             self.block_key()
+        if response.status >= 400 and error_code is not None and "<html" in text:
+            raise self._error_of_answer(response, text)  # RESTAssistant leaves such a text out, and the code with it
         return response
+
+    @staticmethod
+    def _error_of_answer(response: RESTResponse, text: str) -> IOError:
+        """The error that RESTAssistant raises for an HTTP status of 400 or more."""
+        return IOError(f"Error executing request {response.method.name} {response.url}. HTTP status is "
+                       f"{response.status}. Error: {text}")
 
 
 def public_rest_url(path_url: str, domain: str = CONSTANTS.DEFAULT_DOMAIN) -> str:
