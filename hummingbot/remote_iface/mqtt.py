@@ -7,6 +7,7 @@ import math
 import threading
 import time
 from collections import deque
+from concurrent.futures import Future
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -191,7 +192,8 @@ class MQTTCommands:
                     self._hb_app.start_check(
                         log_level=msg.log_level,
                         v2_conf=msg.v2_conf,
-                        is_quickstart=msg.is_quickstart
+                        is_quickstart=msg.is_quickstart,
+                        stop_count=self._hb_app.trading_core.stop_count
                     ),
                     loop=self._ev_loop,
                     timeout=timeout
@@ -214,13 +216,20 @@ class MQTTCommands:
                     skip_order_cancellation=msg.skip_order_cancellation
                 )
             else:
-                res = call_sync(
-                    self._hb_app.stop_loop(
-                        skip_order_cancellation=msg.skip_order_cancellation
-                    ),
-                    loop=self._ev_loop,
-                    timeout=timeout
-                )
+                # This is not the event loop's thread, and the loop begins the stop a moment later. Another command can
+                # ask for a start in between.
+                announcement = Future()
+                self._ev_loop.call_soon_threadsafe(self._hb_app.trading_core.announce_stop, announcement)
+                try:
+                    res = call_sync(
+                        self._hb_app.stop_loop(
+                            skip_order_cancellation=msg.skip_order_cancellation
+                        ),
+                        loop=self._ev_loop,
+                        timeout=timeout
+                    )
+                finally:
+                    announcement.set_result(None)
                 response.msg = res if res is not None else ''
         except asyncio.exceptions.TimeoutError:
             # call_sync cancels stop_loop when the time is over, so the stop does not go on after this reply.

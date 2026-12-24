@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 class ExitCommand:
     def exit(self,  # type: HummingbotApplication
              force: bool = False):
-        safe_ensure_future(self.exit_loop(force), loop=self.ev_loop)
+        self.trading_core.announce_stop(safe_ensure_future(self.exit_loop(force), loop=self.ev_loop))
 
     async def exit_loop(self,  # type: HummingbotApplication
                         force: bool = False):

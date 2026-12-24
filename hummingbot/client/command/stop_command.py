@@ -14,7 +14,8 @@ class StopCommand:
         if threading.current_thread() != threading.main_thread():
             self.ev_loop.call_soon_threadsafe(self.stop, skip_order_cancellation)
             return
-        safe_ensure_future(self.stop_loop(skip_order_cancellation), loop=self.ev_loop)
+        self.trading_core.announce_stop(
+            safe_ensure_future(self.stop_loop(skip_order_cancellation), loop=self.ev_loop))
 
     async def stop_loop(self,  # type: HummingbotApplication
                         skip_order_cancellation: bool = False):

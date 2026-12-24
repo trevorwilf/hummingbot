@@ -7,7 +7,6 @@ from prompt_toolkit.search import SearchDirection, do_incremental_search, start_
 
 from hummingbot.client.ui.scroll_handlers import scroll_down, scroll_up
 from hummingbot.client.ui.style import reset_style
-from hummingbot.core.utils.async_utils import safe_ensure_future
 
 
 def load_key_bindings(hb) -> KeyBindings:
@@ -16,7 +15,7 @@ def load_key_bindings(hb) -> KeyBindings:
     @bindings.add("c-c", "c-c")
     def exit_(event):
         hb.app.log("\n[Double CTRL + C] keyboard exit")
-        safe_ensure_future(hb.exit_loop())
+        hb.exit()
 
     @bindings.add("c-x")
     def stop_configuration(event):
