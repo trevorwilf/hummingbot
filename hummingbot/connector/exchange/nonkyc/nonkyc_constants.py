@@ -75,6 +75,7 @@ ONE_DAY = 86400
 # asks for more, never more than 500. `skip` pages by rows, `since` filters by time in milliseconds.
 ACCOUNT_TRADES_PAGE_LIMIT = 500
 # Pages that all walks through the trades together may read per polling cycle. What is left is read in the next cycle.
+# Only an order that the exchange does not find always gets one page, also when the others have used them up.
 ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE = 10
 # Seconds read again at every poll, for trades that are listed late and for clocks that differ.
 ACCOUNT_TRADES_OVERLAP = 10 * ONE_MINUTE
@@ -218,6 +219,8 @@ RATE_LIMITS = [
               linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, 4),
                              LinkedLimitWeightPair(RAW_REQUESTS, 1)])
 ]
+
+INSUFFICIENT_FUNDS_ERROR_CODE = 20001
 
 ORDER_NOT_EXIST_ERROR_CODE = 20002
 ORDER_NOT_EXIST_MESSAGE = "Order not found"

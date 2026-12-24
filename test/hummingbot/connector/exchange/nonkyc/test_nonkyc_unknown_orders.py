@@ -7,6 +7,7 @@ import asyncio
 from collections import deque
 from decimal import Decimal
 from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_fill_recovery import (
+    OVERLAP,
     PAIR,
     SYMBOL,
     _FakeNonkyc,
@@ -45,8 +46,12 @@ class _FakeNonkycWithCreations(_FakeNonkyc):
         self.list_requests = []
         self.list_answer = None  # instead of the active orders: an answer or an exception
         self.trades_answer = None  # the same for the trades
+        self.balances = {"USDT": ("1000", "0")}  # available and held
 
     async def get(self, path_url, params=None, **kwargs):
+        if path_url == CONSTANTS.USER_BALANCES_PATH_URL:
+            return [{"asset": asset, "available": available, "held": held}
+                    for asset, (available, held) in self.balances.items()]
         if path_url == CONSTANTS.ACCOUNT_ORDERS_PATH_URL:
             self.list_requests.append(dict(params))
             if self.list_answer is not None:
@@ -96,11 +101,11 @@ class _UnknownOrdersTestCase(_FillRecoveryTestCase):
         self.ex.add_listener(MarketEvent.BuyOrderCreated, self.created)
         self.ex.add_listener(MarketEvent.OrderFailure, self.failed)
 
-    async def create(self, answer, client_id="c-1"):
+    async def create(self, answer, client_id="c-1", trade_type=TradeType.BUY):
         """Creates an order for 10 at a price of 10."""
         self.exchange.creation_answers.append(answer)
         await self.ex._create_order(
-            trade_type=TradeType.BUY, order_id=client_id, trading_pair=PAIR, amount=Decimal("10"),
+            trade_type=trade_type, order_id=client_id, trading_pair=PAIR, amount=Decimal("10"),
             order_type=OrderType.LIMIT, price=Decimal("10"))
         await self.let_the_tracker_finish()
         return self.ex._order_tracker.all_fillable_orders[client_id]
@@ -151,7 +156,9 @@ class TestCreation(_UnknownOrdersTestCase):
                 # Answers that name no order, and do not say either that it was rejected.
                 None, [], "OK", {}, {"createdAt": 1}, {"id": None, "createdAt": 1}, {"id": "", "createdAt": 1},
                 {"error": "try again"}, {"error": {"message": "try again"}},
-                {"error": {"code": 500, "message": "Internal error"}}):
+                {"error": {"code": 500, "message": "Internal error"}},
+                {"error": {"code": 408, "message": "Request timeout"}},
+                {"error": {"code": 99999, "message": "Something went wrong"}}):  # a code that nobody knows
             with self.subTest(answer=answer):
                 self.start_over()
                 self.ex._poll_notifier.clear()
@@ -177,7 +184,10 @@ class TestCreation(_UnknownOrdersTestCase):
                 (http_error(400, ""), "order_reject_other"),
                 (http_error(401, "Not authorized"), "order_reject_other"),
                 (http_error(429, "Too many requests"), "order_reject_other"),
-                (insufficient_funds, "order_reject_insufficient")):
+                (insufficient_funds, "order_reject_insufficient"),
+                ({"error": {"code": 20001}}, "order_reject_insufficient"),
+                ({"error": {"message": "Insufficient funds"}}, "order_reject_insufficient"),
+                ({"error": {"code": 400, "message": "Bad Request"}}, "order_reject_other")):
             with self.subTest(answer=answer):
                 self.start_over()
 
@@ -204,6 +214,9 @@ class TestCreation(_UnknownOrdersTestCase):
         for error, requests in (
                 (http_error(500, "Please try again another time"), 1),
                 (aiohttp.ClientOSError(10060, "The host did not properly respond after a period of time"), 1),
+                # Neither the word "timeout" nor the path of the request is in this one.
+                (TimeoutError("response time limit exceeded"), 1),
+                (http_error(408, "Response time limit exceeded"), 1),
                 (http_error(401, "Invalid nonce"), 2)):
             with self.subTest(error=error):
                 self.start_over()
@@ -249,6 +262,107 @@ class TestCreation(_UnknownOrdersTestCase):
         self.assertEqual(["EX-1"], self.exchange.order_requests)
         self.assertEqual(1, len(self.exchange.trade_requests))
         self.assertEqual([], self.exchange.list_requests)
+        self.assertEqual(1, self.ex._update_balances.await_count)
+
+
+class TestTheHoldOfAnUnknownCreation(_UnknownOrdersTestCase):
+    """The hold ends when the exchange has named the order, because its balance has the hold then, or when the order has
+    ended. A balance answer alone does not end it."""
+
+    def start_connector(self, saved_states=None):
+        super().start_connector(saved_states)
+        del self.ex._update_balances  # here it is the real one
+        self.ex._balance_recheck_in_progress = True  # no second request two seconds after a large difference
+
+    async def create_unknown(self, trade_type=TradeType.BUY):
+        order = await self.create(asyncio.TimeoutError(), trade_type=trade_type)
+        # A balance answer that was requested before the order was sent is ignored. The next request comes later here,
+        # also if the clock of the PC has not moved in between.
+        self.ex._pre_adjusted_assets.clear()
+        return order
+
+    def assert_available(self, amount, asset="USDT"):
+        self.assertEqual(Decimal(amount), self.ex.get_available_balance(asset))
+
+    def assert_held_back(self):
+        hold = Decimal("100") * (1 + self.ex.estimate_fee_pct(is_maker=True))
+        self.assert_available(Decimal("1000") - hold)
+        self.assertEqual(Decimal("1000"), self.ex.get_balance("USDT"))
+
+    async def test_no_balance_answer_ends_it(self):
+        await self.create_unknown()
+        await self.look()
+        self.assert_held_back()
+
+        entry = {"ticker": "USDT", "available": "1000", "held": "0"}
+        for message in (
+                {"method": "balanceUpdate", "params": entry},
+                {"method": "currentBalances", "result": [entry]},
+                {"id": 8, "result": [entry]}):  # the answer to the subscription
+            with self.subTest(message=message):
+                await self.receive(message)
+                self.assert_held_back()
+
+    async def test_it_ends_with_the_order(self):
+        await self.create_unknown()
+        await self.look()
+        await self.look(after=120, times=2)
+        self.assert_kept()
+        self.assert_held_back()
+
+        await self.look(after=120)
+        self.assert_failed_once()
+        self.assert_available("1000")
+
+    async def test_it_is_not_counted_twice_when_the_order_is_found(self):
+        for found_by in ("poll", "stream"):
+            with self.subTest(found_by=found_by):
+                self.start_over()
+                order = await self.create_unknown()
+                await self.look()
+                self.assert_held_back()
+
+                self.exchange.balances["USDT"] = ("899.85", "100.15")  # the order has arrived
+                self.set_order_status("Active", "0")
+                if found_by == "stream":
+                    # The balance comes first. Until the order is named, nobody can tell that it has the hold.
+                    entry = {"ticker": "USDT", "available": "899.85", "held": "100.15"}
+                    await self.receive({"method": "balanceUpdate", "params": entry})
+                    self.ex._poll_notifier.clear()
+                    await self.receive(self.report("Active", "0"))
+                    self.assertTrue(self.ex._poll_notifier.is_set())
+
+                # It is too early for the next bulk poll, so the balance is asked for before the order is found.
+                await self.look(after=5)
+                self.assertEqual("EX-1", order.exchange_order_id)
+                self.assert_available("899.85")
+
+    async def test_it_outlives_a_restart(self):
+        for exchange_id in (UNKNOWN, None):
+            with self.subTest(exchange_id=exchange_id):
+                self.start_over()
+                self.track(exchange_id=exchange_id, amount="10")
+                self.start_connector(self.ex.tracking_states)
+                await self.look()
+                self.assert_held_back()
+
+    async def test_a_sale_holds_the_base_asset(self):
+        self.exchange.balances["XMR"] = ("50", "0")
+        await self.look()
+        await self.create_unknown(trade_type=TradeType.SELL)
+        self.assert_available("40", "XMR")
+
+        await self.look(after=120)
+        self.assert_available("40", "XMR")
+        self.assert_available("1000")
+
+    async def test_an_order_that_the_exchange_has_confirmed_gets_none(self):
+        await self.create({"id": "EX-1", "createdAt": 1})
+        self.ex._pre_adjusted_assets.clear()
+        self.set_order_status("Active", "0")
+        self.exchange.balances["USDT"] = ("899.85", "100.15")
+        await self.look()
+        self.assert_available("899.85")
 
 
 class TestAnUnknownCreation(_UnknownOrdersTestCase):
@@ -372,6 +486,39 @@ class TestAnUnknownCreation(_UnknownOrdersTestCase):
         self.assertEqual("EX-1", order.exchange_order_id)
         self.assertEqual(1, len(self.created.event_log))
 
+    async def test_it_has_ended_before_its_creation_is_answered(self):
+        for state, answer, exchange_id in (
+                (OrderState.CANCELED, aiohttp.ServerDisconnectedError(), UNKNOWN),
+                (OrderState.CANCELED, {"id": "EX-1", "createdAt": 1}, "EX-1"),
+                (OrderState.FILLED, aiohttp.ServerDisconnectedError(), "EX-1"),
+                (OrderState.FILLED, {"id": "EX-1", "createdAt": 1}, "EX-1")):
+            with self.subTest(state=state, answer=answer):
+                self.start_over()
+                pending = asyncio.get_running_loop().create_future()
+                creation = asyncio.ensure_future(self.create(pending))
+                await self.let_the_tracker_finish()
+                if state == OrderState.CANCELED:
+                    self.exchange.cancel_answer = {"id": "EX-1"}
+                    self.assertEqual("c-1", await self.ex._execute_cancel(PAIR, "c-1"))
+                    await self.let_the_tracker_finish()
+                else:
+                    await self.receive(self.report("Filled", "10", trade_id="t-1", quantity="10"))
+                self.assertNotIn("c-1", self.ex.in_flight_orders)
+
+                if isinstance(answer, Exception):
+                    pending.set_exception(answer)
+                else:
+                    pending.set_result(answer)
+                order = await creation
+
+                self.assertEqual(state, order.current_state)
+                self.assertEqual(exchange_id, order.exchange_order_id)
+                self.assertNotIn("c-1", self.ex.in_flight_orders)
+                self.assertEqual(1, len(self.cancelled.event_log) + len(self.completed.event_log))
+                self.assertEqual([], self.failed.event_log)
+                self.assertEqual(Decimal("1000"), self.ex._account_available_balances["USDT"])
+                self.assertEqual(set(), self.ex._unresolved_creations)
+
 
 class TestOrderNotFound(_UnknownOrdersTestCase):
     """The second look at an order of which the exchange says "Order not found"."""
@@ -388,6 +535,62 @@ class TestOrderNotFound(_UnknownOrdersTestCase):
         await self.look(after=1000)
         self.assert_kept()
         await self.look(after=5)
+        self.assert_failed_once()
+
+    async def test_a_look_that_began_too_early_does_not_end_it(self):
+        self.track(amount="10")
+        await self.look()
+        await self.look(after=120, times=2)
+        looks = len(self.exchange.list_requests)
+
+        def the_order_appears(_):
+            # The list of the fourth look is answered. While its trades are asked for, the five minutes end.
+            if len(self.exchange.list_requests) > looks and not self.exchange.active_orders:
+                self.advance(10)
+                self.exchange.active_orders = [self.entry()]
+
+        self.exchange.before_answer = the_order_appears
+        await self.look(after=55)  # 295 seconds after the first look
+        self.assertEqual(1, len(self.exchange.active_orders))
+        self.assertEqual(4, self.misses())
+        self.assert_kept()
+
+        await self.look(after=120)
+        self.assert_kept()
+        self.assertEqual(0, self.misses())
+
+    async def test_a_check_that_fails_in_between_starts_the_count_over(self):
+        for check in ("list_answer", "trades_answer"):
+            with self.subTest(check=check):
+                self.start_over()
+                self.track(amount="10")
+                await self.look()
+                await self.look(after=120)
+                self.assertEqual(2, self.misses())
+
+                setattr(self.exchange, check, http_error(500, path="/account"))
+                await self.look(after=120)
+                self.assertEqual(0, self.misses())
+
+                setattr(self.exchange, check, None)
+                await self.look(after=120, times=3)
+                self.assertEqual(3, self.misses())
+                self.assert_kept()
+                await self.look(after=120)
+                self.assert_failed_once()
+
+    async def test_a_message_between_two_looks_starts_the_count_over(self):
+        self.track(amount="10")
+        await self.look()
+        await self.look(after=120, times=2)
+        self.assertEqual(3, self.misses())
+
+        await self.receive(self.report("Active", "0"))
+        await self.look(after=120)
+        self.assertEqual(0, self.misses())
+        await self.look(after=120, times=3)
+        self.assert_kept()
+        await self.look(after=120)
         self.assert_failed_once()
 
     async def test_it_is_in_the_list_of_active_orders(self):
@@ -478,6 +681,97 @@ class TestOrderNotFound(_UnknownOrdersTestCase):
         self.assertEqual([], self.failed.event_log)
         self.assertNotIn("c-1", self.ex.in_flight_orders)
 
+    async def test_its_trades_are_looked_for_since_its_creation(self):
+        order = await self.create(asyncio.TimeoutError())
+        created = self.now
+        self.set_order_status("Filled", "10", exchange_id="EX-9")
+        del self.exchange.orders["c-1"]
+        self.exchange.trades.append(self.row("t-1", order_id="EX-9", quantity="10", fee="0.07"))
+
+        await self.look(after=3 * 3600)
+
+        # The bulk poll has read the trade first, and nobody knew whose it is. The second request found it.
+        bulk_request, own_request = self.exchange.trade_requests
+        self.assertEqual(int((created - OVERLAP) * 1e3), own_request["since"])
+        self.assertNotEqual(bulk_request["since"], own_request["since"])
+        self.assert_recorded_once(["t-1"])
+        self.assertEqual("EX-9", order.exchange_order_id)
+        fill = order.order_fills["t-1"]
+        self.assertAlmostEqual(created, fill.fill_timestamp, places=2)
+        self.assertEqual([("USDT", Decimal("0.07"))], [(fee.token, fee.amount) for fee in fill.fee.flat_fees])
+        self.assertEqual(1, len(self.completed.event_log))
+
+    async def test_a_fill_counts_also_if_the_list_proves_nothing(self):
+        full_list = [self.entry(None, f"EX-M{number}") for number in range(3)]
+        for list_answer in (full_list, http_error(500, path=CONSTANTS.ACCOUNT_ORDERS_PATH_URL)):
+            with self.subTest(list_answer=list_answer), patch.object(CONSTANTS, "ACCOUNT_ORDERS_LIMIT", 3):
+                self.start_over()
+                order = await self.create(asyncio.TimeoutError())
+                self.exchange.list_answer = list_answer
+                self.set_order_status("Active", "4", exchange_id="EX-9")
+                del self.exchange.orders["c-1"]
+                self.exchange.trades.append(self.row("t-1", order_id="EX-9", quantity="4"))
+
+                await self.look()
+
+                self.assert_kept()
+                self.assertEqual("EX-9", order.exchange_order_id)
+                self.assert_recorded_once(["t-1"])
+                self.assertEqual(0, self.misses())
+
+    async def test_orders_that_cannot_be_asked_for_do_not_hide_its_own(self):
+        gone = [f"EX-GONE-{number}" for number in range(3)]
+        for answers, looks in (
+                ({}, 2),  # not found either: two are asked for in the first look, and the third one after that
+                ({exchange_id: {"id": exchange_id} for exchange_id in gone}, 4)):  # unreadable: one in each look
+            with self.subTest(looks=looks), patch.object(CONSTANTS, "ORDER_NOT_FOUND_MAX_LOOKUPS", 2):
+                self.start_over()
+                order = await self.create(asyncio.TimeoutError())
+                self.set_order_status("Filled", "10", exchange_id="EX-9")
+                del self.exchange.orders["c-1"]
+                self.exchange.orders.update(answers)
+                self.exchange.trades += [self.row(f"t-{exchange_id}", order_id=exchange_id) for exchange_id in gone]
+                self.exchange.trades.append(self.row("mine", order_id="EX-9", age=10, quantity="10"))
+
+                await self.look(after=120, times=looks - 1)
+                self.assert_kept()
+                self.assertEqual([], self.recorded())
+                self.assertEqual(0, self.misses())
+
+                await self.look(after=120)
+                self.assert_recorded_once(["mine"])
+                self.assertEqual("EX-9", order.exchange_order_id)
+                self.assertEqual(1, len(self.completed.event_log))
+
+    async def test_the_bulk_poll_cannot_use_up_all_pages(self):
+        # In each cycle the bulk poll reads all trades since the creation again. Here they are as many pages as a cycle
+        # may read, so none is left. The second look reads one page all the same, and goes on in the next cycle.
+        for has_filled in (False, True):
+            with self.subTest(has_filled=has_filled), \
+                    patch.object(CONSTANTS, "ACCOUNT_TRADES_PAGE_LIMIT", 3), \
+                    patch.object(CONSTANTS, "ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE", 2):
+                self.start_over()
+                self.track(exchange_id=None, amount="10")
+                self.add_trades(4, prefix="other", order_id="EX-SOMEONE", side="Sell")
+                if has_filled:
+                    self.set_order_status("Filled", "10", exchange_id="EX-9")
+                    del self.exchange.orders["c-1"]
+                    self.exchange.trades.append(self.row("mine", order_id="EX-9", age=30, quantity="10"))
+
+                await self.look()
+                self.assertEqual([None, 3, None], [request.get("skip") for request in self.exchange.trade_requests])
+                self.assert_kept()
+                await self.look(after=120)
+                if has_filled:
+                    self.assert_recorded_once(["mine"])
+                    self.assertEqual(1, len(self.completed.event_log))
+                else:
+                    self.assertEqual(1, self.misses())
+                    await self.look(after=120, times=3)
+                    self.assert_kept()
+                    await self.look(after=120)
+                    self.assert_failed_once()
+
     async def test_the_trades_of_others_are_not_taken_for_its_own(self):
         self.ex._set_trading_pair_symbol_map(bidict({SYMBOL: PAIR, "DASH/USDT": "DASH-USDT"}))
         await self.create(asyncio.TimeoutError())
@@ -554,11 +848,18 @@ class TestOrderNotFound(_UnknownOrdersTestCase):
         self.exchange.trades.append(self.row("t-1", quantity="5"))
         await self.look(after=120)
         self.assert_recorded_once(["t-1"])
-        await self.look(after=120, times=2)
+
+        # The trade proves that the order existed. What became of the rest is known only when the exchange says it.
+        await self.look(after=120, times=5)
         self.assert_kept()
-        await self.look(after=120, times=2)
-        self.assert_failed_once()
+        self.assertEqual(0, self.misses())
+        self.set_order_status("Cancelled", "5")
+        await self.look(after=120)
+        self.assertEqual(1, len(self.cancelled.event_log))
+        self.assertEqual([], self.failed.event_log)
+        self.assertNotIn("c-1", self.ex.in_flight_orders)
         self.assertEqual(Decimal("5"), order.executed_amount_base)
+        self.assert_recorded_once(["t-1"])
 
     async def test_it_does_not_end_while_one_of_its_trades_cannot_be_recorded(self):
         self.track(amount="10")
@@ -573,20 +874,25 @@ class TestOrderNotFound(_UnknownOrdersTestCase):
         self.assert_recorded_once(["t-1"])
         self.assertEqual(1, len(self.completed.event_log))
 
-    async def test_a_fill_between_two_looks_starts_the_count_over(self):
-        self.track(amount="10")
+    async def test_a_partial_fill_between_two_looks_keeps_it(self):
+        order = self.track(amount="10")
         await self.look()
         await self.look(after=120, times=2)
         self.assertEqual(3, self.misses())
 
         self.exchange.trades.append(self.row("t-1"))
+        for _ in range(6):
+            await self.look(after=120)
+            self.assert_recorded_once(["t-1"])
+            self.assert_kept()
+            self.assertEqual(0, self.misses())
+
+        self.exchange.trades.append(self.row("t-2", quantity="9"))
         await self.look(after=120)
-        self.assert_recorded_once(["t-1"])
-        self.assertEqual(0, self.misses())
-        await self.look(after=120, times=3)
-        self.assert_kept()
-        await self.look(after=120)
-        self.assert_failed_once()
+        self.assert_recorded_once(["t-1", "t-2"])
+        self.assertTrue(order.is_filled)
+        self.assertEqual(1, len(self.completed.event_log))
+        self.assertEqual([], self.failed.event_log)
 
     async def lose(self, client_id="c-1"):
         for _ in range(self.ex._order_tracker.lost_order_count_limit + 1):
