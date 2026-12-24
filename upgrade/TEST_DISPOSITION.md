@@ -521,7 +521,7 @@ changes:
 
 - `test_nonkyc_phase9_hardening.py`: the first poll looks back six days and not three, and the second one starts at the
   watermark minus the overlap of ten minutes. `test_first_poll_includes_since_three_days_back` is now called
-  `test_first_poll_includes_since_six_days_back`.
+  `test_first_poll_includes_since_three_days_back` (it keeps its name and expects six days now).
 - `test_nonkyc_phase2_fixes.py::TestFix1TradeQueryPagination::test_fills_are_still_fetched_when_no_creation_timestamp`: the
   request has a `limit` of 500.
 - `test_nonkyc_exchange.py`: `is_order_fill_http_update_included_in_status_update` is true now, so the inherited tests check

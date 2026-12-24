@@ -167,6 +167,7 @@ class TestFirstPollSinceFloor(_Base):
         self.exchange._time_synchronizer.time.return_value = self.NOW
 
     def test_first_poll_includes_since_three_days_back(self):
+        """The name is from the fork. Since HB-5.1 the first poll goes back six days."""
         api = AsyncMock(return_value=[])
         with patch.object(self.exchange, "_api_get", new=api):
             self.async_run(self.exchange._update_order_fills_from_trades())
