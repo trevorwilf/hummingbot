@@ -7,28 +7,43 @@ generated once, on first boot, and then retained forever -- so rebuilt api code
 These tests lock the cutover: no mount, no patch machinery, provenance emitted,
 and the env vars the patch used to supply are pinned explicitly.
 
-Pure file-content tests. Nothing here runs, builds, or inspects docker.
+HB-6.2: the rules of the owner for both stacks (network, login, images, ports, what
+is retired), and what the build, the copy of the controllers and the package of the
+engine have to prove. The scripts have more tests in test_owner_scripts.py.
+
+Nothing here builds or inspects anything with docker. Where a script runs, docker is
+the stand-in of stand_ins.py.
 """
 
-import datetime
-import http.server
-import json
+import copy
 import re
-import shlex
-import shutil
-import ssl
 import subprocess
-import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
-from unittest import mock
 from urllib.parse import urlsplit
 
 import yaml
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+from test.stack_files.stand_ins import (
+    BASH,
+    BOT_BUILD_SCRIPT,
+    COMMIT,
+    REPO_ROOT,
+    RETIRED_API_SCRIPT,
+    SYNC_SCRIPT,
+    StandIns,
+    build_engine_package,
+    build_image,
+    controllers_of,
+    copy_controllers,
+    manifest_of,
+    read_tree,
+    sha256,
+    source_tree,
+    write_tree,
+)
+
 DOCKER_FILES = REPO_ROOT / "docker_files"
 VPN_STACK = DOCKER_FILES / "hummingbot stack - vpn"
 NO_VPN_STACK = DOCKER_FILES / "hummingbot stack - no vpn"
@@ -40,31 +55,6 @@ SHADOWED_TARGET = "/hummingbot-api/services/docker_service.py"
 API_INIT_SERVICE = "hummingbot-api-init"
 API_SERVICE = "hummingbot-api"
 GATEWAY_SERVICE = "gateway"
-
-
-def _resolve_bash():
-    """Return an absolute path to a working bash, or None.
-
-    Bare "bash" is not usable via subprocess on Windows: CreateProcess searches
-    System32 (where the WSL relay stub lives) before PATH, so the stub wins and
-    fails with `execvpe(/bin/bash)`. Resolve to an absolute path and probe it.
-    """
-    candidates = [shutil.which("bash"), r"C:\Program Files\Git\bin\bash.exe", "/bin/bash"]
-    for candidate in candidates:
-        if not candidate or not Path(candidate).exists():
-            continue
-        try:
-            probe = subprocess.run(
-                [candidate, "-c", "echo hbok"], capture_output=True, text=True, timeout=60
-            )
-        except OSError:
-            continue
-        if probe.returncode == 0 and "hbok" in probe.stdout:
-            return candidate
-    return None
-
-
-BASH = _resolve_bash()
 
 
 def read_text(path):
@@ -499,36 +489,247 @@ class TestProvenanceBlockBehaviour(unittest.TestCase):
                     self.assertIn("UNVERIFIED", out)
 
 
-def _resolve_node():
-    """Return an absolute path to a working node, or None."""
-    candidates = [shutil.which("node"), r"C:\Program Files\nodejs\node.exe", "/usr/bin/node"]
-    for candidate in candidates:
-        if not candidate or not Path(candidate).exists():
+# ── HB-6.2: the rules of the owner for the stack files ───────────────────────
+
+# Services that work only on files or on the Docker socket.
+NO_NETWORK = {"autoheal", "hummingbot-seed", "hummingbot-api-init", "hummingbot-password-init"}
+
+# Services that talk to anything, also to each other. In the VPN stack all of them share the network of gluetun.
+BEHIND_VPN = {
+    "wait-for-vpn", "hummingbot-api-migrate", "hummingbot", "postgres", "emqx", "hummingbot-api", "hummingbot-mcp",
+    "dashboard", "purse-panel", "caddy-mcp", "condor", "dozzle", "jupyter", "mongodb", "candle-ingest",
+    "tax-collector", "salvium-wallet-rpc",
+}
+
+# Which variable of .env gives a service its image.
+IMAGE_VARIABLES = {
+    "hummingbot": "HUMMINGBOT_BOT_IMAGE",
+    "hummingbot-password-init": "HUMMINGBOT_BOT_IMAGE",
+    "hummingbot-api-init": "HUMMINGBOT_API_IMAGE",
+    "hummingbot-api-migrate": "HUMMINGBOT_API_IMAGE",
+    "hummingbot-api": "HUMMINGBOT_API_IMAGE",
+    "dashboard": "HUMMINGBOT_DASHBOARD_IMAGE",
+    "purse-panel": "HUMMINGBOT_DASHBOARD_IMAGE",
+    "condor": "HUMMINGBOT_CONDOR_IMAGE",
+    "hummingbot-mcp": "HUMMINGBOT_MCP_IMAGE",
+    "caddy-mcp": "HUMMINGBOT_CADDY_IMAGE",
+}
+
+# The only images with a moving tag. Both are built on the NAS by projects of their own, which give them no other name,
+# and neither project is part of this upgrade. `pull_policy: never` keeps a pull from replacing them.
+MOVING_TAGS = {
+    "tax-collector": "tax-collector:latest",
+    "salvium-wallet-rpc": "salvium-wallet-rpc:latest",
+}
+
+# An exact release instead of a digest.
+EXACT_RELEASES = {"gluetun": "qmcgaw/gluetun:v3.41.1"}
+
+RETIRED_SERVICES = {GATEWAY_SERVICE, "gateway-init", "mongo-express"}
+
+
+def network_faults(services):
+    """What breaks the rule that the VPN stack reaches the internet only through gluetun."""
+    faults = []
+    for name, service in services.items():
+        if name == "gluetun":
+            expected = None
+        elif name in NO_NETWORK:
+            expected = "none"
+        elif name in BEHIND_VPN:
+            expected = "service:gluetun"
+        else:
+            faults.append(f"{name} is in neither list")
             continue
-        try:
-            probe = subprocess.run(
-                [candidate, "-e", "console.log('hbok')"], capture_output=True, text=True, timeout=60
-            )
-        except OSError:
-            continue
-        if probe.returncode == 0 and "hbok" in probe.stdout:
-            return candidate
-    return None
+        if service.get("network_mode") != expected:
+            faults.append(f"{name} has the network mode {service.get('network_mode')}")
+        if "networks" in service:
+            faults.append(f"{name} joins a network")
+        if "ports" in service and name != "gluetun":
+            faults.append(f"{name} has ports")
+    return faults
 
 
-NODE = _resolve_node()
-
-# Windows gives a process killed by a native fault an NTSTATUS error code as its exit
-# code. Those start here (0xC0000005 access violation, 0xC0000409 fail-fast).
-NATIVE_CRASH_EXIT = 0xC0000000
-PROBE_ATTEMPTS = 3
+def required_variables(stack):
+    return set(re.findall(r"\$\{(\w+):\?", read_text(stack)))
 
 
-def gateway_probe_js():
-    """The `node -e` program the gateway healthcheck actually runs."""
-    test = service_of(VPN_STACK, GATEWAY_SERVICE)["healthcheck"]["test"]
-    # ["CMD", "node", "-e", "<program>"]
-    return test[test.index("-e") + 1]
+def comments_of(stack):
+    """The comments of a stack file as one line of text."""
+    lines = (line.strip() for line in read_text(stack).splitlines())
+    return " ".join(" ".join(line.lstrip("#") for line in lines if line.startswith("#")).split())
+
+
+class TestVpnNetworkRule(unittest.TestCase):
+    """All traffic that leaves through the router goes through the VPN, without exception."""
+
+    def test_every_service_is_behind_the_vpn_or_has_no_network(self):
+        parsed = load_stack(VPN_STACK)
+        self.assertEqual([], network_faults(parsed["services"]))
+        self.assertNotIn("networks", parsed)
+        # A name that is no longer in the file would let a new service of that name in unseen.
+        self.assertEqual(NO_NETWORK | BEHIND_VPN | {"gluetun"}, set(parsed["services"]))
+
+    def test_the_check_finds_every_way_around_the_vpn(self):
+        services = load_stack(VPN_STACK)["services"]
+        for name, change in (
+            ("hummingbot", {"network_mode": "bridge"}),
+            ("hummingbot-api", {"network_mode": "host"}),
+            ("condor", {"network_mode": None}),
+            ("hummingbot-seed", {"network_mode": "bridge"}),
+            ("gluetun", {"network_mode": "host"}),
+            ("dashboard", {"networks": ["default"]}),
+            ("postgres", {"ports": ["5432:5432"]}),
+            ("a-new-service", {"network_mode": "service:gluetun"}),
+            ("another-new-service", {"network_mode": "none"}),
+        ):
+            with self.subTest(service=name, change=change):
+                changed = copy.deepcopy(services)
+                changed.setdefault(name, {}).update(change)
+                faults = network_faults(changed)
+                self.assertEqual(1, len(faults), faults)
+                self.assertTrue(faults[0].startswith(f"{name} "), faults)
+
+    def test_the_other_stack_uses_its_own_network_only(self):
+        for name, service in load_stack(NO_VPN_STACK)["services"].items():
+            with self.subTest(service=name):
+                if name in NO_NETWORK:
+                    self.assertEqual("none", service.get("network_mode"))
+                    self.assertNotIn("ports", service)
+                else:
+                    self.assertNotIn("network_mode", service)
+                    self.assertEqual(["hbnet-us"], service.get("networks"))
+
+
+class TestLoginBypassIsOff(unittest.TestCase):
+    """The owner forces the login bypass of the API off on the NAS."""
+
+    def test_debug_mode_is_the_literal_false_and_the_deployment_is_nas(self):
+        for stack in STACKS:
+            for name, service in load_stack(stack)["services"].items():
+                entries = [str(entry) for entry in service.get("environment", [])]
+                with self.subTest(stack=stack.name, service=name):
+                    if name == API_SERVICE:
+                        # Exactly once: with two entries the last one would count.
+                        for entry in ("HBOT_API_DEBUG_MODE=false", "HBOT_API_DEPLOYMENT=nas"):
+                            key = entry.split("=")[0] + "="
+                            self.assertEqual([entry], [found for found in entries if found.startswith(key)])
+                    else:
+                        self.assertFalse([entry for entry in entries if "DEBUG_MODE" in entry])
+
+
+class TestImages(unittest.TestCase):
+    def test_every_image_is_fixed_or_comes_from_a_required_variable(self):
+        for stack in STACKS:
+            for name, service in load_stack(stack)["services"].items():
+                with self.subTest(stack=stack.name, service=name):
+                    self.assertNotIn("build", service)
+                    if name in IMAGE_VARIABLES:
+                        variable = IMAGE_VARIABLES[name]
+                        self.assertEqual(f"${{{variable}:?{variable} is not set}}", service["image"])
+                    elif name in MOVING_TAGS or name in EXACT_RELEASES:
+                        self.assertEqual({**MOVING_TAGS, **EXACT_RELEASES}[name], service["image"])
+                    else:
+                        self.assertRegex(service["image"], r"^[\w./-]+@sha256:[0-9a-f]{64}$")
+
+    def test_the_image_that_waits_for_the_vpn(self):
+        self.assertEqual(
+            "alpine@sha256:25109184c71bdad752c8312a8623239686a9a2071e8825f20acb8f2198c3f659",
+            service_of(VPN_STACK, "wait-for-vpn")["image"],
+        )
+
+    def test_a_local_image_is_never_pulled(self):
+        for stack in STACKS:
+            for name, service in load_stack(stack)["services"].items():
+                variable = IMAGE_VARIABLES.get(name)
+                if variable in ("HUMMINGBOT_BOT_IMAGE", "HUMMINGBOT_API_IMAGE") or name in MOVING_TAGS:
+                    with self.subTest(stack=stack.name, service=name):
+                        self.assertEqual("never", service.get("pull_policy"))
+
+    def test_the_api_starts_bots_from_the_image_of_the_bot(self):
+        for stack in STACKS:
+            with self.subTest(stack=stack.name):
+                self.assertEqual(
+                    "${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}",
+                    env_map(service_of(stack, API_SERVICE)).get("DOCKER_BOT_IMAGE"),
+                )
+
+
+class TestPorts(unittest.TestCase):
+    VPN_PORTS = {"8501", "8080", "27017", "8100", "8888", "5432", "9443", "8503"}
+
+    def test_the_vpn_stack_publishes_and_opens_the_same_ports(self):
+        gluetun = service_of(VPN_STACK, "gluetun")
+        self.assertEqual(sorted(f"{port}:{port}" for port in self.VPN_PORTS), sorted(gluetun["ports"]))
+        opened = env_map(gluetun)["FIREWALL_INPUT_PORTS"].split(",")
+        self.assertEqual(sorted(self.VPN_PORTS), sorted(opened))
+
+    def test_the_other_stack_publishes_the_same_ports_as_before(self):
+        services = load_stack(NO_VPN_STACK)["services"]
+        published = {name: service["ports"] for name, service in services.items() if "ports" in service}
+        self.assertEqual(
+            {
+                "emqx": ["18084:18083"], "hummingbot-api": ["8001:8000"], "dashboard": ["8502:8501"],
+                "purse-panel": ["8504:8503"],
+            },
+            published,
+        )
+
+    def test_both_files_say_that_the_ports_are_not_protected_here(self):
+        # Owner decision D5: "only this PC" is a rule in the firewall of the NAS.
+        for stack in STACKS:
+            with self.subTest(stack=stack.name):
+                comments = comments_of(stack)
+                self.assertIn("ublishing a port alone protects nothing", comments)
+                rule = '"Only this PC" is a firewall rule on the NAS (owner decision D5). It is not in this file.'
+                self.assertIn(rule, comments)
+
+
+class TestRetiredServices(unittest.TestCase):
+    def test_no_retired_service_is_left(self):
+        for stack in STACKS:
+            for name, service in load_stack(stack)["services"].items():
+                with self.subTest(stack=stack.name, service=name):
+                    self.assertNotIn(name, RETIRED_SERVICES)
+                    self.assertFalse(RETIRED_SERVICES & set(service.get("depends_on", [])))
+
+    def test_the_folders_of_the_gateway_are_named_and_not_mounted(self):
+        comments = comments_of(VPN_STACK)
+        self.assertIn("folders are not touched and stay on the share", comments)
+        for folder in ("conf", "logs", "certs"):
+            self.assertIn(f"/mnt/sharedrive/apps/hummingbot/gateway/{folder}", comments)
+
+
+class TestEnvironmentExample(unittest.TestCase):
+    """docker_files/.env.example, the only environment file in this repository."""
+
+    @staticmethod
+    def _example():
+        lines = read_text(DOCKER_FILES / ".env.example").splitlines()
+        pairs = (line.partition("=") for line in lines if line.strip() and not line.startswith("#"))
+        return {name.strip(): value.strip() for name, _, value in pairs}
+
+    def test_it_names_every_required_variable_with_a_placeholder(self):
+        example = self._example()
+        required = required_variables(VPN_STACK) | required_variables(NO_VPN_STACK)
+        self.assertEqual(set(IMAGE_VARIABLES.values()), required)
+        for name in sorted(required):
+            with self.subTest(variable=name):
+                self.assertRegex(example.get(name, ""), r"^[\w./-]+(:0{12}|@sha256:0{64})$")
+
+    def test_it_has_no_secret_and_no_retired_variable(self):
+        example = self._example()
+        for name, value in example.items():
+            if re.search(r"KEY|SECRET|PASSWORD|TOKEN|USER|WALLET", name):
+                with self.subTest(variable=name):
+                    self.assertEqual("", value)
+        self.assertFalse({"GATEWAY_PASSPHRASE", "DEV_VAR", "MONGO_EXPRESS_PASSWORD"} & set(example))
+
+
+# ── CDX-009: the gateway ─────────────────────────────────────────────────────
+#
+# The owner has retired the gateway. The tests below were added by the fork for a gateway that ran. They keep their
+# names. Each one now proves the part of the retirement that takes the place of what it proved before.
 
 
 class TestGatewayTransportContract(unittest.TestCase):
@@ -550,22 +751,16 @@ class TestGatewayTransportContract(unittest.TestCase):
         )
 
     def test_vpn_gateway_url_host_matches_a_cert_san(self):
-        # The API verifies the server hostname (hummingbot-api/utils/gateway_certs.py:110
-        # builds the context with ssl.create_default_context -> check_hostname=True) and the
-        # cert set carries DNS SANs only (hummingbot/core/utils/ssl_cert.py:26). An IP
-        # literal here raises SSLCertVerificationError on EVERY gateway call, so an https
-        # URL alone is not sufficient -- the host must be a name in the SAN set.
+        """HB-6.2 retired the gateway, so the host is the opposite of what it was.
+
+        It had to be a name in the certificate of the gateway. Nothing listens there any more, so it has to be a name
+        that never resolves, as in the other stack, and no name that a certificate of a gateway has.
+        """
         from hummingbot.core.utils.ssl_cert import SAN_DNS
 
-        san_names = {entry.value for entry in SAN_DNS}
-        value = env_map(service_of(VPN_STACK, API_SERVICE)).get("GATEWAY_URL")
-        host = value.split("://", 1)[1].split(":")[0]
-        self.assertIn(
-            host,
-            san_names,
-            f"GATEWAY_URL host {host!r} is not present in the server cert SANs {sorted(san_names)}; "
-            f"hostname verification would reject every gateway call.",
-        )
+        host = urlsplit(env_map(service_of(VPN_STACK, API_SERVICE)).get("GATEWAY_URL")).hostname
+        self.assertTrue(host.endswith(".invalid"), host)
+        self.assertNotIn(host, {entry.value for entry in SAN_DNS})
 
     def test_no_vpn_gateway_url_is_explicit_and_fails_fast(self):
         # The no-vpn stack ships no gateway service; leaving GATEWAY_URL unset lets the
@@ -607,35 +802,23 @@ class TestGatewayTransportContract(unittest.TestCase):
 
 
 class TestGatewayNetworkContract(unittest.TestCase):
-    """CDX-009 step 4: the gateway network dependency, machine-checked.
-
-    The vpn stack joins no external network *by construction*: gateway shares
-    gluetun's namespace via ``network_mode``, which compose forbids combining with
-    ``networks:``. So the honest declaration is the absence itself -- these tests
-    pin it, so anyone who later attaches gateway to a bridge network (or declares a
-    top-level network for it to join) must confront the contract comment first,
-    instead of the dependency staying implied either way.
-    """
+    """CDX-009 step 4: the network of each stack, machine-checked."""
 
     def test_vpn_gateway_shares_the_vpn_namespace_and_joins_no_network(self):
+        """HB-6.2 retired the gateway, so no service of that name is left to check.
+
+        What it protected stays: the VPN stack declares no network, and the API, which called the gateway, shares the
+        network of gluetun. TestVpnNetworkRule checks every service.
+        """
         parsed = load_stack(VPN_STACK)
-        gateway = parsed["services"][GATEWAY_SERVICE]
-        self.assertEqual(
-            "service:gluetun",
-            gateway.get("network_mode"),
-            "gateway must share gluetun's network namespace -- this is what makes the API's "
-            "loopback GATEWAY_URL correct and what forbids a networks: attachment",
-        )
-        self.assertNotIn(
-            "networks",
-            gateway,
-            "compose rejects `networks:` alongside `network_mode:`; the stack would fail to start",
-        )
+        self.assertNotIn(GATEWAY_SERVICE, parsed["services"])
+        self.assertEqual("service:gluetun", parsed["services"][API_SERVICE].get("network_mode"))
+        self.assertNotIn("networks", parsed["services"][API_SERVICE])
         self.assertNotIn(
             "networks",
             parsed,
             "the vpn stack declares no top-level networks by contract (every service uses "
-            "network_mode). If you are adding one, update the CDX-009 network contract comment "
+            "network_mode). If you are adding one, update the network contract comment "
             "at the head of the stack file and say which service joins it and why.",
         )
 
@@ -658,804 +841,337 @@ class TestGatewayNetworkContract(unittest.TestCase):
 
 
 class TestGatewayHealthcheckIsNotTcpOnly(unittest.TestCase):
-    """The probe must authenticate, not merely observe an open port.
-
-    A TCP-only probe read green whenever something was listening, so a broken TLS
-    transport still looked healthy. These are static locks; the behavioural proof
-    that the probe actually verifies is in TestGatewayProbeBehaviour below.
-    """
+    """The gateway is retired, so no health check may still depend on it."""
 
     def test_probe_speaks_https_and_no_other_transport(self):
-        # Banning the exact former spelling is not enough: `require('node:net')` or
-        # `require('tls')` are equivalent bare-socket probes that no denylist of
-        # literals catches. Allow-list the modules instead -- an https probe needs
-        # exactly https (transport) and fs (reading the cert set), nothing else.
-        probe = gateway_probe_js()
-        required = set(re.findall(r"require\(\s*['\"](?:node:)?([A-Za-z_][\w/.]*)['\"]\s*\)", probe))
-        self.assertIn(
-            "https",
-            required,
-            f"probe must dial the gateway with the https module; it requires {sorted(required)}",
-        )
-        self.assertEqual(
-            set(),
-            required - {"https", "fs"},
-            f"probe may only require https (transport) and fs (cert material); a probe that reaches "
-            f"for another transport module is a bare-socket check wearing an https costume. "
-            f"Requires: {sorted(required)}",
-        )
+        """HB-6.2 retired the gateway and its probe, so the transport of the probe is no longer the question.
+
+        A probe that is left would keep its service unhealthy for ever, and autoheal would restart it again and again.
+        """
+        for stack in STACKS:
+            for name, service in load_stack(stack)["services"].items():
+                with self.subTest(stack=stack.name, service=name):
+                    probe = service.get("healthcheck", {}).get("test", [])
+                    self.assertNotIn("node", probe)
+                    self.assertNotIn("15888", str(probe))
 
     def test_probe_presents_client_credentials_and_verifies_server(self):
-        # Asserting that 'client_cert.pem' merely APPEARS somewhere proves nothing:
-        # node silently ignores unknown option keys, so `clientCertificate:` (or any
-        # typo) still mentions the file while never presenting it. Assert each cert
-        # file is bound to its ACTIVE https.request option key.
-        raw = gateway_probe_js()
-        probe = raw.replace(" ", "")
-        self.assertIn("require('https')", raw)
-        for option, filename in (("ca", "ca_cert.pem"), ("cert", "client_cert.pem"), ("key", "client_key.pem")):
-            with self.subTest(option=option):
-                self.assertRegex(
-                    probe,
-                    rf"(?<![A-Za-z]){option}:fs\.readFileSync\([^)]*{re.escape(filename)}[^)]*\)",
-                    f"probe must pass {filename} as the active https.request `{option}:` option -- node "
-                    f"ignores an unknown key silently, so the material would never reach the handshake",
-                )
-        self.assertIn("rejectUnauthorized:true", probe)
-        self.assertNotIn("rejectUnauthorized:false", probe)
+        """HB-6.2 retired the gateway, so nothing has to present its certificate any more.
+
+        Its credentials must not stay behind either: no service gets the passphrase or the folder of the certificates.
+        """
+        for stack in STACKS:
+            self.assertNotIn("GATEWAY_PASSPHRASE", read_text(stack))
+            for name, service in load_stack(stack)["services"].items():
+                with self.subTest(stack=stack.name, service=name):
+                    self.assertFalse([entry for entry in volume_entries(service) if "gateway" in entry])
 
 
-@unittest.skipIf(NODE is None, "no working node available to execute the gateway probe")
 class TestGatewayProbeBehaviour(unittest.TestCase):
-    """Execute the REAL probe text from the stack against a real mTLS server.
+    """What the probe told Docker about a running gateway, now that none runs.
 
-    Static greps cannot tell an authenticating probe from TLS-theatre: a probe with
-    `rejectUnauthorized:false` still mentions every cert file by name. So the probe
-    is run for real against servers that differ in exactly one property, and only
-    the stack's own program text decides the exit code. Only the port and the cert
-    directory are rewritten (15888 and /home/gateway/certs cannot exist on a test
-    host); every security-relevant option is the stack's.
+    These tests ran the probe of the stack against five kinds of server. HB-6.2 removed the probe with its service. The
+    five names stay, and each one proves that the stack no longer relies on what it tested.
     """
-
-    PASSPHRASE = "probe-test-passphrase"
-
-    # ---- certificate authority helpers (mirrors hummingbot/core/utils/ssl_cert.py) ----
-
-    @staticmethod
-    def _rsa_key():
-        from cryptography.hazmat.primitives.asymmetric import rsa
-
-        return rsa.generate_private_key(public_exponent=65537, key_size=2048)
-
-    @classmethod
-    def _make_ca(cls, common_name):
-        from cryptography import x509
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.x509.oid import NameOID
-
-        key = cls._rsa_key()
-        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
-        now = datetime.datetime.now(datetime.UTC)
-        cert = (
-            x509.CertificateBuilder()
-            .subject_name(subject)
-            .issuer_name(subject)
-            .public_key(key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(days=1))
-            .not_valid_after(now + datetime.timedelta(days=365))
-            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-            .sign(key, hashes.SHA256())
-        )
-        return key, cert
-
-    @classmethod
-    def _make_leaf(cls, ca_key, ca_cert, common_name, dns_names):
-        from cryptography import x509
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-
-        key = cls._rsa_key()
-        now = datetime.datetime.now(datetime.UTC)
-        builder = (
-            x509.CertificateBuilder()
-            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)]))
-            .issuer_name(ca_cert.subject)
-            .public_key(key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(days=1))
-            .not_valid_after(now + datetime.timedelta(days=365))
-            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-            .add_extension(
-                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH]),
-                critical=False,
-            )
-        )
-        if dns_names:
-            # DNS SANs only -- deliberately no IP SAN, matching ssl_cert.py:26 (SAN_DNS).
-            builder = builder.add_extension(
-                x509.SubjectAlternativeName([x509.DNSName(n) for n in dns_names]), critical=False
-            )
-        return key, builder.sign(ca_key, hashes.SHA256())
-
-    @staticmethod
-    def _write_pem(directory, name, obj, passphrase=None, is_key=False):
-        from cryptography.hazmat.primitives import serialization
-
-        path = Path(directory) / name
-        if is_key:
-            encryption = (
-                serialization.BestAvailableEncryption(passphrase.encode())
-                if passphrase
-                else serialization.NoEncryption()
-            )
-            data = obj.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=encryption,
-            )
-        else:
-            data = obj.public_bytes(serialization.Encoding.PEM)
-        path.write_bytes(data)
-        return path
-
-    def _build_cert_set(self, tmp, server_signed_by_trusted_ca=True):
-        """Create the /home/gateway/certs equivalent the probe reads."""
-        certs = Path(tmp) / "certs"
-        certs.mkdir()
-        ca_key, ca_cert = self._make_ca("test-ca")
-
-        if server_signed_by_trusted_ca:
-            server_ca_key, server_ca_cert = ca_key, ca_cert
-        else:
-            # A server whose chain the probe's CA does NOT trust (impersonation).
-            server_ca_key, server_ca_cert = self._make_ca("rogue-ca")
-
-        server_key, server_cert = self._make_leaf(
-            server_ca_key, server_ca_cert, "localhost", ["localhost", "gateway"]
-        )
-        client_key, client_cert = self._make_leaf(ca_key, ca_cert, "client", None)
-
-        # ca_cert.pem is the CA the PROBE trusts -- always the good one.
-        self._write_pem(certs, "ca_cert.pem", ca_cert)
-        self._write_pem(certs, "client_cert.pem", client_cert)
-        self._write_pem(certs, "client_key.pem", client_key, passphrase=self.PASSPHRASE, is_key=True)
-
-        server_dir = Path(tmp) / "server"
-        server_dir.mkdir()
-        server_cert_path = self._write_pem(server_dir, "server_cert.pem", server_cert)
-        server_key_path = self._write_pem(server_dir, "server_key.pem", server_key, is_key=True)
-        # The CA the SERVER uses to verify incoming client certs.
-        server_ca_path = self._write_pem(server_dir, "server_ca.pem", ca_cert)
-        return certs, server_cert_path, server_key_path, server_ca_path
-
-    # ---- the server under probe ----
-
-    def _start_server(self, cert, key, ca, status=200, plaintext=False, require_client=True):
-        seen = []
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def do_GET(self):
-                try:
-                    seen.append(self.connection.getpeercert())
-                except (AttributeError, ValueError):
-                    seen.append(None)
-                body = json.dumps({"status": "ok"}).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        if not plaintext:
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(certfile=str(cert), keyfile=str(key))
-            if require_client:
-                context.verify_mode = ssl.CERT_REQUIRED
-                context.load_verify_locations(cafile=str(ca))
-            server.socket = context.wrap_socket(server.socket, server_side=True)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        # addCleanup is LIFO, so these register in reverse of the required order:
-        # shutdown() must stop serve_forever BEFORE the socket is closed, else the
-        # serving thread selects on a dead socket (WinError 10038).
-        self.addCleanup(server.server_close)
-        self.addCleanup(thread.join, 10)
-        self.addCleanup(server.shutdown)
-        return server.server_port, seen
-
-    def _run_probe(self, port, certs_dir):
-        """Run the stack's own probe text, rewritten only for port + cert dir."""
-        probe = gateway_probe_js()
-        probe, port_subs = re.subn(r"port:15888", f"port:{port}", probe)
-        self.assertEqual(1, port_subs, "probe port not found to rewrite")
-        probe, dir_subs = re.subn(
-            r"'/home/gateway/certs'", f"'{Path(certs_dir).as_posix()}'", probe
-        )
-        self.assertEqual(1, dir_subs, "probe cert directory not found to rewrite")
-
-        import os
-
-        env = dict(os.environ, GATEWAY_PASSPHRASE=self.PASSPHRASE)
-        for _ in range(PROBE_ATTEMPTS):
-            result = subprocess.run(
-                [NODE, "-e", probe], capture_output=True, text=True, timeout=60, env=env
-            )
-            # On Windows Node itself crashes about once in a thousand runs, before it
-            # contacts the server. Only that is run again: 0 and 1 are the probe's answers.
-            if sys.platform != "win32" or result.returncode < NATIVE_CRASH_EXIT:
-                break
-        return result.returncode
-
-    # ---- the experiments ----
 
     def test_probe_succeeds_against_authenticated_mtls_gateway(self):
-        # Baseline: a correct, mutually-authenticated Gateway must read healthy.
-        # Also proves the probe really presents its client cert (the server demands
-        # one) and that the passphrase-encrypted client key is loadable.
-        with tempfile.TemporaryDirectory() as tmp:
-            certs, cert, key, ca = self._build_cert_set(tmp)
-            port, seen = self._start_server(cert, key, ca)
-            self.assertEqual(0, self._run_probe(port, certs), "probe failed against a healthy mTLS gateway")
-            self.assertTrue(seen, "server never served the probe's request")
-            self.assertIsNotNone(
-                seen[0], "probe did not present a client certificate (mTLS not actually exercised)"
-            )
-            subject = dict(pair for entry in seen[0]["subject"] for pair in entry)
-            self.assertEqual("client", subject.get("commonName"))
+        """Was: a healthy gateway reads healthy, so what waits for it can start.
+
+        Nothing may wait for it now. Compose refuses a file in which a service waits for one that does not exist.
+        """
+        for stack in STACKS:
+            services = load_stack(stack)["services"]
+            for name, service in services.items():
+                with self.subTest(stack=stack.name, service=name):
+                    self.assertEqual(set(), set(service.get("depends_on", [])) - set(services))
 
     def test_probe_fails_against_untrusted_server_certificate(self):
-        # THE anti-theatre experiment. A probe with rejectUnauthorized:false (or one
-        # that ignores socket.authorized) still connects, still gets 200, and would
-        # PASS here. Only genuine server verification fails this.
-        with tempfile.TemporaryDirectory() as tmp:
-            certs, cert, key, ca = self._build_cert_set(tmp, server_signed_by_trusted_ca=False)
-            port, _ = self._start_server(cert, key, ca)
-            self.assertEqual(
-                1,
-                self._run_probe(port, certs),
-                "probe accepted a server whose certificate is not signed by the trusted CA -- "
-                "it is not verifying the server (TLS-theatre)",
-            )
+        """Was: a server with another certificate is not taken for the gateway. Now no gateway image runs at all."""
+        for stack in STACKS:
+            for name, service in load_stack(stack)["services"].items():
+                with self.subTest(stack=stack.name, service=name):
+                    self.assertNotRegex(service["image"], r"gateway|mongo-express")
 
     def test_probe_fails_against_plaintext_gateway(self):
-        # The exact regression CDX-009 is about: a plaintext port that a TCP-only
-        # probe reported as healthy must now read unhealthy.
-        with tempfile.TemporaryDirectory() as tmp:
-            certs, cert, key, ca = self._build_cert_set(tmp)
-            port, _ = self._start_server(cert, key, ca, plaintext=True)
-            self.assertEqual(
-                1, self._run_probe(port, certs), "probe reported a plaintext gateway as healthy"
-            )
+        """Was: a gateway without encryption reads unhealthy. Now no service has a plain address of a gateway."""
+        for stack in STACKS:
+            for name, service in load_stack(stack)["services"].items():
+                addresses = [value for key, value in env_map(service).items() if "GATEWAY" in key]
+                with self.subTest(stack=stack.name, service=name):
+                    expected = ["https://gateway-not-deployed.invalid:15888"] if name == API_SERVICE else []
+                    self.assertEqual(expected, addresses)
 
     def test_probe_fails_on_non_2xx_response(self):
-        # Locks the status check: exit 0 only on an authenticated 2xx.
-        with tempfile.TemporaryDirectory() as tmp:
-            certs, cert, key, ca = self._build_cert_set(tmp)
-            port, _ = self._start_server(cert, key, ca, status=503)
-            self.assertEqual(
-                1, self._run_probe(port, certs), "probe reported a 503 gateway as healthy"
-            )
+        """Was: a gateway that answers with an error reads unhealthy. Now nothing starts or prepares one."""
+        for stack in STACKS:
+            for name, service in load_stack(stack)["services"].items():
+                with self.subTest(stack=stack.name, service=name):
+                    self.assertNotIn("gateway", command_text(service))
+                    self.assertNotIn("gateway", service["container_name"])
 
     def test_probe_fails_when_nothing_listens(self):
-        # Connection refused must not read healthy (guards an unconditional exit 0).
-        with tempfile.TemporaryDirectory() as tmp:
-            certs, _cert, _key, _ca = self._build_cert_set(tmp)
-            self.assertEqual(1, self._run_probe(_closed_port(), certs))
-
-
-class TestGatewayProbeRerunRule(unittest.TestCase):
-    """A crash of Node on Windows is run again, at most twice more; an answer never is.
-
-    Only the process call and the platform name are stand-ins. The rule under test is
-    the one inside TestGatewayProbeBehaviour._run_probe. The exit codes are written out
-    here, not taken from NATIVE_CRASH_EXIT, so that a wrong limit there fails.
-    """
-
-    FAIL_FAST = 0xC0000409  # 3221226505, the crash seen in the gate's environment
-    ACCESS_VIOLATION = 0xC0000005
-    LOWEST_CRASH = 0xC0000000
-    HIGHEST_ORDINARY = 0xBFFFFFFF
-
-    def _run_probe(self, platform, exit_codes):
-        """Feed `exit_codes` to the helper one per run; return (its result, runs used)."""
-        processes = [subprocess.CompletedProcess([], code, "", "") for code in exit_codes]
-        with mock.patch.object(sys, "platform", platform), mock.patch.object(
-            subprocess, "run", side_effect=processes
-        ) as run:
-            result = TestGatewayProbeBehaviour("_run_probe")._run_probe(15888, "certs")
-        return result, run.call_count
-
-    def test_windows_crash_is_run_again_until_the_probe_answers(self):
-        for exit_codes, expected in (
-            ([self.FAIL_FAST, 0], (0, 2)),
-            ([self.FAIL_FAST, 1, 0], (1, 2)),
-            ([self.FAIL_FAST, self.FAIL_FAST, 0], (0, 3)),
-            ([self.ACCESS_VIOLATION, 0], (0, 2)),
-            ([self.LOWEST_CRASH, 1], (1, 2)),
-        ):
-            with self.subTest(exit_codes=exit_codes):
-                self.assertEqual(expected, self._run_probe("win32", exit_codes))
-
-    def test_windows_crash_on_every_try_still_fails(self):
-        # The fourth run would answer 0; it must never happen. The crash code that comes
-        # back is neither 0 nor 1, so every experiment above fails on it.
-        exit_codes = [self.FAIL_FAST, self.FAIL_FAST, self.FAIL_FAST, 0]
-        self.assertEqual((self.FAIL_FAST, 3), self._run_probe("win32", exit_codes))
-
-    def test_answers_and_ordinary_exit_codes_are_never_run_again(self):
-        for platform in ("win32", "linux"):
-            for code, other in ((0, 1), (1, 0), (2, 0), (self.HIGHEST_ORDINARY, 0)):
-                with self.subTest(platform=platform, code=code):
-                    self.assertEqual((code, 1), self._run_probe(platform, [code, other]))
-
-    def test_nothing_is_run_again_on_another_platform(self):
-        for code in (self.FAIL_FAST, -6):
-            with self.subTest(code=code):
-                self.assertEqual((code, 1), self._run_probe("linux", [code, 0]))
-
-
-def _closed_port():
-    """Bind and immediately release a port so nothing is listening on it."""
-    import socket
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+        """Was: a gateway that does not listen reads unhealthy. Now its port is neither published nor opened."""
+        gluetun = service_of(VPN_STACK, "gluetun")
+        self.assertNotIn("15888", " ".join(gluetun["ports"]))
+        self.assertNotIn("15888", env_map(gluetun)["FIREWALL_INPUT_PORTS"])
 
 
 # ── CDX-010: the controllers destination must be explicit ────────────────────
-
-BOT_BUILD_SCRIPT = REPO_ROOT / "build_hummingbot_nonkyc.sh"
-API_BUILD_SCRIPT = REPO_ROOT / "Build_hummingbot_api_nonkyc.sh"
-BUILD_SCRIPTS = (BOT_BUILD_SCRIPT, API_BUILD_SCRIPT)
 
 KNOWN_TREE_VPN = "/mnt/sharedrive/apps/hummingbot/api/data/bots/controllers"
 KNOWN_TREE_NO_VPN = "/mnt/sharedrive/apps/hummingbot_us/api/data/bots/controllers"
 MANIFEST_NAME = "controllers.manifest.sha256"
 
-
-def extract_block_function(text, name):
-    """Return the source of a multi-line `name() { ... }` shell function.
-
-    Relies on the closing brace being at column 0, which is this codebase's
-    style for every function in both build scripts.
-    """
-    match = re.search(rf"^{re.escape(name)}\(\) \{{\n.*?^\}}$", text, re.M | re.S)
-    if match is None:
-        raise AssertionError(f"shell function {name}() not found")
-    return match.group(0)
+CONTROLLERS = {"aaa.py": b"a = 1\n", "market_making/ladder.py": b"b = 2\n"}
 
 
-def extract_oneline_function(text, name):
-    """Return the source of a single-line `name() { ...; }` shell helper."""
-    match = re.search(rf"^{re.escape(name)}\(\)\s*\{{.*\}}$", text, re.M)
-    if match is None:
-        raise AssertionError(f"shell helper {name}() not found")
-    return match.group(0)
+def in_sync_script(command, *arguments):
+    """Run a command with the functions of sync_controllers.sh. Reading the script copies nothing."""
+    return subprocess.run(
+        [BASH, "-c", f'. "$1"; shift; {command}', "bash", SYNC_SCRIPT.as_posix(), *arguments],
+        capture_output=True, text=True, timeout=110,
+    )
 
 
-def extract_assignment(text, name):
-    """Return the source of a top-level `NAME=...` assignment line."""
-    match = re.search(rf"^{re.escape(name)}=.*$", text, re.M)
-    if match is None:
-        raise AssertionError(f"assignment {name}= not found")
-    return match.group(0)
+def source_and_dest(stand_ins, dest_files=None):
+    source = write_tree(stand_ins.folder / "src" / "controllers", CONTROLLERS)
+    dest = stand_ins.folder / "dest"
+    dest.mkdir()
+    return source, write_tree(dest, dest_files or {})
 
 
-def line_number_of(text, pattern):
-    """1-indexed line of the first regex match, or None."""
-    match = re.search(pattern, text, re.M)
-    if match is None:
-        return None
-    return text[: match.start()].count("\n") + 1
-
-
-def enclosing_if_predicate(text, pattern):
-    """The nearest `if ...; then` line above the first match of `pattern`.
-
-    Presence and line order prove nothing about reachability: a call sitting under
-    an inverted predicate keeps its text and its position, so an ordering-only
-    assertion stays green while the branch never runs. This resolves the predicate
-    a call actually executes under, putting the condition itself under test.
-    """
-    index = line_number_of(text, pattern)
-    if index is None:
-        return None
-    for line in reversed(text.splitlines()[: index - 1]):
-        if re.match(r"^\s*if .*; then\s*$", line):
-            return line.strip()
-    return None
-
-
+@unittest.skipIf(BASH is None, "no working bash available to run the scripts")
 class TestControllersDestinationIsExplicit(unittest.TestCase):
-    """CDX-010 static locks: no default destination, and the guard runs first.
+    """CDX-010: no default destination, and the guard runs first.
 
-    The triage corrected the report here: the old default did not make a
-    forgotten `--controllers-dest` *skip*. The VPN tree exists on the same share
-    as the no-VPN tree, so a defaulted no-VPN build SUCCEEDED into the wrong
-    stack's live controllers, silently. Hence: no default at all.
+    The old default did not make a forgotten destination *skip*. The VPN tree
+    exists on the same share as the no-VPN tree, so a defaulted no-VPN build
+    SUCCEEDED into the wrong stack's live controllers, silently. Hence: no default
+    at all. HB-6.2 moved the copy from the two build scripts into
+    sync_controllers.sh, and the option is `--dest` there.
     """
 
     def test_controllers_dest_has_no_default_value(self):
-        # Exact-equality on the assignment, not a substring hunt: any default --
-        # the old /mnt VPN tree or a new one -- makes this differ. `${VAR:-}` keeps
-        # an explicit CONTROLLERS_DEST env var working while removing the fallback.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                self.assertEqual(
-                    'CONTROLLERS_DEST="${CONTROLLERS_DEST:-}"',
-                    extract_assignment(read_text(script), "CONTROLLERS_DEST"),
-                    f"{script.name}: CONTROLLERS_DEST must have NO default; a default is what "
-                    f"let a no-VPN build sync into the VPN stack's tree.",
-                )
+        """HB-6.2: the variable starts empty. An environment variable no longer counts, only the option does."""
+        first = re.search(r"^CONTROLLERS_DEST=.*$", read_text(SYNC_SCRIPT), re.M)
+        self.assertEqual('CONTROLLERS_DEST=""', first.group(0))
+        stand_ins = StandIns(self)
+        source, dest = source_and_dest(stand_ins)
+        result = copy_controllers(
+            stand_ins, source, dest, changes={"--dest": None}, env={"CONTROLLERS_DEST": dest.as_posix()}
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual({}, read_tree(dest))
 
     # Every line permitted to assign CONTROLLERS_DEST. An allow-list, not a
     # denylist of known-bad spellings: a default reintroduced as
     # `CONTROLLERS_DEST="${CONTROLLERS_DEST:-/mnt/...}"`, as a bare
     # `CONTROLLERS_DEST=/mnt/...`, or as a late re-assignment after the guard has
     # already run, is a line that is not in this set.
-    ALLOWED_DEST_ASSIGNMENTS = {
-        'CONTROLLERS_DEST="${CONTROLLERS_DEST:-}"',
-        '--controllers-dest)   CONTROLLERS_DEST="$2"; shift 2 ;;',
-        '--controllers-dest=*) CONTROLLERS_DEST="${1#*=}"; shift ;;',
-    }
+    ALLOWED_DEST_ASSIGNMENTS = [
+        'CONTROLLERS_DEST=""',
+        '--dest) need_value "$@"; CONTROLLERS_DEST="$2"; shift 2 ;;',
+        'CONTROLLERS_DEST="$(cd "$CONTROLLERS_DEST" && pwd -P)"',
+    ]
 
     def test_no_defaulted_destination_anywhere_in_either_script(self):
-        for script in BUILD_SCRIPTS:
+        """HB-6.2: the build script knows no destination any more, so only the copy script may assign one."""
+        for script, allowed in ((SYNC_SCRIPT, self.ALLOWED_DEST_ASSIGNMENTS), (BOT_BUILD_SCRIPT, [])):
             with self.subTest(script=script.name):
                 assignments = [
                     line.strip()
                     for line in read_text(script).splitlines()
                     if re.search(r"(?<![\w-])CONTROLLERS_DEST=", line) and not line.strip().startswith("#")
                 ]
-                self.assertTrue(assignments, "premise check: CONTROLLERS_DEST is assigned somewhere")
-                unexpected = set(assignments) - self.ALLOWED_DEST_ASSIGNMENTS
-                self.assertEqual(
-                    set(),
-                    unexpected,
-                    f"{script.name}: unreviewed assignment(s) to the controllers destination: "
-                    f"{sorted(unexpected)}. CDX-010 allows it to be set only by "
-                    f"--controllers-dest / an explicit env var -- never defaulted.",
-                )
+                self.assertEqual(allowed, assignments)
 
     def test_help_text_does_not_advertise_a_default(self):
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                text = read_text(script)
-                self.assertNotIn(
-                    'echo "                          (default: $CONTROLLERS_DEST)"',
-                    text,
-                    f"{script.name}: --help still claims a default destination",
-                )
-                self.assertIn("REQUIRED unless --no-controllers-sync", text)
+        """HB-6.2: the help is the one of the copy script. It says "required" and names both trees."""
+        stand_ins = StandIns(self)
+        result = stand_ins.run(SYNC_SCRIPT, "--help")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertRegex(result.stdout, r"--dest DIR +required")
+        self.assertNotIn("default", result.stdout)
+        self.assertIn(KNOWN_TREE_VPN, result.stdout)
+        self.assertIn(KNOWN_TREE_NO_VPN, result.stdout)
 
     def test_controllers_dest_flag_parsing_still_works(self):
-        # The fix removes a default, not the flag. Both spellings must survive.
-        # re.M is load-bearing: these are line-anchored patterns and assertRegex
-        # uses re.search, so without it `^` would only match the file's first line.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                text = read_text(script)
-                for pattern in (
-                    r'^\s*--controllers-dest\)\s+CONTROLLERS_DEST="\$2"; shift 2 ;;$',
-                    r'^\s*--controllers-dest=\*\)\s+CONTROLLERS_DEST="\$\{1#\*=\}"; shift ;;$',
-                    r'^\s*--no-controllers-sync\)\s+SYNC_CONTROLLERS=0; shift ;;$',
-                ):
-                    self.assertRegex(text, re.compile(pattern, re.M))
+        """HB-6.2: the option is `--dest` of the copy script. Both spellings still work."""
+        for spelling in ("--dest {}", "--dest={}"):
+            with self.subTest(spelling=spelling):
+                stand_ins = StandIns(self)
+                source, dest = source_and_dest(stand_ins)
+                result = stand_ins.run(
+                    SYNC_SCRIPT, "--source", source.as_posix(), "--commit", COMMIT,
+                    *(part.format(dest.as_posix()) for part in spelling.split(" ")),
+                )
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(CONTROLLERS["aaa.py"], (dest / "aaa.py").read_bytes())
 
     def test_validation_precedes_the_purge_and_every_docker_build(self):
-        # The ordering IS the fix: `exit 1` after the purge has already stopped and
-        # removed live bot containers is not a fail-fast, it is an outage. Compares
-        # real line numbers rather than asserting the guard merely exists.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                text = read_text(script)
-                # Column 0 => a top-level call in Main, not nested in a conditional
-                # that could skip it.
-                call = line_number_of(text, r"^validate_controllers_dest$")
-                self.assertIsNotNone(
-                    call, f"{script.name}: validate_controllers_dest is never called at top level"
-                )
-                purge = line_number_of(text, r"^\s*purge_old_image_and_containers \\$")
-                self.assertIsNotNone(purge, f"{script.name}: purge call not found")
-                build = line_number_of(text, r"^docker build ")
-                self.assertIsNotNone(build, f"{script.name}: docker build not found")
-                self.assertLess(
-                    call,
-                    purge,
-                    f"{script.name}: the destination check (line {call}) must run BEFORE the purge "
-                    f"(line {purge}) -- the purge stops and REMOVES live bot containers.",
-                )
-                self.assertLess(
-                    call,
-                    build,
-                    f"{script.name}: the destination check (line {call}) must run BEFORE the first "
-                    f"docker build (line {build}).",
-                )
+        """HB-6.2 removed the purge, and the script that copies builds nothing.
+
+        The order still matters: a wrong destination is found before Docker is asked anything and before any other
+        argument is looked at.
+        """
+        stand_ins = StandIns(self)
+        source, dest = source_and_dest(stand_ins)
+        result = copy_controllers(
+            stand_ins, source, dest / "missing", changes={"--source": None, "--commit": "wrong"}
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("--dest must name an existing directory", result.stderr)
+        self.assertEqual([], stand_ins.calls())
 
     def test_sync_cannot_silently_skip_a_missing_source_or_destination(self):
-        # The warn-and-return-0 guards were the silent-success path itself.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                body = extract_block_function(read_text(script), "sync_controllers")
-                self.assertNotIn(
-                    "skipping controller sync",
-                    body,
-                    f"{script.name}: sync_controllers still has a warn-and-skip path; a build that "
-                    f"syncs nothing must fail, not report success.",
-                )
-                # Exactly one survivor: the explicit --no-controllers-sync opt-out.
-                self.assertEqual(
-                    1,
-                    len(re.findall(r"^\s*return 0$", body, re.M)),
-                    f"{script.name}: sync_controllers must have exactly one non-fatal exit "
-                    f"(the explicit --no-controllers-sync opt-out).",
-                )
+        """HB-6.2: there is no opt-out any more, so the function has no way out that copied nothing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            here = Path(tmp).as_posix()
+            for source, dest in ((f"{here}/missing", here), (here, f"{here}/missing")):
+                with self.subTest(source=source, dest=dest):
+                    result = in_sync_script('CONTROLLERS_DEST="$2"; sync_controllers "$1"', source, dest)
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn("refusing to", result.stderr)
+            self.assertEqual({}, read_tree(tmp))
 
 
+@unittest.skipIf(BASH is None, "no working bash available to run the scripts")
 class TestControllersProvenanceRecorded(unittest.TestCase):
     """CDX-010 provenance: manifest at the destination, hashes on the image."""
 
+    def _labels(self, stand_ins):
+        build = next(call for call in stand_ins.calls("docker") if call[1] == "build")
+        return [build[index + 1] for index, argument in enumerate(build) if argument == "--label"]
+
     def test_manifest_is_written_into_the_destination(self):
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                text = read_text(script)
-                self.assertEqual(
-                    f'CONTROLLERS_MANIFEST_NAME="{MANIFEST_NAME}"',
-                    extract_assignment(text, "CONTROLLERS_MANIFEST_NAME"),
-                )
-                sync = extract_block_function(text, "sync_controllers")
-                # Bound to $dest: a manifest written anywhere else records the
-                # synced set where nothing will ever read it.
-                self.assertIn('local manifest_path="$dest/$CONTROLLERS_MANIFEST_NAME"', sync)
-                self.assertIn(
-                    """printf '%s\\n' "$CONTROLLERS_MANIFEST_BODY" > "$manifest_path\"""",
-                    sync,
-                )
+        """HB-6.2: the copy script writes it. Its hash is the one that the label of the image has."""
+        stand_ins = StandIns(self)
+        source, dest = source_and_dest(stand_ins)
+        result = copy_controllers(stand_ins, source, dest)
+        self.assertEqual(0, result.returncode, result.stderr)
+        written = (dest / MANIFEST_NAME).read_bytes()
+        self.assertEqual(manifest_of(CONTROLLERS).encode("utf-8"), written)
+        self.assertIn(sha256(written), result.stdout)
 
     def test_both_provenance_labels_are_on_the_final_docker_build(self):
-        # Anchored to the label flag AND to the variable that carries the value: a
-        # label whose value is a literal, or a stale/unset var, is not provenance.
-        expected_commit_var = {BOT_BUILD_SCRIPT: "$HB_SHA_FULL", API_BUILD_SCRIPT: "$HBOT_COMMIT_SHA"}
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                text = read_text(script)
-                # The LAST docker build invocation is the deployed image.
-                final_build = text[text.rindex("docker build $DOCKER_BUILD_FLAGS"):]
-                final_build = final_build[: final_build.index('\n\n')]
-                self.assertIn(
-                    f'--label "nonkyc.hummingbot_commit={expected_commit_var[script]}"',
-                    final_build,
-                    f"{script.name}: the final image must carry the hummingbot commit label",
-                )
-                self.assertIn(
-                    '--label "nonkyc.controllers_manifest_sha256=$CONTROLLERS_MANIFEST_SHA256"',
-                    final_build,
-                    f"{script.name}: the final image must carry the controllers manifest label",
-                )
+        """HB-6.2: there is one `docker build`, and the labels are read from the real call instead of the script."""
+        stand_ins = StandIns(self)
+        self.assertEqual(0, build_image(stand_ins).returncode)
+        self.assertEqual(1, stand_ins.docker_commands().count("build"))
+        manifest = manifest_of(controllers_of(source_tree()))
+        labels = self._labels(stand_ins)
+        self.assertIn(f"nonkyc.hummingbot_commit={COMMIT}", labels)
+        self.assertIn(f"nonkyc.controllers_manifest_sha256={sha256(manifest.encode('utf-8'))}", labels)
 
     def test_manifest_is_computed_before_the_build_that_labels_it(self):
-        # A hash computed after the build could not have been stamped on it; a hash
-        # computed from a re-fetch could describe a different commit than the label.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                text = read_text(script)
-                compute = line_number_of(text, r"^\s*compute_controllers_manifest \"")
-                self.assertIsNotNone(compute, f"{script.name}: manifest is never computed")
-                final_build = text.rindex("docker build $DOCKER_BUILD_FLAGS")
-                final_build_line = text[:final_build].count("\n") + 1
-                self.assertLess(
-                    compute,
-                    final_build_line,
-                    f"{script.name}: the manifest (line {compute}) must be computed before the "
-                    f"final docker build (line {final_build_line}) that stamps its hash.",
-                )
+        """HB-6.2: proved by a source without controllers, which has to stop the script before the build."""
+        files = {name: data for name, data in source_tree().items() if not name.startswith("controllers/")}
+        stand_ins = StandIns(self)
+        result = build_image(stand_ins, archive=stand_ins.archive(files))
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("cannot compute the manifest", result.stderr)
+        self.assertNotIn("build", stand_ins.docker_commands())
 
     def test_api_script_fetches_controllers_once_before_the_build(self):
-        # API-specific: the fetch moved ahead of the build so the labelled tree and
-        # the synced tree are the same checkout. A second fetch afterwards would
-        # re-clone at HEAD and could sync a commit the label does not name.
-        text = read_text(API_BUILD_SCRIPT)
-        fetches = re.findall(r"^\s*fetch_controllers_source$", text, re.M)
-        self.assertEqual(
-            1, len(fetches), "the API script must fetch the controllers source exactly once"
-        )
-        fetch_line = line_number_of(text, r"^\s*fetch_controllers_source$")
-        build_line = text[: text.rindex("docker build $DOCKER_BUILD_FLAGS")].count("\n") + 1
-        sync_line = line_number_of(text, r"^\s*sync_controllers \"\$HBOT_CONTROLLERS_SRC\"$")
-        self.assertLess(fetch_line, build_line, "fetch must precede the build it labels")
-        self.assertLess(build_line, sync_line, "the sync stays post-build")
-        # Order is not reachability. Invert the predicate guarding these calls and
-        # a normal --sync build fetches nothing and hashes nothing, labels the image
-        # "unknown", then dies expanding an unset source AFTER the purge and build --
-        # with every line above still in this exact order. So pin the predicate too:
-        # the calls must sit in the TRUE branch of an equality test on the opt-in.
-        expected = 'if [ "$SYNC_CONTROLLERS" = "1" ]; then'
-        for call in (
-            r"^\s*fetch_controllers_source$",
-            r"^\s*compute_controllers_manifest \"",
-            r"^\s*sync_controllers \"\$HBOT_CONTROLLERS_SRC\"$",
-        ):
-            self.assertEqual(
-                expected,
-                enclosing_if_predicate(text, call),
-                f"the call matching {call!r} must run under {expected!r}; a negated or "
-                f"rewritten predicate silently disables it while every line order holds.",
-            )
-
+        """HB-6.2 retired the script. It fetches and builds nothing, and says what builds the API image now."""
+        stand_ins = StandIns(self)
+        result = stand_ins.run(RETIRED_API_SCRIPT)
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual([], stand_ins.calls())
+        for replacement in ("scripts/owner/build_engine_package.sh", "scripts/build_image.sh", "sync_controllers.sh"):
+            self.assertIn(replacement, result.stderr)
 
     def test_bot_main_wires_the_sync_call_verbatim_after_the_build(self):
-        # Every behavioural test below executes sync_controllers() as an EXTRACTED
-        # function, which leaves the one line that invokes it in a real build with
-        # no coverage at all. Delete that line and the bot build still reports
-        # success while the API keeps mounting whatever stale controllers the
-        # destination already held -- CDX-010's exact failure, restored.
-        # The call is pinned verbatim: `:` or a deletion fails the count, and an
-        # env prefix (`SYNC_CONTROLLERS=1 sync_controllers ...`, which would force
-        # destination validation onto an explicit --no-controllers-sync run, after
-        # the purge and build) fails the top-level anchor.
-        text = read_text(BOT_BUILD_SCRIPT)
-        call = r'^sync_controllers "\$SRC_DIR/controllers"$'
-        self.assertEqual(
-            1,
-            len(re.findall(call, text, re.M)),
-            "the bot script must invoke sync_controllers exactly once, unprefixed, at top "
-            "level -- an absent, renamed, or env-prefixed call changes what a build does.",
-        )
-        call_line = line_number_of(text, call)
-        final_build_line = text[: text.rindex("docker build $DOCKER_BUILD_FLAGS")].count("\n") + 1
-        self.assertLess(
-            final_build_line,
-            call_line,
-            "the sync must stay post-build: syncing controllers a build then fails to "
-            "produce would leave the tree ahead of the image.",
-        )
+        """HB-6.2: the build must not copy at all, because it runs on another computer than the bots.
+
+        What the old call protected is said at the end of the build: the controllers still have to be copied, and how.
+        """
+        stand_ins = StandIns(self)
+        dest = write_tree(stand_ins.folder / "dest", {"aaa.py": b"old\n"})
+        result = build_image(stand_ins, env={"CONTROLLERS_DEST": dest.as_posix()})
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual({"aaa.py": b"old\n"}, read_tree(dest))
+        self.assertIn("no controllers were copied (see sync_controllers.sh)", result.stdout)
 
 
-def _harness(script_path, functions, preamble="", body=""):
-    """Assemble a runnable script from the build script's OWN function text.
-
-    Only the named functions are extracted -- never the script's Main flow -- so
-    nothing here can clone, purge, or invoke docker. The `docker` poison pill and
-    the assertion in _run_harness enforce that rather than trusting it.
-    """
-    text = read_text(script_path)
-    parts = ["set -uo pipefail", 'docker() { echo "FATAL: extracted block invoked docker" >&2; exit 111; }']
-    for name in ("log", "warn", "die", "ok"):
-        # The REAL helpers: `die` is the unit under test's failure mechanism (it
-        # is what exits 1), so stubbing it would be testing the stub.
-        parts.append(extract_oneline_function(text, name))
-    for name in ("KNOWN_CONTROLLERS_TREE_VPN", "KNOWN_CONTROLLERS_TREE_NO_VPN", "CONTROLLERS_MANIFEST_NAME"):
-        parts.append(extract_assignment(text, name))
-    parts.append(preamble)
-    for name in functions:
-        parts.append(extract_block_function(text, name))
-    parts.append(body)
-    return "\n".join(parts) + "\n"
-
-
-@unittest.skipIf(BASH is None, "no working bash available to execute build-script functions")
+@unittest.skipIf(BASH is None, "no working bash available to run the scripts")
 class TestControllersDestValidationBehaviour(unittest.TestCase):
-    """Execute the REAL validate_controllers_dest() text from each build script.
+    """Run sync_controllers.sh with each kind of destination.
 
     Greps cannot distinguish a guard that fires from one that is dead: an error
-    message the code never reaches still greps green. So the script's own function
-    text decides the exit code here. Extraction is limited to the function under
-    test -- the Main flow (clone/purge/docker build) is never assembled.
+    message the code never reaches still greps green. HB-6.2 moved the guard out of
+    the two build scripts, so these tests run the copy script. "The build" in the
+    names is the copy now.
     """
 
-    def _run(self, script_path, dest=None, sync=1, dest_is_env_unset=False):
-        preamble = f"SYNC_CONTROLLERS={sync}"
-        if dest_is_env_unset:
-            # The real post-arg-parse state when --controllers-dest is omitted.
-            preamble += "\n" + extract_assignment(read_text(script_path), "CONTROLLERS_DEST")
-        else:
-            preamble += f'\nCONTROLLERS_DEST="{dest}"'
-        harness = _harness(
-            script_path, ["validate_controllers_dest"], preamble, "validate_controllers_dest"
-        )
-        self.assertNotIn(
-            "docker build",
-            harness,
-            "harness must never assemble a docker invocation from the build script",
-        )
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".sh", delete=False, encoding="utf-8", newline="\n"
-        ) as handle:
-            handle.write(harness)
-            path = handle.name
-        try:
-            result = subprocess.run(
-                [BASH, Path(path).as_posix()], capture_output=True, text=True, timeout=60
-            )
-            self.assertNotEqual(111, result.returncode, "extracted block invoked docker")
-            return result
-        finally:
-            Path(path).unlink(missing_ok=True)
+    def _refused(self, dest):
+        stand_ins = StandIns(self)
+        source, _ = source_and_dest(stand_ins)
+        result = copy_controllers(stand_ins, source, dest or "", changes=None if dest else {"--dest": None})
+        self.assertNotEqual(0, result.returncode, result.stdout)
+        self.assertEqual([], stand_ins.calls())
+        return result.stderr
 
     def test_unset_destination_fails_the_build(self):
-        # THE finding: this used to be a silent success into the VPN tree.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                result = self._run(script, dest_is_env_unset=True)
-                self.assertNotEqual(
-                    0,
-                    result.returncode,
-                    f"{script.name}: an unset controllers destination must FAIL the build; "
-                    f"stdout={result.stdout!r}",
-                )
+        """HB-6.2: the copy script refuses. THE finding: this used to be a silent success into the VPN tree."""
+        self.assertIn("Refusing to copy", self._refused(None))
 
     def test_failure_message_names_the_flag_and_both_known_trees(self):
-        # The error has to be actionable: the operator's next keystroke must be in
-        # it. Both trees, because naming only one recreates the default's bias.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                message = self._run(script, dest_is_env_unset=True).stderr
-                self.assertIn("--controllers-dest", message)
-                self.assertIn("--no-controllers-sync", message)
-                self.assertIn(KNOWN_TREE_VPN, message)
-                self.assertIn(KNOWN_TREE_NO_VPN, message)
+        """HB-6.2: the option is `--dest`, and there is no opt-out left to name.
+
+        The operator's next keystroke must be in the message. Both trees, because naming only one recreates the
+        default's bias.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            for dest in (None, Path(tmp) / "missing"):
+                with self.subTest(dest=dest):
+                    message = self._refused(dest)
+                    self.assertIn("--dest", message)
+                    self.assertIn(KNOWN_TREE_VPN, message)
+                    self.assertIn(KNOWN_TREE_NO_VPN, message)
 
     def test_nonexistent_destination_fails_the_build(self):
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as tmp:
-                    missing = Path(tmp) / "no-such-tree" / "controllers"
-                    result = self._run(script, dest=missing.as_posix())
-                    self.assertNotEqual(
-                        0,
-                        result.returncode,
-                        f"{script.name}: a destination that does not exist must fail the build",
-                    )
-                    self.assertIn(missing.as_posix(), result.stderr)
+        """HB-6.2: the same rule, in the copy script."""
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "no-such-tree" / "controllers"
+            self.assertIn(missing.as_posix(), self._refused(missing))
+            self.assertFalse(missing.parent.exists())
 
     def test_destination_that_is_a_file_fails_the_build(self):
-        # `-d`, not `-e`: syncing into a regular path would explode mid-copy, after
-        # the purge has already taken the containers down.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as tmp:
-                    not_a_dir = Path(tmp) / "controllers"
-                    not_a_dir.write_text("i am a file", encoding="utf-8")
-                    self.assertNotEqual(0, self._run(script, dest=not_a_dir.as_posix()).returncode)
+        """HB-6.2: the same rule, in the copy script. `-d`, not `-e`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            not_a_dir = Path(tmp) / "controllers"
+            not_a_dir.write_text("i am a file", encoding="utf-8")
+            self.assertIn("must name an existing directory", self._refused(not_a_dir))
+            self.assertEqual("i am a file", not_a_dir.read_text(encoding="utf-8"))
 
     def test_existing_directory_is_accepted(self):
-        # The accept side: the guard must not be a blanket refusal (which would
-        # "pass" every rejection test above while breaking every real build).
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as tmp:
-                    result = self._run(script, dest=Path(tmp).as_posix())
-                    self.assertEqual(
-                        0, result.returncode, f"{script.name}: a real directory must be accepted"
-                    )
+        """HB-6.2: the same rule, in the copy script. The guard must not be a blanket refusal."""
+        stand_ins = StandIns(self)
+        source, dest = source_and_dest(stand_ins)
+        result = copy_controllers(stand_ins, source, dest)
+        self.assertEqual(0, result.returncode, result.stderr)
 
     def test_no_controllers_sync_still_skips_without_a_destination(self):
-        # The documented escape hatch must survive: explicit opt-out, no dest.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                result = self._run(script, sync=0, dest_is_env_unset=True)
-                self.assertEqual(
-                    0,
-                    result.returncode,
-                    f"{script.name}: --no-controllers-sync must remain a valid way to skip",
-                )
+        """HB-6.2: the build copies nothing, so it needs no opt-out. The old option names the copy script."""
+        stand_ins = StandIns(self)
+        result = build_image(stand_ins, "--no-controllers-sync")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("sync_controllers.sh", result.stderr)
+        self.assertEqual([], stand_ins.calls())
+        result = build_image(stand_ins)
+        self.assertEqual(0, result.returncode, result.stderr)
 
 
-@unittest.skipIf(BASH is None, "no working bash available to execute build-script functions")
+@unittest.skipIf(BASH is None, "no working bash available to run the scripts")
 class TestControllersManifestBehaviour(unittest.TestCase):
     """Execute the REAL manifest functions against a synthetic controllers tree.
 
     Every expected value is derived from the CDX-010 spec ("sorted
     `sha256<2 spaces>relative/path` lines over the synced set") and computed
     independently in Python -- never captured by running the implementation.
+    HB-6.2 moved the functions into sync_controllers.sh, unchanged. The build
+    script reads them from there.
     """
 
     FILES = {
@@ -1471,354 +1187,152 @@ class TestControllersManifestBehaviour(unittest.TestCase):
     }
 
     def _make_tree(self, root):
-        src = Path(root) / "controllers"
-        for rel, data in {**self.FILES, **self.EXCLUDED}.items():
-            path = src / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        return src
+        return write_tree(Path(root) / "controllers", {**self.FILES, **self.EXCLUDED})
 
-    def _expected_manifest(self):
-        """The manifest the SPEC requires, computed here, not observed."""
-        import hashlib
-
-        lines = [
-            f"{hashlib.sha256(data).hexdigest()}  {rel}"
-            for rel, data in sorted(self.FILES.items())
-        ]
-        return "\n".join(lines) + "\n"
-
-    def _compute(self, script_path, src, out):
-        harness = _harness(
-            script_path,
-            ["controllers_manifest_body", "compute_controllers_manifest"],
-            "",
-            f'compute_controllers_manifest "{src}"\n'
-            f'printf \'%s\\n\' "$CONTROLLERS_MANIFEST_BODY" > "{out}/body.txt"\n'
-            f'printf \'%s\' "$CONTROLLERS_MANIFEST_SHA256" > "{out}/sha.txt"\n',
+    def _compute(self, src):
+        result = in_sync_script(
+            'compute_controllers_manifest "$1" > /dev/null; '
+            'printf "%s\\n" "$CONTROLLERS_MANIFEST_SHA256" "$CONTROLLERS_MANIFEST_BODY"',
+            src.as_posix(),
         )
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".sh", delete=False, encoding="utf-8", newline="\n"
-        ) as handle:
-            handle.write(harness)
-            path = handle.name
-        try:
-            result = subprocess.run(
-                [BASH, Path(path).as_posix()], capture_output=True, text=True, timeout=120
-            )
-            self.assertEqual(0, result.returncode, f"manifest computation failed: {result.stderr}")
-            return (
-                (Path(out) / "body.txt").read_text(encoding="utf-8"),
-                (Path(out) / "sha.txt").read_text(encoding="utf-8").strip(),
-            )
-        finally:
-            Path(path).unlink(missing_ok=True)
+        self.assertEqual(0, result.returncode, f"manifest computation failed: {result.stderr}")
+        sha, _, body = result.stdout.partition("\n")
+        return body, sha
 
     def test_manifest_matches_the_spec_format_exactly(self):
-        import hashlib
-
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as tmp:
-                    src = self._make_tree(tmp)
-                    body, sha = self._compute(script, src.as_posix(), Path(tmp).as_posix())
-
-                    expected = self._expected_manifest()
-                    # Byte-exact: digest, TWO spaces, forward-slash relative path,
-                    # ordered by path. A `sha256sum <path>` implementation emits
-                    # "<hash> *<path>" on a binary-mode host and fails right here.
-                    self.assertEqual(expected, body)
-                    self.assertEqual(hashlib.sha256(expected.encode()).hexdigest(), sha)
+        """HB-6.2: only the script that has the functions changed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            body, sha = self._compute(self._make_tree(tmp))
+            # Byte-exact: digest, TWO spaces, forward-slash relative path,
+            # ordered by path. A `sha256sum <path>` implementation emits
+            # "<hash> *<path>" on a binary-mode host and fails right here.
+            expected = manifest_of(self.FILES)
+            self.assertEqual(expected, body)
+            self.assertEqual(sha256(expected.encode("utf-8")), sha)
 
     def test_manifest_covers_exactly_the_synced_set(self):
-        # The manifest must describe what sync_controllers copies -- the same find
-        # predicate -- or it attests to files that never reached the destination.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as tmp:
-                    src = self._make_tree(tmp)
-                    body, _ = self._compute(script, src.as_posix(), Path(tmp).as_posix())
-                    listed = {line.split("  ", 1)[1] for line in body.strip().splitlines()}
-                    self.assertEqual(set(self.FILES), listed)
-                    for excluded in self.EXCLUDED:
-                        self.assertNotIn(excluded, listed)
+        """HB-6.2: only the script that has the functions changed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            body, _ = self._compute(self._make_tree(tmp))
+            listed = {line.split("  ", 1)[1] for line in body.strip().splitlines()}
+            self.assertEqual(set(self.FILES), listed)
 
     def test_manifest_hash_changes_when_a_controller_changes(self):
-        # Provenance that cannot detect a change is decoration. One byte in one
-        # file must move the label the image is stamped with.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as tmp:
-                    src = self._make_tree(tmp)
-                    _, before = self._compute(script, src.as_posix(), Path(tmp).as_posix())
-                    (src / "market_making/range_inventory_ladder.py").write_bytes(
-                        b"class Ladder:\n    pass  # edited\n"
-                    )
-                    _, after = self._compute(script, src.as_posix(), Path(tmp).as_posix())
-                    self.assertNotEqual(before, after)
+        """HB-6.2: only the script that has the functions changed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._make_tree(tmp)
+            _, before = self._compute(src)
+            (src / "market_making/range_inventory_ladder.py").write_bytes(b"class Ladder:\n    pass  # edited\n")
+            _, after = self._compute(src)
+            self.assertNotEqual(before, after)
 
     def test_manifest_hash_is_stable_across_runs_and_paths(self):
-        # Same content in a different build dir => same hash, or the label is
-        # noise and "did the controllers change?" becomes unanswerable.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
-                    _, first = self._compute(
-                        script, self._make_tree(one).as_posix(), Path(one).as_posix()
-                    )
-                    _, second = self._compute(
-                        script, self._make_tree(two).as_posix(), Path(two).as_posix()
-                    )
-                    self.assertEqual(first, second)
+        """HB-6.2: only the script that has the functions changed."""
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
+            self.assertEqual(self._compute(self._make_tree(one)), self._compute(self._make_tree(two)))
 
     def test_empty_controllers_tree_fails_rather_than_labelling_a_lie(self):
-        # An empty set hashes to a perfectly valid-looking constant. Stamping that
-        # on an image claims provenance for controllers that were never there.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as tmp:
-                    empty = Path(tmp) / "controllers"
-                    empty.mkdir()
-                    harness = _harness(
-                        script,
-                        ["controllers_manifest_body", "compute_controllers_manifest"],
-                        "",
-                        f'compute_controllers_manifest "{empty.as_posix()}"',
-                    )
-                    with tempfile.NamedTemporaryFile(
-                        "w", suffix=".sh", delete=False, encoding="utf-8", newline="\n"
-                    ) as handle:
-                        handle.write(harness)
-                        path = handle.name
-                    try:
-                        result = subprocess.run(
-                            [BASH, Path(path).as_posix()], capture_output=True, text=True, timeout=60
-                        )
-                        self.assertNotEqual(
-                            0, result.returncode, "an empty controllers tree must fail the build"
-                        )
-                    finally:
-                        Path(path).unlink(missing_ok=True)
+        """HB-6.2: only the script that has the functions changed.
+
+        An empty set hashes to a perfectly valid-looking constant. Stamping that on an image claims provenance for
+        controllers that were never there.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            result = in_sync_script('compute_controllers_manifest "$1"', Path(tmp).as_posix())
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("manifest is empty", result.stderr)
 
 
-@unittest.skipIf(BASH is None, "no working bash available to execute build-script functions")
+@unittest.skipIf(BASH is None, "no working bash available to run the scripts")
 class TestControllersSyncWritesManifest(unittest.TestCase):
-    """Execute the REAL sync_controllers() against synthetic src/dest trees.
+    """Run the copy against synthetic source and destination trees.
 
     Proves the manifest reaches the destination with the content the image label
     attests to -- the property the CDX-010 provenance requirement is actually
-    about. Nothing docker-adjacent is assembled; only the function under test.
+    about. HB-6.2: the whole of sync_controllers.sh runs, not one function that was
+    cut out of a build script.
     """
 
-    def _sync(self, script_path, src, dest, sync=1):
-        harness = _harness(
-            script_path,
-            ["controllers_manifest_body", "compute_controllers_manifest", "sync_controllers"],
-            f'SYNC_CONTROLLERS={sync}\nCONTROLLERS_DEST="{dest}"\n'
-            f'CONTROLLERS_MANIFEST_SHA256="unknown"\nCONTROLLERS_MANIFEST_BODY=""',
-            f'sync_controllers "{src}"',
-        )
-        self.assertNotIn("docker build", harness)
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".sh", delete=False, encoding="utf-8", newline="\n"
-        ) as handle:
-            handle.write(harness)
-            path = handle.name
-        try:
-            result = subprocess.run(
-                [BASH, Path(path).as_posix()], capture_output=True, text=True, timeout=120
-            )
-            self.assertNotEqual(111, result.returncode, "extracted block invoked docker")
-            return result
-        finally:
-            Path(path).unlink(missing_ok=True)
-
     def test_vanished_destination_fails_the_sync_instead_of_being_recreated(self):
-        # validate_controllers_dest() ran long before this point -- before the purge
-        # and the build. If the tree disappears in between (share unmounted, path
-        # renamed), the copy loop's `mkdir -p "$(dirname "$dstf")"` would cheerfully
-        # rebuild it on the container-local disk, copy into that orphan, write a
-        # manifest attesting to it and report success: the silent-wrong-tree
-        # outcome CDX-010 exists to kill, with a real mounted tree left stale.
-        # Grepping the guard's text cannot tell a guard that fires from a dead one,
-        # so execute the real function against a destination that is not there.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as tmp:
-                    src = Path(tmp) / "src"
-                    src.mkdir()
-                    (src / "aaa.py").write_bytes(b"a = 1\n")
-                    dest = Path(tmp) / "vanished" / "controllers"
+        """HB-6.2: the same rule, in the copy script.
 
-                    result = self._sync(script, src.as_posix(), dest.as_posix())
-
-                    self.assertNotEqual(
-                        0,
-                        result.returncode,
-                        f"{script.name}: a destination that vanished after validation must FAIL "
-                        f"the build; stdout={result.stdout!r}",
-                    )
-                    self.assertFalse(
-                        dest.exists(),
-                        f"{script.name}: the vanished destination must not be recreated -- a "
-                        f"synced orphan tree is worse than a failed build, nothing reads it.",
-                    )
+        If the tree disappears after the check of the arguments (share unmounted, path renamed), the `mkdir -p` for the
+        subfolders would cheerfully rebuild it on the local disk, copy into that orphan and report success.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            src = write_tree(Path(tmp) / "src", CONTROLLERS)
+            dest = Path(tmp) / "vanished" / "controllers"
+            result = in_sync_script('CONTROLLERS_DEST="$2"; sync_controllers "$1"', src.as_posix(), dest.as_posix())
+            self.assertNotEqual(0, result.returncode, result.stdout)
+            self.assertIn("vanished since validation", result.stderr)
+            self.assertFalse(dest.parent.exists())
 
     def test_opt_out_copies_nothing_even_with_a_real_source_present(self):
-        # The escape hatch executed, not grepped: --no-controllers-sync must remain
-        # a genuine skip even when a perfectly syncable source is sitting right
-        # there -- no copy, no manifest, no destination writes.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as tmp:
-                    src = Path(tmp) / "src"
-                    src.mkdir()
-                    (src / "aaa.py").write_bytes(b"a = 1\n")
-                    dest = Path(tmp) / "dest"
-                    dest.mkdir()
-
-                    result = self._sync(script, src.as_posix(), dest.as_posix(), sync=0)
-
-                    self.assertEqual(
-                        0, result.returncode, f"{script.name}: opt-out must succeed: {result.stderr}"
-                    )
-                    self.assertEqual(
-                        [],
-                        sorted(p.name for p in dest.iterdir()),
-                        f"{script.name}: --no-controllers-sync must write nothing to the "
-                        f"destination -- not the controllers, not the manifest.",
-                    )
+        """HB-6.2: the way to copy nothing is `--check` now. It has to report the difference instead of success."""
+        stand_ins = StandIns(self)
+        source, dest = source_and_dest(stand_ins)
+        result = copy_controllers(stand_ins, source, dest, "--check")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("Nothing was changed", result.stderr)
+        self.assertEqual({}, read_tree(dest))
 
     def test_sync_writes_a_manifest_matching_the_files_it_copied(self):
-        import hashlib
-
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as tmp:
-                    src = Path(tmp) / "src"
-                    (src / "market_making").mkdir(parents=True)
-                    top = b"a = 1\n"
-                    nested = b"b = 2\n"
-                    (src / "aaa.py").write_bytes(top)
-                    (src / "market_making/ladder.py").write_bytes(nested)
-                    dest = Path(tmp) / "dest"
-                    dest.mkdir()
-
-                    result = self._sync(script, src.as_posix(), dest.as_posix())
-                    self.assertEqual(0, result.returncode, result.stderr)
-
-                    # The controllers themselves landed...
-                    self.assertEqual(top, (dest / "aaa.py").read_bytes())
-                    self.assertEqual(nested, (dest / "market_making/ladder.py").read_bytes())
-                    # ...and the manifest describes exactly them, per the spec.
-                    # Digests are computed outside the f-string: a `\n` escape inside
-                    # an f-string expression is a literal backslash-n, which would
-                    # hash the wrong bytes and make this assertion a lie.
-                    manifest = (dest / MANIFEST_NAME).read_text(encoding="utf-8")
-                    expected = (
-                        f"{hashlib.sha256(top).hexdigest()}  aaa.py\n"
-                        f"{hashlib.sha256(nested).hexdigest()}  market_making/ladder.py\n"
-                    )
-                    self.assertEqual(expected, manifest)
+        """HB-6.2: the same rule, in the copy script."""
+        stand_ins = StandIns(self)
+        source, dest = source_and_dest(stand_ins)
+        result = copy_controllers(stand_ins, source, dest)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual({**CONTROLLERS, MANIFEST_NAME: manifest_of(CONTROLLERS).encode("utf-8")}, read_tree(dest))
 
     def test_manifest_is_written_even_when_no_controller_changed(self):
-        # The no-op path is the common case (rebuild without strategy edits). A
-        # destination that predates this feature must still gain its manifest.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as tmp:
-                    src = Path(tmp) / "src"
-                    src.mkdir()
-                    (src / "aaa.py").write_bytes(b"a = 1\n")
-                    dest = Path(tmp) / "dest"
-                    dest.mkdir()
-                    # Destination already byte-identical => changed+added == 0.
-                    (dest / "aaa.py").write_bytes(b"a = 1\n")
-
-                    result = self._sync(script, src.as_posix(), dest.as_posix())
-                    self.assertEqual(0, result.returncode, result.stderr)
-                    self.assertIn("already up to date", result.stdout)
-                    self.assertTrue(
-                        (dest / MANIFEST_NAME).is_file(),
-                        "manifest must be written even when nothing changed",
-                    )
+        """HB-6.2: the same rule, in the copy script. A destination without a manifest must still gain one."""
+        stand_ins = StandIns(self)
+        source, dest = source_and_dest(stand_ins, CONTROLLERS)
+        result = copy_controllers(stand_ins, source, dest)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("already up to date", result.stdout)
+        self.assertEqual(manifest_of(CONTROLLERS).encode("utf-8"), (dest / MANIFEST_NAME).read_bytes())
 
     def test_replaced_manifest_is_backed_up_like_any_other_file(self):
-        # The destination's stated contract is that nothing is ever destroyed.
-        for script in BUILD_SCRIPTS:
-            with self.subTest(script=script.name):
-                with tempfile.TemporaryDirectory() as tmp:
-                    src = Path(tmp) / "src"
-                    src.mkdir()
-                    (src / "aaa.py").write_bytes(b"a = 2\n")
-                    dest = Path(tmp) / "dest"
-                    dest.mkdir()
-                    (dest / "aaa.py").write_bytes(b"a = 1\n")
-                    (dest / MANIFEST_NAME).write_text("stale manifest\n", encoding="utf-8")
-
-                    self.assertEqual(0, self._sync(script, src.as_posix(), dest.as_posix()).returncode)
-
-                    backups = list(dest.glob(f".backup-*/{MANIFEST_NAME}"))
-                    self.assertEqual(
-                        1, len(backups), f"replaced manifest must be backed up; found {backups}"
-                    )
-                    self.assertEqual("stale manifest\n", backups[0].read_text(encoding="utf-8"))
+        """HB-6.2: the same rule, in the copy script. Nothing at the destination is ever destroyed."""
+        stand_ins = StandIns(self)
+        source, dest = source_and_dest(stand_ins, {"aaa.py": b"a = 0\n", MANIFEST_NAME: b"stale manifest\n"})
+        self.assertEqual(0, copy_controllers(stand_ins, source, dest).returncode)
+        backups = list(dest.glob(f".backup-*/{MANIFEST_NAME}"))
+        self.assertEqual(1, len(backups), backups)
+        self.assertEqual(b"stale manifest\n", backups[0].read_bytes())
 
 
-@unittest.skipUnless(BASH, "requires a working bash")
+@unittest.skipIf(BASH is None, "no working bash available to run the scripts")
 class TestApiOverlayDependencies(unittest.TestCase):
-    """Exercise the real Dockerfile heredoc without running a build or pip."""
+    """The API image used to be built here, by laying the bot over a finished image.
 
-    def _run_dependency_steps(self, check_status=0):
-        source = read_text(API_BUILD_SCRIPT)
-        heredoc = re.search(
-            r'^cat > "\$WRAP_DOCKERFILE" <<EOF\n.*?^EOF$', source, re.M | re.S
-        )
-        self.assertIsNotNone(heredoc)
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "Dockerfile"
-            setup = (
-                "set -eu\n"
-                f"WRAP_DOCKERFILE={shlex.quote(target.as_posix())}\n"
-                "BASE_TAG=api-base:test\nCONDA_PIP=fake_pip\nCONDA_PYTHON=python\n"
-                "HB_REPO=https://example.invalid/hummingbot.git\nHB_BRANCH=nonkyc\n"
-            )
-            rendered = subprocess.run(
-                [BASH, "-c", setup + heredoc.group(0)], capture_output=True, text=True
-            )
-            self.assertEqual(0, rendered.returncode, rendered.stderr)
-            dockerfile = target.read_text(encoding="utf-8").replace("\\\n", "")
-        # Execute only pip-install/check RUN instructions with a recording stub.
-        # Preserve their actual && and set-e semantics, including check failure.
-        steps = re.findall(r"^RUN (fake_pip .*)$", dockerfile, re.M)
-        self.assertTrue(steps)
-        stub = (
-            "set -e\nfake_pip() {\n"
-            "  printf 'pip'; printf '\\t%s' \"$@\"; printf '\\n'\n"
-            f'  if [ "$1" = check ]; then return {check_status}; fi\n'
-            "  return 0\n}\n"
-        )
-        return subprocess.run(
-            [BASH, "-c", stub + "\n".join(steps) + "\necho DEPENDENCIES_OK\n"],
-            capture_output=True, text=True,
-        )
+    HB-6.2 retired that. This repository only makes the package of the engine, and the
+    API repository installs it and checks the dependencies itself.
+    """
 
     def test_fork_replacement_preserves_base_dependencies_and_checks_compatibility(self):
-        result = self._run_dependency_steps()
-        self.assertEqual(0, result.returncode, result.stderr)
-        calls = [line.split("\t")[1:] for line in result.stdout.splitlines() if line.startswith("pip\t")]
-        fork_calls = [args for args in calls if any(a.startswith("hummingbot @ git+") for a in args)]
-        self.assertEqual(1, len(fork_calls))
-        self.assertIn("--force-reinstall", fork_calls[0])
-        self.assertIn("--no-deps", fork_calls[0])
-        self.assertTrue(any("xrpl-py==4.5.0" in args for args in calls))
-        self.assertEqual(["check"], calls[-1])
-        self.assertIn("DEPENDENCIES_OK", result.stdout)
+        """HB-6.2: the package is made without its dependencies, so it cannot bring other versions with it.
+
+        The check for compatible versions moved to the API repository, which chooses them.
+        """
+        self.assertNotIn("pip", read_text(RETIRED_API_SCRIPT))
+        stand_ins = StandIns(self)
+        stand_ins.wheel()
+        self.assertEqual(0, build_engine_package(stand_ins).returncode)
+        container = next(call for call in stand_ins.calls("docker") if call[1] == "run")
+        pip_lines = [line for line in container[-1].splitlines() if line.startswith("pip ")]
+        self.assertEqual(1, len(pip_lines))
+        self.assertIn("--no-deps", pip_lines[0].split())
 
     def test_incompatible_dependencies_fail_the_generated_build_step(self):
-        result = self._run_dependency_steps(check_status=17)
-        self.assertEqual(17, result.returncode, result.stderr)
-        self.assertNotIn("DEPENDENCIES_OK", result.stdout)
+        """HB-6.2: the step in the container is the build of the package now. If it fails, there is no package."""
+        stand_ins = StandIns(self, docker='if [ "$1" = run ]; then cat > /dev/null; exit 17; fi')
+        stand_ins.wheel()
+        result = build_engine_package(stand_ins)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("No package was written", result.stderr)
+        self.assertEqual({}, read_tree(stand_ins.folder / "out"))
 
 
 if __name__ == "__main__":

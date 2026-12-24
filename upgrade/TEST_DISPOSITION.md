@@ -530,6 +530,36 @@ of XEMM and arbitrage on each of their two markets. Others are next to the tests
 | `test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_loaded_position_realized_pnl_survives_restart` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AttributeError: 'PositionHold' object has no attribute 'realized_pnl_offset'. Did you mean: 'realized_pnl_quot |
 | `test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_lp_volume_survives_position_hold_archival_and_reload` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AssertionError: Decimal('-0.01') != Decimal('0') |
 
+### Changed by the brief's HB-6.2, the scripts of the owner and the stack files
+
+None of these tests was quarantined. HB-6.2 retired the gateway, split the build script, and moved the copy of the
+controllers into `sync_controllers.sh`. All fork-added tests keep their names and classes. All of them are in
+`test/stack_files/test_stack_invariants.py`. The docstring of each changed test says why, together with the docstring
+of its class.
+
+| Class | Tests | What they expect now |
+|---|---|---|
+| `TestGatewayTransportContract` | `test_vpn_gateway_url_host_matches_a_cert_san` | The gateway is retired. The host never resolves and is no name of a gateway certificate. |
+| `TestGatewayNetworkContract` | `test_vpn_gateway_shares_the_vpn_namespace_and_joins_no_network` | No service `gateway`; the API shares the network of gluetun; the file declares no network. |
+| `TestGatewayHealthcheckIsNotTcpOnly` | `test_probe_speaks_https_and_no_other_transport`, `test_probe_presents_client_credentials_and_verifies_server` | No health check depends on the gateway, and no service gets its passphrase or certificates. |
+| `TestGatewayProbeBehaviour` | `test_probe_succeeds_against_authenticated_mtls_gateway`, `test_probe_fails_against_untrusted_server_certificate`, `test_probe_fails_against_plaintext_gateway`, `test_probe_fails_on_non_2xx_response`, `test_probe_fails_when_nothing_listens` | The probe is gone with its service. Nothing waits for a gateway, runs its image, has a plain address of one, prepares one, or opens its port. |
+| `TestControllersDestinationIsExplicit` | `test_controllers_dest_has_no_default_value`, `test_no_defaulted_destination_anywhere_in_either_script`, `test_help_text_does_not_advertise_a_default`, `test_controllers_dest_flag_parsing_still_works`, `test_validation_precedes_the_purge_and_every_docker_build`, `test_sync_cannot_silently_skip_a_missing_source_or_destination` | The option is `--dest` of `sync_controllers.sh`. It is checked before anything else. An environment variable no longer sets it. There is no purge and no opt-out. |
+| `TestControllersProvenanceRecorded` | `test_manifest_is_written_into_the_destination`, `test_both_provenance_labels_are_on_the_final_docker_build`, `test_manifest_is_computed_before_the_build_that_labels_it`, `test_api_script_fetches_controllers_once_before_the_build`, `test_bot_main_wires_the_sync_call_verbatim_after_the_build` | The labels are read from the recorded `docker build`. The API script is retired and fetches nothing. The build copies no controllers and says so. |
+| `TestControllersDestValidationBehaviour` | `test_unset_destination_fails_the_build`, `test_failure_message_names_the_flag_and_both_known_trees`, `test_nonexistent_destination_fails_the_build`, `test_destination_that_is_a_file_fails_the_build`, `test_existing_directory_is_accepted`, `test_no_controllers_sync_still_skips_without_a_destination` | The same rules, proved by running the whole copy script. `--no-controllers-sync` is gone and names the copy script. |
+| `TestControllersManifestBehaviour` | `test_manifest_matches_the_spec_format_exactly`, `test_manifest_covers_exactly_the_synced_set`, `test_manifest_hash_changes_when_a_controller_changes`, `test_manifest_hash_is_stable_across_runs_and_paths`, `test_empty_controllers_tree_fails_rather_than_labelling_a_lie` | The same results. The functions are in one script instead of two. |
+| `TestControllersSyncWritesManifest` | `test_vanished_destination_fails_the_sync_instead_of_being_recreated`, `test_opt_out_copies_nothing_even_with_a_real_source_present`, `test_sync_writes_a_manifest_matching_the_files_it_copied`, `test_manifest_is_written_even_when_no_controller_changed`, `test_replaced_manifest_is_backed_up_like_any_other_file` | The same rules in the copy script. `--check` takes the place of the opt-out: it copies nothing and reports the difference. |
+| `TestApiOverlayDependencies` | `test_fork_replacement_preserves_base_dependencies_and_checks_compatibility`, `test_incompatible_dependencies_fail_the_generated_build_step` | The API image is no longer built here. The engine package is made with `--no-deps`, and a failed step leaves no package. The API repository checks the dependencies. |
+
+`TestGatewayProbeRerunRule` (4 tests) is removed. It is not in `upgrade/fork_added_tests.txt`. It tested a helper of
+this test file, which ran the gateway probe again after a crash of Node on Windows. The probe and that helper no longer
+exist, so nothing is left that these tests could check.
+
+New tests: `test/stack_files/test_owner_scripts.py` runs the three scripts whole, with the stand-ins for `docker` and
+`git` in `stand_ins.py`. The classes `TestVpnNetworkRule`, `TestLoginBypassIsOff`, `TestImages`, `TestPorts`,
+`TestRetiredServices` and `TestEnvironmentExample` in `test_stack_invariants.py` hold the rules for the stack files.
+
+What no test here can prove: that a real Docker builds the image. The stand-in only shows what the scripts ask for.
+
 ## HB-7, after the switch: open findings in executors the ladders do not use
 
 The owner has not used the grid, DCA, TWAP, XEMM or arbitrage executors, but might in the future. These findings of the last

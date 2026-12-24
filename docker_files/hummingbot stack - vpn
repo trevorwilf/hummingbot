@@ -3,14 +3,21 @@ version: "4.2"
 # =============================================================================
 # Hummingbot Trading Pod — v4.2
 #
-# CHANGES vs v4.1 (applied 2026-07-09):
-#   - Stock/infra images PINNED BY DIGEST (frozen to the exact bytes you run now)
-#   - Local-built images given `pull_policy: never` (never clobbered by a pull)
-#   - NEW init container `hummingbot-api-migrate` (Alembic; safe no-op until you
-#     scaffold Alembic in the API fork)
-#   - dashboard / condor / hummingbot-mcp intentionally LEFT on :latest because
-#     you are pulling those to newer versions; pin them to their new digests
-#     after the pull.
+# IMAGES:
+#   - Stock/infra images are pinned by digest, or by an exact release (gluetun).
+#   - The images of the bot, the API, dashboard + purse panel, Condor, MCP and Caddy
+#     come from variables in .env that have no default. Compose stops when one is
+#     missing. See .env.example.
+#   - Local-built images have `pull_policy: never` (never clobbered by a pull).
+#   - tax-collector and salvium-wallet-rpc belong to other projects and keep their
+#     own local tags.
+#
+# RETIRED (owner decision): gateway, gateway-init and mongo-express. Their data
+# folders are not touched and stay on the share:
+#   /mnt/sharedrive/apps/hummingbot/gateway/conf
+#   /mnt/sharedrive/apps/hummingbot/gateway/logs
+#   /mnt/sharedrive/apps/hummingbot/gateway/certs
+# mongo-express had no folder. The one of mongodb is still in use.
 #
 # FRESH DEPLOY:
 #   1. Run setup.sh (places seed scripts, creates .env)
@@ -20,7 +27,6 @@ version: "4.2"
 # Init container boot order (all run-once, then exit):
 #   1. hummingbot-seed          → dirs, user configs, EMQX etc
 #   2. hummingbot-api-init      → docker_service.py, controllers, scripts
-#      gateway-init             → gateway conf (chains, connectors, tokens)
 #   2c. hummingbot-api-migrate  → alembic upgrade head (no-op until scaffolded)
 #   3. hummingbot-password-init → .password_verification
 #   (then all app containers start)
@@ -35,30 +41,26 @@ x-logging: &default-logging
     max-file: "3"
 
 # =============================================================================
-# CDX-009 — GATEWAY NETWORK REACHABILITY CONTRACT (declared, not implied)
+# NETWORK CONTRACT (declared, not implied)
 #
-# This stack intentionally declares NO top-level `networks:` and joins NO
-# external docker network. That is the contract, stated here so the next
-# engineer does not have to infer it:
+# Owner's rule: all traffic that leaves through the router goes through the VPN,
+# without exception.
 #
-#   * gateway runs with `network_mode: "service:gluetun"` and therefore joins
-#     NO docker network -- it shares gluetun's network namespace. In compose,
-#     `network_mode:` and `networks:` are mutually exclusive, so gateway CANNOT
-#     be attached to a bridge network here.
-#   * hummingbot-api shares that same namespace, so it reaches gateway over
-#     loopback at https://localhost:15888. No inter-container DNS is involved.
-#   * The API repo's own docker-compose.yml expects gateway on an external
-#     `emqx-bridge` network (hummingbot-api/docker-compose.yml:32,101-102).
-#     That is a DIFFERENT deployment path and does NOT apply to this stack;
-#     `emqx-bridge` is already declared external there.
+#   * Every service that talks to anything runs with
+#     `network_mode: "service:gluetun"`. It shares gluetun's network namespace and
+#     joins NO docker network. The few services that only work on files or on the
+#     Docker socket run with `network_mode: none`.
+#   * So this stack declares NO top-level `networks:`, and only gluetun has `ports:`.
+#   * test/stack_files/test_stack_invariants.py lists the services of both kinds. A
+#     new service fails there until it is in one of the lists.
 #
 # CROSS-COMPOSE DEPENDENCY (the one that is real here): bot containers are
 # spawned by the API into its own compose project, so they are not described by
-# this file. For a spawned bot to reach gateway it must share gluetun's
-# namespace via DOCKER_BOT_NETWORK_MODE=container:<gluetun container>. Note the
-# fallback below is `none` (see the hummingbot-api service), which yields a bot
-# with NO network at all -- gateway, broker and exchange calls all fail. The
-# live value is set in .env and is the operator's to verify before deploy.
+# this file. A spawned bot must share gluetun's namespace via
+# DOCKER_BOT_NETWORK_MODE=container:<gluetun container>. Note the fallback below
+# is `none` (see the hummingbot-api service), which yields a bot with NO network
+# at all -- broker and exchange calls all fail. The live value is set in .env and
+# is the operator's to verify before deploy.
 # =============================================================================
 
 services:
@@ -95,7 +97,7 @@ services:
       - BLOCK_IPV6=on
       - FIREWALL=on
       - FIREWALL_OUTBOUND_SUBNETS=172.16.1.0/24,192.168.1.0/24
-      - FIREWALL_INPUT_PORTS=8501,8080,15888,18083,27017,28081,8100,8888,5432,9443,8503
+      - FIREWALL_INPUT_PORTS=8501,8080,27017,8100,8888,5432,9443,8503
 
       - UPDATER_PERIOD=24h
 
@@ -110,13 +112,13 @@ services:
       - DNS_UPSTREAM_RESOLVER_TYPE=doh
       - DNS_UPSTREAM_RESOLVERS=cloudflare,google,quad9
 
+    # Publishing a port alone protects nothing: every computer that reaches the NAS
+    # reaches these ports. "Only this PC" is a firewall rule on the NAS (owner
+    # decision D5). It is not in this file.
     ports:
       - "8501:8501"  # Hummingbot api
       - "8080:8080"  # dozzle
-      - "15888:15888"
-      - "18083:18083"
       - "27017:27017"  # mongodb
-      - "28081:28081"
       - "8100:8100"  # tax collecter
       - "8888:8888"
       - "5432:5432"  # postgresql
@@ -135,7 +137,7 @@ services:
     logging: *default-logging
 
   wait-for-vpn:
-    image: alpine
+    image: alpine@sha256:25109184c71bdad752c8312a8623239686a9a2071e8825f20acb8f2198c3f659
     container_name: hummingbot-wait-for-vpn
     network_mode: "service:gluetun"
     depends_on:
@@ -183,7 +185,7 @@ services:
   # INIT 2a: API init — docker_service.py + controllers + scripts
   # ---------------------------------------------------------------------------
   hummingbot-api-init:
-    image: hummingbot/hummingbot-api:latest   # LOCAL BUILD (custom)
+    image: ${HUMMINGBOT_API_IMAGE:?HUMMINGBOT_API_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-api-init
     network_mode: none
@@ -322,7 +324,7 @@ services:
   #   Safe no-op until Alembic is scaffolded in the API fork image.
   # ---------------------------------------------------------------------------
   hummingbot-api-migrate:
-    image: hummingbot/hummingbot-api:latest   # LOCAL BUILD (custom)
+    image: ${HUMMINGBOT_API_IMAGE:?HUMMINGBOT_API_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-api-migrate
     network_mode: "service:gluetun"
@@ -352,67 +354,10 @@ services:
     logging: *default-logging
 
   # ---------------------------------------------------------------------------
-  # INIT 2b: Gateway init — chain configs, connectors, tokens, pools
-  # ---------------------------------------------------------------------------
-  gateway-init:
-    image: hummingbot/gateway@sha256:adb06e1853310bc98bf15655a1d0645177b5675887334d776f2f2fd53396eea8
-    container_name: hummingbot-gateway-init
-    network_mode: none
-    user: "0:0"
-    depends_on:
-      hummingbot-seed:
-        condition: service_completed_successfully
-    entrypoint: ["bash", "-c"]
-    command:
-      - |
-        set -eu
-        BASE="/humming_dir"
-
-        # Source shared helpers
-        if [ -f "$$BASE/bootstrap/seed_helpers.sh" ]; then
-          . "$$BASE/bootstrap/seed_helpers.sh"
-        else
-          echo "[gw-init] ERROR: seed_helpers.sh not found"
-          exit 1
-        fi
-
-        # Detect gateway version
-        GW_VERSION="$$(fingerprint_dir /home/gateway/conf 2>/dev/null || echo unknown)"
-        echo "[gw-init] Gateway image fingerprint: $$GW_VERSION"
-
-        # Find gateway conf source in the image
-        GW_CONF_SRC=""
-        for candidate in \
-          /home/gateway/conf \
-          /gateway/conf \
-          /app/conf; do
-          if [ -d "$$candidate" ] && [ -n "$$(ls -A "$$candidate" 2>/dev/null)" ]; then
-            GW_CONF_SRC="$$candidate"
-            break
-          fi
-        done
-
-        GW_CONF_DST="$$BASE/gateway/conf"
-        if [ -n "$$GW_CONF_SRC" ]; then
-          echo "[gw-init] Seeding gateway conf: $$GW_CONF_SRC → $$GW_CONF_DST"
-          version_aware_seed "$$GW_CONF_SRC" "$$GW_CONF_DST" "gw-conf-$$GW_VERSION"
-        else
-          echo "[gw-init] WARNING: No gateway conf source found in image."
-          echo "[gw-init] The gateway container will create defaults on first start."
-        fi
-
-        chmod -R 777 "$$BASE/gateway" 2>/dev/null || true
-        echo "[gw-init] Done."
-    volumes:
-      - /mnt/sharedrive/apps/hummingbot:/humming_dir
-    restart: "no"
-    logging: *default-logging
-
-  # ---------------------------------------------------------------------------
   # INIT 3: Password init (needs hummingbot image for crypto libs)
   # ---------------------------------------------------------------------------
   hummingbot-password-init:
-    image: hummingbot/hummingbot:latest   # LOCAL BUILD (custom)
+    image: ${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-password-init
     network_mode: none
@@ -467,7 +412,7 @@ services:
   # ===========================================================================
 
   hummingbot:
-    image: hummingbot/hummingbot:latest   # LOCAL BUILD (custom nonkyc image)
+    image: ${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}   # LOCAL BUILD (custom nonkyc image)
     pull_policy: never
     container_name: hummingbot
     network_mode: "service:gluetun"
@@ -492,62 +437,6 @@ services:
       - /mnt/sharedrive/apps/hummingbot/hummingbot/scripts:/home/hummingbot/scripts
       - /mnt/sharedrive/apps/hummingbot/hummingbot/controllers:/home/hummingbot/controllers
     restart: "no"
-    logging: *default-logging
-
-  gateway:
-    image: hummingbot/gateway@sha256:adb06e1853310bc98bf15655a1d0645177b5675887334d776f2f2fd53396eea8
-    container_name: hummingbot-gateway
-    network_mode: "service:gluetun"
-    depends_on:
-      wait-for-vpn:
-        condition: service_completed_successfully
-      gluetun:
-        condition: service_healthy
-      hummingbot-seed:
-        condition: service_completed_successfully
-      gateway-init:
-        condition: service_completed_successfully
-    environment:
-      - TZ=Europe/Tirane
-      - GATEWAY_PASSPHRASE=${GATEWAY_PASSPHRASE}
-      - DEV=${DEV_VAR:-false}
-    volumes:
-      - /mnt/sharedrive/apps/hummingbot/gateway/conf:/home/gateway/conf
-      - /mnt/sharedrive/apps/hummingbot/gateway/logs:/home/gateway/logs
-      - /mnt/sharedrive/apps/hummingbot/gateway/certs:/home/gateway/certs
-    # CDX-009: authenticated mTLS readiness probe (replaces a TCP-only connect,
-    # which read green whenever the port was open even if the TLS transport was
-    # broken). This probe only exits 0 on an authenticated 2xx from the Gateway.
-    #
-    # Why host 127.0.0.1 but servername 'localhost': the cert set generated by
-    # hummingbot carries DNS SANs only -- SAN_DNS = [DNSName('localhost'),
-    # DNSName('gateway')] (hummingbot/core/utils/ssl_cert.py:26) -- and no IP SAN.
-    # Dialing an IP literal with full verification on would fail hostname checks
-    # forever (ERR_TLS_CERT_ALTNAME_INVALID) and autoheal would restart Gateway in
-    # a loop. Connecting to the IPv4 loopback while verifying the name 'localhost'
-    # is deterministic (no ::1 ambiguity) AND keeps identity verification real.
-    #
-    # rejectUnauthorized:true verifies the server chain against our private CA, and
-    # cert/key present the client identity (client_cert.pem/client_key.pem, the same
-    # set the engine uses at gateway_http_client.py:122-124). The key is passphrase-
-    # encrypted, hence GATEWAY_PASSPHRASE. The explicit `socket.authorized === true`
-    # assert is deliberate: it keeps the probe honest if anyone later weakens
-    # rejectUnauthorized to false -- an unverified peer then still fails the check.
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "node",
-          "-e",
-          "const https=require('https'),fs=require('fs');const D='/home/gateway/certs';const r=https.request({host:'127.0.0.1',port:15888,path:'/',method:'GET',servername:'localhost',ca:fs.readFileSync(D+'/ca_cert.pem'),cert:fs.readFileSync(D+'/client_cert.pem'),key:fs.readFileSync(D+'/client_key.pem'),passphrase:process.env.GATEWAY_PASSPHRASE,rejectUnauthorized:true,timeout:4000},res=>{res.resume();const ok=res.socket.authorized===true&&res.statusCode>=200&&res.statusCode<300;process.exit(ok?0:1)});r.on('timeout',()=>{r.destroy();process.exit(1)});r.on('error',()=>process.exit(1));r.end();"
-        ]
-      interval: 15s
-      timeout: 10s          # TLS handshake + verification is slower than a TCP connect
-      retries: 3
-      start_period: 90s     # first boot must generate the cert set before this can pass
-    restart: unless-stopped
-    labels:
-      autoheal: "true"
     logging: *default-logging
 
   postgres:
@@ -612,7 +501,7 @@ services:
     logging: *default-logging
 
   hummingbot-api:
-    image: hummingbot/hummingbot-api:latest   # LOCAL BUILD (custom)
+    image: ${HUMMINGBOT_API_IMAGE:?HUMMINGBOT_API_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-api
     network_mode: "service:gluetun"
@@ -653,24 +542,22 @@ services:
       - HBOT_API_USERNAME=${HBOT_API_USERNAME:-admin}
       - HBOT_API_PASSWORD=${HBOT_API_PASSWORD:-admin}
       - HBOT_API_CONFIG_PASSWORD=${CONFIG_PASSWORD:-admin}
-      - HBOT_API_DEBUG_MODE=${DEV_VAR:-true}
+      # Owner's rule: the login bypass is forced off on the NAS. This is a literal on
+      # purpose, so no variable can switch it on.
+      - HBOT_API_DEBUG_MODE=false
+      # With this the API refuses to start with the login bypass on or with a
+      # default password.
+      - HBOT_API_DEPLOYMENT=nas
+      # The image of the bots that the API starts. Without it the API starts none.
+      - DOCKER_BOT_IMAGE=${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}
       - BROKER_HOST=127.0.0.1
       - BROKER_PORT=1883
       - DATABASE_URL=postgresql+asyncpg://hbot:${POSTGRES_PASSWORD}@127.0.0.1:5432/hummingbot_api
-      # CDX-009: the canonical Gateway endpoint is https -- the API's own config
-      # contract states "Gateway always runs secured (mTLS)" and derives
-      # gateway_use_ssl SOLELY from this scheme, while docker_service writes
-      # gateway_use_ssl=True into every spawned bot's conf_client.yml. Plaintext
-      # here contradicted both.
-      #
-      # Host is 'localhost', NOT 127.0.0.1: the API verifies the server hostname
-      # (utils/gateway_certs.py:110 uses ssl.create_default_context, which sets
-      # check_hostname=True) and the server cert carries DNS SANs only
-      # (ssl_cert.py:26 -> localhost, gateway) with no IP SAN. An IP literal would
-      # raise SSLCertVerificationError on every Gateway call. In this stack the API
-      # and Gateway share gluetun's network namespace, so 'localhost' IS the
-      # Gateway and it matches the SAN -- the correct shared-namespace host.
-      - GATEWAY_URL=https://localhost:15888
+      # The gateway is retired. Left unset, the API falls back to its built-in
+      # https://localhost:15888, where nothing answers -- a silent, confusing failure.
+      # '.invalid' is reserved by RFC 6761 and never resolves, so a gateway call fails
+      # at once with an unmistakable DNS error. The no-vpn stack does the same (CDX-009).
+      - GATEWAY_URL=https://gateway-not-deployed.invalid:15888
       - DOCKER_BOT_NETWORK_MODE=${DOCKER_BOT_NETWORK_MODE:-none}
       - BOTS_PATH=/mnt/sharedrive/apps/hummingbot/api/data
     healthcheck:
@@ -691,7 +578,7 @@ services:
     logging: *default-logging
 
   hummingbot-mcp:
-    image: hummingbot/hummingbot-mcp:latest
+    image: ${HUMMINGBOT_MCP_IMAGE:?HUMMINGBOT_MCP_IMAGE is not set}
     container_name: hummingbot-mcp
     network_mode: "service:gluetun"
     depends_on:
@@ -731,7 +618,7 @@ services:
     logging: *default-logging
 
   dashboard:
-    image: hummingbot/dashboard:latest   # ON :latest — pin to new digest AFTER you pull
+    image: ${HUMMINGBOT_DASHBOARD_IMAGE:?HUMMINGBOT_DASHBOARD_IMAGE is not set}
     container_name: hummingbot-dashboard
     network_mode: "service:gluetun"
     depends_on:
@@ -779,7 +666,7 @@ services:
   #   apps/hummingbot/purse_panel/purse_panel.py
   # ---------------------------------------------------------------------------
   purse-panel:
-    image: hummingbot/dashboard:latest   # ON :latest — pin to new digest AFTER you pull
+    image: ${HUMMINGBOT_DASHBOARD_IMAGE:?HUMMINGBOT_DASHBOARD_IMAGE is not set}   # the dashboard image, see above
     container_name: hummingbot-purse-panel
     network_mode: "service:gluetun"
     depends_on:
@@ -831,7 +718,7 @@ services:
     logging: *default-logging
 
   caddy-mcp:
-      image: caddy:2
+      image: ${HUMMINGBOT_CADDY_IMAGE:?HUMMINGBOT_CADDY_IMAGE is not set}   # was caddy:2, a tag that moves
       container_name: hummingbot-caddy-mcp
       network_mode: "service:gluetun"
       depends_on:
@@ -848,7 +735,7 @@ services:
       logging: *default-logging
 
   condor:
-    image: hummingbot/condor:latest   # ON :latest — pin to new digest AFTER you pull
+    image: ${HUMMINGBOT_CONDOR_IMAGE:?HUMMINGBOT_CONDOR_IMAGE is not set}
     container_name: hummingbot-condor-bot
     network_mode: "service:gluetun"
     depends_on:
@@ -999,25 +886,6 @@ services:
     restart: unless-stopped
     labels:
       autoheal: "true"
-    logging: *default-logging
-
-  # ── Mongo Express (optional web UI — localhost-only via Gluetun port) ───
-  mongo-express:
-    image: mongo-express@sha256:1b23d7976f0210dbec74045c209e52fbb26d29b2e873d6c6fa3d3f0ae32c2a64
-    container_name: hummingbot-mongo-express
-    network_mode: "service:gluetun"
-    depends_on:
-      mongodb:
-        condition: service_healthy
-    environment:
-      - TZ=Europe/Tirane
-      - ME_CONFIG_MONGODB_SERVER=127.0.0.1
-      - ME_CONFIG_MONGODB_PORT=27017
-      - ME_CONFIG_MONGODB_ADMINUSERNAME=admin
-      - ME_CONFIG_MONGODB_ADMINPASSWORD=${MONGO_ROOT_PASSWORD:-admin}
-      - ME_CONFIG_BASICAUTH_USERNAME=admin
-      - ME_CONFIG_BASICAUTH_PASSWORD=${MONGO_EXPRESS_PASSWORD:-changeme}
-    restart: unless-stopped
     logging: *default-logging
 
   # ── Candle Ingestion Service ────────────────────────────────────────────

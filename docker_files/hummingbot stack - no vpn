@@ -2,13 +2,16 @@
 # Hummingbot Trading Pod — US / LEAN / NO-VPN — ISOLATED INSTANCE
 # (stack v4.2-us-novpn)
 #
-# CHANGES vs v4.1 (applied 2026-07-09):
-#   - Stock/infra images PINNED BY DIGEST
-#   - Local-built images given `pull_policy: never`
-#   - NEW init container `hummingbot-api-migrate` (Alembic; bridge-networked;
-#     safe no-op until Alembic is scaffolded in the API fork)
-#   - dashboard LEFT on :latest because you are pulling it; pin to new digest
-#     after the pull.
+# IMAGES:
+#   - Stock/infra images are pinned by digest.
+#   - The images of the bot, the API and dashboard + purse panel come from
+#     variables in .env that have no default. Compose stops when one is missing.
+#     See .env.example.
+#   - Local-built images have `pull_policy: never`.
+#
+# PORTS: publishing a port alone protects nothing: every computer that reaches the
+# NAS reaches it. "Only this PC" is a firewall rule on the NAS (owner decision D5).
+# It is not in this file.
 #
 # Runs ALONGSIDE the anon stack. Namespaced: bind root hummingbot_us,
 # container names hummingbot-us-*, network hbnet-us, project hummingbot-us,
@@ -74,7 +77,7 @@ services:
     logging: *default-logging
 
   hummingbot-api-init:
-    image: hummingbot/hummingbot-api:latest   # LOCAL BUILD (custom)
+    image: ${HUMMINGBOT_API_IMAGE:?HUMMINGBOT_API_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-us-api-init
     network_mode: none
@@ -204,7 +207,7 @@ services:
   #   Safe no-op until Alembic is scaffolded in the API fork image.
   # ---------------------------------------------------------------------------
   hummingbot-api-migrate:
-    image: hummingbot/hummingbot-api:latest   # LOCAL BUILD (custom)
+    image: ${HUMMINGBOT_API_IMAGE:?HUMMINGBOT_API_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-us-api-migrate
     networks:
@@ -231,7 +234,7 @@ services:
     logging: *default-logging
 
   hummingbot-password-init:
-    image: hummingbot/hummingbot:latest   # LOCAL BUILD (custom)
+    image: ${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-us-password-init
     network_mode: none
@@ -329,7 +332,7 @@ services:
       - /mnt/sharedrive/apps/hummingbot_us/emqx/log:/opt/emqx/log
       - /mnt/sharedrive/apps/hummingbot_us/emqx/etc:/opt/emqx/etc
     ports:
-      - "18084:18083"   # EMQX dashboard on host 18084 (anon stack uses 18083)
+      - "18084:18083"   # EMQX dashboard on host 18084 (the anon stack publishes none)
     healthcheck:
       test: ["CMD", "/opt/emqx/bin/emqx_ctl", "status", "--name", "emqx@127.0.0.1"]
       interval: 10s
@@ -342,7 +345,7 @@ services:
     logging: *default-logging
 
   hummingbot-api:
-    image: hummingbot/hummingbot-api:latest   # LOCAL BUILD (custom)
+    image: ${HUMMINGBOT_API_IMAGE:?HUMMINGBOT_API_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-us-api
     networks:
@@ -368,7 +371,14 @@ services:
       - HBOT_API_USERNAME=${HBOT_API_USERNAME:-admin}
       - HBOT_API_PASSWORD=${HBOT_API_PASSWORD:-admin}
       - HBOT_API_CONFIG_PASSWORD=${CONFIG_PASSWORD:-admin}
-      - HBOT_API_DEBUG_MODE=${DEV_VAR:-true}
+      # Owner's rule: the login bypass is forced off on the NAS. This is a literal on
+      # purpose, so no variable can switch it on.
+      - HBOT_API_DEBUG_MODE=false
+      # With this the API refuses to start with the login bypass on or with a
+      # default password.
+      - HBOT_API_DEPLOYMENT=nas
+      # The image of the bots that the API starts. Without it the API starts none.
+      - DOCKER_BOT_IMAGE=${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}
       - BROKER_HOST=emqx
       - BROKER_PORT=1883
       - DATABASE_URL=postgresql+asyncpg://hbot:${POSTGRES_PASSWORD}@postgres:5432/hummingbot_api
@@ -387,6 +397,7 @@ services:
       - COMPOSE_SERVICE_PREFIX=hummingbot-us-bot
       - COMPOSE_PROJECT_NAME=hummingbot-us   # match Portainer stack name so spawned bots group here
       - BOTS_PATH=/mnt/sharedrive/apps/hummingbot_us/api/data
+    # Publishing a port alone protects nothing, see PORTS at the top of this file.
     ports:
       - "8001:8000"     # API / Swagger on host 8001 (anon stack uses 8000)
     healthcheck:
@@ -407,7 +418,7 @@ services:
     logging: *default-logging
 
   dashboard:
-    image: hummingbot/dashboard:latest   # ON :latest — pin to new digest AFTER you pull
+    image: ${HUMMINGBOT_DASHBOARD_IMAGE:?HUMMINGBOT_DASHBOARD_IMAGE is not set}
     container_name: hummingbot-us-dashboard
     networks:
       - hbnet-us
@@ -454,7 +465,7 @@ services:
   #   apps/hummingbot_us/purse_panel/purse_panel.py
   # ---------------------------------------------------------------------------
   purse-panel:
-    image: hummingbot/dashboard:latest   # ON :latest — pin to new digest AFTER you pull
+    image: ${HUMMINGBOT_DASHBOARD_IMAGE:?HUMMINGBOT_DASHBOARD_IMAGE is not set}
     container_name: hummingbot-us-purse-panel
     networks:
       - hbnet-us
