@@ -6,10 +6,11 @@ import uuid
 from collections import deque
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple
 
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import PositionAction, PositionMode, PriceType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
 from hummingbot.logger.structured_event_logger import get_structured_logger
 from hummingbot.logger import HummingbotLogger
 from hummingbot.model.position import Position
@@ -304,6 +305,10 @@ class ExecutorOrchestrator:
         self._stopped_executors: Dict[str, List[OrderExecutor]] = {}
         self._stored_positions: Dict[str, List[PositionHold]] = {}
         self._stored_orders: Dict[str, List[Dict]] = {}
+        # For store_fills_of_earlier_orders(): the rows of the executors of an earlier run as this run has found them, by
+        # executor ID, and by order ID the trades that are in both the row and the position by now
+        self._earlier_executors: Dict[str, ExecutorInfo] = {}
+        self._stored_trades: Dict[str, Set[str]] = {}
         self._initialize_cached_performance()
 
     def _initialize_cached_performance(self):
@@ -826,6 +831,141 @@ class ExecutorOrchestrator:
                             f"{controller_id} traded at last.", exc_info=True)
         finally:
             self.active_executors, self.positions_held = {}, {}
+
+    def store_fills_of_earlier_orders(
+            self, controller_id: str, earlier_orders: List[Tuple[str, InFlightOrder]],
+            fee_of: Callable[[InFlightOrder, TradeUpdate, bool], Tuple[Decimal, bool]]):
+        """
+        A connector takes over the orders that an earlier run has left open, but no executor has them any more. Add what
+        such an order has filled since to the row of the executor that it had then, and to its position. The row names
+        the trades that it has, so each one counts once, however often this is called and in whichever run.
+
+        :param earlier_orders: The orders as the connector has them, each with the ID of that executor.
+        :param fee_of: What is known of the fee of a fill of an order, in its quote asset (True) or its base asset
+            (False), and whether that is all of it.
+        """
+        if self.active_executors:
+            return  # stop() has not come to its end, and the positions are still in use
+        updates = []
+        for executor_id, order in earlier_orders:
+            trade_ids = set(order.order_fills)
+            if trade_ids == self._stored_trades.get(order.client_order_id):
+                continue
+            try:
+                reports = self._add_to_earlier_executor(executor_id, order, fee_of)
+            except Exception:
+                self.logger().error(
+                    f"What order {order.client_order_id} of executor {executor_id} has filled since an earlier run is "
+                    f"missing from the row of the executor and from its position. The order has filled "
+                    f"{order.executed_amount_base} for {order.executed_amount_quote} in total.", exc_info=True)
+                continue
+            if reports is None:
+                self._stored_trades[order.client_order_id] = trade_ids
+            else:
+                updates.append((order.client_order_id, trade_ids, *reports))
+        if not updates:
+            return
+        self.positions_held = {controller_id: list(self._stored_positions.get(controller_id, []))}
+        try:
+            for _, _, new_fills, _ in updates:  # a position counts only what it does not have of an order
+                self._add_executor_to_positions(controller_id, new_fills)
+            self._stored_positions[controller_id] = self.positions_held[controller_id]
+            is_position_stored = controller_id not in self.store_all_positions()
+        finally:
+            self.positions_held = {}
+        for order_id, trade_ids, _, executor_info in updates:
+            try:
+                MarketsRecorder.get_instance().store_or_update_executor(
+                    SimpleNamespace(config=executor_info.config, executor_info=executor_info))
+                if is_position_stored:  # the next call tries both again
+                    self._stored_trades[order_id] = trade_ids
+            except Exception:
+                self.logger().error(
+                    f"Failed to store what order {order_id} of executor {executor_info.id} has filled since an earlier "
+                    f"run.", exc_info=True)
+
+    def _add_to_earlier_executor(
+            self, executor_id: str, order: InFlightOrder,
+            fee_of: Callable[[InFlightOrder, TradeUpdate, bool], Tuple[Decimal, bool]]
+    ) -> Optional[Tuple[ExecutorInfo, ExecutorInfo]]:
+        """
+        Compare an order with the row of the executor that it had in an earlier run.
+
+        :return: A report of only those fills that the row does not have, for the position, and the complete report for
+            the row. None if the row has all of them.
+        """
+        if executor_id not in self._earlier_executors:
+            rows = MarketsRecorder.get_instance().get_executors_by_ids([executor_id])
+            executor_infos = MarketsRecorder._to_executor_infos(rows)
+            if not executor_infos:
+                raise ValueError(f"There is no row of executor {executor_id} that can be read.")
+            self._earlier_executors[executor_id] = executor_infos[0]
+        executor_info = self._earlier_executors[executor_id]
+        custom_info = executor_info.custom_info
+        held_orders = custom_info.get("held_position_orders") or []
+        held = next((record for record in held_orders if record.get("client_order_id") == order.client_order_id), {})
+        if "order_fills" not in held and self._number(held.get("executed_amount_base")) > 0:
+            raise ValueError("The row does not say which trades of the order it has.")
+        fills = [fill for trade_id, fill in order.order_fills.items() if trade_id not in held.get("order_fills", {})]
+        if not fills:
+            return None
+
+        new_record = self._record_of_order(order, fills, fee_of, {})
+        fee, is_whole_fee = self._recorded_fee(new_record, "quote")
+        base = self._number(custom_info.get("filled_amount_base")) + sum(fill.fill_base_amount for fill in fills)
+        new_quote = sum(fill.fill_quote_amount for fill in fills)
+        quote = self._number(custom_info.get("filled_amount_quote")) + new_quote
+        earlier_fee = custom_info.get("cum_fees_quote", 0)
+        complete_info = executor_info.model_copy(update={
+            "close_type": CloseType.POSITION_HOLD,  # it can have ended without a fill
+            "filled_amount_quote": self._number(executor_info.filled_amount_quote) + new_quote,
+            "cum_fees_quote": self._number(executor_info.cum_fees_quote) + fee,
+            "custom_info": {
+                **custom_info,
+                "held_position_orders": [
+                    *(record for record in held_orders if record is not held),
+                    self._record_of_order(order, fills, fee_of, held)],
+                "filled_amount_base": base,
+                "executed_amount_base": base,
+                "filled_amount_quote": quote,
+                "average_executed_price": quote / base,
+                "cum_fees_quote": self._number(earlier_fee) + fee if is_whole_fee and earlier_fee is not None else None,
+            },
+        })
+        return executor_info.model_copy(update={"custom_info": {"held_position_orders": [new_record]}}), complete_info
+
+    def _record_of_order(
+            self, order: InFlightOrder, fills: List[TradeUpdate],
+            fee_of: Callable[[InFlightOrder, TradeUpdate, bool], Tuple[Decimal, bool]], held: Dict) -> Dict:
+        """The order as an executor holds it: with these fills, and with what its record from before says."""
+        record = {
+            **order.to_json(),
+            "executed_amount_base": str(sum(
+                (fill.fill_base_amount for fill in fills), self._number(held.get("executed_amount_base")))),
+            "executed_amount_quote": str(sum(
+                (fill.fill_quote_amount for fill in fills), self._number(held.get("executed_amount_quote")))),
+            "order_fills": {**held.get("order_fills", {}), **{fill.trade_id: fill.to_json() for fill in fills}},
+        }
+        for asset in ("base", "quote"):
+            known, is_complete = self._recorded_fee(held, asset)
+            for fill in fills:
+                fee, is_whole_fee = fee_of(order, fill, asset == "quote")
+                known += fee
+                is_complete = is_complete and is_whole_fee
+            record.pop(f"cumulative_fee_paid_{asset}", None)  # the order converts all of its fees at the rate of now
+            record[f"cumulative_fee_paid_{asset}" if is_complete else f"known_fee_paid_{asset}"] = float(known)
+        return record
+
+    def _recorded_fee(self, record: Dict, asset: str) -> Tuple[Decimal, bool]:
+        """What is known of the fee in the record of a held order, and whether that is all of it."""
+        if f"known_fee_paid_{asset}" in record:
+            return self._number(record[f"known_fee_paid_{asset}"]), False
+        return self._number(record.get(f"cumulative_fee_paid_{asset}")), True
+
+    @staticmethod
+    def _number(value) -> Decimal:
+        """A number from a row, which can be a string, a float, or a decimal that was made from a float."""
+        return Decimal(str(float(value) if isinstance(value, Decimal) else value or 0))
 
     def _end_with_known_fills(self, executor):
         """

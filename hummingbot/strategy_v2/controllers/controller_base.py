@@ -3,12 +3,13 @@ import importlib
 import inspect
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from pydantic import ConfigDict, Field, field_validator
 
 from hummingbot.client.config.config_data_types import BaseClientModel
 from hummingbot.core.data_type.common import MarketDict, PositionAction, PriceType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
@@ -288,10 +289,28 @@ class ControllerBase(RunnableBase):
         """
         return None
 
+    def get_earlier_orders(self) -> List[Tuple[str, InFlightOrder]]:
+        """
+        The connector's own objects for these orders, each with the ID of the executor that it had. The strategy brings
+        the rows of these executors and their position up to date with them.
+        """
+        return []
+
+    def fee_of_earlier_fill(self, order: InFlightOrder, fill: TradeUpdate, to_quote: bool) -> Tuple[Decimal, bool]:
+        """
+        What is known of the fee of a fill of such an order, in its quote or its base asset, and whether that is all of
+        it. A controller that has such orders overrides this, so that the rows and its books have the same fee.
+        """
+        raise NotImplementedError
+
+    def stop_awaiting_late_fills(self) -> None:
+        """Nothing can fill any more, because the connectors are gone. One that listens to a connector ends that here."""
+
     def has_booked(self, executor_info: ExecutorInfo) -> bool:
         """
         Whether the books have everything that this executor has filled. The strategy asks only a controller that keeps
-        books. As long as the answer is no, it does not let go of an executor that has ended.
+        books. As long as the answer is no, it does not let go of an executor that has ended. After a yes it can do so at
+        once, and no report has the executor any more.
         """
         return True
 

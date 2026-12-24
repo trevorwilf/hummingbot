@@ -594,13 +594,23 @@ class StrategyV2Base(StrategyPyBase):
         An order can fill until its connector is gone: while the rest of the orders are cancelled, and while the
         connectors are closed. TradingCore calls this after each of these steps. It brings the rows of the executors and
         their positions up to date, and every controller that has finished and keeps books repeats its booking, if there
-        is something new for it. Without that, this changes nothing.
+        is something new for it. Without that, this changes nothing. The rows also get what has filled of the orders that
+        an earlier run has left open, because the controller has booked that when it finished.
         """
         self.executor_orchestrator.store_late_fills()
         for controller_id, controller in list(self.controllers.items()):
             earlier_reports = self._booked_reports.get(controller_id)
+            if not controller.keeps_books or earlier_reports is None:
+                continue
+            try:
+                self.executor_orchestrator.store_fills_of_earlier_orders(
+                    controller_id, controller.get_earlier_orders(), controller.fee_of_earlier_fill)
+            except Exception:
+                self.logger().error(
+                    f"What the orders of an earlier run of controller {controller_id} have filled cannot be stored.",
+                    exc_info=True)
             # If an executor could not be read, nobody knows how much of it is booked. That is in the result already.
-            if not controller.keeps_books or earlier_reports is None or earlier_reports[2]:
+            if earlier_reports[2]:
                 continue
             reports = self._read_what_to_book(controller_id, controller)
             if reports == earlier_reports:
@@ -626,6 +636,11 @@ class StrategyV2Base(StrategyPyBase):
     def stop_awaiting_late_fills(self):
         """Nothing can fill any more, because the connectors are gone. TradingCore calls this at the end of a stop."""
         self.executor_orchestrator.stop_awaiting_late_fills()
+        for controller_id, controller in list(self.controllers.items()):
+            try:
+                controller.stop_awaiting_late_fills()
+            except Exception:
+                self.logger().error(f"Controller {controller_id} could not remove its last listener.", exc_info=True)
 
     def _read_what_to_book(
             self, controller_id: str, controller: ControllerBase

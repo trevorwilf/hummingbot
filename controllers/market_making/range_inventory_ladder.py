@@ -16,6 +16,9 @@ from pydantic_core.core_schema import ValidationInfo
 from controllers._shared.purse_ledger import PurseError, PurseLedger, purse_path_for_state
 from hummingbot.connector.utils import split_hb_trading_pair
 from hummingbot.core.data_type.common import MarketDict, OrderType, PriceType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
+from hummingbot.core.event.event_forwarder import SourceInfoEventForwarder
+from hummingbot.core.event.events import MarketEvent, OrderFilledEvent
 from hummingbot.logger.structured_event_logger import get_structured_logger
 from hummingbot.strategy_v2.controllers.controller_base import ControllerBase, ControllerConfigBase
 from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy, OrderExecutorConfig
@@ -187,6 +190,38 @@ class _WalletReadError(Exception):
     non-finite/negative value (hbpurse P4, CDX-R02). Deliberately NOT a PurseError: the journal
     is fine -- the OBSERVATION is not -- so the caller defers the record and retries next cycle
     instead of degrading the journal."""
+
+
+class _ReanchorCuts:
+    """What the re-anchors have taken off the ledger, and how much of that the booking has used.
+
+    A re-anchor cuts the ledger down to the wallet. If the wallet has already paid for a fill that is
+    not booked yet, the booking must not take that off once more. A cut can only have what filled before
+    it: the rest of it, for example a withdrawal, is no credit for what fills later."""
+
+    def __init__(self, events: Any, used: Dict[Tuple[str, float], Decimal]):
+        self._events = events if isinstance(events, list) else []
+        self.used = dict(used)
+
+    def take(self, asset: str, amount: Decimal, since: float = 0.0,
+             newest_first: bool = False) -> Dict[float, Decimal]:
+        """Use up to this amount of what was cut since then. Returns how much of it, by the time of the cut."""
+        cuts: Dict[float, Decimal] = {}
+        for event in self._events:
+            ts = float(event.get("ts") or 0)
+            cut = (_safe_decimal(event.get(f"old_owned_{asset}"), "old_owned", default="0")
+                   - _safe_decimal(event.get(f"new_owned_{asset}"), "new_owned", default="0"))
+            if ts >= since and cut > Decimal("0"):
+                cuts[ts] = cuts.get(ts, Decimal("0")) + cut
+        taken: Dict[float, Decimal] = {}
+        for ts in sorted(cuts, reverse=newest_first):
+            used = self.used.get((asset, ts), Decimal("0"))
+            part = min(amount, cuts[ts] - used)
+            if part > Decimal("0"):
+                self.used[asset, ts] = used + part
+                amount -= part
+                taken[ts] = part
+        return taken
 
 
 class RangeInventoryLadderConfig(ControllerConfigBase):
@@ -1779,10 +1814,19 @@ class RangeInventoryLadderController(ControllerBase):
         self._earlier_orders: Dict[str, Dict[str, Any]] = {}
         self._earlier_in_flight_orders: Dict[str, Any] = {}
         self._order_tracker = None  # of the connector
-        # What is known of the fee of each of their new fills in quote, and whether that is all of it.
-        self._earlier_fees: Dict[Tuple[str, str], Tuple[Decimal, bool]] = {}
-        # What this run has used of the re-anchor offsets, in quote and in base (see _unused_cuts).
-        self._used_offsets: Tuple[Decimal, Decimal] = (Decimal("0"), Decimal("0"))
+        # The connector reports their fills to this. It has only a weak reference (see stop_awaiting_late_fills).
+        self._earlier_fill_forwarder = SourceInfoEventForwarder(self._did_fill_earlier_order)
+        self._earlier_fill_source = None  # the connector, as long as it does so
+        # What is known of the fee of each of their fills, and whether that is all of it, by order ID, trade ID
+        # and whether it is in quote (see fee_of_earlier_fill).
+        self._earlier_fees: Dict[Tuple[str, str, bool], Tuple[Decimal, bool]] = {}
+        # Which of their fills this run has booked, by order ID and trade ID.
+        self._booked_earlier_trades: Set[Tuple[str, str]] = set()
+        # What this run has used of the cuts of the re-anchors (see _ReanchorCuts).
+        self._used_cuts: Dict[Tuple[str, float], Decimal] = {}
+        # What the final booking needs of the executors that the strategy may archive although their whole
+        # fee is not available, by executor ID (see has_booked).
+        self._archived_executors: Dict[str, SimpleNamespace] = {}
 
         # Same-pair orders present in the connector but absent from this controller's live
         # executors are an ownership break, not spare wallet inventory. This is the exact
@@ -2866,11 +2910,47 @@ class RangeInventoryLadderController(ControllerBase):
         if self._order_tracker is not None:
             return
         try:
-            tracker = self.market_data_provider.get_connector(self.config.connector_name)._order_tracker
+            connector = self.market_data_provider.get_connector(self.config.connector_name)
+            tracker = connector._order_tracker
             self._earlier_in_flight_orders = dict(tracker.all_fillable_orders)
             self._order_tracker = tracker
+            connector.add_listener(MarketEvent.OrderFilled, self._earlier_fill_forwarder)
+            self._earlier_fill_source = connector
         except Exception:  # it has none, or there is no such connector
             self.logger().debug(f"{self.config.id}: the orders of the connector cannot be read", exc_info=True)
+
+    def stop_awaiting_late_fills(self) -> None:
+        """The connector is gone. Its listener must not be left to the garbage collector (see OrderExecutor)."""
+        if self._earlier_fill_source is not None:
+            self._earlier_fill_source.remove_listener(MarketEvent.OrderFilled, self._earlier_fill_forwarder)
+            self._earlier_fill_source = None
+
+    def _did_fill_earlier_order(self, _, market, event: OrderFilledEvent) -> None:
+        """Convert the fee of the fill at once. The recorder does so on the same event, so both use the same
+        rate, however much later the ladder books the fill."""
+        order = self._earlier_in_flight_orders.get(event.order_id)
+        fill = order.order_fills.get(event.exchange_trade_id) if order is not None else None
+        if fill is not None:
+            self.fee_of_earlier_fill(order, fill, to_quote=True)
+            self.fee_of_earlier_fill(order, fill, to_quote=False)
+
+    def fee_of_earlier_fill(self, order: InFlightOrder, fill: TradeUpdate, to_quote: bool) -> Tuple[Decimal, bool]:
+        """What is known of the fee in the quote or the base asset, and whether that is all of it, by the rule of
+        the executors. It is converted once: a later rate does not change what a fill has cost, and a fee that
+        had no rate then stays unavailable."""
+        key = (order.client_order_id, fill.trade_id, to_quote)
+        if key not in self._earlier_fees:
+            from hummingbot.strategy_v2.executors.executor_base import ExecutorBase  # it needs the strategy
+
+            self._earlier_fees[key] = ExecutorBase._convert_fee(order, fill, to_quote)
+        return self._earlier_fees[key]
+
+    def get_earlier_orders(self) -> List[Tuple[str, InFlightOrder]]:
+        """A fund that was seeded again does not have what they fill (see _without_trade_ids), but their executors
+        have traded it all the same, so they are here too."""
+        self._find_earlier_orders()
+        return [(entry["executor_id"], self._earlier_in_flight_orders[order_id])
+                for order_id, entry in self._earlier_orders.items() if order_id in self._earlier_in_flight_orders]
 
     def _find_earlier_orders(self) -> None:
         """Get the connector's own orders. They stay readable when the connector has let go of them, or is
@@ -4567,30 +4647,33 @@ class RangeInventoryLadderController(ControllerBase):
     def _executors_of_earlier_orders(self, progress: Dict[str, Dict[str, str]]) -> List[SimpleNamespace]:
         """The orders of an earlier run that have filled since it ended, each in the form of the executor
         that it had then. Like those of an executor its amounts are cumulative: they start with what was
-        booked by the end of that run, and `progress` gets that too. A fee is converted by the rule of the
-        executors. One that cannot be converted gets the estimate of the ladder, but not less than the
-        known part of it."""
-        from hummingbot.strategy_v2.executors.executor_base import ExecutorBase  # it needs the strategy
-
+        booked by the end of that run, and `progress` gets that too. A fee that cannot be converted gets the
+        estimate of the ladder for that fill, but not less than the known part of it."""
         self._find_earlier_orders()
         executors = []
         for entry in self._earlier_orders.values():
             fills = self._new_fills(entry)
             if not fills:
                 continue
-            executor_id = entry["executor_id"]
-            order = self._earlier_in_flight_orders[entry["order_id"]]
+            executor_id, order_id = entry["executor_id"], entry["order_id"]
+            order = self._earlier_in_flight_orders[order_id]
             price = self._safe_order_decimal(order, "price") or Decimal("0")
-            base = sum((fill.fill_base_amount for fill in fills.values()), Decimal("0"))
-            quote = sum((fill.fill_quote_amount for fill in fills.values()), Decimal("0"))
-            for trade_id, fill in fills.items():  # once, because the rate can be another one in the next pass
-                if (order.client_order_id, trade_id) not in self._earlier_fees:
-                    self._earlier_fees[order.client_order_id, trade_id] = ExecutorBase._convert_fee(
-                        order, fill, to_quote=True)
-            converted = [self._earlier_fees[order.client_order_id, trade_id] for trade_id in fills]
-            fees = sum((fee for fee, _ in converted), Decimal("0"))
-            if not all(is_complete for _, is_complete in converted):
-                fees = max(fees, quote * Decimal(self.config.fee_rate))
+            base = quote = fees = Decimal("0")
+            is_fee_available = True
+            # What the fills that are not booked yet take from the ledger, by asset, each with its time.
+            debits: Dict[str, List[Tuple[float, Decimal]]] = {"quote": [], "base": []}
+            for trade_id, fill in fills.items():
+                fee, is_whole_fee = self.fee_of_earlier_fill(order, fill, to_quote=True)
+                if not is_whole_fee:
+                    fee = max(fee, fill.fill_quote_amount * Decimal(self.config.fee_rate))
+                    is_fee_available = False
+                base += fill.fill_base_amount
+                quote += fill.fill_quote_amount
+                fees += fee
+                if (order_id, trade_id) not in self._booked_earlier_trades:
+                    debits["quote"].append((fill.fill_timestamp, fill.fill_quote_amount + fee))
+                    debits["base"].append((fill.fill_timestamp, fill.fill_base_amount))
+            if not is_fee_available:
                 self._unavailable_fees.append(executor_id)
             progress.setdefault(executor_id, {key: entry[f"booked_{key}"] for key in ("base", "quote", "fees")})
             executors.append(SimpleNamespace(
@@ -4602,31 +4685,48 @@ class RangeInventoryLadderController(ControllerBase):
                     "filled_amount_quote": self._d(entry["booked_quote"]) + quote,
                     "cum_fees_quote": self._d(entry["booked_fees"]) + fees,
                 },
-                first_fill_timestamp=min(fill.fill_timestamp for fill in fills.values()),
+                debits=debits,
+                trades=[(order_id, trade_id) for trade_id in fills],
             ))
         return executors
 
-    def _unused_cuts(self, since: float, offsets: Tuple[Decimal, Decimal]) -> List[Decimal]:
-        """What the re-anchors since then have taken off the ledger, in quote and in base, apart from what
-        this run has used of it and what `offsets` still has. An offset expires, because a fill is booked a
-        moment after it. An order of an earlier run is booked only at the stop, and if a re-anchor has
-        already deducted what it has cost, that must not be deducted once more."""
-        events = [event for event in self._state.get("reanchor_events") or [] if float(event.get("ts") or 0) >= since]
-        return [
-            max(Decimal("0"), sum((max(Decimal("0"), self._d(event.get(f"old_owned_{asset}"))
-                                       - self._d(event.get(f"new_owned_{asset}"))) for event in events),
-                                  Decimal("0")) - used - offset)
-            for asset, offset, used in zip(("quote", "base"), offsets, self._used_offsets)]
+    def _already_cut(self, asset: str, debits: List[Tuple[float, Decimal]],
+                     cuts: _ReanchorCuts) -> Tuple[Decimal, Decimal]:
+        """What the re-anchors have already taken off the ledger of these debits, and how much of that the offset
+        still has. An offset expires, because a fill is booked a moment after it. An order of an earlier run is
+        booked only at the stop, so here it counts which re-anchor came after which fill."""
+        offset_since = float(self._state.get(f"reanchor_offset_{asset}_ts") or 0)
+        taken = [part for fill_ts, debit in sorted(debits) for part in cuts.take(asset, debit, since=fill_ts).items()]
+        return (sum((amount for _, amount in taken), Decimal("0")),
+                sum((amount for ts, amount in taken if ts >= offset_since), Decimal("0")))
 
     def has_booked(self, executor_info: ExecutorInfo) -> bool:
         """A ladder that was stopped while the bot runs on books nothing until it is started again or the
-        bot stops. Until then the strategy has to keep an executor that has filled something since."""
+        bot stops. Until then the strategy has to keep an executor that has filled something since.
+
+        If the whole fee of an executor is not available, only the final booking completes it (see
+        _book_fills_from_orders). The executor can be gone by then, so what that needs is kept here."""
         if getattr(executor_info.config, "level_id", None) is None:
             return True  # not ours, so it is never booked
         base_asset, quote_asset = split_hb_trading_pair(self.config.trading_pair)
         filled = self._sample_order_execution(executor_info, quote_asset, base_asset)
         booked = (self._state.get("booked_fill_progress") or {}).get(executor_info.id) or {}
-        return all(amount <= self._d(booked.get(key), "0") for key, amount in zip(("base", "quote", "fees"), filled))
+        if not all(amount <= self._d(booked.get(key), "0") for key, amount in zip(("base", "quote", "fees"), filled)):
+            return False
+        if filled[0] > Decimal("0") and executor_info.custom_info.get("cum_fees_quote", "0") is None:
+            self._archived_executors[executor_info.id] = SimpleNamespace(
+                id=executor_info.id,
+                config=SimpleNamespace(
+                    level_id=executor_info.config.level_id, side=executor_info.config.side,
+                    price=executor_info.config.price),
+                custom_info={
+                    "filled_amount_base": filled[0],
+                    "filled_amount_quote": filled[1],
+                    "cum_fees_quote": max(self._d(booked.get("fees"), "0"), self._d(executor_info.cum_fees_quote, "0")),
+                },
+                booked=dict(booked),
+            )
+        return True
 
     def _write_purse_at_last(self) -> Optional[str]:
         """The last chance of this run to write what the purse journal lacks. Returns why it still
@@ -4665,7 +4765,8 @@ class RangeInventoryLadderController(ControllerBase):
         be resolved are then kept in the same commit under "unresolved_orders" (OPTIONAL as well),
         in place of those of the stop before that are resolved now. What such an order of the stop
         before has filled since is booked too. The executors for whose fee the ledger has an estimate
-        are kept under "unavailable_fees" (OPTIONAL), each with the fee that was booked.
+        are kept under "unavailable_fees" (OPTIONAL), each with the fee that was booked. That includes
+        those that the strategy has archived while the bot ran.
         """
         if not self._state.get("initialized"):
             return
@@ -4734,14 +4835,19 @@ class RangeInventoryLadderController(ControllerBase):
         purse_fees_delta = Decimal("0")
         purse_fills = 0
 
+        cuts = _ReanchorCuts(self._state.get("reanchor_events"), self._used_cuts)
         earlier_executors = self._executors_of_earlier_orders(progress) if is_final else []
-        earlier_ids = {executor.id for executor in earlier_executors}
-        cut_quote = cut_base = used_quote = used_base = Decimal("0")
-        if earlier_executors:
-            cut_quote, cut_base = self._unused_cuts(
-                min(executor.first_fill_timestamp for executor in earlier_executors), (offset_quote, offset_base))
+        earlier_debits = {executor.id: executor.debits for executor in earlier_executors}
+        archived_executors = []
+        if is_final:
+            reported_ids = {executor.id for executor in self.executors_info}
+            archived_executors = [
+                executor for eid, executor in self._archived_executors.items() if eid not in reported_ids]
+            for executor in archived_executors:
+                progress.setdefault(executor.id, executor.booked)
+                self._unavailable_fees.append(executor.id)
 
-        for executor in [*self.executors_info, *earlier_executors]:
+        for executor in [*self.executors_info, *archived_executors, *earlier_executors]:
             level_id = getattr(executor.config, "level_id", None)
             if level_id is None:
                 continue  # not ours
@@ -4790,16 +4896,18 @@ class RangeInventoryLadderController(ControllerBase):
             offset_base_consumed = Decimal("0")
             if side == TradeType.BUY:
                 quote_debit = d_quote + d_fees
-                offset_quote_consumed = min(quote_debit, offset_quote)
-                if offset_quote_consumed > Decimal("0"):
-                    offset_quote -= offset_quote_consumed
+                if eid in earlier_debits:
+                    already_cut, from_offset = self._already_cut("quote", earlier_debits[eid]["quote"], cuts)
+                    offset_quote_consumed = min(quote_debit, already_cut)
+                    offset_quote = max(Decimal("0"), offset_quote - from_offset)
                     quote_debit -= offset_quote_consumed
-                    offset_dirty = True
-                if eid in earlier_ids:
-                    already_cut = min(quote_debit, cut_quote)
-                    cut_quote -= already_cut
-                    quote_debit -= already_cut
-                    offset_quote_consumed += already_cut
+                else:
+                    offset_quote_consumed = min(quote_debit, offset_quote)
+                    if offset_quote_consumed > Decimal("0"):
+                        offset_quote -= offset_quote_consumed
+                        quote_debit -= offset_quote_consumed
+                        offset_dirty = True
+                        cuts.take("quote", offset_quote_consumed, newest_first=True)
                 owned_base += d_base
                 owned_quote -= quote_debit
                 self._booked_buy_fill_this_cycle = True
@@ -4809,16 +4917,18 @@ class RangeInventoryLadderController(ControllerBase):
                 purse_fills += 1
             elif side == TradeType.SELL:
                 base_debit = d_base
-                offset_base_consumed = min(base_debit, offset_base)
-                if offset_base_consumed > Decimal("0"):
-                    offset_base -= offset_base_consumed
+                if eid in earlier_debits:
+                    already_cut, from_offset = self._already_cut("base", earlier_debits[eid]["base"], cuts)
+                    offset_base_consumed = min(base_debit, already_cut)
+                    offset_base = max(Decimal("0"), offset_base - from_offset)
                     base_debit -= offset_base_consumed
-                    offset_dirty = True
-                if eid in earlier_ids:
-                    already_cut = min(base_debit, cut_base)
-                    cut_base -= already_cut
-                    base_debit -= already_cut
-                    offset_base_consumed += already_cut
+                else:
+                    offset_base_consumed = min(base_debit, offset_base)
+                    if offset_base_consumed > Decimal("0"):
+                        offset_base -= offset_base_consumed
+                        base_debit -= offset_base_consumed
+                        offset_dirty = True
+                        cuts.take("base", offset_base_consumed, newest_first=True)
                 owned_base -= base_debit
                 owned_quote += (d_quote - d_fees)
                 self._booked_sell_fill_this_cycle = True
@@ -4828,8 +4938,6 @@ class RangeInventoryLadderController(ControllerBase):
                 purse_fills += 1
             else:
                 continue  # unknown side -- do not book
-            used_quote += offset_quote_consumed
-            used_base += offset_base_consumed
 
             # hbpurse P3 (F20): surface a non-dust clamp truncation in LEGACY budgeting
             # (ledger_funded_budgets=False), where owned_* is NOT the budget source, so a
@@ -4977,7 +5085,8 @@ class RangeInventoryLadderController(ControllerBase):
                     self._uncommitted_fill_actuals[eid] = dict(progress[eid])
                 return
             # The baseline (priming) or the booked deltas are now durable.
-            self._used_offsets = (self._used_offsets[0] + used_quote, self._used_offsets[1] + used_base)
+            self._used_cuts = cuts.used
+            self._booked_earlier_trades.update(trade for executor in earlier_executors for trade in executor.trades)
             if reseed_priming:
                 self._reseed_just_applied = False
             # hbpurse P5 (CDX-R07): the drift running total is now durable in state -> mirror it
@@ -5550,6 +5659,7 @@ class RangeInventoryLadderController(ControllerBase):
         if not committed:
             return  # save failed -> token NOT consumed; the reseed retries next cycle.
         self._take_over_orders_left_open()
+        self._archived_executors.clear()  # the wallet that the new fund is made from has paid their fees
 
         # Next booking pass re-baselines open orders to their current cumulative WITHOUT booking,
         # so already-realized fills (already reflected in the re-seeded wallet) are not re-booked.
