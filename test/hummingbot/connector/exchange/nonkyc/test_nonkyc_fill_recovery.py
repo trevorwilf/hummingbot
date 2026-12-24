@@ -1,8 +1,9 @@
-"""HB-5.1: recovering fills from the trade history of NonKYC.
+"""HB-5.1: recovering fills from the trade history of NonKYC. HB-5.2c: the trades of one order come with its status.
 
 The connector under test is the real one. Only its two request methods and its clock are replaced: `_FakeNonkyc` answers
 /account/trades the way the operator observed it on 2026-12-24 (upgrade/NONKYC_CONTRACT.md): newest first, 80 rows
-unless `limit` asks for more, never more than 500, `skip` by rows, `since` in milliseconds.
+unless `limit` asks for more, never more than 500, `skip` by rows, `since` in milliseconds. For /getorderwithtrades it
+has the same trades, all of them and in the form of that endpoint.
 """
 import asyncio
 import json
@@ -39,6 +40,13 @@ OVERLAP = CONSTANTS.ACCOUNT_TRADES_OVERLAP
 STATE_KEY = NonkycExchange._PROCESSED_TRADE_IDS_STATE_KEY
 
 
+def order_not_found():
+    """What RESTAssistant raises when the exchange does not find an order."""
+    answer = json.dumps({"error": {"code": 20002, "message": "Order not found"}})
+    return IOError(f"Error executing request GET https://exchange.test/api/v2/getorderwithtrades/ID. "
+                   f"HTTP status is 400. Error: {answer}")
+
+
 class _FakeNonkyc:
     def __init__(self):
         self.trades = []
@@ -47,20 +55,41 @@ class _FakeNonkyc:
         self.trade_requests = []
         self.order_requests = []
         self.next_answers = deque()  # an exception or an answer for the next trade requests; None is the normal answer
+        self.next_order_answers = deque()  # the same for the next requests for one order
         self.before_answer = None  # called with the number of the trade request, before it is answered; can be async
+        self.before_order_answer = None  # the same for a request for one order, without a number
 
     async def get(self, path_url, params=None, **kwargs):
         if path_url == CONSTANTS.ACCOUNT_TRADES_PATH_URL:
             return await self._account_trades(dict(params))
         if path_url == CONSTANTS.ACCOUNT_ORDERS_PATH_URL:
             return [dict(order) for order in self.active_orders]
-        if path_url.startswith(f"{CONSTANTS.ORDER_INFO_PATH_URL}/"):
-            self.order_requests.append(path_url.rsplit("/", 1)[1])
-            order = self.orders.get(self.order_requests[-1])
-            if order is None:
-                raise IOError("HTTP status is 400. Error: {'code': 20002, 'description': 'Order not found'}")
-            return dict(order)
+        if path_url.startswith(f"{CONSTANTS.ORDER_WITH_TRADES_PATH_URL}/"):
+            return await self._order_with_trades(path_url.rsplit("/", 1)[1])
         raise AssertionError(f"unexpected request {path_url}")
+
+    async def _order_with_trades(self, order_id):
+        self.order_requests.append(order_id)
+        if self.before_order_answer is not None:
+            meanwhile = self.before_order_answer()
+            if meanwhile is not None:
+                await meanwhile
+        answer = self.next_order_answers.popleft() if self.next_order_answers else None
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is not None:
+            return answer
+        if order_id not in self.orders:
+            raise order_not_found()
+        order = self.orders[order_id]
+        return {**order, "trades": [self.trade_of_order(row) for row in self.trades if row["orderid"] == order["id"]]}
+
+    @staticmethod
+    def trade_of_order(row):
+        """A row of /account/trades as /getorderwithtrades has it: without `orderid` and `market`, and `timestamp` is
+        called `createdAt`."""
+        trade = {field: value for field, value in row.items() if field not in ("orderid", "market", "timestamp")}
+        return {**trade, "totalWithFee": "10.02", "createdAt": row["timestamp"], "updatedAt": row["timestamp"]}
 
     async def _account_trades(self, params):
         self.trade_requests.append(params)
@@ -136,13 +165,19 @@ class _FillRecoveryTestCase(IsolatedAsyncioWrapperTestCase):
         self.exchange.trades.extend(rows)
         return {row["id"] for row in rows}
 
-    def set_order_status(self, status, executed, client_id="c-1", exchange_id="EX-1"):
+    def set_order_status(self, status, executed, client_id="c-1", exchange_id="EX-1", amount="10"):
         answer = {
-            "id": exchange_id, "userProvidedId": client_id, "symbol": SYMBOL, "side": "buy", "status": status,
-            "quantity": "10", "price": "10", "executedQuantity": executed, "isActive": status == "Active",
-            "updatedAt": int(self.now * 1e3),
+            "id": exchange_id, "userProvidedId": client_id, "market": {"id": "m-1", "symbol": SYMBOL}, "side": "buy",
+            "type": "limit", "price": "10", "quantity": amount, "executedQuantity": executed,
+            "remainQuantity": str(Decimal(amount) - Decimal(executed)), "status": status, "isActive": status == "Active",
+            "createdAt": int(NOW * 1e3), "updatedAt": int(self.now * 1e3),
         }
         self.exchange.orders[exchange_id] = self.exchange.orders[client_id] = answer
+
+    def answer_the_next_order_request_with_trades(self, *rows):
+        """The rows are in the form of /account/trades, and are turned into the one of /getorderwithtrades."""
+        self.exchange.next_order_answers.append({**self.exchange.orders["EX-1"], "trades": [
+            self.exchange.trade_of_order(row) if isinstance(row, dict) else row for row in rows]})
 
     async def poll(self):
         return await self.ex._update_order_fills_from_trades()
@@ -177,7 +212,10 @@ class _FillRecoveryTestCase(IsolatedAsyncioWrapperTestCase):
         if path == "bulk":
             self.assertTrue(await self.poll())
         else:
-            await self.ex._update_orders_fills([order])
+            if order.exchange_order_id not in self.exchange.orders:
+                self.set_order_status(
+                    "Active", "0", client_id=order.client_order_id, exchange_id=order.exchange_order_id)
+            await self.ex._request_order_status(order)
 
     def report(self, status, executed, trade_id=None, quantity="1", client_id="c-1", exchange_id="EX-1"):
         params = {
@@ -265,145 +303,49 @@ class TestPaging(_FillRecoveryTestCase):
         self.assertTrue(await self.poll())
         self.assert_recorded_once(trade_ids | {"new"})
 
-    def requested_skips(self):
-        """The `skip` of each trade request since the last call."""
-        skips = [request.get("skip") for request in self.exchange.trade_requests]
-        self.exchange.trade_requests.clear()
-        return skips
+    async def test_an_order_does_not_wait_for_the_walk_through_the_account(self):
+        # Fourteen trades, and the oldest one fills the first order. The others are open. The walk needs three cycles to
+        # get to that trade, but it comes with the order at once, also when the walk fails.
+        for bulk_answer in (None, IOError("boom")):
+            with self.subTest(bulk_answer=bulk_answer):
+                self.exchange = _FakeNonkyc()
+                self.start_connector()
+                for number in (1, 2, 3):
+                    self.track(f"c-{number}", f"EX-{number}", amount="10")
+                    self.set_order_status("Active", "0", client_id=f"c-{number}", exchange_id=f"EX-{number}")
+                self.set_order_status("Filled", "10")
+                self.add_trades(13, prefix="other", order_id="EX-SOMEONE")
+                self.exchange.trades.append(self.row("mine", age=30, quantity="10"))
+                self.exchange.next_answers.append(bulk_answer)
+                with patch.object(CONSTANTS, "ACCOUNT_TRADES_PAGE_LIMIT", 3), \
+                        patch.object(CONSTANTS, "ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE", 2):
+                    await self.status_cycle()
+                    # One request for each order, and none through the trades of the account for a single one.
+                    self.assertEqual(2 if bulk_answer is None else 1, len(self.exchange.trade_requests))
+                    self.assertEqual(["EX-1", "EX-2", "EX-3"], self.exchange.order_requests)
+                    self.assert_recorded_once(["mine"])
+                    self.assertEqual(1, len(self.completed.event_log))
+                    self.assertEqual(["c-2", "c-3"], list(self.ex.in_flight_orders))
 
-    async def test_the_per_order_path_pages_and_continues(self):
-        self.track()
-        self.set_order_status("Active", "1")
-        self.add_trades(7, prefix="other", order_id="EX-SOMEONE")
-        self.exchange.trades.append(self.row("mine", age=30))
-        with patch.object(CONSTANTS, "ACCOUNT_TRADES_PAGE_LIMIT", 3), \
-                patch.object(CONSTANTS, "ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE", 3):
-            # The first request of each cycle is the one of the bulk poll. It fails.
-            self.exchange.next_answers.append(IOError("boom"))
-            await self.status_cycle()
-            self.assertEqual([None, None, 3], self.requested_skips())
-            self.assertEqual([], self.recorded())
+                    # The walk gets to the trade too, and does not record it again.
+                    for _ in range(3):
+                        self.advance(10)
+                        await self.status_cycle()
+                self.assertFalse(self.ex._fill_recovery_pending)  # it was complete once
+                self.assert_recorded_once(["mine"])
+                self.assertEqual(Decimal("10"), self.completed.event_log[0].base_asset_amount)
 
-            self.advance(10)
-            self.exchange.next_answers.append(IOError("boom"))
-            await self.status_cycle()
-            self.assertEqual([None, 6], self.requested_skips())
-        self.assert_recorded_once(["mine"])
-
-    def track_three_orders_with_one_filled(self):
-        """Fourteen trades, and the oldest one fills the first order. The others are open."""
-        for number in (1, 2, 3):
-            self.track(f"c-{number}", f"EX-{number}", amount="10")
-            self.set_order_status("Active", "0", client_id=f"c-{number}", exchange_id=f"EX-{number}")
-        self.set_order_status("Filled", "10")
-        self.add_trades(13, prefix="other", order_id="EX-SOMEONE")
-        self.exchange.trades.append(self.row("mine", age=30, quantity="10"))
-
-    async def test_no_order_is_asked_for_alone_after_a_bulk_poll_at_the_page_bound(self):
-        self.track_three_orders_with_one_filled()
-        with patch.object(CONSTANTS, "ACCOUNT_TRADES_PAGE_LIMIT", 3), \
-                patch.object(CONSTANTS, "ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE", 2):
-            for expected_skips in ([None, 3], [6, 9]):
-                await self.status_cycle()
-                self.assertEqual(expected_skips, self.requested_skips())
-                # The status of every order is asked for all the same.
-                self.assertEqual(["EX-1", "EX-2", "EX-3"], self.exchange.order_requests)
-                self.assertIn("c-1", self.ex.in_flight_orders)
-                self.exchange.order_requests.clear()
-                self.advance(10)
-
-            await self.status_cycle()
-            self.assertEqual([12], self.requested_skips())
-        self.assert_recorded_once(["mine"])
-        self.assertEqual(1, len(self.completed.event_log))
-        self.assertEqual(["c-2", "c-3"], list(self.ex.in_flight_orders))
-
-    async def test_the_orders_share_the_pages_that_a_failed_bulk_poll_has_left(self):
-        self.track_three_orders_with_one_filled()
-        with patch.object(CONSTANTS, "ACCOUNT_TRADES_PAGE_LIMIT", 3), \
-                patch.object(CONSTANTS, "ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE", 4):
-            self.exchange.next_answers.append(IOError("boom"))
-            await self.status_cycle()
-            self.assertEqual([None, None, 3, 6], self.requested_skips())
-            self.assertEqual(["EX-1", "EX-2", "EX-3"], self.exchange.order_requests)
-            self.assertIn("c-1", self.ex.in_flight_orders)
-
-            self.advance(10)
-            self.exchange.next_answers.append(IOError("boom"))
-            await self.status_cycle()
-            # The walk of the first order goes on and finds its trade. The second order gets what is left.
-            self.assertEqual([None, 9, 12, None], self.requested_skips())
-        self.assert_recorded_once(["mine"])
-        self.assertEqual(1, len(self.completed.event_log))
-
-    async def test_the_lost_orders_share_a_page_bound_of_their_own(self):
-        self.track_three_orders_with_one_filled()
-        for client_id in ("c-1", "c-2", "c-3"):
-            for _ in range(self.ex._order_tracker.lost_order_count_limit + 1):
-                await self.ex._order_tracker.process_order_not_found(client_id)
-        self.assertEqual(3, len(self.ex._order_tracker.lost_orders))
-
-        with patch.object(CONSTANTS, "ACCOUNT_TRADES_PAGE_LIMIT", 3), \
-                patch.object(CONSTANTS, "ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE", 4):
-            await self.ex._update_lost_orders_status()
-            await self.let_the_tracker_finish()
-            self.assertEqual([None, 3, 6, 9], self.requested_skips())
-            self.assertIn("c-1", self.ex._order_tracker.lost_orders)
-
-            await self.ex._update_lost_orders_status()
-            await self.let_the_tracker_finish()
-            self.assertEqual(4, len(self.requested_skips()))
-        self.assert_recorded_once(["mine"])
-        self.assertNotIn("c-1", self.ex._order_tracker.lost_orders)
-
-    async def test_the_cancels_of_the_lost_orders_are_in_that_page_bound(self):
-        # A round of their loop cancels them first. The answer says that fills are missing, so that asks for trades too.
-        self.track_three_orders_with_one_filled()
-        for _ in range(self.ex._order_tracker.lost_order_count_limit + 1):
-            await self.ex._order_tracker.process_order_not_found("c-1")
-        self.ex._api_post = AsyncMock(return_value={"id": "EX-1", "executedQuantity": "10"})
-
-        async def run_one_round():
-            with patch.object(self.ex, "_sleep", AsyncMock(side_effect=asyncio.CancelledError)):
-                with self.assertRaises(asyncio.CancelledError):
-                    await self.ex._lost_orders_update_polling_loop()
-            await self.let_the_tracker_finish()
-            return self.requested_skips()
-
-        with patch.object(CONSTANTS, "ACCOUNT_TRADES_PAGE_LIMIT", 3), \
-                patch.object(CONSTANTS, "ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE", 2):
-            for expected_skips in ([None, 3], [6, 9]):
-                self.assertEqual(expected_skips, await run_one_round())
-                self.assertEqual(["c-1"], list(self.ex._order_tracker.lost_orders))
-            skips = await run_one_round()
-        self.assertEqual(12, skips[0])
-        self.assertLessEqual(len(skips), 2)
-        self.assertEqual(3, self.ex._api_post.await_count)
-        self.assert_recorded_once(["mine"])
-        self.assertEqual({}, self.ex._order_tracker.lost_orders)
-
-    async def test_a_polling_cycle_pays_for_the_lost_orders_it_asks_for(self):
-        # The polling cycle asks for the fills of the lost orders too, not only the loop that is made for them.
-        self.track_three_orders_with_one_filled()
-        for _ in range(self.ex._order_tracker.lost_order_count_limit + 1):
-            await self.ex._order_tracker.process_order_not_found("c-1")
-        self.assertEqual(["c-1"], list(self.ex._order_tracker.lost_orders))
-
-        with patch.object(CONSTANTS, "ACCOUNT_TRADES_PAGE_LIMIT", 3), \
-                patch.object(CONSTANTS, "ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE", 2):
-            await self.status_cycle()
-            self.assertEqual([None, 3], self.requested_skips())
-
-            # The loop of the lost orders has its own pages, also right after a cycle that has used all of its own.
-            await self.ex._update_lost_orders_status()
-            await self.let_the_tracker_finish()
-            self.assertEqual([None, 3], self.requested_skips())
-
-            # And the next cycle has its two again. The failed request of the bulk poll is one of them.
-            self.advance(10)
-            self.exchange.next_answers.append(IOError("boom"))
-            await self.status_cycle()
-            self.assertEqual([6, None], self.requested_skips())
+    async def test_all_trades_of_an_order_come_with_one_request(self):
+        # Contract: an order with 47 trades came back with 47, in an order that is not to be relied on.
+        self.track(amount="47")
+        self.set_order_status("Filled", "47", amount="47")
+        trade_ids = self.add_trades(47)
+        self.exchange.trades = self.exchange.trades[1::2] + self.exchange.trades[::2]
+        self.exchange.next_answers.append(IOError("boom"))
+        await self.status_cycle()
+        self.assertEqual(["EX-1"], self.exchange.order_requests)
+        self.assert_recorded_once(trade_ids)
+        self.assertEqual(Decimal("47"), self.completed.event_log[0].base_asset_amount)
 
     async def test_the_minimum_interval_between_two_polls(self):
         self.track()
@@ -493,42 +435,71 @@ class TestFailures(_FillRecoveryTestCase):
 
     async def test_the_per_order_path_survives_a_malformed_row(self):
         order = self.track()
-        self.exchange.next_answers.append(
-            [self.row("good-1"), None, self.row("bad", quantity="abc"), self.row("good-2")])
+        self.set_order_status("Active", "2")
+        self.answer_the_next_order_request_with_trades(
+            self.row("good-1"), None, "text", self.row("bad", quantity="abc"), self.row("good-2"))
         updates = await self.ex._all_trade_updates_for_order(order)
         self.assertEqual(["good-1", "good-2"], [update.trade_id for update in updates])
+
+    async def test_an_answer_about_an_order_that_cannot_be_used(self):
+        # One field is missing or has a wrong type. Nothing is booked from the answer, also not its good trade, and the
+        # next poll asks again.
+        missing = object()
+        cases = [(field, value) for field, values in (
+            ("id", (missing, None, "", [])),
+            ("userProvidedId", ("c-2",)),
+            ("market", ({"id": "m-2", "symbol": "DASH/USDT"},)),
+            ("status", (missing, None, 7, ["Filled"])),
+            ("executedQuantity", (missing, None, "", "abc", "NaN", True, [])),
+            ("updatedAt", (missing, None, "never")),
+            ("trades", (missing, None, {}, "text")),
+        ) for value in values]
+        cases += [("whole answer", answer) for answer in ([], "text", 5, {"error": {"code": 500, "message": "error"}})]
+        for exchange_id in ("EX-1", NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID):
+            for field, value in cases:
+                with self.subTest(exchange_id=exchange_id, field=field, value=value):
+                    self.exchange = _FakeNonkyc()
+                    self.start_connector()
+                    self.ex._set_trading_pair_symbol_map(bidict({SYMBOL: PAIR, "DASH/USDT": "DASH-USDT"}))
+                    order = self.track(exchange_id=exchange_id, amount="10")
+                    self.set_order_status("Filled", "10")
+                    trade = self.row("t-1", quantity="10")
+                    self.answer_the_next_order_request_with_trades(trade)
+                    if field == "whole answer":
+                        self.exchange.next_order_answers[0] = value
+                    elif value is missing:
+                        del self.exchange.next_order_answers[0][field]
+                    else:
+                        self.exchange.next_order_answers[0][field] = value
+
+                    await self.status_cycle()
+                    self.assertEqual(1, len(self.exchange.order_requests))
+                    self.assertEqual([], self.recorded())
+                    self.assertEqual(Decimal("0"), order.executed_amount_base)
+                    self.assertIn("c-1", self.ex.in_flight_orders)
+                    self.assertTrue(order.is_open)
+
+                    self.exchange.trades.append(trade)
+                    self.advance(120)
+                    self.exchange.next_answers.append(IOError("boom"))  # so the trade can come only with the order
+                    await self.status_cycle()
+                    self.assert_recorded_once(["t-1"])
+                    self.assertEqual("EX-1", order.exchange_order_id)
+                    self.assertEqual(1, len(self.completed.event_log))
 
     async def test_a_time_that_is_too_large_on_a_full_page(self):
         # A JSON number can be larger than any float. Only a full page is searched for the start of the wanted time.
         order = self.track()
         page = [self.row("good-1", age=1), self.row("bad", age=2, timestamp=10 ** 400), self.row("good-2", age=3)]
-        with patch.object(CONSTANTS, "ACCOUNT_TRADES_PAGE_LIMIT", 3):
-            self.exchange.next_answers.append(page)
-            updates = await self.ex._all_trade_updates_for_order(order)
-            self.assertEqual(["good-1", "good-2"], [update.trade_id for update in updates])
+        self.set_order_status("Active", "2")
+        self.answer_the_next_order_request_with_trades(*page)
+        updates = await self.ex._all_trade_updates_for_order(order)
+        self.assertEqual(["good-1", "good-2"], [update.trade_id for update in updates])
 
+        with patch.object(CONSTANTS, "ACCOUNT_TRADES_PAGE_LIMIT", 3):
             self.exchange.next_answers.append(page)
             self.assertTrue(await self.poll())
         self.assert_recorded_once(["good-1", "good-2"])
-
-    async def test_a_trade_of_another_market_in_the_request_for_one_order(self):
-        # The order fills after the bulk request, so its status leads to a request for its own trades.
-        self.ex._set_trading_pair_symbol_map(bidict({SYMBOL: PAIR, "DASH/USDT": "DASH-USDT"}))
-        order = self.track(amount="10")
-        self.set_order_status("Filled", "10")
-        trade = self.row("t-1", quantity="10")
-        self.exchange.next_answers.extend([[], [{**trade, "market": {"symbol": "DASH/USDT"}}]])
-        await self.status_cycle()
-        self.assertEqual(2, len(self.exchange.trade_requests))
-        self.assertEqual([], self.recorded())
-        self.assertTrue(order.is_open)
-        self.assertEqual(0, len(self.completed.event_log))
-
-        self.exchange.trades.append(trade)
-        self.advance(120)
-        await self.status_cycle()
-        self.assert_recorded_once(["t-1"])
-        self.assertEqual(1, len(self.completed.event_log))
 
     async def test_a_quantity_that_exceeds_the_order(self):
         for path in ("bulk", "order", "stream"):
@@ -541,7 +512,8 @@ class TestFailures(_FillRecoveryTestCase):
                     self.exchange.next_answers.append([self.row("t-2", quantity="100")])
                     self.assertTrue(await self.poll())
                 elif path == "order":
-                    self.exchange.next_answers.append([self.row("t-2", quantity="100")])
+                    self.set_order_status("Active", "4")
+                    self.answer_the_next_order_request_with_trades(self.row("t-2", quantity="100"))
                     self.assertEqual([], await self.ex._all_trade_updates_for_order(order))
                 else:
                     await self.receive(self.report("Active", "4", trade_id="t-2", quantity="100"))
@@ -557,29 +529,28 @@ class TestFailures(_FillRecoveryTestCase):
 
     async def test_fills_that_are_read_together_do_not_exceed_the_order(self):
         order = self.track(amount="10")
+        self.set_order_status("Filled", "10")
         self.exchange.trades += [self.row("t-1", age=1, quantity="4"), self.row("t-2", age=2, quantity="6"),
                                  self.row("t-3", age=3, quantity="1")]
         updates = await self.ex._all_trade_updates_for_order(order)
         self.assertEqual(["t-1", "t-2"], [update.trade_id for update in updates])
 
     async def test_a_fill_of_the_stream_while_the_trades_of_its_order_are_read(self):
-        # The first page has six units as eight, which fits as long as the four of the stream are not there.
+        # The answer has six units as eight, which would fit if the four of the stream were not there.
         order = self.track(amount="10")
-        self.exchange.trades += [self.row("t-2", age=1, quantity="8"), self.row("other", order_id="EX-SOMEONE", age=2),
-                                 self.row("t-1", age=3, quantity="4")]
+        self.set_order_status("Active", "4")
+        self.exchange.trades += [self.row("t-2", age=1, quantity="8"), self.row("t-1", age=3, quantity="4")]
 
-        async def fill_before_the_second_page(request_number):
-            if request_number == 2:
-                await self.receive(self.report("Active", "4", trade_id="t-1", quantity="4"))
+        async def fill_before_the_answer():
+            await self.receive(self.report("Active", "4", trade_id="t-1", quantity="4"))
 
-        self.exchange.before_answer = fill_before_the_second_page
-        with patch.object(CONSTANTS, "ACCOUNT_TRADES_PAGE_LIMIT", 2):
-            await self.ex._update_orders_fills([order])
-        self.assertEqual(2, len(self.exchange.trade_requests))
+        self.exchange.before_order_answer = fill_before_the_answer
+        await self.ex._request_order_status(order)
+        self.assertEqual(1, len(self.exchange.order_requests))
         self.assert_recorded_once(["t-1"])
         self.assertEqual(Decimal("4"), order.executed_amount_base)
 
-        self.exchange.before_answer = None
+        self.exchange.before_order_answer = None
         self.exchange.trades[0]["quantity"] = "6"
         self.set_order_status("Filled", "10")
         self.advance(120)
@@ -596,10 +567,12 @@ class TestFailures(_FillRecoveryTestCase):
                     self.start_connector()
                     order = self.track(amount="10")
                     await self.receive(self.report("Active", "4", trade_id="t-1", quantity="4"))
-                    self.exchange.next_answers.append([self.row(bad_id, quantity="4")])
                     if path == "bulk":
+                        self.exchange.next_answers.append([self.row(bad_id, quantity="4")])
                         self.assertTrue(await self.poll())
                     elif path == "order":
+                        self.set_order_status("Active", "4")
+                        self.answer_the_next_order_request_with_trades(self.row(bad_id, quantity="4"))
                         self.assertEqual([], await self.ex._all_trade_updates_for_order(order))
                     else:
                         await self.receive(self.report("Active", "4", trade_id=bad_id, quantity="4"))
@@ -616,6 +589,7 @@ class TestFailures(_FillRecoveryTestCase):
 
     async def test_a_trade_the_order_already_has_is_no_excess(self):
         order = self.track(amount="10")
+        self.set_order_status("Filled", "10")
         self.exchange.trades.append(self.row("t-1", quantity="10"))
         await self.poll()
         self.ex._processed_trade_ids.clear()
@@ -708,6 +682,7 @@ class TestFailures(_FillRecoveryTestCase):
         self.set_order_status("Active", "0", client_id="c-2", exchange_id="EX-2")
         await self.status_cycle()
         self.assertEqual(1, len(self.exchange.trade_requests))
+        self.assertEqual(["EX-1", "EX-2"], self.exchange.order_requests)
 
 
 class TestWhichOrderIsMeant(_FillRecoveryTestCase):
@@ -792,13 +767,14 @@ class TestWhichOrderIsMeant(_FillRecoveryTestCase):
         order = self.track(exchange_id=self.UNKNOWN)
         self.set_order_status("Active", "0", client_id="c-2", exchange_id="EX-2")
         self.exchange.orders["c-1"] = self.exchange.orders["c-2"]
-        self.assertTrue(await self.poll())
+        await self.status_cycle()
         self.assertEqual(self.UNKNOWN, order.exchange_order_id)
 
         self.set_order_status("Active", "0")
         self.advance(120)
-        self.assertTrue(await self.poll())
+        await self.status_cycle()
         self.assertEqual("EX-1", order.exchange_order_id)
+        self.assertEqual(["c-1", "c-1"], self.exchange.order_requests)
 
     async def test_which_id_an_order_has_after_its_creation(self):
         # A message of the stream can come before the answer to the creation. If they name different ids, nobody can say
@@ -836,7 +812,7 @@ class TestWhichOrderIsMeant(_FillRecoveryTestCase):
         self.assert_report_is_ignored(order, self.UNKNOWN)
 
         await self.status_cycle()
-        self.assertEqual(["c-1", "EX-1"], self.exchange.order_requests)
+        self.assertEqual(["c-1"], self.exchange.order_requests)
         self.assertEqual("EX-1", order.exchange_order_id)
         self.assert_recorded_once(["t-1"])
 
@@ -871,19 +847,21 @@ class TestWhichOrderIsMeant(_FillRecoveryTestCase):
     async def test_an_id_that_is_put_in_doubt_while_the_trades_of_its_order_are_read(self):
         order = self.track(exchange_id="EX-WRONG", amount="10")
         self.exchange.trades += [self.row("foreign", order_id="EX-WRONG"), self.row("t-1", age=1)]
+        self.set_order_status("Active", "1", client_id=None, exchange_id="EX-WRONG")  # placed by hand, so it has none
 
-        async def name_the_right_id(_):
+        async def name_the_right_id():
             await self.receive(self.report("Active", "0"))
 
-        self.exchange.before_answer = name_the_right_id
+        self.exchange.before_order_answer = name_the_right_id
         await self.ex._update_orders_fills([order])
+        self.assertEqual(["EX-WRONG"], self.exchange.order_requests)
         self.assertEqual([], self.recorded())
         self.assertEqual(self.UNKNOWN, order.exchange_order_id)
 
-        self.exchange.before_answer = None
+        self.exchange.before_order_answer = None
         self.set_order_status("Active", "1")
         self.advance(120)
-        self.assertTrue(await self.poll())
+        await self.status_cycle()
         self.assert_recorded_once(["t-1"])
         self.assertEqual("EX-1", order.exchange_order_id)
 
@@ -1072,6 +1050,7 @@ class TestDuplicates(_FillRecoveryTestCase):
 
     async def test_the_same_trades_delivered_again(self):
         order = self.track()
+        self.set_order_status("Active", "3")
         trade_ids = self.add_trades(3)
         await self.receive(self.report("Active", "1", trade_id="t-0"))
         for _ in range(3):
@@ -1156,7 +1135,6 @@ class TestWatermark(_FillRecoveryTestCase):
     async def test_an_id_that_is_put_in_doubt_while_paging(self):
         # The trade is older than the overlap, so only the watermark brings it back.
         order = self.track()
-        self.set_order_status("Active", "1")
         self.advance(DAY)
         self.exchange.trades.append(self.row("old", age=DAY / 2))
 
@@ -1169,10 +1147,11 @@ class TestWatermark(_FillRecoveryTestCase):
         self.assertEqual([], self.recorded())
         self.assertEqual(NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID, order.exchange_order_id)
 
+        await self.receive(self.report("Active", "1"))
+        self.assertEqual("EX-1", order.exchange_order_id)
         self.advance(120)
         self.assertTrue(await self.poll())
         self.assert_recorded_once(["old"])
-        self.assertEqual("EX-1", order.exchange_order_id)
 
     async def test_an_order_that_the_tracker_forgets_while_paging(self):
         self.track()
@@ -1327,14 +1306,10 @@ class TestAnOrderIsNotFinishedWhileFillsAreMissing(_FillRecoveryTestCase):
 
     async def test_an_order_that_fills_after_the_bulk_request(self):
         order = self.track(amount="10")
-
-        def fill_after_the_first_request(request_number):
-            if request_number == 2:
-                self.exchange.trades.append(self.row("t-1", quantity="10"))
-
-        self.exchange.before_answer = fill_after_the_first_request
+        self.exchange.before_order_answer = lambda: self.exchange.trades.append(self.row("t-1", quantity="10"))
         self.set_order_status("Filled", "10")
         await self.status_cycle()
+        self.assertEqual((1, 1), (len(self.exchange.trade_requests), len(self.exchange.order_requests)))
         self.assert_recorded_once(["t-1"])
         self.assertTrue(order.is_filled)
         self.assertEqual(Decimal("10"), self.completed.event_log[0].base_asset_amount)
@@ -1367,7 +1342,7 @@ class TestAnOrderIsNotFinishedWhileFillsAreMissing(_FillRecoveryTestCase):
         self.assert_open(order)
         self.assertEqual(Decimal("4"), order.executed_amount_base)
 
-        # Later than the overlap: the trades of the order are asked for since its creation.
+        # Later than the overlap: the order comes with all its trades, however old they are.
         self.advance(3 * OVERLAP)
         await self.status_cycle()
         self.exchange.trades[1]["quantity"] = "6"
@@ -1404,8 +1379,10 @@ class TestAnOrderIsNotFinishedWhileFillsAreMissing(_FillRecoveryTestCase):
         self.assertEqual(Decimal("10"), self.completed.event_log[0].base_asset_amount)
 
     async def test_the_answer_to_a_cancel(self):
-        self.ex._api_post = AsyncMock(return_value={"id": "EX-1", "executedQuantity": "2"})
+        # It says nothing about fills, so the order is asked for before it is finished.
+        self.ex._api_post = AsyncMock(return_value={"success": True, "id": "EX-1"})
         order = self.track(amount="10")
+        self.set_order_status("Cancelled", "2")
         self.assertIsNone(await self.ex._execute_cancel(PAIR, "c-1"))
         await self.let_the_tracker_finish()
         self.assert_open(order)
@@ -1416,6 +1393,25 @@ class TestAnOrderIsNotFinishedWhileFillsAreMissing(_FillRecoveryTestCase):
         self.assert_recorded_once(["t-1"])
         self.assertEqual(1, len(self.cancelled.event_log))
 
+    async def test_an_order_that_is_not_cancelled_after_its_cancel(self):
+        # It has filled before the cancel arrived, or the exchange still lists it as active for a moment.
+        self.ex._api_post = AsyncMock(return_value={"success": True, "id": "EX-1"})
+        order = self.track(amount="10")
+        self.set_order_status("Active", "0")
+        self.ex._poll_notifier.clear()
+        self.assertIsNone(await self.ex._execute_cancel(PAIR, "c-1"))
+        await self.let_the_tracker_finish()
+        self.assert_open(order)
+        self.assertTrue(self.ex._poll_notifier.is_set())
+
+        self.exchange.trades.append(self.row("t-1", quantity="10"))
+        self.set_order_status("Filled", "10")
+        self.assertIsNone(await self.ex._execute_cancel(PAIR, "c-1"))
+        await self.let_the_tracker_finish()
+        self.assert_recorded_once(["t-1"])
+        self.assertEqual((1, 0), (len(self.completed.event_log), len(self.cancelled.event_log)))
+        self.assertTrue(order.is_filled)
+
     async def test_an_end_that_does_not_repeat_what_was_executed(self):
         # The trade report of two units is lost. The next one says that three were executed, and what ends the order
         # does not say how much.
@@ -1423,7 +1419,8 @@ class TestAnOrderIsNotFinishedWhileFillsAreMissing(_FillRecoveryTestCase):
             with self.subTest(ending=ending):
                 self.exchange = _FakeNonkyc()
                 self.start_connector()
-                self.ex._api_post = AsyncMock(return_value={"id": "EX-1"})
+                self.ex._api_post = AsyncMock(return_value={"success": True, "id": "EX-1"})
+                self.set_order_status("Cancelled", "3")
                 last_report = self.report("Cancelled", None)
                 del last_report["params"]["executedQuantity"]
 
@@ -1456,10 +1453,17 @@ class TestAnOrderIsNotFinishedWhileFillsAreMissing(_FillRecoveryTestCase):
         data_source = self.ex._create_user_stream_data_source()
         await data_source._wait_for_subscribe_reports_ack(SimpleNamespace(iter_messages=messages), 7)
 
-    async def assert_cancel_waits_for_the_fills(self, order, recorded):
-        """The answer to the cancel does not say how much was executed, and at first the trades cannot be read."""
-        self.ex._api_post = AsyncMock(return_value={"id": "EX-1"})
-        self.exchange.next_answers.append(IOError("boom"))
+    async def assert_the_end_waits_for_the_fills(self, order, recorded):
+        """Three units were executed. The report that ends the order does not say so, and at first the order cannot be
+        read."""
+        last_report = self.report("Cancelled", None)
+        del last_report["params"]["executedQuantity"]
+        await self.receive(last_report)
+        self.assert_open(order)
+
+        self.ex._api_post = AsyncMock(return_value={"success": True, "id": "EX-1"})
+        self.set_order_status("Cancelled", "3")
+        self.exchange.next_order_answers.append(IOError("boom"))
         self.assertIsNone(await self.ex._execute_cancel(PAIR, "c-1"))
         await self.let_the_tracker_finish()
         self.assert_open(order)
@@ -1494,14 +1498,13 @@ class TestAnOrderIsNotFinishedWhileFillsAreMissing(_FillRecoveryTestCase):
                     self.ex._cancel_exchange_orphans = True
                     self.ex._api_post = AsyncMock(return_value=[])
                     await self.ex.cancel_all(timeout_seconds=10)
-                await self.assert_cancel_waits_for_the_fills(order, recorded=["t-2"])
+                await self.assert_the_end_waits_for_the_fills(order, recorded=["t-2"])
 
     async def test_other_answers_that_show_missing_fills(self):
-        for source in ("creation", "search by client id"):
+        for source in ("creation", "status by client id"):
             with self.subTest(source=source):
                 self.exchange = _FakeNonkyc()
                 self.start_connector()
-                self.exchange.trades.append(self.row("t-1", quantity="3"))
                 if source == "creation":
                     order = self.track(exchange_id=None, amount="10")
                     self.ex._api_post = AsyncMock(
@@ -1511,25 +1514,25 @@ class TestAnOrderIsNotFinishedWhileFillsAreMissing(_FillRecoveryTestCase):
                 else:
                     order = self.track(exchange_id=NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID, amount="10")
                     self.set_order_status("Active", "3")
-                    self.exchange.next_answers.append(IOError("boom"))
-                    self.assertFalse(await self.poll())
+                    await self.status_cycle()
                 self.assertEqual("EX-1", order.exchange_order_id)
-                await self.assert_cancel_waits_for_the_fills(order, recorded=["t-1"])
+                self.exchange.trades.append(self.row("t-1", quantity="3"))  # it is listed late
+                await self.assert_the_end_waits_for_the_fills(order, recorded=["t-1"])
 
     async def test_a_reported_quantity_above_the_order_is_not_remembered(self):
-        self.ex._api_post = AsyncMock(return_value={"id": "EX-1"})
+        self.ex._api_post = AsyncMock(return_value={"success": True, "id": "EX-1"})
         self.track(amount="10")
+        self.set_order_status("Cancelled", "0")
         await self.receive(self.report("Active", "1000"))
         self.assertEqual("c-1", await self.ex._execute_cancel(PAIR, "c-1"))
 
-    async def test_a_cancel_without_missing_fills_asks_for_no_trades(self):
-        for answer in ({"id": "EX-1"}, {"id": "EX-1", "executedQuantity": "0"}):
-            with self.subTest(answer=answer):
-                self.start_connector()
-                self.ex._api_post = AsyncMock(return_value=answer)
-                self.track()
-                self.assertEqual("c-1", await self.ex._execute_cancel(PAIR, "c-1"))
-        self.assertEqual([], self.exchange.trade_requests)
+    async def test_a_cancel_asks_for_its_order_once(self):
+        self.ex._api_post = AsyncMock(return_value={"success": True, "id": "EX-1"})
+        self.track()
+        self.set_order_status("Cancelled", "0")
+        self.assertEqual("c-1", await self.ex._execute_cancel(PAIR, "c-1"))
+        self.assertEqual(1, self.ex._api_post.await_count)
+        self.assertEqual((["EX-1"], []), (self.exchange.order_requests, self.exchange.trade_requests))
 
     async def test_a_lost_order_is_kept_until_its_fills_are_recorded(self):
         for exchange_id in ("EX-1", None):
@@ -1558,6 +1561,7 @@ class TestAnOrderIsNotFinishedWhileFillsAreMissing(_FillRecoveryTestCase):
                 self.start_connector()
                 self.track(amount="9.5")
                 self.exchange.trades.append(self.row("t-1", quantity="9"))
-                self.set_order_status("Filled", executed)
+                self.set_order_status("Filled", "9", amount="9.5")
+                self.exchange.orders["EX-1"]["executedQuantity"] = executed
                 await self.status_cycle()
                 self.assertEqual(finishes, "c-1" not in self.ex.in_flight_orders)

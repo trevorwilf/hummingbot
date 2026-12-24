@@ -835,3 +835,98 @@ class NonkycAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         # Interruption should clear it
         await self.data_source._on_order_stream_interruption(None)
         self.assertEqual({}, self.data_source._last_diff_timestamp)
+
+    # --- HB-5.2c: the first update after a snapshot may skip numbers (upgrade/NONKYC_CONTRACT.md) ---
+
+    def _make_snapshot_message(self, sequence: int) -> dict:
+        """The snapshot of the WebSocket. Its sequence is a text, the one of an update is a number."""
+        return {
+            "jsonrpc": "2.0",
+            "method": "snapshotOrderbook",
+            "params": {
+                "asks": [{"price": "67883.06", "quantity": "0.010917"}],
+                "bids": [{"price": "67679.55", "quantity": "0.000422"}],
+                "symbol": self.ex_trading_pair,
+                "timestamp": 1772170410000,
+                "sequence": str(sequence),
+            },
+        }
+
+    async def _receive(self, *messages: dict) -> list:
+        """Processes the messages. Returns the sequences of those that reach the order book, in their order."""
+        msg_queue = asyncio.Queue()
+        for message in messages:
+            if message["method"] == CONSTANTS.SNAPSHOT_EVENT_TYPE:
+                await self.data_source._parse_order_book_snapshot_message(message, msg_queue)
+            else:
+                await self.data_source._parse_order_book_diff_message(message, msg_queue)
+        return [msg_queue.get_nowait().update_id for _ in range(msg_queue.qsize())]
+
+    async def test_the_first_update_after_a_snapshot_may_skip_numbers(self):
+        mock_ws = AsyncMock(spec=WSAssistant)
+        self.data_source._ws_assistant = mock_ws
+
+        accepted = await self._receive(
+            self._make_snapshot_message(100), self._make_diff_message(105), self._make_diff_message(106))
+
+        self.assertEqual([100, 105, 106], accepted)
+        self.assertNotIn(self.trading_pair, self.data_source._reorder_buffer)
+        mock_ws.send.assert_not_called()
+
+    async def test_after_the_first_update_a_gap_is_a_gap(self):
+        mock_ws = AsyncMock(spec=WSAssistant)
+        self.data_source._ws_assistant = mock_ws
+        for first_update in (101, 105):
+            with self.subTest(first_update=first_update):
+                accepted = await self._receive(
+                    self._make_snapshot_message(100), self._make_diff_message(first_update),
+                    self._make_diff_message(first_update + 2))
+
+                # The update after the gap waits in the reorder buffer for the missing one.
+                self.assertEqual([100, first_update], accepted)
+                self.assertEqual([first_update + 2], list(self.data_source._reorder_buffer[self.trading_pair]))
+                accepted = await self._receive(self._make_diff_message(first_update + 1))
+                self.assertEqual([first_update + 1, first_update + 2], accepted)
+                mock_ws.send.assert_not_called()
+
+        # If it does not come, the order book is subscribed again.
+        self.assertEqual([], await self._receive(self._make_diff_message(110)))
+        self.data_source._reorder_timer_start[self.trading_pair] = time.time() - 3.0
+        self.assertEqual([], await self._receive(self._make_diff_message(111)))
+        self.assertEqual(2, mock_ws.send.call_count)
+        self.assertTrue(self.is_logged("WARNING", "ORDERBOOK_GAP_EVENT"))
+
+    async def test_an_update_from_before_the_snapshot_is_not_the_first_one(self):
+        accepted = await self._receive(
+            self._make_snapshot_message(100), self._make_diff_message(99), self._make_diff_message(100),
+            self._make_diff_message(104), self._make_diff_message(106))
+
+        self.assertEqual([100, 104], accepted)
+        self.assertEqual([106], list(self.data_source._reorder_buffer[self.trading_pair]))
+
+    async def test_the_first_update_after_the_snapshot_of_a_resync_may_skip_numbers_too(self):
+        self.data_source._ws_assistant = AsyncMock(spec=WSAssistant)
+        await self._receive(self._make_snapshot_message(100))
+        await self.data_source._handle_sequence_gap(self.trading_pair, 100, 105)
+        self.assertEqual([], await self._receive(self._make_diff_message(106)))  # the new snapshot is awaited
+
+        accepted = await self._receive(
+            self._make_snapshot_message(200), self._make_diff_message(207), self._make_diff_message(209))
+
+        self.assertEqual([200, 207], accepted)
+        self.assertEqual([209], list(self.data_source._reorder_buffer[self.trading_pair]))
+
+    async def test_updates_that_wait_when_a_snapshot_comes_keep_their_order(self):
+        # A number that seems to be skipped after the snapshot can be one that waits in the buffer.
+        accepted = await self._receive(
+            self._make_snapshot_message(100), self._make_diff_message(101), self._make_diff_message(104),
+            self._make_snapshot_message(102), self._make_diff_message(105), self._make_diff_message(103))
+
+        self.assertEqual([100, 101, 102, 103, 104, 105], accepted)
+
+    async def test_an_interruption_ends_the_wait_for_the_first_update(self):
+        await self._receive(self._make_snapshot_message(100))
+
+        await self.data_source._on_order_stream_interruption(None)
+
+        self.assertEqual(set(), self.data_source._awaiting_first_update)

@@ -76,51 +76,34 @@ class TestPhase5CDynamicFees(IsolatedAsyncioWrapperTestCase):
         self.assertNotEqual(Decimal("0.003"), fee.percent)
 
     async def test_update_trading_fees_computes_from_trades(self):
-        """Phase 5C: _update_trading_fees should compute rates from trade history."""
-        mock_trades = [
-            {
-                "side": "Buy", "triggeredBy": "sell",  # maker
-                "fee": "0.002", "quantity": "10", "price": "0.1",
-            },
-            {
-                "side": "Sell", "triggeredBy": "sell",  # taker
-                "fee": "0.003", "quantity": "10", "price": "0.1",
-            },
-        ]
-        with patch.object(self.exchange, '_api_get', new_callable=AsyncMock, return_value=mock_trades):
+        """HB-5.2c: the rates are no longer computed from trades. GET /tradingfees names them, in percent."""
+        with patch.object(self.exchange, '_api_get', new_callable=AsyncMock,
+                          return_value={"makerFee": 0.2, "takerFee": 0.3}) as api_get:
             await self.exchange._update_trading_fees()
 
-        self.assertIn("maker_fee", self.exchange._trading_fees)
-        self.assertIn("taker_fee", self.exchange._trading_fees)
-        # maker: fee=0.002, notional=1.0 -> rate=0.002
-        self.assertEqual(Decimal("0.002"), self.exchange._trading_fees["maker_fee"])
-        # taker: fee=0.003, notional=1.0 -> rate=0.003
-        self.assertEqual(Decimal("0.003"), self.exchange._trading_fees["taker_fee"])
+        api_get.assert_awaited_once_with(path_url="/tradingfees", is_auth_required=True)
+        self.assertEqual(
+            {"maker_fee": Decimal("0.002"), "taker_fee": Decimal("0.003")}, self.exchange._trading_fees)
 
     async def test_update_trading_fees_skips_zero_fee_trades(self):
-        """Phase 5C: Trades with zero fee should be excluded from rate calculation."""
-        mock_trades = [
-            {
-                "side": "Buy", "triggeredBy": "sell",  # maker
-                "fee": "0.00000000", "quantity": "10", "price": "0.1",
-            },
-            {
-                "side": "Buy", "triggeredBy": "sell",  # maker
-                "fee": "0.001", "quantity": "10", "price": "0.1",
-            },
-        ]
-        with patch.object(self.exchange, '_api_get', new_callable=AsyncMock, return_value=mock_trades):
+        """HB-5.2c: there are no trades to skip. A rate of zero is one that the exchange names, so it is used."""
+        with patch.object(self.exchange, '_api_get', new_callable=AsyncMock,
+                          return_value={"makerFee": 0, "takerFee": 0.1}):
             await self.exchange._update_trading_fees()
 
-        # Only the non-zero trade should be used
-        self.assertEqual(Decimal("0.001"), self.exchange._trading_fees["maker_fee"])
+        self.assertEqual({"maker_fee": Decimal("0"), "taker_fee": Decimal("0.001")}, self.exchange._trading_fees)
+        fee = self.exchange._get_fee(
+            "BTC", "USDT", OrderType.LIMIT, TradeType.BUY, Decimal("1"), is_maker=True)
+        self.assertEqual(Decimal("0"), fee.percent)
 
     async def test_update_trading_fees_empty_history_keeps_empty_cache(self):
-        """Phase 5C: Empty trade history should not populate _trading_fees."""
-        with patch.object(self.exchange, '_api_get', new_callable=AsyncMock, return_value=[]):
-            await self.exchange._update_trading_fees()
+        """Phase 5C: an empty answer should not populate _trading_fees. HB-5.2c: it is the one of /tradingfees now."""
+        for answer in ([], {}, None, ""):
+            with self.subTest(answer=answer):
+                with patch.object(self.exchange, '_api_get', new_callable=AsyncMock, return_value=answer):
+                    await self.exchange._update_trading_fees()
 
-        self.assertEqual(0, len(self.exchange._trading_fees))
+                self.assertEqual(0, len(self.exchange._trading_fees))
 
     async def test_update_trading_fees_handles_api_error_gracefully(self):
         """Phase 5C: API errors should be caught without crashing."""
@@ -132,67 +115,43 @@ class TestPhase5CDynamicFees(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(0, len(self.exchange._trading_fees))
 
     async def test_update_trading_fees_averages_multiple_trades(self):
-        """Phase 5C: Multiple trades should be averaged per maker/taker category."""
-        mock_trades = [
-            {"side": "Buy", "triggeredBy": "sell", "fee": "0.002", "quantity": "10", "price": "0.1"},
-            {"side": "Sell", "triggeredBy": "buy", "fee": "0.004", "quantity": "10", "price": "0.1"},
-            # Two maker trades: rates 0.002 and 0.004 -> average 0.003
-        ]
-        with patch.object(self.exchange, '_api_get', new_callable=AsyncMock, return_value=mock_trades):
-            await self.exchange._update_trading_fees()
+        """HB-5.2c: nothing is averaged, the next answer replaces the rates. They can also come as text."""
+        for answer, maker_fee, taker_fee in (
+                ({"makerFee": 0.2, "takerFee": 0.4}, "0.002", "0.004"),
+                ({"makerFee": "0.15", "takerFee": "0.25"}, "0.0015", "0.0025")):
+            self.exchange._trading_fees_last_computed = 0
+            with patch.object(self.exchange, '_api_get', new_callable=AsyncMock, return_value=answer):
+                await self.exchange._update_trading_fees()
 
-        # Average of 0.002 and 0.004 = 0.003
-        self.assertEqual(Decimal("0.003"), self.exchange._trading_fees["maker_fee"])
+            self.assertEqual(
+                {"maker_fee": Decimal(maker_fee), "taker_fee": Decimal(taker_fee)}, self.exchange._trading_fees)
 
     async def test_update_trading_fees_skips_alternate_fee_asset_trades(self):
-        """All trades with alternateFeeAsset should be skipped, leaving _trading_fees empty."""
-        mock_trades = [
-            {
-                "side": "Buy", "triggeredBy": "sell",  # maker
-                "fee": "0.5", "quantity": "10", "price": "0.1",
-                "alternateFeeAsset": "NKYC", "alternateFee": "0.5",
-            },
-            {
-                "side": "Sell", "triggeredBy": "sell",  # taker
-                "fee": "0.5", "quantity": "10", "price": "0.1",
-                "alternateFeeAsset": "NKYC", "alternateFee": "0.5",
-            },
-        ]
+        """HB-5.2c: the asset of a fee plays no part any more. Rates that cannot be right leave _trading_fees empty."""
         self.exchange._trading_fees_last_computed = 0
-        with patch.object(self.exchange, '_api_get', new_callable=AsyncMock, return_value=mock_trades):
-            await self.exchange._update_trading_fees()
+        for rate in (None, "", "abc", "NaN", True, [], -0.1, 100, "Infinity"):
+            with self.subTest(rate=rate):
+                with patch.object(self.exchange, '_api_get', new_callable=AsyncMock,
+                                  return_value={"makerFee": rate, "takerFee": rate}):
+                    await self.exchange._update_trading_fees()
 
-        # All trades skipped — no fee rates computed
-        self.assertNotIn("maker_fee", self.exchange._trading_fees)
-        self.assertNotIn("taker_fee", self.exchange._trading_fees)
+                self.assertNotIn("maker_fee", self.exchange._trading_fees)
+                self.assertNotIn("taker_fee", self.exchange._trading_fees)
 
     async def test_update_trading_fees_mixed_normal_and_alternate_trades(self):
-        """Only normal trades should be used; alternate-fee trades are skipped."""
-        mock_trades = [
-            {
-                "side": "Buy", "triggeredBy": "sell",  # maker — normal
-                "fee": "0.002", "quantity": "10", "price": "0.1",
-            },
-            {
-                "side": "Buy", "triggeredBy": "sell",  # maker — alternate fee (skipped)
-                "fee": "0.5", "quantity": "10", "price": "0.1",
-                "alternateFeeAsset": "NKYC", "alternateFee": "0.5",
-            },
-            {
-                "side": "Sell", "triggeredBy": "sell",  # taker — normal
-                "fee": "0.003", "quantity": "10", "price": "0.1",
-            },
-        ]
+        """HB-5.2c: an answer with one good rate is not used in part."""
         self.exchange._trading_fees_last_computed = 0
-        with patch.object(self.exchange, '_api_get', new_callable=AsyncMock, return_value=mock_trades):
-            await self.exchange._update_trading_fees()
+        for answer in ({"makerFee": 0.2}, {"takerFee": 0.2}, {"makerFee": 0.2, "takerFee": None},
+                       {"makerFee": "abc", "takerFee": 0.2}):
+            with self.subTest(answer=answer):
+                with patch.object(self.exchange, '_api_get', new_callable=AsyncMock, return_value=answer):
+                    await self.exchange._update_trading_fees()
 
-        # Only normal trades used
-        self.assertEqual(Decimal("0.002"), self.exchange._trading_fees["maker_fee"])
-        self.assertEqual(Decimal("0.003"), self.exchange._trading_fees["taker_fee"])
+                self.assertEqual({}, self.exchange._trading_fees)
 
     async def test_update_trading_fees_all_alternate_trades_preserves_existing_cache(self):
-        """If all trades have alternateFeeAsset, existing cached fees should be preserved."""
+        """The last known rates should be preserved when there are no new ones. HB-5.2c: that is when /tradingfees fails or
+        its answer cannot be used."""
         # Pre-populate cache
         self.exchange._trading_fees = {
             "maker_fee": Decimal("0.001"),
@@ -200,16 +159,13 @@ class TestPhase5CDynamicFees(IsolatedAsyncioWrapperTestCase):
         }
         self.exchange._trading_fees_last_computed = 0
 
-        mock_trades = [
-            {
-                "side": "Buy", "triggeredBy": "sell",
-                "fee": "0.5", "quantity": "10", "price": "0.1",
-                "alternateFeeAsset": "NKYC", "alternateFee": "0.5",
-            },
-        ]
-        with patch.object(self.exchange, '_api_get', new_callable=AsyncMock, return_value=mock_trades):
-            await self.exchange._update_trading_fees()
+        for answers in ([{"makerFee": None, "takerFee": None}], [{"error": {"code": 500, "message": "error"}}],
+                        [IOError("HTTP status is 503")]):
+            with self.subTest(answers=answers):
+                with patch.object(self.exchange, '_api_get', new_callable=AsyncMock, side_effect=answers) as api_get:
+                    await self.exchange._update_trading_fees()
 
-        # Original cached values should still be there
-        self.assertEqual(Decimal("0.001"), self.exchange._trading_fees["maker_fee"])
-        self.assertEqual(Decimal("0.002"), self.exchange._trading_fees["taker_fee"])
+                self.assertEqual(1, api_get.await_count)
+                # Original cached values should still be there
+                self.assertEqual(Decimal("0.001"), self.exchange._trading_fees["maker_fee"])
+                self.assertEqual(Decimal("0.002"), self.exchange._trading_fees["taker_fee"])

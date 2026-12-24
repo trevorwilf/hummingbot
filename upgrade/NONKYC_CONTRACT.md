@@ -83,12 +83,14 @@ Login errors: 10001, 1004, 1002, 1034, 1029 (too many attempts), 503.
 - Whether an order can expire or be removed by the exchange without a cancel request (no expiry field was
   seen; that is not proof that orders never expire).
 - Order types beyond limit and market: post-only and other time-in-force values.
-- The exact response to cancelling an order that is already filled, already cancelled or unknown.
+- The exact response to cancelling an order that is already filled or already cancelled. The description has code 20002 for
+  one that is "not found or not cancellable yet".
 - The exact response to creating an order whose `userProvidedId` was already used.
 - Whether the response to creating an order repeats its `userProvidedId`. The connector does not compare it.
 - The unit of the quantity of a market buy: base or quote asset.
-- Whether the trade history endpoint can be filtered by order id.
-- Rate limits and the response returned when one is exceeded.
+- The numbers of the rate limits. The responses are published (HTTP 429 with `Retry-After`, code 1034), but neither was seen
+  live, and neither was the form of `Retry-After`. The connector takes seconds and a date.
+- How long a key stays blocked after code 1034. The five minutes of the connector are the owner's.
 - Behaviour of the user websocket stream after a server-side disconnect: whether missed events are replayed.
 - Whether fees are always charged in the quote asset on these pairs. The 500 rows of 2026-12-24 had no alternate
   fee asset, which is no proof.

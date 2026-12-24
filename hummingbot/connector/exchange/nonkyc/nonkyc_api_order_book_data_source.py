@@ -1,6 +1,6 @@
 import asyncio
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS, nonkyc_web_utils as web_utils
 from hummingbot.connector.exchange.nonkyc.nonkyc_order_book import NonkycOrderBook
@@ -40,6 +40,8 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
         self._domain = domain
         self._api_factory = api_factory
         self._last_sequence: Dict[str, int] = {}
+        # Pairs whose snapshot has come, but no update after it yet. That one may skip numbers (upgrade/NONKYC_CONTRACT.md).
+        self._awaiting_first_update: Set[str] = set()
         self._ws_request_id: int = 0  # JSON-RPC 2.0 request id counter
         self._stream_generation: int = 0
         self._resync_pending: Dict[str, bool] = {}
@@ -204,10 +206,16 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
             if sequence <= last_seq:
                 return
 
+            # The first update after a snapshot may skip numbers. If updates of before the snapshot are still waiting in
+            # the buffer, a skipped number can be one of them, so the sequence is checked as always then.
+            may_skip_numbers = (trading_pair in self._awaiting_first_update
+                                and trading_pair not in self._reorder_buffer)
+
             # Contiguous — apply immediately
-            if sequence == last_seq + 1 or last_seq == 0:
+            if sequence == last_seq + 1 or last_seq == 0 or may_skip_numbers:
                 if self._stream_generation != gen_before:
                     return
+                self._awaiting_first_update.discard(trading_pair)
                 self._last_sequence[trading_pair] = sequence
                 self._last_diff_timestamp[trading_pair] = time.time()
                 order_book_message: OrderBookMessage = NonkycOrderBook.diff_message_from_exchange(
@@ -308,6 +316,7 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
         self._resync_pending[trading_pair] = True
         self._resync_pending_since[trading_pair] = time.time()
         self._last_sequence.pop(trading_pair, None)
+        self._awaiting_first_update.discard(trading_pair)
 
         try:
             if self._ws_assistant is None:
@@ -387,6 +396,7 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
 
             # Set the sequence from the WS snapshot — this is the correct number space
             self._last_sequence[trading_pair] = sequence
+            self._awaiting_first_update.add(trading_pair)
 
             snapshot_msg: OrderBookMessage = NonkycOrderBook.snapshot_message_from_exchange(
                 params, time.time(), metadata={"trading_pair": trading_pair})
@@ -409,6 +419,7 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
     async def _on_order_stream_interruption(self, websocket_assistant: Optional[WSAssistant] = None):
         self._stream_generation += 1
         self._last_sequence.clear()
+        self._awaiting_first_update.clear()
         self._last_diff_timestamp.clear()
         self._resync_pending.clear()
         self._resync_pending_since.clear()
@@ -523,6 +534,7 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
             self.remove_trading_pair(trading_pair)
             # Clean up sequence tracking
             self._last_sequence.pop(trading_pair, None)
+            self._awaiting_first_update.discard(trading_pair)
 
             self.logger().info(f"Unsubscribed from {trading_pair} order book and trade channels")
             return True
