@@ -2,7 +2,8 @@
 
 NKC-1: the "UNKNOWN" exchange-order-id sentinel (ambiguous 503 on createorder) must not poison
        the REST status poll (falls back to the client id — /getorder accepts the userProvidedId
-       as a path segment, live-verified 2026-07-14), must be repairable by later WS/REST updates,
+       as a path segment, live-verified 2026-07-14, and so does /getorderwithtrades, which the
+       connector asks since HB-5.2c), must be repairable by later WS/REST updates,
        and must never key the bulk fill map (fills for a sentinel order still attach).
 NKC-4: a REST /balances snapshot requested BEFORE a local pre-adjust hold was applied must not
        clobber the fresher hold (LOG-3 race).
@@ -32,22 +33,33 @@ SYMBOLS = {
 }
 
 
-def _getorder_response(exchange_id, client_id, status="Active"):
+def _getorder_response(exchange_id, client_id, status="Active", trades=()):
+    """The answer of /getorderwithtrades. HB-5.2c: the connector asks for an order only there."""
     return {
         "id": exchange_id,
         "userProvidedId": client_id,
-        "symbol": "BTC/USDT",
+        "market": {"id": "m-1", "symbol": "BTC/USDT"},
         "side": "sell",
         "status": status,
         "type": "limit",
         "quantity": "1",
         "price": "100",
-        "executedQuantity": "0",
-        "remainQuantity": "1",
+        "executedQuantity": str(sum(Decimal(trade["quantity"]) for trade in trades)),
+        "remainQuantity": str(1 - sum(Decimal(trade["quantity"]) for trade in trades)),
         "isActive": status == "Active",
         "createdAt": 1700000000000,
         "updatedAt": 1700000000000,
+        "trades": [
+            {"id": trade["id"], "side": trade["side"], "triggeredBy": trade["triggeredBy"], "price": trade["price"],
+             "quantity": trade["quantity"], "fee": trade["fee"], "totalWithFee": "100.1", "alternateFeeAsset": None,
+             "alternateFee": None, "createdAt": trade["timestamp"], "updatedAt": trade["timestamp"]}
+            for trade in trades],
     }
+
+
+def _order_not_found():
+    return IOError('Error executing request GET https://exchange.test/api/v2. HTTP status is 400. '
+                   'Error: {"error": {"code": 20002, "message": "Order not found"}}')
 
 
 def _trade(tid, orderid, symbol="BTC/USDT", side="Sell", price="100", qty="1"):
@@ -90,12 +102,14 @@ class _Base(unittest.TestCase):
 class TestSentinelStatusPoll(_Base):
 
     def test_sentinel_status_poll_queries_by_client_id_and_repairs(self):
-        order = self._track("c-1", NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID)
+        """HB-5.2c: the request goes to /getorderwithtrades instead of /getorder."""
+        order =self._track("c-1", NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID)
         api = AsyncMock(return_value=_getorder_response("EX-1", "c-1"))
         with patch.object(self.ex, "_api_get", new=api):
             update = self._run(self.ex._request_order_status(order))
 
-        self.assertEqual(f"{CONSTANTS.ORDER_INFO_PATH_URL}/c-1",
+        self.assertEqual(1, api.await_count)
+        self.assertEqual(f"{CONSTANTS.ORDER_WITH_TRADES_PATH_URL}/c-1",
                          api.call_args.kwargs["path_url"])
         self.assertEqual(OrderState.OPEN, update.new_state)  # live "Active" spelling maps
         self.assertEqual("EX-1", update.exchange_order_id)
@@ -103,14 +117,14 @@ class TestSentinelStatusPoll(_Base):
         self.assertEqual("EX-1", order.exchange_order_id)
 
     def test_sentinel_status_poll_never_hits_getorder_unknown(self):
+        """HB-5.2c: the same for /getorderwithtrades, which the connector asks now."""
         # Would-have-caught: pre-fix the poll hit /getorder/UNKNOWN -> 400/20002 -> the
         # not-found counter falsely marked a LIVE order LOST/FAILED.
         order = self._track("c-2", NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID)
 
         def fake_api(path_url, **kwargs):
             if path_url.endswith(f"/{NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID}"):
-                raise IOError(f"Error: {CONSTANTS.ORDER_NOT_EXIST_ERROR_CODE} "
-                              f"{CONSTANTS.ORDER_NOT_EXIST_MESSAGE}")
+                raise _order_not_found()
             return _getorder_response("EX-2", "c-2")
 
         with patch.object(self.ex, "_api_get", new=AsyncMock(side_effect=fake_api)):
@@ -118,13 +132,16 @@ class TestSentinelStatusPoll(_Base):
         self.assertEqual(OrderState.OPEN, update.new_state)
 
     def test_real_exchange_id_still_preferred(self):
+        """HB-5.2c: the request goes to /getorderwithtrades, and the trades in its answer are recorded."""
         order = self._track("c-3", "EX-3")
-        api = AsyncMock(return_value=_getorder_response("EX-3", "c-3", status="Filled"))
+        api = AsyncMock(return_value=_getorder_response(
+            "EX-3", "c-3", status="Filled", trades=[_trade("t-3", "EX-3")]))
         with patch.object(self.ex, "_api_get", new=api):
             update = self._run(self.ex._request_order_status(order))
-        self.assertEqual(f"{CONSTANTS.ORDER_INFO_PATH_URL}/EX-3",
+        self.assertEqual(f"{CONSTANTS.ORDER_WITH_TRADES_PATH_URL}/EX-3",
                          api.call_args.kwargs["path_url"])
         self.assertEqual(OrderState.FILLED, update.new_state)
+        self.assertEqual(["t-3"], list(order.order_fills))
 
 
 # =========================================================================
@@ -174,18 +191,22 @@ class TestSentinelRepair(_Base):
 class TestBulkFillPoll(_Base):
 
     def test_fills_for_sentinel_order_still_attach(self):
+        """HB-5.2c: the bulk poll no longer asks for the exchange id. The status poll of the same cycle asks for the
+        order by its client id, and the fills come with the answer."""
         order = self._track("c-1", NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID)
+        trade = _trade("t-77", "EX-77")
 
         def fake_api(path_url, params=None, **kwargs):
-            if path_url.startswith(f"{CONSTANTS.ORDER_INFO_PATH_URL}/"):
-                self.assertTrue(path_url.endswith("/c-1"))  # resolved by CLIENT id
-                return _getorder_response("EX-77", "c-1")
+            if path_url.startswith(f"{CONSTANTS.ORDER_WITH_TRADES_PATH_URL}/"):
+                self.assertTrue(path_url.endswith("/c-1"))  # asked for by CLIENT id
+                return _getorder_response("EX-77", "c-1", trades=[trade])
             if path_url == CONSTANTS.ACCOUNT_TRADES_PATH_URL:
-                return [_trade("t-77", "EX-77")]
+                return [trade]
             raise AssertionError(f"unexpected path {path_url}")
 
         with patch.object(self.ex, "_api_get", new=AsyncMock(side_effect=fake_api)):
             self._run(self.ex._update_order_fills_from_trades())
+            self._run(self.ex._update_order_status())
         self._run(asyncio.sleep(0.05))
 
         self.assertEqual("EX-77", order.exchange_order_id)  # repaired
@@ -193,17 +214,19 @@ class TestBulkFillPoll(_Base):
         self.assertTrue(self.ex._is_trade_processed("t-77"))
 
     def test_unresolvable_sentinel_never_keys_the_map(self):
-        # /getorder fails (placement outcome still unknown): the cycle must complete, the
+        """HB-5.2c: the status poll asks for the order, and no longer the bulk poll."""
+        # The exchange does not find it (placement outcome still unknown): the cycle must complete, the
         # sentinel order must not swallow any trade, and nothing may crash.
         order = self._track("c-2", NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID)
 
         def fake_api(path_url, params=None, **kwargs):
-            if path_url.startswith(f"{CONSTANTS.ORDER_INFO_PATH_URL}/"):
-                raise IOError("Error: 20002 Order not found")
-            return [_trade("t-88", "EX-88")]
+            if path_url.startswith(f"{CONSTANTS.ORDER_WITH_TRADES_PATH_URL}/"):
+                raise _order_not_found()
+            return [_trade("t-88", "EX-88")] if path_url == CONSTANTS.ACCOUNT_TRADES_PATH_URL else []
 
         with patch.object(self.ex, "_api_get", new=AsyncMock(side_effect=fake_api)):
             self._run(self.ex._update_order_fills_from_trades())
+            self._run(self.ex._update_order_status())
         self._run(asyncio.sleep(0.05))
 
         self.assertEqual(NonkycExchange.UNKNOWN_EXCHANGE_ORDER_ID, order.exchange_order_id)
@@ -312,13 +335,18 @@ class TestMarketBuyPreAdjust(_Base):
         exchange._balance_settling = False
         exchange._balance_settle_start = 0.0
         exchange._BALANCE_SETTLE_TIMEOUT = 15.0
-        exchange._nonce_error_cooldown_until = 0.0
         exchange._last_server_disconnect_time = 0.0
         exchange._SERVER_DISCONNECT_BACKOFF = 10.0
         exchange.estimate_fee_pct = MagicMock(return_value=0.0)
         exchange.logger = MagicMock(return_value=MagicMock())
         exchange._place_order_and_process_update = (
             NonkycExchange._place_order_and_process_update.__get__(exchange, NonkycExchange))
+        exchange._new_creation_hold = NonkycExchange._new_creation_hold.__get__(exchange, NonkycExchange)
+        exchange._creations_in_progress = {}
+        exchange._missing_balances = {}
+        exchange._balance_requests = 0
+        exchange._outdated_balance_requests = {}
+        exchange._change_available_balance = NonkycExchange._change_available_balance.__get__(exchange, NonkycExchange)
         return exchange
 
     def _market_buy_order(self, price):

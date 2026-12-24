@@ -20,6 +20,7 @@ import hummingbot.connector.exchange.nonkyc.nonkyc_api_user_stream_data_source a
 import hummingbot.connector.exchange.nonkyc.nonkyc_exchange as exchange_module
 from hummingbot.connector.exchange.nonkyc.nonkyc_api_user_stream_data_source import NonkycAPIUserStreamDataSource
 from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
+from hummingbot.connector.exchange.nonkyc.nonkyc_web_utils import RequestGate
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 
@@ -80,10 +81,21 @@ class TestPlaceCancelTimeoutPath(unittest.TestCase):
         self.assertEqual("HBOT-T1", timeout_events[0].args[1]["order_id"])
 
     def test_place_cancel_success_path_unchanged(self):
+        """HB-5.2c: a cancel succeeds once the answer about the order itself says that it is cancelled."""
         async def mock_post(path_url, data, **kwargs):
-            return {"id": "CANCELLED"}
+            return {"success": True, "id": "EXCH-2"}
+
+        async def mock_get(path_url, **kwargs):
+            self.assertEqual("/getorderwithtrades/EXCH-2", path_url)
+            return {
+                "id": "EXCH-2", "userProvidedId": "HBOT-T2", "market": {"id": "m-1", "symbol": "BTC/USDT"},
+                "side": "buy", "type": "limit", "price": "50000", "quantity": "1", "executedQuantity": "0",
+                "remainQuantity": "1", "status": "Cancelled", "isActive": False, "createdAt": 1700000000000,
+                "updatedAt": 1700000100000, "trades": [],
+            }
 
         self.exchange._api_post = mock_post
+        self.exchange._api_get = mock_get
         order = InFlightOrder(
             client_order_id="HBOT-T2", exchange_order_id="EXCH-2",
             trading_pair="BTC-USDT", order_type=OrderType.LIMIT,
@@ -106,7 +118,7 @@ class TestWsAuthTimeoutRetry(unittest.TestCase):
         data_source = NonkycAPIUserStreamDataSource(
             auth=auth,
             trading_pairs=["BTC-USDT"],
-            connector=MagicMock(),
+            connector=MagicMock(_request_gate=RequestGate()),  # HB-5.2c: the login passes the gate
             api_factory=MagicMock(),
         )
         data_source._sleep = AsyncMock()  # skip the real backoff sleeps

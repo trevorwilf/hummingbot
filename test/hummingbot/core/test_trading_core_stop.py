@@ -1404,6 +1404,52 @@ class TradingCoreStopTests(IsolatedAsyncioWrapperTestCase):
         with self.start_that():
             self.assertTrue(await self.core.start_strategy("a_strategy"))
 
+    async def test_the_record_says_how_each_controller_has_booked_its_last_fills(self):
+        """HB-4.3. Another stop could not repair a booking that failed, so the stop is complete with that error."""
+        bookings = {
+            "ladder": {"result": "failed", "reason": "the disk is full", "unresolved_orders": []},
+            "other": {"result": "nothing_to_book", "reason": None, "unresolved_orders": []},
+        }
+        error = "Booking the last fills of ladder: the disk is full"
+        for does_the_hook_raise, errors in (
+                (False, [error]),
+                (True, ["The stop hook of the strategy: RuntimeError('no hook')", error]),
+        ):
+            with self.subTest(does_the_hook_raise=does_the_hook_raise):
+                self.start_bot()
+                self.strategy.controller_bookings = bookings
+                if does_the_hook_raise:
+                    self.strategy.on_stop.side_effect = RuntimeError("no hook")
+
+                self.assertEqual(not does_the_hook_raise, await self.core.shutdown())
+
+                self.assertEqual(
+                    fields(stop_complete=not does_the_hook_raise, bookings=bookings, errors=errors),
+                    self.core.stop_record.to_dict())
+
+    async def test_the_controllers_book_again_after_every_step_in_which_an_order_can_fill(self):
+        """HB-4.3. An error in that is in the record, and does not keep the bot from stopping."""
+        for error in (None, RuntimeError("no books")):
+            with self.subTest(error=error):
+                self.start_bot()
+
+                def book():
+                    self.step("book")
+                    if error is not None:
+                        raise error
+
+                self.strategy.book_late_fills.side_effect = book
+                self.strategy.stop_awaiting_late_fills.side_effect = lambda: self.step("nothing can fill")
+
+                self.assertTrue(await self.core.shutdown())
+
+                self.assertEqual(
+                    ["hook", "book", "cancel nonkyc", "OrderCancelledEvent", "OrderCancelledEvent", "book",
+                     "remove nonkyc", "closed nonkyc", "book", "clock", "recorder", "nothing can fill"], self.steps)
+                self.assertEqual(
+                    fields(errors=[] if error is None else [f"Booking what filled at last: {error!r}"]),
+                    self.core.stop_record.to_dict())
+
     async def test_a_stop_is_not_complete_if_the_strategy_or_the_clock_did_not_stop(self):
         """Another stop makes up for it. Before that, a start is refused."""
         def refuse_the_strategy(iterator):

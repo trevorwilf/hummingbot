@@ -3,7 +3,7 @@ Phase 3 — Connector Optimization Tests
 Run: python -m pytest test/hummingbot/connector/exchange/nonkyc/test_nonkyc_phase3_optimization.py -v
 
 Tests for:
-  Fix 1 (P1-1): _all_trade_updates_for_order with since parameter
+  Fix 1 (P1-1): _all_trade_updates_for_order (since HB-5.2c without a since parameter)
   Fix 2 (P2-4): _update_trading_fees TTL cache
   Fix 3 (P3-3): to_hb_order_type unknown type handling
   Fix 4 (P3-5): get_current_server_time ms normalization
@@ -21,8 +21,23 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
 
 
+def _order_with_trades(exchange_order_id, client_order_id, trades=()):
+    """The answer of /getorderwithtrades (upgrade/NONKYC_CONTRACT.md)."""
+    return {
+        "id": exchange_order_id, "userProvidedId": client_order_id, "market": {"id": "m-1", "symbol": "BTC/USDT"},
+        "side": "buy", "type": "limit", "price": "50000", "quantity": "1", "executedQuantity": "0",
+        "remainQuantity": "1", "status": "Active", "isActive": True, "createdAt": 1772395000000,
+        "updatedAt": 1772395200000, "trades": [
+            {"id": trade_id, "side": "buy", "triggeredBy": "sell", "price": price, "quantity": quantity, "fee": fee,
+             "totalWithFee": price, "alternateFeeAsset": None, "alternateFee": None, "createdAt": 1772395100000,
+             "updatedAt": 1772395100000}
+            for trade_id, quantity, price, fee in trades],
+    }
+
+
 class TestFix1TradeUpdatesSinceParam(LocalTestEventLoopWrapperTestCase):
-    """P1-1: _all_trade_updates_for_order should use 'since' parameter."""
+    """P1-1 made _all_trade_updates_for_order search the trades of the account with 'since'. HB-5.2c: there is no search
+    any more. The order is asked for, and all its trades come with the answer."""
 
     def setUp(self):
         super().setUp()
@@ -33,85 +48,59 @@ class TestFix1TradeUpdatesSinceParam(LocalTestEventLoopWrapperTestCase):
             trading_required=True,
         )
 
-    def test_since_param_included_when_creation_timestamp_set(self):
-        """Verify 'since' is passed to _api_get when order has creation_timestamp."""
+    def _assert_request_has_no_params(self, exchange_order_id, client_order_id, creation_timestamp):
         order = MagicMock(spec=InFlightOrder)
-        order.exchange_order_id = "abc123"
-        order.client_order_id = "HBOT-TEST-123"
+        order.exchange_order_id = exchange_order_id
+        order.client_order_id = client_order_id
         order.trading_pair = "BTC-USDT"
         order.trade_type = MagicMock()
-        order.creation_timestamp = 1772395000.0  # specific timestamp
-
-        captured_params = {}
+        order.creation_timestamp = creation_timestamp
+        requests = []
 
         async def mock_api_get(path_url, params=None, is_auth_required=False, **kwargs):
-            captured_params.update(params or {})
-            return []  # No trades
+            requests.append((path_url, params, is_auth_required))
+            return _order_with_trades(exchange_order_id, client_order_id)
 
         self.exchange._api_get = mock_api_get
 
-        async def mock_symbol(trading_pair):
-            return "BTC/USDT"
-
-        self.exchange.exchange_symbol_associated_to_pair = mock_symbol
-
-        asyncio.get_event_loop().run_until_complete(
+        result = asyncio.get_event_loop().run_until_complete(
             self.exchange._all_trade_updates_for_order(order)
         )
 
-        self.assertIn("since", captured_params,
-                       "'since' parameter should be included in API call")
-        since_val = int(captured_params["since"])
-        # Should be creation_timestamp - 60 seconds, in milliseconds
-        expected_min = int((order.creation_timestamp - 61) * 1e3)
-        expected_max = int((order.creation_timestamp) * 1e3)
-        self.assertGreaterEqual(since_val, expected_min)
-        self.assertLessEqual(since_val, expected_max)
+        self.assertEqual([], result)
+        self.assertEqual([(f"/getorderwithtrades/{exchange_order_id}", None, True)], requests)
+
+    def test_since_param_included_when_creation_timestamp_set(self):
+        """HB-5.2c: the request names the order, so it no longer has a 'since' from the creation time."""
+        self._assert_request_has_no_params("abc123", "HBOT-TEST-123", creation_timestamp=1772395000.0)
 
     def test_no_since_param_when_no_creation_timestamp(self):
-        """Without creation_timestamp, 'since' should not be in params."""
-        order = MagicMock(spec=InFlightOrder)
-        order.exchange_order_id = "def456"
-        order.client_order_id = "HBOT-TEST-456"
-        order.trading_pair = "BTC-USDT"
-        order.trade_type = MagicMock()
-        order.creation_timestamp = 0  # not set
-
-        captured_params = {}
-
-        async def mock_api_get(path_url, params=None, is_auth_required=False, **kwargs):
-            captured_params.update(params or {})
-            return []
-
-        self.exchange._api_get = mock_api_get
-        self.exchange.exchange_symbol_associated_to_pair = AsyncMock(return_value="BTC/USDT")
-
-        asyncio.get_event_loop().run_until_complete(
-            self.exchange._all_trade_updates_for_order(order)
-        )
-
-        self.assertNotIn("since", captured_params,
-                         "'since' should not be included when creation_timestamp is 0")
+        """Without creation_timestamp, 'since' should not be in params. HB-5.2c: the request is the same for them."""
+        self._assert_request_has_no_params("def456", "HBOT-TEST-456", creation_timestamp=0)
 
     def test_filters_by_exchange_order_id(self):
-        """Verify trades are filtered by exchange_order_id after fetch."""
-        order = MagicMock(spec=InFlightOrder)
+        """No trade of another order may be returned. HB-5.2c: the trades come with their order, so an answer that names
+        another order is not used at all."""
+        order =MagicMock(spec=InFlightOrder)
         order.exchange_order_id = "target_order_id"
         order.client_order_id = "HBOT-TEST-789"
         order.trading_pair = "BTC-USDT"
         order.trade_type = MagicMock()
+        order.order_type = OrderType.LIMIT
+        order.amount = Decimal("1")
+        order.executed_amount_base = Decimal("0")
+        order.order_fills = {}
         order.creation_timestamp = 1772395000.0
 
-        mock_trades = [
-            {"id": "t1", "orderid": "target_order_id", "quantity": "0.001",
-             "price": "50000", "fee": "0.1", "timestamp": 1772395100000},
-            {"id": "t2", "orderid": "other_order_id", "quantity": "0.005",
-             "price": "51000", "fee": "0.5", "timestamp": 1772395200000},
-        ]
+        self.exchange._api_get = AsyncMock(return_value=_order_with_trades(
+            "other_order_id", "HBOT-TEST-other", trades=[("t2", "0.005", "51000", "0.5")]))
+        with self.assertRaises(ValueError):
+            asyncio.get_event_loop().run_until_complete(
+                self.exchange._all_trade_updates_for_order(order)
+            )
 
-        self.exchange._api_get = AsyncMock(return_value=mock_trades)
-        self.exchange.exchange_symbol_associated_to_pair = AsyncMock(return_value="BTC/USDT")
-
+        self.exchange._api_get = AsyncMock(return_value=_order_with_trades(
+            "target_order_id", "HBOT-TEST-789", trades=[("t1", "0.001", "50000", "0.1")]))
         result = asyncio.get_event_loop().run_until_complete(
             self.exchange._all_trade_updates_for_order(order)
         )
@@ -120,18 +109,21 @@ class TestFix1TradeUpdatesSinceParam(LocalTestEventLoopWrapperTestCase):
         self.assertEqual(result[0].trade_id, "t1")
 
     def test_no_exchange_order_id_returns_empty(self):
-        """If exchange_order_id is None, return empty list."""
+        """If exchange_order_id is None, return empty list. HB-5.2c: only if the order has no trades. It is asked for by
+        its client order id then."""
         order = MagicMock(spec=InFlightOrder)
         order.exchange_order_id = None
         order.client_order_id = "HBOT-TEST-none"
         order.trading_pair = "BTC-USDT"
         order.trade_type = MagicMock()
         order.creation_timestamp = 1772395000.0
+        self.exchange._api_get = AsyncMock(return_value=_order_with_trades("ghi789", "HBOT-TEST-none"))
 
         result = asyncio.get_event_loop().run_until_complete(
             self.exchange._all_trade_updates_for_order(order)
         )
         self.assertEqual(len(result), 0)
+        self.assertEqual("/getorderwithtrades/HBOT-TEST-none", self.exchange._api_get.await_args.kwargs["path_url"])
 
 
 class TestFix2TradingFeesTTLCache(LocalTestEventLoopWrapperTestCase):
@@ -181,7 +173,7 @@ class TestFix2TradingFeesTTLCache(LocalTestEventLoopWrapperTestCase):
         self.assertFalse(api_called, "API should not be called when cache is fresh")
 
     def test_cache_refreshes_when_expired(self):
-        """If cache is older than TTL, _update_trading_fees should fetch new data."""
+        """If cache is older than TTL, _update_trading_fees should fetch new data. HB-5.2c: from /tradingfees."""
         self.exchange._trading_fees = {"maker_fee": Decimal("0.002")}
         # Set last computed to 2 hours ago
         self.exchange._trading_fees_last_computed = time.time() - 7200
@@ -193,10 +185,7 @@ class TestFix2TradingFeesTTLCache(LocalTestEventLoopWrapperTestCase):
         async def mock_api_get(*args, **kwargs):
             nonlocal api_called
             api_called = True
-            return [
-                {"fee": "0.1", "quantity": "1", "price": "50000",
-                 "side": "Buy", "triggeredBy": "sell"}
-            ]
+            return {"makerFee": 0.1, "takerFee": 0.3}
 
         self.exchange._api_get = mock_api_get
 
@@ -205,9 +194,10 @@ class TestFix2TradingFeesTTLCache(LocalTestEventLoopWrapperTestCase):
         )
 
         self.assertTrue(api_called, "API should be called when cache is expired")
+        self.assertEqual({"maker_fee": Decimal("0.001"), "taker_fee": Decimal("0.003")}, self.exchange._trading_fees)
 
     def test_empty_cache_triggers_fetch(self):
-        """If no fees cached at all, should fetch."""
+        """If no fees cached at all, should fetch. HB-5.2c: from /tradingfees."""
         self.exchange._trading_fees = {}
         self.exchange._trading_fees_last_computed = 0.0
         self.exchange._time_synchronizer = MagicMock()
@@ -218,7 +208,7 @@ class TestFix2TradingFeesTTLCache(LocalTestEventLoopWrapperTestCase):
         async def mock_api_get(*args, **kwargs):
             nonlocal api_called
             api_called = True
-            return []
+            return {"makerFee": 0.2, "takerFee": 0.2}
 
         self.exchange._api_get = mock_api_get
 
@@ -227,6 +217,7 @@ class TestFix2TradingFeesTTLCache(LocalTestEventLoopWrapperTestCase):
         )
 
         self.assertTrue(api_called, "API should be called when cache is empty")
+        self.assertEqual({"maker_fee": Decimal("0.002"), "taker_fee": Decimal("0.002")}, self.exchange._trading_fees)
 
 
 class TestFix3UnknownOrderType(unittest.TestCase):

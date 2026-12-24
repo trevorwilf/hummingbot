@@ -47,9 +47,11 @@ Rate oracle source: `hummingbot/core/rate_oracle/sources/nonkyc_rate_source.py`
 - Maker/taker classification uses the `triggeredBy` field from trade history
 
 ### Private WebSocket Methods
-- `subscribeReports` -- order lifecycle events (documented)
-- `subscribeBalances` -- real-time balance updates (**undocumented** -- may change without notice;
-  connector falls back to REST balance polling if unavailable)
+- `subscribeReports` -- order lifecycle events
+- `subscribeBalances` -- real-time balance updates (the connector falls back to REST balance polling if
+  they are unavailable)
+
+Both are in the description of the API that NonKYC published on 2026-12-04.
 
 ### Balance Fields
 - `available` = free for new orders
@@ -58,11 +60,14 @@ Rate oracle source: `hummingbot/core/rate_oracle/sources/nonkyc_rate_source.py`
 
 ### Fee System
 - Default: 0.15% maker, 0.15% taker (from `nonkyc_utils.DEFAULT_FEES`)
-- Dynamic: computed from actual trade history via `_update_trading_fees`
+- The rates of the account come from `GET /tradingfees` (in percent) via `_update_trading_fees`. If that fails,
+  the last known rates stay, or the defaults if there are none yet
 - Supports `alternateFeeAsset` for future fee-token discounts
 
 ### Rate Limits
-- **Estimated values** -- NonKYC does not publish rate limit documentation
+- **Estimated values** -- NonKYC publishes no numbers
+- After HTTP 429 the requests wait as long as `Retry-After` says. After code 1034 (the key is blocked for a
+  while) only cancellations are sent for five minutes, and one request per minute for the status of an order
 - See `nonkyc_constants.py` for tuning guidance
 
 ## Known Limitations

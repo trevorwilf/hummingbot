@@ -4,6 +4,10 @@ Tests for expert review fixes (Phase 1 fixes 1.5, 1.6, 1.7).
 import asyncio
 import unittest
 from decimal import Decimal
+from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_timesync_classifier import (
+    answer_with_error,
+    assert_sent_once_and_without_a_pause,
+)
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch, create_autospec
 
 from bidict import bidict
@@ -216,6 +220,7 @@ class TestWsAuthTimeout(unittest.TestCase):
             NonkycAPIUserStreamDataSource,
         )
         from hummingbot.connector.exchange.nonkyc.nonkyc_auth import NonkycAuth
+        from hummingbot.connector.exchange.nonkyc.nonkyc_web_utils import RequestGate
 
         mock_auth = MagicMock(spec=NonkycAuth)
         mock_auth.generate_ws_authentication_message.return_value = {
@@ -227,7 +232,7 @@ class TestWsAuthTimeout(unittest.TestCase):
         data_source = NonkycAPIUserStreamDataSource(
             auth=mock_auth,
             trading_pairs=["BTC-USDT"],
-            connector=MagicMock(),
+            connector=MagicMock(_request_gate=RequestGate()),  # HB-5.2c: the login passes the gate
             api_factory=MagicMock(),
         )
         # Custom fake WS that blocks forever — avoids AsyncMock RuntimeWarning
@@ -251,37 +256,29 @@ class TestWsAuthTimeout(unittest.TestCase):
 
 
 class TestTimeSyncClassifier(unittest.TestCase):
-    """Phase 5: Time-sync classifier should only match time-related errors."""
+    """Phase 5: Time-sync classifier should only match time-related errors. HB-5.2c: it matches none any more."""
 
-    def setUp(self):
-        self.exchange = NonkycExchange(
-            nonkyc_api_key="test",
-            nonkyc_api_secret="test",
-            trading_pairs=["BTC-USDT"],
-            trading_required=False,
-        )
+    def _assert_sent_once(self, *texts):
+        for text in texts:
+            for status in (400, 401, 403, 500):
+                with self.subTest(text=text, status=status):
+                    exchange = NonkycExchange(
+                        nonkyc_api_key="test",
+                        nonkyc_api_secret="test",
+                        trading_pairs=["BTC-USDT"],
+                        trading_required=False,
+                    )
+                    assert_sent_once_and_without_a_pause(self, exchange, answer_with_error(status, text))
 
     def test_time_sync_classifier_matches_nonce_errors(self):
-        """Time-sync classifier triggers on nonce/timestamp errors."""
-        self.assertTrue(self.exchange._is_request_exception_related_to_time_synchronizer(
-            Exception("Invalid nonce value")))
-        self.assertTrue(self.exchange._is_request_exception_related_to_time_synchronizer(
-            Exception("Timestamp out of range")))
-        self.assertTrue(self.exchange._is_request_exception_related_to_time_synchronizer(
-            Exception("Server time drift detected")))
-        self.assertTrue(self.exchange._is_request_exception_related_to_time_synchronizer(
-            Exception("Clock skew too large")))
+        """HB-5.2c: errors about the nonce or the time do not trigger it any more. A creation is sent only once."""
+        self._assert_sent_once(
+            "Invalid nonce value", "Timestamp out of range", "Server time drift detected", "Clock skew too large")
 
     def test_time_sync_classifier_rejects_generic_auth_errors(self):
-        """Time-sync classifier does NOT trigger on generic auth/permissions errors."""
-        self.assertFalse(self.exchange._is_request_exception_related_to_time_synchronizer(
-            Exception("Unauthorized: invalid API key")))
-        self.assertFalse(self.exchange._is_request_exception_related_to_time_synchronizer(
-            Exception("Insufficient permissions")))
-        self.assertFalse(self.exchange._is_request_exception_related_to_time_synchronizer(
-            Exception("Forbidden")))
-        self.assertFalse(self.exchange._is_request_exception_related_to_time_synchronizer(
-            Exception("Invalid signature")))
+        """Time-sync classifier does NOT trigger on generic auth/permissions errors. HB-5.2c: seen from the requests."""
+        self._assert_sent_once(
+            "Unauthorized: invalid API key", "Insufficient permissions", "Forbidden", "Invalid signature")
 
 
 class TestOrderBookDepthAlignment(unittest.TestCase):

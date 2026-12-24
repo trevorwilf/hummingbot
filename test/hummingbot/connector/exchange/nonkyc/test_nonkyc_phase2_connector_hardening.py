@@ -3,15 +3,20 @@ Tests for NonKYC connector hardening Phase 2:
   - Post-reconnect order reconciliation
   - Balance settling waits for orders
   - Large balance mismatch recheck
-  - Nonce cooldown
+  - Nonce cooldown (removed by HB-5.2c)
   - Cancel timeout
   - Server disconnect backoff
   - Normal operation unaffected
 """
 import asyncio
+import json
 import time
 import unittest
 from decimal import Decimal
+from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_timesync_classifier import (
+    answer_with_error,
+    assert_sent_once_and_without_a_pause,
+)
 from test.isolated_asyncio_wrapper_test_case import LocalTestEventLoopWrapperTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -73,25 +78,21 @@ class TestBalanceSettlingWaitsForOrders(_BaseHardeningTest):
 
 
 class TestNonceCooldown(_BaseHardeningTest):
-    """Fix 4: Nonce error triggers REST cooldown."""
+    """Fix 4 held back the orders for two seconds after an error about the nonce. HB-5.2c has removed that: what the
+    exchange writes is a text, and no text holds back an order."""
 
     def test_nonce_error_sets_cooldown(self):
-        self.exchange._on_nonce_error_detected()
-        self.assertGreater(self.exchange._nonce_error_cooldown_until, time.time())
+        """HB-5.2c: a refusal because of the nonce starts no pause any more."""
+        refusal = json.dumps({"error": {"code": 10001, "message": "Bad Nonce"}})
+        assert_sent_once_and_without_a_pause(self, self.exchange, answer_with_error(400, refusal))
 
     def test_cooldown_expires_after_2s(self):
-        self.exchange._on_nonce_error_detected()
-        # Should expire within ~2.5 seconds from now
-        self.assertLess(self.exchange._nonce_error_cooldown_until, time.time() + 3.0)
+        """HB-5.2c: there is no pause that has to expire, also not if nobody knows what became of the first order."""
+        assert_sent_once_and_without_a_pause(self, self.exchange, answer_with_error(500, "Bad Nonce"))
 
     def test_time_sync_error_triggers_nonce_cooldown(self):
-        """_is_request_exception_related_to_time_synchronizer should trigger nonce cooldown."""
-        before = self.exchange._nonce_error_cooldown_until
-        result = self.exchange._is_request_exception_related_to_time_synchronizer(
-            Exception("HTTP 401: Bad Nonce")
-        )
-        self.assertTrue(result)
-        self.assertGreater(self.exchange._nonce_error_cooldown_until, before)
+        """HB-5.2c: such an error is not taken for one of the clock any more, so it triggers nothing."""
+        assert_sent_once_and_without_a_pause(self, self.exchange, answer_with_error(401, "Bad Nonce"))
 
 
 class TestCancelTimeout(_BaseHardeningTest):
@@ -116,7 +117,10 @@ class TestServerDisconnectBackoff(_BaseHardeningTest):
         self.assertEqual(self.exchange._SERVER_DISCONNECT_BACKOFF, 10.0)
 
     def test_disconnect_recorded_in_on_order_failure(self):
-        """ServerDisconnectedError in _on_order_failure should record timestamp."""
+        """ServerDisconnectedError in _on_order_failure should record timestamp. HB-5.2c: the type of the error decides.
+        The text can also be that of an answer of the exchange, and no text of an answer holds the next order back."""
+        from aiohttp import ServerDisconnectedError
+
         from hummingbot.core.data_type.common import OrderType, TradeType
         before = self.exchange._last_server_disconnect_time
         self.exchange._on_order_failure(
@@ -126,7 +130,7 @@ class TestServerDisconnectBackoff(_BaseHardeningTest):
             trade_type=TradeType.BUY,
             order_type=OrderType.LIMIT,
             price=Decimal("50000"),
-            exception=Exception("ServerDisconnectedError: connection lost"),
+            exception=ServerDisconnectedError(),
         )
         self._run_queued_order_update()
         self.assertGreater(self.exchange._last_server_disconnect_time, before)
@@ -152,8 +156,8 @@ class TestNormalOperationUnaffected(_BaseHardeningTest):
     """Verify that all new gates are no-ops during normal operation."""
 
     def test_no_nonce_cooldown_normally(self):
-        self.assertEqual(self.exchange._nonce_error_cooldown_until, 0.0)
-        self.assertFalse(time.time() < self.exchange._nonce_error_cooldown_until)
+        """HB-5.2c: the pause after an error about the nonce is gone. Without any error no order waits either."""
+        assert_sent_once_and_without_a_pause(self, self.exchange, {"id": "EX-1", "createdAt": 1})
 
     def test_no_server_disconnect_backoff_normally(self):
         self.assertEqual(self.exchange._last_server_disconnect_time, 0.0)

@@ -24,10 +24,29 @@ from hummingbot.core.web_assistant.ws_assistant import WSAssistant
 
 
 # ============================================================================
-# Fix 1: _all_trade_updates_for_order uses 'since' parameter
+# Fix 1: _all_trade_updates_for_order
 # ============================================================================
+def _order_with_trades(exchange_order_id, client_order_id="HBOT-test", trades=()):
+    """The answer of /getorderwithtrades (upgrade/NONKYC_CONTRACT.md)."""
+    return {
+        "id": exchange_order_id, "userProvidedId": client_order_id, "market": {"id": "m-1", "symbol": "BTC/USDT"},
+        "side": "buy", "type": "limit", "price": "100.0", "quantity": "5", "executedQuantity": "0",
+        "remainQuantity": "5", "status": "Active", "isActive": True, "createdAt": 1700000000000,
+        "updatedAt": 1700000002000, "trades": list(trades),
+    }
+
+
+def _trade_of_order(trade_id, quantity, price, fee):
+    return {
+        "id": trade_id, "side": "buy", "triggeredBy": "sell", "price": price, "quantity": quantity, "fee": fee,
+        "totalWithFee": price, "alternateFeeAsset": None, "alternateFee": None, "createdAt": 1700000001000,
+        "updatedAt": 1700000001000,
+    }
+
+
 class TestFix1TradeQueryPagination(LocalTestEventLoopWrapperTestCase):
-    """Fix 1: _all_trade_updates_for_order should pass 'since' timestamp to limit query."""
+    """Fix 1 made _all_trade_updates_for_order limit its search through the trades of the account with 'since'. HB-5.2c:
+    there is no search any more. The order is asked for, and all its trades come with the answer."""
 
     def setUp(self):
         super().setUp()
@@ -38,69 +57,35 @@ class TestFix1TradeQueryPagination(LocalTestEventLoopWrapperTestCase):
             trading_required=True,
         )
 
-    def test_since_param_included_when_order_has_creation_timestamp(self):
-        """Orders with a creation_timestamp should add 'since' to the REST params."""
+    def _assert_the_order_is_asked_for(self, creation_timestamp):
         order = MagicMock(spec=InFlightOrder)
         order.exchange_order_id = "abc123"
         order.client_order_id = "HBOT-test"
         order.trading_pair = "BTC-USDT"
         order.trade_type = MagicMock()
-        order.creation_timestamp = 1700000000.0  # ~Nov 2023
+        order.creation_timestamp = creation_timestamp
+        self.exchange._api_get = AsyncMock(return_value=_order_with_trades("abc123"))
 
-        # Mock the API call to capture what params are sent
-        captured_params = {}
+        result = self.run_async_with_timeout(self.exchange._all_trade_updates_for_order(order))
 
-        async def mock_api_get(path_url, params=None, is_auth_required=False, **kwargs):
-            captured_params.update(params or {})
-            return []  # No trades
-
-        self.exchange._api_get = mock_api_get
-
-        async def mock_symbol(trading_pair):
-            return "BTC/USDT"
-
-        self.exchange.exchange_symbol_associated_to_pair = mock_symbol
-
-        asyncio.get_event_loop().run_until_complete(
-            self.exchange._all_trade_updates_for_order(order)
+        self.assertEqual([], result)
+        self.exchange._api_get.assert_awaited_once_with(
+            path_url=f"{CONSTANTS.ORDER_WITH_TRADES_PATH_URL}/abc123",
+            is_auth_required=True,
+            limit_id=CONSTANTS.ORDER_WITH_TRADES_PATH_URL,
         )
 
-        self.assertIn("since", captured_params,
-                       "REST params should include 'since' when order has creation_timestamp")
-        # Phase 3 adds 60-second safety margin: (1700000000 - 60) * 1000 = 1699999940000
-        self.assertEqual(captured_params["since"], "1699999940000")
+    def test_since_param_included_when_order_has_creation_timestamp(self):
+        """HB-5.2c: the request names the order, so it no longer has a 'since' from the creation time."""
+        self._assert_the_order_is_asked_for(creation_timestamp=1700000000.0)  # ~Nov 2023
 
     def test_since_param_omitted_when_no_creation_timestamp(self):
-        """Orders with creation_timestamp=0 should NOT include 'since'."""
-        order = MagicMock(spec=InFlightOrder)
-        order.exchange_order_id = "abc123"
-        order.client_order_id = "HBOT-test"
-        order.trading_pair = "BTC-USDT"
-        order.trade_type = MagicMock()
-        order.creation_timestamp = 0.0
-
-        captured_params = {}
-
-        async def mock_api_get(path_url, params=None, is_auth_required=False, **kwargs):
-            captured_params.update(params or {})
-            return []
-
-        self.exchange._api_get = mock_api_get
-
-        async def mock_symbol(trading_pair):
-            return "BTC/USDT"
-
-        self.exchange.exchange_symbol_associated_to_pair = mock_symbol
-
-        asyncio.get_event_loop().run_until_complete(
-            self.exchange._all_trade_updates_for_order(order)
-        )
-
-        self.assertNotIn("since", captured_params,
-                          "REST params should NOT include 'since' when creation_timestamp is 0")
+        """Orders with creation_timestamp=0 should NOT include 'since'. HB-5.2c: the request is the same for them."""
+        self._assert_the_order_is_asked_for(creation_timestamp=0.0)
 
     def test_fills_are_still_fetched_when_no_creation_timestamp(self):
-        """An order without a creation time still has its fills requested and returned, only without 'since'."""
+        """An order without a creation time still has its fills requested and returned. HB-5.2c: they come with the order,
+        which has no trades of other orders."""
         for creation_timestamp in (0, 0.0):
             with self.subTest(creation_timestamp=creation_timestamp):
                 order = MagicMock(spec=InFlightOrder)
@@ -108,22 +93,21 @@ class TestFix1TradeQueryPagination(LocalTestEventLoopWrapperTestCase):
                 order.client_order_id = "HBOT-test"
                 order.trading_pair = "BTC-USDT"
                 order.trade_type = TradeType.BUY
+                order.order_type = OrderType.LIMIT
+                order.amount = Decimal("5")
+                order.executed_amount_base = Decimal("0")
+                order.order_fills = {}
                 order.creation_timestamp = creation_timestamp
 
-                self.exchange._api_get = AsyncMock(return_value=[
-                    {"id": "t1", "orderid": "target_order", "quantity": "1.0", "price": "100.0",
-                     "fee": "0.15", "timestamp": 1700000001000},
-                    {"id": "t2", "orderid": "other_order", "quantity": "2.0", "price": "200.0",
-                     "fee": "0.30", "timestamp": 1700000002000},
-                ])
-                self.exchange.exchange_symbol_associated_to_pair = AsyncMock(return_value="BTC/USDT")
+                self.exchange._api_get = AsyncMock(return_value=_order_with_trades(
+                    "target_order", trades=[_trade_of_order("t1", quantity="1.0", price="100.0", fee="0.15")]))
 
                 result = self.run_async_with_timeout(self.exchange._all_trade_updates_for_order(order))
 
                 self.exchange._api_get.assert_awaited_once_with(
-                    path_url=CONSTANTS.ACCOUNT_TRADES_PATH_URL,
-                    params={"symbol": "BTC/USDT"},
+                    path_url=f"{CONSTANTS.ORDER_WITH_TRADES_PATH_URL}/target_order",
                     is_auth_required=True,
+                    limit_id=CONSTANTS.ORDER_WITH_TRADES_PATH_URL,
                 )
                 self.assertEqual(["t1"], [trade_update.trade_id for trade_update in result])
                 self.assertEqual("HBOT-test", result[0].client_order_id)
@@ -131,29 +115,27 @@ class TestFix1TradeQueryPagination(LocalTestEventLoopWrapperTestCase):
                 self.assertEqual(Decimal("100.0"), result[0].fill_price)
 
     def test_trades_filtered_by_order_id(self):
-        """Trades should still be filtered by orderid even with 'since' param."""
+        """No trade of another order may be returned. HB-5.2c: the trades come with their order, so an answer that names
+        another order is not used at all."""
         order = MagicMock(spec=InFlightOrder)
         order.exchange_order_id = "target_order"
         order.client_order_id = "HBOT-test"
         order.trading_pair = "BTC-USDT"
         order.trade_type = MagicMock()
+        order.order_type = OrderType.LIMIT
+        order.amount = Decimal("5")
+        order.executed_amount_base = Decimal("0")
+        order.order_fills = {}
         order.creation_timestamp = 1700000000.0
 
-        async def mock_api_get(path_url, params=None, is_auth_required=False, **kwargs):
-            return [
-                {"id": "t1", "orderid": "target_order", "quantity": "1.0", "price": "100.0",
-                 "fee": "0.15", "timestamp": 1700000001000},
-                {"id": "t2", "orderid": "other_order", "quantity": "2.0", "price": "200.0",
-                 "fee": "0.30", "timestamp": 1700000002000},
-            ]
+        self.exchange._api_get = AsyncMock(return_value=_order_with_trades(
+            "other_order", client_order_id="HBOT-other",
+            trades=[_trade_of_order("t2", quantity="2.0", price="200.0", fee="0.30")]))
+        with self.assertRaises(ValueError):
+            self.run_async_with_timeout(self.exchange._all_trade_updates_for_order(order))
 
-        self.exchange._api_get = mock_api_get
-
-        async def mock_symbol(trading_pair):
-            return "BTC/USDT"
-
-        self.exchange.exchange_symbol_associated_to_pair = mock_symbol
-
+        self.exchange._api_get = AsyncMock(return_value=_order_with_trades(
+            "target_order", trades=[_trade_of_order("t1", quantity="1.0", price="100.0", fee="0.15")]))
         result = asyncio.get_event_loop().run_until_complete(
             self.exchange._all_trade_updates_for_order(order)
         )
@@ -163,10 +145,10 @@ class TestFix1TradeQueryPagination(LocalTestEventLoopWrapperTestCase):
 
 
 # ============================================================================
-# Fix 2: _update_trading_fees uses cache + since filter
+# Fix 2: _update_trading_fees uses a cache
 # ============================================================================
 class TestFix2FeeCachingAndSinceFilter(LocalTestEventLoopWrapperTestCase):
-    """Fix 2: Fee computation should be cached and use 'since' to limit trade window."""
+    """Fix 2: the fee rates are cached. HB-5.2c: they are read from /tradingfees and no longer estimated from trades."""
 
     def setUp(self):
         super().setUp()
@@ -181,16 +163,13 @@ class TestFix2FeeCachingAndSinceFilter(LocalTestEventLoopWrapperTestCase):
         self.exchange._time_synchronizer.time.return_value = time.time()
 
     def test_cache_prevents_redundant_api_calls(self):
-        """Second call within TTL should not make an API request."""
+        """Second call within TTL should not make an API request. HB-5.2c: the answer is the one of /tradingfees."""
         call_count = 0
 
         async def mock_api_get(path_url, params=None, is_auth_required=False, **kwargs):
             nonlocal call_count
             call_count += 1
-            return [
-                {"fee": "0.15", "quantity": "1.0", "price": "100.0",
-                 "side": "Buy", "triggeredBy": "sell"}
-            ]
+            return {"makerFee": 0.2, "takerFee": 0.2}
 
         self.exchange._api_get = mock_api_get
 
@@ -205,38 +184,21 @@ class TestFix2FeeCachingAndSinceFilter(LocalTestEventLoopWrapperTestCase):
         self.assertEqual(call_count, 1, "Second call within TTL should not hit API")
 
     def test_since_param_limits_trade_window(self):
-        """API call should include a 'since' param for last 24 hours only."""
-        captured_params = {}
-
-        async def mock_api_get(path_url, params=None, is_auth_required=False, **kwargs):
-            captured_params.update(params or {})
-            return []
-
-        self.exchange._api_get = mock_api_get
+        """HB-5.2c: no trades are asked for, so there is no window to limit. The one request is for the rates."""
+        self.exchange._api_get = AsyncMock(return_value={"makerFee": 0.2, "takerFee": 0.2})
 
         asyncio.get_event_loop().run_until_complete(
             self.exchange._update_trading_fees()
         )
 
-        self.assertIn("since", captured_params,
-                       "Fee query should include 'since' parameter")
-        since_ts = int(captured_params["since"])
-        now_ms = int(time.time() * 1000)
-        day_ms = 86400 * 1000
-        self.assertAlmostEqual(since_ts, now_ms - day_ms, delta=5000,
-                                msg="'since' should be ~24 hours ago")
+        self.exchange._api_get.assert_awaited_once_with(
+            path_url=CONSTANTS.TRADING_FEES_PATH_URL, is_auth_required=True)
 
     def test_maker_taker_classification(self):
-        """Verify side != triggeredBy -> maker, side == triggeredBy -> taker."""
+        """HB-5.2c: the exchange names the maker and the taker rate, in percent. They are not told apart by the sides of
+        past trades any more."""
         async def mock_api_get(path_url, params=None, is_auth_required=False, **kwargs):
-            return [
-                # Maker: side=Buy, triggeredBy=sell (your resting order was matched)
-                {"fee": "0.10", "quantity": "1.0", "price": "100.0",
-                 "side": "Buy", "triggeredBy": "sell"},
-                # Taker: side=Buy, triggeredBy=buy (you matched a resting order)
-                {"fee": "0.20", "quantity": "1.0", "price": "100.0",
-                 "side": "Buy", "triggeredBy": "buy"},
-            ]
+            return {"makerFee": 0.1, "takerFee": 0.2}
 
         self.exchange._api_get = mock_api_get
 

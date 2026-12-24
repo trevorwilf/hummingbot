@@ -433,50 +433,60 @@ class TestCancelAllTimeout(_Base):
 # =========================================================================
 
 class TestUpdateTradingFeesEdgeCases(_Base):
-    """7C-10: _update_trading_fees handles edge cases gracefully."""
+    """7C-10: _update_trading_fees handles edge cases gracefully. HB-5.2c: the rates come from GET /tradingfees."""
+
+    def _fee_percent(self, is_maker):
+        return self.exchange._get_fee(
+            "BTC", "USDT", OrderType.LIMIT, TradeType.BUY, Decimal("1"), is_maker=is_maker).percent
 
     def test_empty_trade_history_keeps_defaults(self):
+        """HB-5.2c: an empty answer of /tradingfees keeps the defaults."""
+        defaults = [self.exchange.estimate_fee_pct(is_maker) for is_maker in (True, False)]
+
         async def mock_get(path_url, **kwargs):
             return []
         self.exchange._api_get = mock_get
         self.async_run(self.exchange._update_trading_fees())
         self.assertEqual({}, self.exchange._trading_fees)
+        self.assertEqual(defaults, [self._fee_percent(True), self._fee_percent(False)])
 
     def test_only_maker_trades_updates_maker_only(self):
+        """HB-5.2c: the exchange names both rates. The one for the maker is used for the maker only."""
         async def mock_get(path_url, **kwargs):
-            return [
-                {"fee": "0.075", "quantity": "1", "price": "50000", "side": "Buy", "triggeredBy": "sell"},
-                {"fee": "0.075", "quantity": "1", "price": "50000", "side": "Sell", "triggeredBy": "buy"},
-            ]
+            return {"makerFee": 0.1, "takerFee": 0.2}
         self.exchange._api_get = mock_get
         self.async_run(self.exchange._update_trading_fees())
-        self.assertIn("maker_fee", self.exchange._trading_fees)
-        self.assertNotIn("taker_fee", self.exchange._trading_fees)
+        self.assertEqual(Decimal("0.001"), self.exchange._trading_fees["maker_fee"])
+        self.assertEqual(Decimal("0.001"), self._fee_percent(is_maker=True))
 
     def test_only_taker_trades_updates_taker_only(self):
+        """HB-5.2c: the exchange names both rates. The one for the taker is used for the taker only."""
         async def mock_get(path_url, **kwargs):
-            return [
-                {"fee": "0.075", "quantity": "1", "price": "50000", "side": "Buy", "triggeredBy": "buy"},
-                {"fee": "0.075", "quantity": "1", "price": "50000", "side": "Sell", "triggeredBy": "sell"},
-            ]
+            return {"makerFee": 0.1, "takerFee": 0.2}
         self.exchange._api_get = mock_get
         self.async_run(self.exchange._update_trading_fees())
-        self.assertIn("taker_fee", self.exchange._trading_fees)
-        self.assertNotIn("maker_fee", self.exchange._trading_fees)
+        self.assertEqual(Decimal("0.002"), self.exchange._trading_fees["taker_fee"])
+        self.assertEqual(Decimal("0.002"), self._fee_percent(is_maker=False))
 
     def test_malformed_trade_skipped_no_crash(self):
+        """HB-5.2c: a malformed answer of /tradingfees is skipped, and the last known rates stay."""
+        answers = iter([
+            {"makerFee": 0.1, "takerFee": 0.2},
+            {"makerFee": "not_a_number", "takerFee": 0.2},
+            {"takerFee": 0.2},  # Missing field
+            "not an object",
+        ])
+
         async def mock_get(path_url, **kwargs):
-            return [
-                {"fee": "0.075", "quantity": "1", "price": "50000", "side": "Buy", "triggeredBy": "sell"},
-                {"fee": "not_a_number", "quantity": "1", "price": "50000", "side": "Buy", "triggeredBy": "sell"},
-                {"fee": "0.01", "quantity": "0", "price": "50000", "side": "Buy", "triggeredBy": "sell"},
-                {"side": "Buy"},  # Missing fields
-            ]
+            return next(answers)
         self.exchange._api_get = mock_get
-        # Must not raise
-        self.async_run(self.exchange._update_trading_fees())
-        # The valid maker trade should still be computed
-        self.assertIn("maker_fee", self.exchange._trading_fees)
+        for _ in range(4):
+            self.exchange._trading_fees_last_computed = 0
+            # Must not raise
+            self.async_run(self.exchange._update_trading_fees())
+            self.assertEqual(
+                {"maker_fee": Decimal("0.001"), "taker_fee": Decimal("0.002")}, self.exchange._trading_fees)
+        self.assertEqual([], list(answers))
 
 
 # =========================================================================
@@ -486,15 +496,33 @@ class TestUpdateTradingFeesEdgeCases(_Base):
 class TestPlaceCancelFallback(_Base):
     """7C-11: _place_cancel behavior with None/UNKNOWN exchange_order_id."""
 
+    def _serve_the_cancelled_order(self, client_order_id, exchange_order_id):
+        """HB-5.2c: after its cancel the order is asked for, and only its own answer says that it is cancelled."""
+        requests = []
+
+        async def mock_get(path_url, **kwargs):
+            requests.append(path_url)
+            return {
+                "id": exchange_order_id, "userProvidedId": client_order_id,
+                "market": {"id": "m-1", "symbol": "BTC/USDT"}, "side": "buy", "type": "limit", "price": "50000",
+                "quantity": "1", "executedQuantity": "0", "remainQuantity": "1", "status": "Cancelled",
+                "isActive": False, "createdAt": 1700000000000, "updatedAt": 1700000100000, "trades": [],
+            }
+
+        self.exchange._api_get = mock_get
+        return requests
+
     def test_place_cancel_with_none_exchange_id(self):
-        """7A-7 fallback: None exchange_order_id falls back to client_order_id."""
+        """7A-7 fallback: None exchange_order_id falls back to client_order_id. HB-5.2c: for the request after the
+        cancel too."""
         captured = {}
 
         async def mock_post(path_url, data, **kwargs):
             captured.update(data)
-            return {"id": "CANCELLED"}
+            return {"success": True, "id": "REAL_ID_001"}
 
         self.exchange._api_post = mock_post
+        status_requests = self._serve_the_cancelled_order("HBOT-001", "REAL_ID_001")
 
         order = InFlightOrder(
             client_order_id="HBOT-001", exchange_order_id=None,
@@ -508,15 +536,18 @@ class TestPlaceCancelFallback(_Base):
         self.assertTrue(result)
         # 7A-7 fix: fallback to client_order_id
         self.assertEqual("HBOT-001", captured["id"])
+        self.assertEqual(["/getorderwithtrades/HBOT-001"], status_requests)
 
     def test_place_cancel_with_valid_exchange_id(self):
+        """HB-5.2c: the order is asked for by the same id after the cancel."""
         captured = {}
 
         async def mock_post(path_url, data, **kwargs):
             captured.update(data)
-            return {"id": "CANCELLED"}
+            return {"success": True, "id": "REAL_ID_123"}
 
         self.exchange._api_post = mock_post
+        status_requests = self._serve_the_cancelled_order("HBOT-002", "REAL_ID_123")
 
         order = InFlightOrder(
             client_order_id="HBOT-002", exchange_order_id="REAL_ID_123",
@@ -529,6 +560,7 @@ class TestPlaceCancelFallback(_Base):
         result = self.async_run(self.exchange._place_cancel("HBOT-002", order))
         self.assertTrue(result)
         self.assertEqual("REAL_ID_123", captured["id"])
+        self.assertEqual(["/getorderwithtrades/REAL_ID_123"], status_requests)
 
 
 # =========================================================================

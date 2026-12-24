@@ -37,8 +37,10 @@ ACCOUNT_TRADES_PATH_URL = "/account/trades"
 CREATE_ORDER_PATH_URL = "/createorder"
 CANCEL_ORDER_PATH_URL = "/cancelorder"
 ACCOUNT_ORDERS_PATH_URL = "/account/orders"
-ORDER_INFO_PATH_URL = "/getorder"
+ORDER_WITH_TRADES_PATH_URL = "/getorderwithtrades"  # one order with all its trades, by exchange id or client order id
+ORDER_INFO_PATH_URL = "/getorder"  # the same without the trades; the connector does not use it
 CANCEL_ALL_ORDERS_PATH_URL = "/cancelallorders"
+TRADING_FEES_PATH_URL = "/tradingfees"  # the maker and the taker rate of the account, in percent
 
 # Deprecated private endpoints
 USER_TRADES_PATH_URL = "/gettrades"  # Deprecated: use ACCOUNT_TRADES_PATH_URL
@@ -70,6 +72,25 @@ WS_HEARTBEAT_TIME_INTERVAL = 30
 ONE_MINUTE = 60
 ONE_SECOND = 1
 ONE_DAY = 86400
+
+# Reading /account/trades (observed 2026-12-24, see upgrade/NONKYC_CONTRACT.md): newest first, 80 rows unless `limit`
+# asks for more, never more than 500. `skip` pages by rows, `since` filters by time in milliseconds.
+ACCOUNT_TRADES_PAGE_LIMIT = 500
+# Pages that the poll of all fills may read per polling cycle. What is left is read in the next cycle.
+ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE = 10
+# Seconds read again at every poll, for trades that are listed late and for clocks that differ.
+ACCOUNT_TRADES_OVERLAP = 10 * ONE_MINUTE
+# Seconds the first poll after a start looks back at least. The owner allows outages of up to five days.
+ACCOUNT_TRADES_START_LOOKBACK = 6 * ONE_DAY
+
+# Reading /account/orders: it cannot be paged. A list as long as the limit may be incomplete.
+ACCOUNT_ORDERS_LIMIT = 500
+
+# "Order not found" ends an order only after this many misses in a row. The first of them is at least this many seconds
+# after the creation, and the last one as many after the first. A request is given up after five minutes (the default of
+# aiohttp), so an order can appear that late.
+ORDER_NOT_FOUND_MIN_MISSES = 3
+ORDER_NOT_FOUND_MIN_SECONDS = 5 * ONE_MINUTE
 
 # Order params
 SIDE_BUY = "buy"
@@ -106,7 +127,9 @@ RAW_REQUESTS = "RAW_REQUESTS"
 # ============================================================================
 # RATE LIMITS -- ESTIMATED VALUES
 # ============================================================================
-# NonKYC does not publish rate limit documentation or return rate limit headers.
+# NonKYC publishes no numbers. It documents HTTP 429, with a `Retry-After` header when it
+# knows how long to wait, and code 1034 for a key that is blocked for a while. Both are
+# respected by RequestGate in nonkyc_web_utils.
 # Live testing (2026-03-29) showed 25+ rapid requests succeeded without throttling.
 # These conservative estimates should be safe. If you observe 429s, reduce the limits.
 # Private endpoints may have stricter unpublished limits than public ones.
@@ -122,11 +145,11 @@ RAW_REQUESTS = "RAW_REQUESTS"
 # Monitor logs for "Rate limit" warnings from the AsyncThrottler.
 # ============================================================================
 
-# Estimated -- NonKYC doesn't publish rate limit docs
+# Estimated -- NonKYC publishes no numbers
 MAX_REQUEST = 5000
 
 RATE_LIMITS = [
-    # Pools (estimated values — NonKYC does not publish rate limit documentation)
+    # Pools (estimated values — NonKYC publishes no numbers)
     RateLimit(limit_id=REQUEST_WEIGHT, limit=6000, time_interval=ONE_MINUTE),
     RateLimit(limit_id=ORDERS, limit=50, time_interval=10 * ONE_SECOND),
     RateLimit(limit_id=ORDERS_24HR, limit=160000, time_interval=ONE_DAY),
@@ -191,12 +214,29 @@ RATE_LIMITS = [
                              LinkedLimitWeightPair(ORDERS_24HR, 1),
                              LinkedLimitWeightPair(RAW_REQUESTS, 1)]),
 
-    # /getorder is a read-only status poll: it must NOT draw from the ORDERS pools, or
+    # These are read-only status polls: they must NOT draw from the ORDERS pools, or
     # status polling during refresh waves starves create/cancel capacity.
     RateLimit(limit_id=ORDER_INFO_PATH_URL, limit=MAX_REQUEST, time_interval=ONE_MINUTE,
               linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, 4),
-                             LinkedLimitWeightPair(RAW_REQUESTS, 1)])
+                             LinkedLimitWeightPair(RAW_REQUESTS, 1)]),
+    RateLimit(limit_id=ORDER_WITH_TRADES_PATH_URL, limit=MAX_REQUEST, time_interval=ONE_MINUTE,
+              linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, 4),
+                             LinkedLimitWeightPair(RAW_REQUESTS, 1)]),
+
+    RateLimit(limit_id=TRADING_FEES_PATH_URL, limit=MAX_REQUEST, time_interval=ONE_MINUTE,
+              linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, 4),
+                             LinkedLimitWeightPair(RAW_REQUESTS, 1)]),
 ]
+
+# The API key is blocked for a while. For this many seconds only cancellations are sent then, and a request for the
+# status of one order in each interval.
+KEY_BLOCKED_ERROR_CODE = "1034"
+KEY_BLOCKED_PAUSE = 5 * ONE_MINUTE
+KEY_BLOCKED_STATUS_INTERVAL = ONE_MINUTE
+
+# The published codes that say that a creation was refused. Any other one leaves it open whether the order exists.
+CREATION_REFUSAL_ERROR_CODES = frozenset(
+    {"400", "2001", "10001", "20001", "403", "1002", KEY_BLOCKED_ERROR_CODE, "429"})
 
 ORDER_NOT_EXIST_ERROR_CODE = 20002
 ORDER_NOT_EXIST_MESSAGE = "Order not found"
