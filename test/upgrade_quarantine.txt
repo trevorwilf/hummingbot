@@ -2,13 +2,6 @@
 # This list may only shrink. Each entry is cleared by the phase named above it; see
 # upgrade/TEST_DISPOSITION.md for the reason. Lines starting with # are comments.
 
-# HB-3.1 PositionExecutor (5)
-test/hummingbot/strategy_v2/controllers/test_hbstratfix_p6_ailivestream.py::TestZeroTargetPct::test_barrier_floor_backstop_lifts_zeroed_barriers
-test/hummingbot/strategy_v2/controllers/test_hbstratfix_p6_ailivestream.py::TestZeroTargetPct::test_floor_preserves_none_barriers
-test/hummingbot/strategy_v2/executors/position_executor/test_deferred_close_fix.py::TestDeferredCloseFix::test_close_immediate_for_perpetual
-test/hummingbot/strategy_v2/executors/position_executor/test_position_executor.py::TestPositionExecutor::test_take_profit_limit_order_uses_close_action_in_hedge
-test/hummingbot/strategy_v2/executors/position_executor/test_position_executor.py::TestPositionExecutor::test_take_profit_limit_order_uses_open_action_in_oneway
-
 # HB-3.2 Grid, DCA, XEMM, arbitrage, simulator (4)
 test/hummingbot/strategy_v2/backtesting/test_backtesting_engine_base.py::TestSummarizeResults::test_all_winning_trades_profit_factor
 test/hummingbot/strategy_v2/backtesting/test_backtesting_engine_base.py::TestSummarizeResults::test_known_metrics_path

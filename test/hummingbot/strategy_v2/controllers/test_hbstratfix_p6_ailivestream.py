@@ -19,7 +19,7 @@ import asyncio
 import math
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from pydantic import ValidationError
 
@@ -136,13 +136,21 @@ class TestZeroTargetPct(AILivestreamBarrierTestBase):
         self.assertEqual(STOP_LOSS, barriers.stop_loss)  # neutral fallback
         self.assertEqual(TAKE_PROFIT, barriers.take_profit)
 
+    def _barriers_for_factor(self, controller, factor):
+        """What the controller orders for this factor, had it passed every check on the way."""
+        with patch.object(controller, "_current_volatility_factor", return_value=factor):
+            return self._barriers(controller)
+
     def test_barrier_floor_backstop_lifts_zeroed_barriers(self):
-        # Exercise the floor arithmetic directly: a factor-0 scale must be
-        # lifted to configured_barrier * min_volatility_factor, never 0.
+        """A factor of 0 is lifted to configured_barrier * min_volatility_factor, never 0.
+
+        This used to build the zero barrier first and lift it afterwards. Since upstream v2.18.0
+        such a barrier cannot be built, so the same rule is tested through the controller.
+        """
         controller = self._make_controller()
-        zeroed = controller.config.triple_barrier_config.new_instance_with_adjusted_volatility(0.0)
-        self.assertEqual(Decimal("0"), zeroed.stop_loss)  # precondition: scale really zeroes
-        floored = controller._apply_barrier_floors(zeroed)
+        with self.assertRaises(ValidationError):  # precondition: the scale really zeroes
+            controller.config.triple_barrier_config.new_instance_with_adjusted_volatility(0.0)
+        floored = self._barriers_for_factor(controller, 0.0)
         self.assertEqual(STOP_LOSS * Decimal(str(MIN_FACTOR)), floored.stop_loss)
         self.assertEqual(TAKE_PROFIT * Decimal(str(MIN_FACTOR)), floored.take_profit)
         self.assertEqual(TRAILING_ACTIVATION * Decimal(str(MIN_FACTOR)),
@@ -151,22 +159,37 @@ class TestZeroTargetPct(AILivestreamBarrierTestBase):
                          floored.trailing_stop.trailing_delta)
 
     def test_floor_does_not_touch_in_band_barriers(self):
-        # An in-band scale (>= min factor) must pass through untouched.
+        """An in-band scale (>= min factor) must pass through untouched.
+
+        The floor is applied to the factor now, before a barrier is built, so it takes the factor
+        and not the barriers scaled by it.
+        """
         controller = self._make_controller()
-        scaled = controller.config.triple_barrier_config.new_instance_with_adjusted_volatility(2.0)
-        floored = controller._apply_barrier_floors(scaled)
+        floored = controller._apply_barrier_floors(2.0)
         self.assertEqual(STOP_LOSS * Decimal("2"), floored.stop_loss)
         self.assertEqual(TAKE_PROFIT * Decimal("2"), floored.take_profit)
+        self.assertEqual(TRAILING_ACTIVATION * Decimal("2"), floored.trailing_stop.activation_price)
+        self.assertEqual(TRAILING_DELTA * Decimal("2"), floored.trailing_stop.trailing_delta)
 
     def test_floor_preserves_none_barriers(self):
-        # A barrier the operator disabled (None) stays None — the floor only
-        # protects configured barriers from being scaled away.
+        """A barrier the operator disabled (None) stays None: the floor only protects configured ones.
+
+        Tested through the controller, because a barrier of 0 can no longer be built first.
+        """
         controller = self._make_controller(take_profit=None, trailing_stop=None)
-        zeroed = controller.config.triple_barrier_config.new_instance_with_adjusted_volatility(0.0)
-        floored = controller._apply_barrier_floors(zeroed)
+        floored = self._barriers_for_factor(controller, 0.0)
         self.assertIsNone(floored.take_profit)
         self.assertIsNone(floored.trailing_stop)
         self.assertEqual(STOP_LOSS * Decimal(str(MIN_FACTOR)), floored.stop_loss)
+
+    def test_a_factor_below_the_floor_is_lifted_and_one_at_the_floor_is_kept(self):
+        controller = self._make_controller()
+        for factor in (0.0, 0.05, MIN_FACTOR):
+            with self.subTest(factor=factor):
+                barriers = self._barriers_for_factor(controller, factor)
+                self.assertAlmostEqual(STOP_LOSS * Decimal("0.1"), barriers.stop_loss, places=15)
+                self.assertAlmostEqual(TRAILING_DELTA * Decimal("0.1"), barriers.trailing_stop.trailing_delta, places=15)
+        self.assertEqual(controller.config.time_limit, barriers.time_limit)
 
 
 class TestOutOfBandTargetPct(AILivestreamBarrierTestBase):

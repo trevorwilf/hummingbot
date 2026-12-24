@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.trading_rule import TradingRule
-from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.event.events import OrderCancelledEvent
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
@@ -68,6 +68,8 @@ class TestDeferredCloseFix(IsolatedAsyncioWrapperTestCase):
         if perpetual:
             # Make is_perpetual return True
             executor.is_perpetual_connector = MagicMock(return_value=True)
+            # Every perpetual connector has a position mode, and the close order depends on it.
+            self.strategy.connectors["binance"].position_mode = PositionMode.HEDGE
         return executor
 
     def _make_open_in_flight_order(self, order_id, is_open=True):
@@ -77,6 +79,9 @@ class TestDeferredCloseFix(IsolatedAsyncioWrapperTestCase):
         order.is_done = not is_open
         order.is_filled = not is_open
         order.client_order_id = order_id
+        order.current_state = OrderState.OPEN if is_open else OrderState.FILLED
+        order.amount = Decimal("1")
+        order.executed_amount_base = Decimal("0") if is_open else Decimal("1")
         return order
 
     def _simulate_filled_open_order(self, executor):
@@ -86,6 +91,8 @@ class TestDeferredCloseFix(IsolatedAsyncioWrapperTestCase):
         open_ifo.is_open = False
         open_ifo.is_done = True
         open_ifo.is_filled = True
+        open_ifo.current_state = OrderState.FILLED
+        open_ifo.amount = Decimal("1")
         open_ifo.executed_amount_base = Decimal("1")
         open_ifo.average_executed_price = Decimal("100")
         open_ifo.order_fills = {}  # empty fills dict -- fee_asset falls through
@@ -149,7 +156,11 @@ class TestDeferredCloseFix(IsolatedAsyncioWrapperTestCase):
         self.assertIsNotNone(executor._close_order)
 
     def test_close_immediate_for_perpetual(self):
-        """For perpetual connectors, close should always be immediate even with active orders."""
+        """For perpetual connectors, close should always be immediate even with active orders.
+
+        The connector stand-in lacked the position mode, which upstream v2.18.0 reads to decide whether
+        the close order is reduce-only.
+        """
         executor = self._make_executor(config_id="test-defer-4", perpetual=True)
         self._simulate_filled_open_order(executor)
 
@@ -163,6 +174,8 @@ class TestDeferredCloseFix(IsolatedAsyncioWrapperTestCase):
         # Should NOT be deferred for perpetual
         self.assertFalse(executor._pending_close_after_cancel)
         self.assertIsNotNone(executor._close_order)
+        self.strategy.sell.assert_called_once()
+        self.assertEqual(PositionAction.CLOSE, self.strategy.sell.call_args.args[5])
 
     @patch.object(PositionExecutor, "get_price")
     async def test_deferred_close_timeout_fires(self, mock_price):

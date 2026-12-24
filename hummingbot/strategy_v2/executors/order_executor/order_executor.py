@@ -1,16 +1,12 @@
 import asyncio
-import copy
 import logging
-from dataclasses import replace
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple, Union
 
-from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.gateway.gateway_base import GatewayBase
-from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
@@ -31,40 +27,8 @@ from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
 
-class _OrderFromCompletion(InFlightOrder):
-    """
-    A filled order rebuilt from its completion event. Its amounts are the totals of the event, but
-    its fills can be only some of them, so the average price comes from the totals.
-    """
-
-    @property
-    def average_executed_price(self) -> Optional[Decimal]:
-        if self.executed_amount_base == Decimal("0"):
-            return None
-        return self.executed_amount_quote / self.executed_amount_base
-
-    @property
-    def is_missing_fills(self) -> bool:
-        fills = self.order_fills.values()
-        return not fills or sum(fill.fill_base_amount for fill in fills) < self.executed_amount_base
-
-    def raise_totals_to_fills(self):
-        """
-        The tracker can report an order as completed before it has every fill. Once the known fills are
-        more than the totals of the event, they are the totals. Until then they only explain them.
-        """
-        fills = self.order_fills.values()
-        filled_base = sum((fill.fill_base_amount for fill in fills), Decimal("0"))
-        if filled_base > self.executed_amount_base:
-            self.executed_amount_base = filled_base
-            self.executed_amount_quote = sum((fill.fill_quote_amount for fill in fills), Decimal("0"))
-
-
 class OrderExecutor(ExecutorBase):
     _logger = None
-
-    # Warn about delayed shutdowns without abandoning possibly-live exchange orders.
-    _SHUTDOWN_TIMEOUT_S = 30.0
 
     # How long after its end the executor is kept for a fill that is reported late. The order tracker
     # takes one for 30 seconds, and a connector searches the trade history every two minutes.
@@ -95,16 +59,10 @@ class OrderExecutor(ExecutorBase):
         self._failed_orders: list[TrackedOrder] = []
         self._canceled_orders: list[TrackedOrder] = []
         self._partial_filled_orders: list[TrackedOrder] = []
-        # Fills that only an event reported, by order ID (see _keep_event_fill).
-        self._event_fills: Dict[str, InFlightOrder] = {}
-        # The known fee of each fill and whether that is all of it, by order ID, trade ID and whether
-        # it is in the quote asset (see _known_fee).
-        self._fees: Dict[Tuple[str, str, bool], Tuple[Decimal, bool]] = {}
         # The last order the connector reported while it was lost. The connector drops such an
         # order without an event, so this outlives its place among the lost orders.
         self._lost_order_id: Optional[str] = None
         self._shutdown_start_timestamp: Optional[float] = None
-        self._last_warning_timestamp: Optional[float] = None
         # The tolerance the next Gateway swap will carry. Gateway connectors only — a CEX
         # order has a price and a book and nothing to be tolerant about. Widens only on a
         # failure Gateway attributed to slippage, never past max_slippage_pct.
@@ -262,7 +220,7 @@ class OrderExecutor(ExecutorBase):
         if self._order:
             if self._order.is_open:
                 self.cancel_order()
-            elif self._order.is_filled and self._is_finished():
+            elif self._order.is_filled and self._is_finished(self._order):
                 self._hold_completed_order(self._order_json_safe(self._order))
             # else: neither open nor finished (usually the created event never arrived).
             # Owner decision D2: during normal trading the executor keeps such an order and
@@ -290,116 +248,6 @@ class OrderExecutor(ExecutorBase):
             f"exchange. Retaining ownership and retrying cancellation until closure is confirmed."
         )
 
-    def _repeat_warning(self, message: str):
-        """Log a warning that is due on every poll, but only once in _SHUTDOWN_TIMEOUT_S."""
-        now = self._strategy.current_timestamp
-        if self._last_warning_timestamp is not None and \
-                now - self._last_warning_timestamp < self._SHUTDOWN_TIMEOUT_S:
-            return
-        self._last_warning_timestamp = now
-        self.logger().warning(message)
-
-    def _order_json_safe(self, tracked: TrackedOrder) -> Dict:
-        """
-        A TrackedOrder whose InFlightOrder was evicted by the connector has order=None;
-        fall back to a minimal record instead of raising inside event handlers / shutdown.
-        """
-        tracked = self._with_event_fills(tracked)
-        order = tracked.order
-        record = None
-        try:
-            if order is not None:
-                record = order.to_json()
-        except Exception:
-            pass
-        if record is None:
-            record = {
-                "client_order_id": tracked.order_id,
-                "exchange_order_id": None,
-                "trading_pair": self.config.trading_pair,
-                "trade_type": self.config.side.name,
-                "price": str(self.config.price),
-                "amount": str(self.config.amount),
-                "executed_amount_base": str(tracked.executed_amount_base),
-                "executed_amount_quote": str(tracked.executed_amount_quote),
-            }
-        if order is not None:
-            # The position adds up the quote fee, and a Gateway order leaves it out of its JSON. The
-            # JSON of any other order has only the part of its fee that could be converted, which is
-            # zero for a single fee without a rate. A total that is not known is left out instead,
-            # and the part that is known has a name of its own.
-            for asset, to_quote in (("base", False), ("quote", True)):
-                known, is_complete = self._known_fee(order, to_quote)
-                record.pop(f"cumulative_fee_paid_{asset}", None)
-                if is_complete:
-                    record[f"cumulative_fee_paid_{asset}"] = float(known)
-                else:
-                    record[f"known_fee_paid_{asset}"] = float(known)
-                    self.logger().warning(
-                        f"The fee of held order {tracked.order_id} is not available in its {asset} asset. "
-                        f"The known part of it is {known}.")
-        return record
-
-    def _known_fee(self, order: InFlightOrder, to_quote: bool) -> Tuple[Decimal, bool]:
-        """
-        What is known of the fee of the order, in its quote or its base asset, and whether that is
-        all of it. A fee without a rate is not available, and not zero.
-
-        A fee is converted once, when its fill is reported (see _convert_new_fees). Neither a later
-        rate nor the time of a report changes what a fill has cost, and a fee that had no rate then
-        stays unavailable, as it does in the record of the fill.
-        """
-        known = Decimal("0")
-        is_complete = not (isinstance(order, _OrderFromCompletion) and order.is_missing_fills)
-        for trade_id, fill in order.order_fills.items():
-            key = (order.client_order_id, trade_id, to_quote)
-            if key not in self._fees:
-                self._fees[key] = self._convert_fee(order, fill, to_quote)
-            fee, is_whole_fee = self._fees[key]
-            known += fee
-            is_complete = is_complete and is_whole_fee
-        return known, is_complete
-
-    @staticmethod
-    def _convert_fee(order: InFlightOrder, fill: TradeUpdate, to_quote: bool) -> Tuple[Decimal, bool]:
-        """
-        The part of the fee of one fill that can be converted, by the rule of the recorder, and
-        whether that is all of it. One fill can be charged in several assets, so each charge is
-        converted on its own: one without a rate must not hide the others.
-        """
-        known, is_complete = Decimal("0"), True
-        try:
-            charges = [replace(fill.fee, flat_fees=[])]
-            charges.extend(
-                replace(fill.fee, percent=Decimal("0"), flat_fees=[flat_fee]) for flat_fee in fill.fee.flat_fees)
-        except Exception:  # not a fee at all
-            return known, False
-        for charge in charges:
-            try:
-                amount = MarketsRecorder._convert_fee(
-                    trade_fee=charge,
-                    trading_pair=order.trading_pair,
-                    price=fill.fill_price,
-                    amount=fill.fill_base_amount,
-                    to_quote=to_quote,
-                )
-                if not amount.is_finite():
-                    raise ValueError(f"the result is {amount}")
-                known += amount
-            except Exception:
-                is_complete = False
-        return known, is_complete
-
-    def _convert_new_fees(self, order_id: str):
-        """
-        Convert the fee of a fill of one of our orders as soon as it is reported. The recorder does so
-        on the same event, so both use the same rate, and it does not matter who asks for it when.
-        """
-        for tracked in self._orders_with_fills:
-            if tracked.order_id == order_id and tracked.order is not None:
-                self._known_fee(tracked.order, to_quote=True)
-                self._known_fee(tracked.order, to_quote=False)
-
     def _known_quote_fee(self, tracked: TrackedOrder) -> Tuple[Decimal, bool]:
         if tracked.order is None:
             return Decimal("0"), True
@@ -414,66 +262,6 @@ class OrderExecutor(ExecutorBase):
         """The current order and the ones that closed with fills, each with every fill known of it."""
         orders = [self._order] if self._order else []
         return [self._with_event_fills(order) for order in orders + self._partial_filled_orders]
-
-    def _with_event_fills(self, tracked: TrackedOrder) -> TrackedOrder:
-        """
-        The order together with the fills that only an event reported.
-
-        They are added to a copy, because the order itself belongs to the connector's tracker,
-        which the executor never changes. A fill the tracker has taken as well counts once.
-        """
-        event_fills = self._event_fills.get(tracked.order_id)
-        if event_fills is None:
-            return tracked
-        order = tracked.order
-        if order is None:
-            order = event_fills
-        else:
-            missing = {trade_id: fill for trade_id, fill in event_fills.order_fills.items()
-                       if trade_id not in order.order_fills}
-            if not missing:
-                return tracked
-            order = copy.copy(order)
-            order.order_fills = {**order.order_fills, **missing}
-            if isinstance(order, _OrderFromCompletion):  # its totals can include them already
-                order.raise_totals_to_fills()
-            else:
-                order.executed_amount_base += sum(fill.fill_base_amount for fill in missing.values())
-                order.executed_amount_quote += sum(fill.fill_quote_amount for fill in missing.values())
-        complete = TrackedOrder(tracked.order_id)
-        complete.order = order
-        return complete
-
-    def _executed_base(self, tracked: TrackedOrder) -> Decimal:
-        return self._with_event_fills(tracked).executed_amount_base
-
-    def _order_from_completion(self, event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]) -> InFlightOrder:
-        """
-        Rebuild a filled order the connector no longer knows. Its completion event says how much
-        it executed in total, but not what it cost in fees. Only the fills an event reported say so.
-        """
-        base, quote = event.base_asset_amount, event.quote_asset_amount
-        order = _OrderFromCompletion(
-            client_order_id=event.order_id,
-            exchange_order_id=event.exchange_order_id,
-            trading_pair=self.config.trading_pair,
-            order_type=event.order_type,
-            trade_type=self.config.side,
-            price=quote / base if base > Decimal("0") else self.config.price,
-            amount=base,
-            creation_timestamp=event.timestamp,
-            initial_state=OrderState.FILLED,
-            leverage=self.config.leverage,
-            position=self.config.position_action,
-        )
-        order.executed_amount_base = base
-        order.executed_amount_quote = quote
-        event_fills = self._event_fills.get(event.order_id)
-        if event_fills is not None:
-            # They are part of the total. Listed here, they are not added to it again.
-            order.order_fills.update(event_fills.order_fills)
-            order.raise_totals_to_fills()
-        return order
 
     def place_open_order(self):
         """
@@ -613,7 +401,9 @@ class OrderExecutor(ExecutorBase):
         Process the order filled event.
         """
         self.update_tracked_order_with_order_id(event.order_id)
-        self._keep_event_fill(event)
+        orders = [self._order, *self._failed_orders, *self._canceled_orders, *self._partial_filled_orders]
+        tracked = next((order for order in orders if order is not None and order.order_id == event.order_id), None)
+        self._keep_event_fill(event, tracked, self.config.side, self.config.position_action)
         self._keep_late_fill(event.order_id)
         self._convert_new_fees(event.order_id)
         if self.is_closed:
@@ -670,50 +460,6 @@ class OrderExecutor(ExecutorBase):
         self._held_position_orders = list(records.values())
         self.close_type = CloseType.POSITION_HOLD
 
-    def _keep_event_fill(self, event: OrderFilledEvent):
-        """
-        Keep a fill of one of our orders that the order itself does not have.
-
-        The tracker adds a fill to the order before it reports it. For an order it does not look
-        up, or no longer has, a connector can still find the fill in the trade history of the
-        exchange, and then it only sends the event. Such a fill is kept in an order of our own,
-        even if the executor has never seen the connector's (see _with_event_fills). The trade
-        ID keeps the same fill from being added twice.
-        """
-        orders = [self._order, *self._failed_orders, *self._canceled_orders, *self._partial_filled_orders]
-        tracked = next((order for order in orders if order is not None and order.order_id == event.order_id), None)
-        if tracked is None or not event.exchange_trade_id:
-            return
-        order = tracked.order
-        if order is not None and event.exchange_trade_id in order.order_fills:
-            return
-        exchange_order_id = event.exchange_order_id or None if order is None else order.exchange_order_id
-        if tracked.order_id not in self._event_fills:
-            self._event_fills[tracked.order_id] = InFlightOrder(
-                client_order_id=tracked.order_id,
-                exchange_order_id=exchange_order_id,
-                trading_pair=self.config.trading_pair,
-                order_type=event.order_type,
-                trade_type=self.config.side,
-                price=event.price,
-                amount=self.config.amount,
-                creation_timestamp=event.timestamp,
-                initial_state=OrderState.PARTIALLY_FILLED,
-                leverage=self.config.leverage,
-                position=self.config.position_action,
-            )
-        self._event_fills[tracked.order_id].update_with_trade_update(TradeUpdate(
-            trade_id=event.exchange_trade_id,
-            client_order_id=tracked.order_id,
-            exchange_order_id=exchange_order_id,
-            trading_pair=event.trading_pair,
-            fill_timestamp=event.timestamp,
-            fill_price=event.price,
-            fill_base_amount=event.amount,
-            fill_quote_amount=event.amount * event.price,
-            fee=event.trade_fee,
-        ))
-
     def _keep_late_fill(self, order_id: str):
         """
         The connector can report a fill after the order it belongs to has failed or was
@@ -735,15 +481,15 @@ class OrderExecutor(ExecutorBase):
         self.update_tracked_order_with_order_id(event.order_id)
         if self._order and self._order.order_id == event.order_id:
             if self._order.order is None:
-                self._order.order = self._order_from_completion(event)
-            elif not self._is_finished():
+                self._order.order = self._order_from_completion(event, self.config.side, self.config.position_action)
+            elif not self._is_finished(self._order):
                 # The tracker also calls an order complete that is only nearly so, or that it has
                 # lost. The rest can still fill (see _settle_dropped_order).
                 if self._is_lost(event.order_id):
                     self._lost_order_id = event.order_id
                 return
             elif (self._order.order.is_failure or self._lost_order_id == event.order_id) and \
-                    not self._is_current_order_complete():
+                    not self._is_order_complete(self._order):
                 # The rest has to be ordered again. Either the exchange failed the order when it was
                 # nearly complete, or the connector lost it and has dropped it since. The tracker can
                 # still report a dropped order as completed, before the executor has settled it: an
@@ -792,56 +538,6 @@ class OrderExecutor(ExecutorBase):
             else:
                 self._record_failed_order()
 
-    @property
-    def _connector_order_tracker(self) -> Optional[ClientOrderTracker]:
-        return getattr(self.connectors.get(self.config.connector_name), "_order_tracker", None)
-
-    def _is_lost(self, order_id: str) -> bool:
-        """
-        Whether the connector reported the order as failed only because it could not find it.
-
-        That is not a failure the exchange confirmed. The tracker keeps such an order among
-        its lost orders, where it can still fill, and the connector goes on cancelling and
-        polling it until the exchange has answered. The event is sent just before the order
-        joins the lost orders; at that moment only the number of misses tells.
-        """
-        tracker = self._connector_order_tracker
-        return tracker is not None and (
-            order_id in tracker.lost_orders or
-            tracker._order_not_found_records.get(order_id, 0) > tracker.lost_order_count_limit)
-
-    def _is_finished(self) -> bool:
-        """
-        Whether nothing more of the current order can fill. InFlightOrder.is_filled does not say
-        so: it also answers yes, in any state, for an order that is only nearly complete. A final
-        state does not say so either while the order is lost: the tracker waits for the fills of
-        an order the exchange calls filled, and can lose the order before it sets that state.
-        """
-        return self._is_current_order_complete() or (
-            not self._is_lost(self._order.order_id)
-            and self._order.order.current_state in (
-                OrderState.CANCELED, OrderState.FILLED, OrderState.COMPLETED, OrderState.FAILED))
-
-    def _is_current_order_complete(self) -> bool:
-        return self._is_complete(self._order.order.amount, self._executed_base(self._order))
-
-    def _is_complete(self, amount: Decimal, executed_amount: Decimal) -> bool:
-        """
-        Whether the amount is executed, apart from a remainder that cannot fill because it is
-        smaller than the smallest quantity step of the trading rules.
-        """
-        missing = amount - executed_amount
-        if missing <= Decimal("0"):
-            return True
-        if executed_amount <= Decimal("0"):
-            return False
-        try:
-            rule = self.get_trading_rules(self.config.connector_name, self.config.trading_pair)
-            return missing < Decimal(rule.min_base_amount_increment)
-        except (AttributeError, KeyError, TypeError):
-            # Gateway has no trading rules, and some rules leave the step out.
-            return False
-
     def _settle_dropped_order(self):
         """
         Go on once the connector no longer follows the current order.
@@ -858,7 +554,7 @@ class OrderExecutor(ExecutorBase):
         order = self._order.order
         if order is not None and self._order.order_id in tracker.active_orders:
             return
-        if order is None or not self._is_finished():
+        if order is None or not self._is_finished(self._order):
             if self.status == RunnableStatus.RUNNING:  # a shutdown has its own warning
                 self._repeat_warning(
                     f"Executor {self.config.id} ({self.config.trading_pair} on {self.config.connector_name}): the "
@@ -867,7 +563,7 @@ class OrderExecutor(ExecutorBase):
                 )
         elif order.is_cancelled:
             self._record_cancelled_order()
-        elif self._is_current_order_complete():
+        elif self._is_order_complete(self._order):
             self._hold_completed_order(self._order_json_safe(self._order))
         else:
             self._record_failed_order()

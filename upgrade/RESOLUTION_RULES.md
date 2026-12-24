@@ -87,7 +87,7 @@ the executor keeps such an order and repeats its warning. The bounded wait and f
 
 | File | Hunks | Resolution |
 |---|---|---|
-| `.../position_executor/position_executor.py` | 3 | 1: fork's five state attributes kept, retry counters dropped (now in the base class). 2: fork's `evaluate_max_retries` override kept (`>=` and the structured failure log). 3: both barrier rules: the fork's eligibility test on the amount to close with its partial-fill log, and upstream's return after each barrier control once the executor is no longer RUNNING. |
+| `.../position_executor/position_executor.py` | 3 | 1: fork's five state attributes kept, retry counters dropped (now in the base class). 2: fork's `evaluate_max_retries` override kept (`>=` and the structured failure log). 3: both barrier rules: the fork's eligibility test on the amount to close with its partial-fill log, and upstream's return after each barrier control once the executor is no longer RUNNING. Audited in HB-3.1: hunks 1 and 3 stand. The override of hunk 2 keeps `>=` and the log, but it stops only while RUNNING, waits for every order that can still fill, and holds what has filled. |
 | `.../grid_executor/grid_executor.py` | 1 | Fork's guarded grid-level generation, `start` guard and suspended-barrier warning kept; retry counters dropped. |
 | `.../grid_executor/data_types.py` | 1 | Both validators kept: the fork's `validate_grid_geometry` and upstream's `validate_grid`. The fork's two limit-price side checks now apply only when `limit_price > 0`, because upstream treats 0 as "no limit". Provisional. |
 | `.../dca_executor/dca_executor.py` | 1 | Fork's amount validation and suspended-barrier warning kept; retry counters dropped. |

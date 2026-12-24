@@ -21,6 +21,10 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.strategy = self.create_mock_strategy
+        # Some tests replace a property of the class itself. Put it back, or it changes every later test.
+        for name, value in list(vars(PositionExecutor).items()):
+            if isinstance(value, property):
+                self.addCleanup(setattr, PositionExecutor, name, value)
 
     @property
     def create_mock_strategy(self):
@@ -307,6 +311,11 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
     @patch("hummingbot.strategy_v2.executors.position_executor.position_executor.PositionExecutor.get_price",
            return_value=Decimal("100"))
     async def test_control_position_active_position_close_by_time_limit(self, _, trading_rules_mock):
+        """The close order is the first sell order.
+
+        It used to be the second: a take profit order was placed in the same tick, just before the time limit
+        closed the position. Both were live then, and could sell the position twice.
+        """
         trading_rules = MagicMock(spec=TradingRule)
         trading_rules.min_order_size = Decimal("0.1")
         trading_rules.min_notional_size = Decimal("1")
@@ -342,7 +351,9 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
         self.strategy.connectors["binance"].quantize_order_amount.return_value = position_config.amount
 
         await position_executor.control_task()
-        self.assertEqual(position_executor._close_order.order_id, "OID-SELL-2")
+        self.assertEqual(position_executor._close_order.order_id, "OID-SELL-1")
+        self.strategy.sell.assert_called_once()
+        self.assertIsNone(position_executor._take_profit_limit_order)
         self.assertEqual(position_executor.close_type, CloseType.TIME_LIMIT)
         self.assertEqual(position_executor.trade_pnl_pct, Decimal("0.0"))
 
@@ -908,6 +919,7 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
 
         # Simulate a filled open order so amount_to_close > 0
         mock_open_order = MagicMock()
+        mock_open_order.amount = Decimal("1.0")
         mock_open_order.executed_amount_base = Decimal("1.0")
         mock_open_order.cum_fees_base = Decimal("0")
         mock_open_order.average_executed_price = Decimal("100")
@@ -946,6 +958,7 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
 
         # Simulate a filled open order so amount_to_close > 0
         mock_open_order = MagicMock()
+        mock_open_order.amount = Decimal("1.0")
         mock_open_order.executed_amount_base = Decimal("1.0")
         mock_open_order.cum_fees_base = Decimal("0")
         mock_open_order.average_executed_price = Decimal("100")
@@ -968,6 +981,10 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
     def _make_perpetual_executor(self, position_mode: PositionMode) -> PositionExecutor:
         connector = MagicMock()
         connector.position_mode = position_mode
+        # The executor compares the amount and the notional with the trading rules, so these are numbers.
+        connector.trading_rules = {"ETH-USDT": TradingRule(
+            trading_pair="ETH-USDT", min_order_size=Decimal("0.1"), min_notional_size=Decimal("1"))}
+        connector.get_price_by_type.return_value = Decimal("100")
         self.strategy.connectors["binance_perpetual"] = connector
         config = PositionExecutorConfig(
             id="perp", timestamp=1234567890, trading_pair="ETH-USDT", connector_name="binance_perpetual",
@@ -1010,7 +1027,10 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(PositionAction.CLOSE, self.strategy.sell.call_args.args[5])
 
     def test_force_stop_with_position_hold_holds_entry_fill(self):
-        """A forced stop at the shutdown deadline hands over the filled entry."""
+        """A forced stop at the shutdown deadline hands over the filled entry.
+
+        The entry used to be called filled without a fill in it. What is held is what was executed, so it has one now.
+        """
         position_config = self.get_position_config_market_long()
         executor = PositionExecutor(self.strategy, position_config)
         executor._status = RunnableStatus.SHUTTING_DOWN
@@ -1025,6 +1045,13 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
             creation_timestamp=1640001112.223,
             initial_state=OrderState.FILLED
         )
+        entry.update_with_trade_update(TradeUpdate(
+            trade_id="1", client_order_id="OID-ENTRY", exchange_order_id="EOID1",
+            trading_pair=position_config.trading_pair, fill_price=Decimal("100"),
+            fill_base_amount=Decimal("1"), fill_quote_amount=Decimal("100"),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount(token="USDT", amount=Decimal("0.2"))]),
+            fill_timestamp=10,
+        ))
         tracked = TrackedOrder("OID-ENTRY")
         tracked.order = entry
         executor._open_order = tracked
@@ -1033,5 +1060,5 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
 
         self.assertEqual(executor.close_type, CloseType.POSITION_HOLD)
         self.assertEqual(executor.status, RunnableStatus.TERMINATED)
-        held_ids = {order["client_order_id"] for order in executor._held_position_orders}
-        self.assertEqual(held_ids, {"OID-ENTRY"})
+        held = [(order["client_order_id"], order["executed_amount_base"]) for order in executor._held_position_orders]
+        self.assertEqual(held, [("OID-ENTRY", "1")])

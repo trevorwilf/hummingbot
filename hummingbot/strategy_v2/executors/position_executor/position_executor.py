@@ -1,10 +1,11 @@
 import asyncio
 import logging
 from decimal import Decimal
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Set, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PriceType, TradeType
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
@@ -83,11 +84,20 @@ class PositionExecutor(ExecutorBase):
         self._open_order: Optional[TrackedOrder] = None
         self._close_order: Optional[TrackedOrder] = None
         self._take_profit_limit_order: Optional[TrackedOrder] = None
+        # Entries that ended without a fill, and close or take profit orders that ended, with or without.
         self._failed_orders: List[TrackedOrder] = []
+        self._ended_close_orders: List[TrackedOrder] = []
+        # Close orders placed while the entry or the take profit could still fill. The amount they were
+        # placed for need not be the whole position (see open_and_close_volume_match).
+        self._provisional_close_ids: Set[str] = set()
+        # Orders the connector reported while they were lost. It drops them without an event, so this
+        # outlives their place among its lost orders.
+        self._lost_order_ids: Set[str] = set()
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
 
         self._total_executed_amount_backup: Decimal = Decimal("0")
         self._terminal_failure_reason: Optional[str] = None
+        self._terminal_failure_reported: bool = False
         self._pending_close_after_cancel: bool = False
         self._pending_close_price: Decimal = Decimal("NaN")
         self._pending_close_timestamp: Optional[float] = None
@@ -112,22 +122,56 @@ class PositionExecutor(ExecutorBase):
         return self.status == RunnableStatus.RUNNING and self.open_filled_amount > Decimal("0")
 
     @property
+    def _current_orders(self) -> List[TrackedOrder]:
+        """The entry, the close order and the take profit order, which can be the close order as well."""
+        orders = [self._open_order, self._close_order]
+        if self._take_profit_limit_order is not self._close_order:
+            orders.append(self._take_profit_limit_order)
+        return [order for order in orders if order]
+
+    @property
+    def _entry_orders(self) -> List[TrackedOrder]:
+        """The current entry, and any earlier one that had a fill reported after it had ended."""
+        orders = [self._open_order] if self._open_order else []
+        orders.extend(order for order in self._failed_orders if self._executed_base(order) > Decimal("0"))
+        return [self._with_event_fills(order) for order in orders]
+
+    @property
+    def _close_orders(self) -> List[TrackedOrder]:
+        """Every order that was placed to close the position, each once."""
+        orders = [*self._ended_close_orders, self._close_order, self._take_profit_limit_order]
+        return [self._with_event_fills(order) for order in {order.order_id: order for order in orders if order}.values()]
+
+    @property
+    def _orders_with_fills(self) -> List[TrackedOrder]:
+        return self._entry_orders + self._close_orders
+
+    @staticmethod
+    def _average_executed_price(orders: List[TrackedOrder]) -> Optional[Decimal]:
+        """The average price of all that the orders executed, or None if they executed nothing."""
+        filled = [order for order in orders if order.executed_amount_base > Decimal("0")]
+        if len(filled) < 2:
+            return filled[0].average_executed_price if filled else None
+        return (sum(order.executed_amount_base * order.average_executed_price for order in filled)
+                / sum(order.executed_amount_base for order in filled))
+
+    @property
     def open_filled_amount(self) -> Decimal:
         """
-        Get the filled amount of the open order.
+        Get the filled amount of the entry.
 
         :return: The filled amount of the open order if it exists, otherwise 0.
         """
-        if self._open_order:
-            if self._open_order.fee_asset == self.config.trading_pair.split("-")[0]:
-                open_filled_amount = self._open_order.executed_amount_base - self._open_order.cum_fees_base
-            else:
-                open_filled_amount = self._open_order.executed_amount_base
-            return self.connectors[self.config.connector_name].quantize_order_amount(
-                trading_pair=self.config.trading_pair,
-                amount=open_filled_amount)
-        else:
+        entries = self._entry_orders
+        if not entries:
             return Decimal("0")
+        base_asset = self.config.trading_pair.split("-")[0]
+        open_filled_amount = sum(
+            entry.executed_amount_base - (entry.cum_fees_base if entry.fee_asset == base_asset else Decimal("0"))
+            for entry in entries)
+        return self.connectors[self.config.connector_name].quantize_order_amount(
+            trading_pair=self.config.trading_pair,
+            amount=open_filled_amount)
 
     @property
     def amount_to_close(self) -> Decimal:
@@ -177,20 +221,26 @@ class PositionExecutor(ExecutorBase):
     @property
     def close_filled_amount(self) -> Decimal:
         """
-        Get the filled amount of the close order.
+        Get what the close and take profit orders have filled, including those that ended before they were complete.
 
-        :return: The filled amount of the close order if it exists, otherwise 0.
+        :return: The filled amount of the close orders.
         """
-        return self._close_order.executed_amount_base if self._close_order else Decimal("0")
+        return sum((order.executed_amount_base for order in self._close_orders), Decimal("0"))
 
     @property
     def close_filled_amount_quote(self) -> Decimal:
         """
-        Get the filled amount of the close order in quote currency.
+        Get the filled amount of the close orders in quote currency.
 
-        :return: The filled amount of the close order in quote currency.
+        :return: The filled amount of the close orders in quote currency.
         """
-        return self.close_filled_amount * self.close_price
+        average_price = self._average_executed_price(self._close_orders)
+        return self.close_filled_amount * average_price if average_price is not None else Decimal("0")
+
+    def _is_position_closed(self) -> bool:
+        """Whether the close orders have filled the whole position, apart from what is too small to trade."""
+        close_filled_amount = self.close_filled_amount
+        return close_filled_amount > Decimal("0") and self._is_complete(self.open_filled_amount, close_filled_amount)
 
     @property
     def filled_amount(self) -> Decimal:
@@ -228,13 +278,18 @@ class PositionExecutor(ExecutorBase):
     @property
     def entry_price(self) -> Decimal:
         """
-        This method is responsible for getting the entry price. If the open order is done, it returns the average executed price.
+        This method is responsible for getting the entry price. Once the entry has filled, also in part, it returns the
+        average executed price. The price of a maker entry follows the market until then, and a stop loss that is
+        measured from a price that follows the market never triggers.
         If the entry price is set in the configuration, it returns the entry price from the configuration.
         Otherwise, it returns the best ask price for buy orders and the best bid price for sell orders.
 
         :return: The entry price.
         """
-        if self._open_order and self._open_order.is_done:
+        average_price = self._average_executed_price(self._entry_orders)
+        if average_price is not None:
+            return average_price
+        elif self._open_order and self._open_order.is_done:
             return self._open_order.average_executed_price
         elif self.config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER:
             if self.config.side == TradeType.BUY:
@@ -249,13 +304,14 @@ class PositionExecutor(ExecutorBase):
     @property
     def close_price(self) -> Decimal:
         """
-        This method is responsible for getting the close price. If the close order is done, it returns the average executed price.
-        Otherwise, it returns the current market price.
+        This method is responsible for getting the close price. If the close order is done, it returns the average
+        executed price of all that closed the position. Otherwise, it returns the current market price.
 
         :return: The close price.
         """
-        if self._close_order and self._close_order.is_done:
-            return self._close_order.average_executed_price
+        if (self._close_order and self._close_order.is_done) or self._is_position_closed():
+            average_price = self._average_executed_price(self._close_orders)
+            return average_price if average_price is not None else self._close_order.average_executed_price
         else:
             return self.current_market_price
 
@@ -325,10 +381,7 @@ class PositionExecutor(ExecutorBase):
 
         :return: The cumulative fees in quote asset.
         """
-        orders = [self._open_order, self._close_order]
-        if self._take_profit_limit_order and self._take_profit_limit_order != self._close_order:
-            orders.append(self._take_profit_limit_order)
-        return sum([order.cum_fees_quote for order in orders if order])
+        return sum((order.cum_fees_quote for order in self._orders_with_fills), Decimal("0"))
 
     def get_net_pnl_pct(self) -> Decimal:
         """
@@ -381,23 +434,31 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
+        self._settle_dropped_orders()
+        if self.status == RunnableStatus.RUNNING and self._is_position_closed():
+            # Only take profit orders close anything while the executor is running. The last of them can end
+            # without being complete itself, or get its last fill reported after it has ended.
+            self.close_type = CloseType.TAKE_PROFIT
+            self._status = RunnableStatus.SHUTTING_DOWN
         if self.status == RunnableStatus.RUNNING:
             self.evaluate_max_retries()  # Check BEFORE attempting new orders
-            self.control_open_order()
-            self.control_barriers()
+            if self.status == RunnableStatus.RUNNING:
+                self.control_open_order()
+                self.control_barriers()
         elif self.status == RunnableStatus.SHUTTING_DOWN:
             await self.control_shutdown_process()
 
+    def _is_unresolved(self, tracked: Optional[TrackedOrder]) -> bool:
+        """Whether the order can still fill, as far as the connector has said (see ExecutorBase._is_finished)."""
+        return tracked is not None and not self._is_finished(tracked)
+
     def all_orders_completed(self):
         """
-        This method is responsible for checking if the open orders are completed.
+        This method is responsible for checking if the open orders are completed: nothing more of them can fill.
 
         :return: True if the open orders are completed, False otherwise.
         """
-        open_order_condition = not self._open_order or self._open_order.is_done
-        take_profit_condition = not self._take_profit_limit_order or self._take_profit_limit_order.is_done
-        close_order_condition = not self._close_order or self._close_order.is_done
-        return open_order_condition and take_profit_condition and close_order_condition
+        return not any(self._is_unresolved(order) for order in self._current_orders)
 
     async def control_shutdown_process(self):
         """
@@ -406,95 +467,108 @@ class PositionExecutor(ExecutorBase):
         :return: None
         """
         self.close_timestamp = self._strategy.current_timestamp
+        for order in self._current_orders:
+            self._attach_order(order)
         if self._pending_close_after_cancel and self._pending_close_timestamp:
             elapsed = self._strategy.current_timestamp - self._pending_close_timestamp
-            if elapsed > 15.0:
+            if elapsed > 15.0 and self._has_pending_cancels() and not self._has_lost_close_order():
                 self.logger().warning(
                     f"Executor {self.config.id}: cancel not confirmed after {elapsed:.0f}s, "
                     f"placing close order with current balance"
                 )
                 self._place_close_order_now(self._pending_close_price)
-        if self.all_orders_completed():
-            if self.close_type == CloseType.POSITION_HOLD:
-                if self._open_order and self._open_order.is_filled:
-                    self._held_position_orders.append(self._open_order.order.to_json())
-                if self._close_order and self._close_order.is_filled:
-                    self._held_position_orders.append(self._close_order.order.to_json())
-                if len(self._held_position_orders) == 0:
-                    self.close_type = CloseType.EARLY_STOP
-                self.stop()
-            elif self.open_and_close_volume_match():
-                self.stop()
-            elif self._current_retries >= self._max_retries:
-                self.close_type = CloseType.FAILED
-                self.logger().error(
-                    f"Executor {self.config.id} ({self.config.trading_pair}): max retries ({self._max_retries}) "
-                    f"exceeded while closing during shutdown — terminating as FAILED. The position may remain "
-                    f"open on the exchange."
-                )
-                try:
-                    get_structured_logger().emit(
-                        "executor_terminal_failure",
-                        controller_id=self.config.controller_id, executor_id=self.config.id,
-                        level_id=getattr(self.config, 'level_id', None),
-                        reason="max_retries_exceeded_in_shutdown",
-                        retries=self._current_retries, max_retries=self._max_retries)
-                except Exception:
-                    pass
-                self.stop()
-            else:
-                await self.control_close_order()
-                self._current_retries += 1
-        else:
+        if self.status != RunnableStatus.SHUTTING_DOWN:
+            return
+        if not self.all_orders_completed():
             self.cancel_open_orders()
+        elif self.close_type == CloseType.POSITION_HOLD:
+            self.close_type = CloseType.EARLY_STOP
+            self._stop_and_hold_fills()
+        elif not self._is_complete(self.close_filled_amount, self.open_filled_amount):
+            # A close order and the take profit order have both filled, so more was closed than opened.
+            self._stop_and_hold_fills()
+        elif self.open_and_close_volume_match():
+            if self.close_type == CloseType.FAILED or self.open_filled_amount == Decimal("0"):
+                # Neither reports a trade. If there was one after all, only a held position can record it.
+                self._stop_and_hold_fills()
+            else:
+                self.stop()
+        elif self._current_retries >= self._max_retries:
+            self.close_type = CloseType.FAILED
+            self.logger().error(
+                f"Executor {self.config.id} ({self.config.trading_pair}): max retries ({self._max_retries}) "
+                f"exceeded while closing during shutdown — terminating, and holding what has filled. The position "
+                f"may remain open on the exchange."
+            )
+            self._report_terminal_failure("max_retries_exceeded_in_shutdown")
+            self._stop_and_hold_fills()
+        else:
+            await self.control_close_order()
+            self._current_retries += 1
         await self._sleep(5.0)
 
     def open_and_close_volume_match(self):
-        if self.open_filled_amount == Decimal("0"):
+        """
+        Whether there is nothing left to close. A close order that has filled counts as closing all there was, even if
+        it was for less because the balance did not cover the position. That does not hold for an order that was placed
+        while the entry or the take profit could still fill: the position can have changed since.
+        """
+        if self.open_filled_amount == Decimal("0") or self._is_position_closed():
             return True
-        else:
-            return self._close_order and self._close_order.is_filled
+        return bool(self._close_order and self._close_order.is_filled
+                    and self._close_order.order_id not in self._provisional_close_ids)
 
     async def control_close_order(self):
         """
-        This method is responsible for controlling the close order. If the close order is filled and the open orders are
-        completed, it stops the executor. If the close order is not placed, it places the close order. If the close order
-        is not filled, it waits for the close order to be filled and requests the order information to the connector.
+        This method is responsible for placing the next close order. It is only called when nothing more of the earlier
+        orders can fill, so a close order that is still here has ended without closing the position.
         """
         if self._close_order:
-            in_flight_order = self.get_in_flight_order(self.config.connector_name,
-                                                       self._close_order.order_id) if not self._close_order.order else self._close_order.order
-            if in_flight_order:
-                self._close_order.order = in_flight_order
-                connector = self.connectors[self.config.connector_name]
-                await connector._update_orders_with_error_handler(
-                    orders=[in_flight_order],
-                    error_handler=connector._handle_update_error_for_lost_order)
-                self.logger().info("Waiting for close order to be filled")
-            else:
-                self._failed_orders.append(self._close_order)
-                self._close_order = None
-        else:
-            self.place_close_order_and_cancel_open_orders(close_type=self.close_type)
+            self._end_order(self._close_order)
+        self.place_close_order_and_cancel_open_orders(close_type=self.close_type)
 
     def evaluate_max_retries(self):
         """
         This method is responsible for evaluating the maximum number of retries to place an order and stop the executor
         if the maximum number of retries is reached.
 
+        It runs twice per tick, before new orders are placed and again from ExecutorBase.control_loop, in every state.
+        While the executor shuts down, control_shutdown_process applies the limit instead, once no order can fill any
+        more. An order that still can is cancelled first, and the shutdown waits for it. What has filled by then ends
+        as a held position; FAILED means that nothing has.
+
         :return: None
         """
-        if self._current_retries >= self._max_retries:
-            self.close_type = CloseType.FAILED
-            try:
-                get_structured_logger().emit("executor_terminal_failure",
-                    controller_id=self.config.controller_id, executor_id=self.config.id,
-                    level_id=getattr(self.config, 'level_id', None),
-                    reason="max_retries_exceeded",
-                    retries=self._current_retries, max_retries=self._max_retries)
-            except Exception:
-                pass
-            self.stop()
+        if self._current_retries < self._max_retries or self.status != RunnableStatus.RUNNING:
+            return
+        self.close_type = CloseType.FAILED
+        self._report_terminal_failure("max_retries_exceeded")
+        if self.all_orders_completed():
+            self._stop_and_hold_fills()
+        else:
+            self.cancel_open_orders()
+            self._status = RunnableStatus.SHUTTING_DOWN
+
+    def _report_terminal_failure(self, reason: str):
+        """Emit the structured event of an executor that has used up its retries, once."""
+        if self._terminal_failure_reported:
+            return
+        self._terminal_failure_reported = True
+        try:
+            get_structured_logger().emit("executor_terminal_failure",
+                controller_id=self.config.controller_id, executor_id=self.config.id,
+                level_id=getattr(self.config, 'level_id', None),
+                reason=reason,
+                retries=self._current_retries, max_retries=self._max_retries)
+        except Exception:
+            pass
+
+    def _stop_and_hold_fills(self):
+        """Stop. If anything has filled, the executor ends as a held position that carries all of it."""
+        self._held_position_orders = self._collect_held_position_orders()
+        if self._held_position_orders:
+            self.close_type = CloseType.POSITION_HOLD
+        self.stop()
 
     async def on_start(self):
         """
@@ -520,7 +594,8 @@ class PositionExecutor(ExecutorBase):
                                                  self.config.triple_barrier_config.open_order_type):
                 self.place_open_order()
         else:
-            if self._open_order.order and not self._open_order.is_filled and \
+            # An entry that ended with a part of it filled is the position. There is nothing left to cancel.
+            if self._open_order.is_open and not self._open_order.is_filled and \
                     not self._is_within_activation_bounds(self.config.entry_price, self.config.side,
                                                           self.config.triple_barrier_config.open_order_type):
                 self.cancel_open_order()
@@ -553,6 +628,11 @@ class PositionExecutor(ExecutorBase):
         else:
             return True
 
+    def _track_new_order(self, order_id: str) -> TrackedOrder:
+        # The connector needs a moment to confirm a new order: no warning about it until then.
+        self._last_warning_timestamp = self._strategy.current_timestamp
+        return TrackedOrder(order_id=order_id)
+
     def place_open_order(self):
         """
         This method is responsible for placing the open order.
@@ -568,7 +648,7 @@ class PositionExecutor(ExecutorBase):
             side=self.config.side,
             position_action=PositionAction.OPEN,
         )
-        self._open_order = TrackedOrder(order_id=order_id)
+        self._open_order = self._track_new_order(order_id)
         self.logger().debug(f"Executor ID: {self.config.id} - Placing open order {order_id}")
         try:
             get_structured_logger().emit("executor_open_order_submitted",
@@ -622,21 +702,22 @@ class PositionExecutor(ExecutorBase):
         the close order is deferred until the cancel is confirmed, so that released inventory
         is available for the close order.
 
+        A take profit order the connector has lost is not replaced by a close order, also not on a perpetual
+        market: it can still close the position, and the connector has not said that it will not.
+
         :param close_type: The type of the close order.
         :param price: The price to be used in the close order.
         :return: None
         """
-        has_open_orders_to_cancel = (
-            (self._open_order and self._open_order.order and self._open_order.order.is_open) or
-            (self._take_profit_limit_order and self._take_profit_limit_order.order
-             and self._take_profit_limit_order.order.is_open)
-        )
+        for order in self._current_orders:
+            self._attach_order(order)
+        has_open_orders_to_cancel = self._has_pending_cancels()
         self.cancel_open_orders()
         self.close_type = close_type
         self.close_timestamp = self._strategy.current_timestamp
         self._status = RunnableStatus.SHUTTING_DOWN
 
-        if has_open_orders_to_cancel and not self.is_perpetual:
+        if (has_open_orders_to_cancel and not self.is_perpetual) or self._has_lost_close_order():
             self._pending_close_after_cancel = True
             self._pending_close_price = price
             self._pending_close_timestamp = self._strategy.current_timestamp
@@ -697,7 +778,9 @@ class PositionExecutor(ExecutorBase):
                 side=self.close_order_side,
                 position_action=self.close_position_action,
             )
-            self._close_order = TrackedOrder(order_id=order_id)
+            if self._has_pending_cancels():
+                self._provisional_close_ids.add(order_id)
+            self._close_order = self._track_new_order(order_id)
             self.logger().debug(f"Executor ID: {self.config.id} - Placing close order {order_id} --> Filled amount: {self.open_filled_amount}")
             try:
                 get_structured_logger().emit("executor_close_order_placed",
@@ -715,14 +798,18 @@ class PositionExecutor(ExecutorBase):
             )
             self.close_type = CloseType.FAILED
             self._terminal_failure_reason = "Close order below exchange minimums (dust remainder)"
-            self.stop()
+            if self.all_orders_completed():
+                self._stop_and_hold_fills()
+            # Otherwise the shutdown goes on: an order that can still fill is not abandoned.
 
     def _has_pending_cancels(self) -> bool:
-        if self._open_order and self._open_order.order and self._open_order.order.is_open:
-            return True
-        if self._take_profit_limit_order and self._take_profit_limit_order.order and self._take_profit_limit_order.order.is_open:
-            return True
-        return False
+        """Whether the entry or the take profit order can still fill."""
+        return self._is_unresolved(self._open_order) or self._is_unresolved(self._take_profit_limit_order)
+
+    def _has_lost_close_order(self) -> bool:
+        """Whether the connector has lost sight of an order that can still close the position."""
+        return any(self._is_unresolved(order) and self._is_lost(order.order_id)
+                   for order in (self._close_order, self._take_profit_limit_order))
 
     def cancel_open_orders(self):
         """
@@ -762,8 +849,8 @@ class PositionExecutor(ExecutorBase):
         """
         This method is responsible for controlling the take profit. If the net pnl percentage is greater than the take
         profit percentage, it places the close order and cancels the open orders. If the take profit order type is limit,
-        it places the take profit limit order. If the amount of the take profit order is different than the total amount
-        executed in the open order, it renews the take profit order (can happen with partial fills).
+        it places the take profit limit order. If the amount left of the take profit order is different than the amount
+        left to close, it renews the take profit order (can happen with partial fills of the open order).
 
         :return: None
         """
@@ -776,6 +863,9 @@ class PositionExecutor(ExecutorBase):
                 )
                 return
             if self.config.triple_barrier_config.take_profit_order_type.is_limit_type():
+                if self.is_expired:
+                    # The time limit closes the position in this same tick. An order placed now would be a second one.
+                    return
                 is_within_activation_bounds = self._is_within_activation_bounds(
                     self.take_profit_price, self.close_order_side,
                     self.config.triple_barrier_config.take_profit_order_type)
@@ -788,8 +878,12 @@ class PositionExecutor(ExecutorBase):
                             self.cancel_take_profit()
                         else:
                             # Renew TP if amount_to_close has changed materially
-                            # (e.g., additional partial fills arrived since TP was placed)
-                            current_tp_amount = self._take_profit_limit_order.order.amount if self._take_profit_limit_order.order else Decimal("0")
+                            # (e.g., additional partial fills arrived since TP was placed).
+                            # What the TP has filled itself is no longer in amount_to_close.
+                            if self._take_profit_limit_order.order.is_pending_cancel_confirmation:
+                                return
+                            current_tp_amount = (self._take_profit_limit_order.order.amount
+                                                 - self._executed_base(self._take_profit_limit_order))
                             desired_amount = self.amount_to_close
                             if current_tp_amount > Decimal("0") and desired_amount > Decimal("0"):
                                 delta_pct = abs(desired_amount - current_tp_amount) / current_tp_amount
@@ -906,7 +1000,9 @@ class PositionExecutor(ExecutorBase):
             position_action=self.close_position_action,
             side=self.close_order_side,
         )
-        self._take_profit_limit_order = TrackedOrder(order_id=order_id)
+        if self._has_pending_cancels():
+            self._provisional_close_ids.add(order_id)
+        self._take_profit_limit_order = self._track_new_order(order_id)
         self.logger().debug(f"Executor ID: {self.config.id} - Placing take profit order {order_id}")
         try:
             get_structured_logger().emit("executor_tp_order_placed",
@@ -918,13 +1014,14 @@ class PositionExecutor(ExecutorBase):
 
     def renew_take_profit_order(self):
         """
-        This method is responsible for renewing the take profit order.
+        This method is responsible for renewing the take profit order. It only asks for the cancel: control_take_profit
+        places the next one once the cancel is confirmed. Until then the old order can fill, and two orders together
+        could close more than the position.
 
         :return: None
         """
         self.cancel_take_profit()
-        self.place_take_profit_limit_order()
-        self.logger().debug("Renewing take profit order")
+        self.logger().debug("Renewing take profit order: replaced once the cancel is confirmed")
 
     def cancel_take_profit(self):
         """
@@ -954,42 +1051,144 @@ class PositionExecutor(ExecutorBase):
 
     def early_stop(self, keep_position: bool = False):
         """
-        This method allows strategy to stop the executor early.
+        This method allows strategy to stop the executor early. A stop that arrives after the executor has ended changes
+        nothing: its control loop is gone, so it would stay SHUTTING_DOWN.
 
         :return: None
         """
+        if self.is_closed:
+            return
         self.close_type = CloseType.POSITION_HOLD if keep_position else CloseType.EARLY_STOP
         self._status = RunnableStatus.SHUTTING_DOWN
 
     def _collect_held_position_orders(self) -> List[Dict]:
-        """Snapshot residual exposure for a forced stop at the shutdown deadline.
+        """Every order that executed anything, each once: what the executor traded, however it ends.
 
-        Same fills the POSITION_HOLD branch of control_shutdown_process would retain:
-        the entry and any close-side fills, deduped by client order id.
+        An order counts in any state. After a forced stop nothing records the fills of an open one any more. Only what
+        it executed counts: the tracker can call an order filled without having a fill of it.
         """
         held = list(self._held_position_orders)
         seen = {order.get("client_order_id") for order in held}
-        for tracked in (self._open_order, self._close_order, self._take_profit_limit_order):
-            if tracked and tracked.is_filled and tracked.order and tracked.order.client_order_id not in seen:
-                seen.add(tracked.order.client_order_id)
-                held.append(tracked.order.to_json())
+        for tracked in self._orders_with_fills:
+            if tracked.executed_amount_base > Decimal("0") and tracked.order_id not in seen:
+                seen.add(tracked.order_id)
+                held.append(self._order_json_safe(tracked))
         return held
+
+    def _find_order(self, order_id: str) -> Optional[TrackedOrder]:
+        """The order of this executor with that ID, also if it has ended."""
+        orders = [*self._current_orders, *self._failed_orders, *self._ended_close_orders]
+        return next((order for order in orders if order.order_id == order_id), None)
 
     def update_tracked_orders_with_order_id(self, order_id: str):
         """
         This method is responsible for updating the tracked orders with the information from the InFlightOrder, using
-        the order_id as a reference.
+        the order_id as a reference. An order the connector no longer finds keeps the information it has.
 
         :param order_id: The order_id to be used as a reference.
         :return: None
         """
+        tracked = self._find_order(order_id)
+        if tracked is None:
+            return
         in_flight_order = self.get_in_flight_order(self.config.connector_name, order_id)
-        if self._open_order and self._open_order.order_id == order_id:
-            self._open_order.order = in_flight_order
-        elif self._close_order and self._close_order.order_id == order_id:
-            self._close_order.order = in_flight_order
-        elif self._take_profit_limit_order and self._take_profit_limit_order.order_id == order_id:
-            self._take_profit_limit_order.order = in_flight_order
+        if in_flight_order is not None:
+            tracked.order = in_flight_order
+
+    def _attach_order(self, tracked: TrackedOrder):
+        """
+        Get the connector's order if the creation event was missed or has not arrived yet, so that its fills are seen
+        and it can be cancelled. An order the connector does not find stays: that does not prove that it has ended.
+        """
+        if tracked.order is None and self._connector_order_tracker is not None:
+            self.update_tracked_orders_with_order_id(tracked.order_id)
+
+    def _end_order(self, tracked: TrackedOrder):
+        """
+        Nothing more of the order can fill, so another one can take its place. The exception is an entry with a part
+        of it filled: that part is the position, and the entry stays without a replacement.
+        """
+        if tracked is self._open_order:
+            if self._executed_base(tracked) <= Decimal("0"):
+                self._open_order = None
+                self._failed_orders.append(tracked)
+            return
+        if tracked is self._close_order:
+            self._close_order = None
+        if tracked is self._take_profit_limit_order:
+            self._take_profit_limit_order = None
+        self._ended_close_orders.append(tracked)
+
+    def _end_failed_order(self, tracked: TrackedOrder, terminal_reason: Optional[str] = None):
+        """
+        End an order that failed, and count the attempt.
+
+        :param tracked: One of the current orders.
+        :param terminal_reason: The rejection, if it would come again for every new order.
+        """
+        if tracked is self._open_order:
+            name = "Open"
+        elif tracked is self._take_profit_limit_order:
+            name = "Take profit"
+        else:
+            name = "Close"
+        self._end_order(tracked)
+        if tracked is self._open_order:
+            self.logger().warning(
+                f"Open order {tracked.order_id} failed after a part of it had filled. That part is the position.")
+        elif terminal_reason is not None:
+            self.logger().warning(
+                f"{name} order permanently failed for {tracked.order_id}: {terminal_reason}. Will not retry.")
+            self._terminal_failure_reason = terminal_reason
+            self._current_retries = self._max_retries
+        else:
+            self._current_retries += 1
+            self.logger().error(
+                f"{name} order failed {tracked.order_id}. "
+                f"Retrying {self._current_retries}/{self._max_retries}")
+
+    def _complete_take_profit(self):
+        """The take profit order has filled. Unless a close order did it already, that ends the position."""
+        if self._close_order is None:
+            self._close_order = self._take_profit_limit_order
+            if self.close_type != CloseType.POSITION_HOLD:
+                self.close_type = CloseType.TAKE_PROFIT
+        self._status = RunnableStatus.SHUTTING_DOWN
+
+    def _settle_dropped_orders(self):
+        """
+        Go on once the connector no longer follows one of the current orders.
+
+        The connector decides when an order is finished; the executor only reads its tracker and waits (owner decision
+        D2). The end of a tracked order comes with an event. A lost order is dropped without one, and without the
+        reason: cancelled, filled, or once more not found. Whatever its state says, it counts as one failed attempt
+        with the fills it has. An order that is lost, or whose state is unknown, is kept, and not replaced.
+        """
+        tracker = self._connector_order_tracker
+        if self.is_closed or tracker is None:
+            return
+        unknown = []
+        for tracked in self._current_orders:
+            order = tracked.order
+            if order is not None and tracked.order_id in tracker.active_orders:
+                continue
+            if self._is_unresolved(tracked):
+                unknown.append(tracked.order_id)
+            elif self._is_order_complete(tracked) or (
+                    order.current_state in (OrderState.FILLED, OrderState.COMPLETED)
+                    and tracked.order_id not in self._lost_order_ids):
+                if tracked is self._take_profit_limit_order and tracked is not self._close_order:
+                    self._complete_take_profit()
+            elif order.is_cancelled:
+                self._end_order(tracked)
+            elif tracked is not self._open_order or self._executed_base(tracked) <= Decimal("0"):
+                self._end_failed_order(tracked)
+        if unknown:
+            self._repeat_warning(
+                f"Executor {self.config.id} ({self.config.trading_pair} on {self.config.connector_name}): the connector "
+                f"has not said whether these orders are still live: {', '.join(unknown)}. Keeping them, without a "
+                f"replacement, until the connector does or the bot stops."
+            )
 
     def process_order_created_event(self, _, market, event: Union[BuyOrderCreatedEvent, SellOrderCreatedEvent]):
         """
@@ -1000,11 +1199,28 @@ class PositionExecutor(ExecutorBase):
 
     def process_order_filled_event(self, _, market, event: OrderFilledEvent):
         """
-        This method is responsible for processing the order filled event. Here we will update the value of
-        _total_executed_amount_backup, that can be used if the InFlightOrder
-        is not available.
+        This method is responsible for processing the order filled event. The order can have the fill already, or only
+        the event reports it, also for an order that has ended.
         """
         self.update_tracked_orders_with_order_id(event.order_id)
+        tracked = self._find_order(event.order_id)
+        if tracked is None:
+            return
+        if tracked is self._open_order or tracked in self._failed_orders:
+            self._keep_event_fill(event, tracked, self.config.side, PositionAction.OPEN)
+            self._adopt_late_entry()
+        else:
+            self._keep_event_fill(event, tracked, self.close_order_side, self.close_position_action)
+        self._convert_new_fees(event.order_id)
+
+    def _adopt_late_entry(self):
+        """An entry that had ended without a fill has got one after all: it is the position, and is not replaced."""
+        if self._open_order is not None:
+            return
+        late_entry = next((order for order in self._failed_orders if self._executed_base(order) > Decimal("0")), None)
+        if late_entry is not None:
+            self._failed_orders.remove(late_entry)
+            self._open_order = late_entry
 
     def process_order_completed_event(self, _, market, event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
         """
@@ -1012,26 +1228,36 @@ class PositionExecutor(ExecutorBase):
         tracked orders and update the state
         """
         self._total_executed_amount_backup += event.base_asset_amount
+        if self.is_closed:
+            return
         self.update_tracked_orders_with_order_id(event.order_id)
-
-        if self._take_profit_limit_order and self._take_profit_limit_order.order_id == event.order_id:
-            self.close_type = CloseType.TAKE_PROFIT
-            self._close_order = self._take_profit_limit_order
-            self._status = RunnableStatus.SHUTTING_DOWN
+        tracked = next((order for order in self._current_orders if order.order_id == event.order_id), None)
+        if tracked is None:
+            return
+        if tracked.order is None:
+            if tracked is self._open_order:
+                tracked.order = self._order_from_completion(event, self.config.side, PositionAction.OPEN)
+            else:
+                tracked.order = self._order_from_completion(event, self.close_order_side, self.close_position_action)
+        elif not self._is_order_complete(tracked) and (
+                self._is_lost(event.order_id) or event.order_id in self._lost_order_ids):
+            # The tracker also calls an order complete that it has lost, or has dropped since. What is missing
+            # can still fill, or has to be closed by another order (see _settle_dropped_orders).
+            self._lost_order_ids.add(event.order_id)
+            return
+        if tracked is self._take_profit_limit_order:
+            self._complete_take_profit()
 
     def process_order_canceled_event(self, _, market: ConnectorBase, event: OrderCancelledEvent):
         """
         This method is responsible for processing the order canceled event
         """
-        if self._close_order and event.order_id == self._close_order.order_id:
-            self._failed_orders.append(self._close_order)
-            self._close_order = None
-        if self._open_order and event.order_id == self._open_order.order_id:
-            self._failed_orders.append(self._open_order)
-            self._open_order = None
-        if self._take_profit_limit_order and event.order_id == self._take_profit_limit_order.order_id:
-            self._failed_orders.append(self._take_profit_limit_order)
-            self._take_profit_limit_order = None
+        if self.is_closed:
+            return
+        tracked = next((order for order in self._current_orders if order.order_id == event.order_id), None)
+        if tracked is not None:
+            self._attach_order(tracked)  # with the fills it had, if its creation event was missed
+            self._end_order(tracked)
 
         if self._pending_close_after_cancel and not self._has_pending_cancels():
             self.logger().info(
@@ -1049,58 +1275,23 @@ class PositionExecutor(ExecutorBase):
     def process_order_failed_event(self, _, market, event: MarketOrderFailureEvent):
         """
         Process order failed event. Terminal failures (local validation rejections)
-        are not retried. Transient failures increment retry counter.
+        are not retried. Transient failures increment retry counter. An order the
+        connector has only lost sight of has not failed: it can still fill, so it is
+        kept and not replaced until the connector drops it (see _settle_dropped_orders).
         """
-        is_terminal = self._is_terminal_failure(event)
-
-        if self._open_order and event.order_id == self._open_order.order_id:
-            self._failed_orders.append(self._open_order)
-            self._open_order = None
-            if is_terminal:
-                self.logger().warning(
-                    f"Open order permanently failed for {event.order_id}: "
-                    f"{event.error_message}. Will not retry."
-                )
-                self._terminal_failure_reason = event.error_message
-                self._current_retries = self._max_retries
-            else:
-                self._current_retries += 1
-                self.logger().error(
-                    f"Open order failed {event.order_id}. "
-                    f"Retrying {self._current_retries}/{self._max_retries}"
-                )
-        elif self._close_order and event.order_id == self._close_order.order_id:
-            self._failed_orders.append(self._close_order)
-            self._close_order = None
-            if is_terminal:
-                self.logger().warning(
-                    f"Close order permanently failed for {event.order_id}: "
-                    f"{event.error_message}. Will not retry."
-                )
-                self._terminal_failure_reason = event.error_message
-                self._current_retries = self._max_retries
-            else:
-                self._current_retries += 1
-                self.logger().error(
-                    f"Close order failed {event.order_id}. "
-                    f"Retrying {self._current_retries}/{self._max_retries}"
-                )
-        elif self._take_profit_limit_order and event.order_id == self._take_profit_limit_order.order_id:
-            self._failed_orders.append(self._take_profit_limit_order)
-            self._take_profit_limit_order = None
-            if is_terminal:
-                self.logger().warning(
-                    f"Close order permanently failed for {event.order_id}: "
-                    f"{event.error_message}. Will not retry."
-                )
-                self._terminal_failure_reason = event.error_message
-                self._current_retries = self._max_retries
-            else:
-                self._current_retries += 1
-                self.logger().error(
-                    f"Take profit order failed {event.order_id}. "
-                    f"Retrying {self._current_retries}/{self._max_retries}"
-                )
+        if self.is_closed:
+            return
+        tracked = next((order for order in self._current_orders if order.order_id == event.order_id), None)
+        if tracked is None:
+            return
+        # It can fail before its creation event. Attach it now, while the tracker still finds it.
+        self._attach_order(tracked)
+        if self._is_terminal_failure(event):
+            self._end_failed_order(tracked, terminal_reason=event.error_message)
+        elif self._is_lost(event.order_id):
+            self._lost_order_ids.add(event.order_id)
+        else:
+            self._end_failed_order(tracked)
 
     def get_custom_info(self) -> Dict:
         has_open_close_order = bool(

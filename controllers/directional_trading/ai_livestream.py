@@ -11,11 +11,7 @@ from hummingbot.strategy_v2.controllers.directional_trading_controller_base impo
     DirectionalTradingControllerBase,
     DirectionalTradingControllerConfigBase,
 )
-from hummingbot.strategy_v2.executors.position_executor.data_types import (
-    PositionExecutorConfig,
-    TrailingStop,
-    TripleBarrierConfig,
-)
+from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig, TripleBarrierConfig
 
 # Multiplier applied to the triple-barrier config when no (valid) target_pct is
 # available: 1 leaves the operator-configured barriers untouched.
@@ -207,47 +203,27 @@ class AILivestreamController(DirectionalTradingControllerBase):
             return NEUTRAL_VOLATILITY_FACTOR
         return factor
 
-    def _apply_barrier_floors(self, adjusted: TripleBarrierConfig) -> TripleBarrierConfig:
+    def _apply_barrier_floors(self, factor: float) -> TripleBarrierConfig:
         """
-        Floor the scaled barriers at configured_barrier * min_volatility_factor
-        so no payload can scale stop-loss/take-profit/trailing to zero — a zero
-        barrier is skipped by the executor's truthiness gates, silently removing
-        the protection.
+        Scale the configured barriers by the factor, and floor each of them at
+        configured_barrier * min_volatility_factor, so no payload can scale
+        stop-loss/take-profit/trailing to zero.
+
+        The floor is applied to the factor, before any barrier is computed: the
+        barrier objects reject a value that is not positive, so a zero cannot be
+        lifted once it is in one. A barrier the operator disabled (None) has
+        nothing to scale and stays None.
         """
-        base = self.config.triple_barrier_config
         floor_factor = Decimal(str(self.config.min_volatility_factor))
-
-        def floored(value: Optional[Decimal], base_value: Optional[Decimal]) -> Optional[Decimal]:
-            if value is None or base_value is None:
-                return value
-            floor = base_value * floor_factor
-            return value if value >= floor else floor
-
-        trailing = adjusted.trailing_stop
-        if trailing is not None and base.trailing_stop is not None:
-            trailing = TrailingStop(
-                activation_price=floored(trailing.activation_price, base.trailing_stop.activation_price),
-                trailing_delta=floored(trailing.trailing_delta, base.trailing_stop.trailing_delta),
-            )
-        return TripleBarrierConfig(
-            stop_loss=floored(adjusted.stop_loss, base.stop_loss),
-            take_profit=floored(adjusted.take_profit, base.take_profit),
-            time_limit=adjusted.time_limit,
-            trailing_stop=trailing,
-            open_order_type=adjusted.open_order_type,
-            take_profit_order_type=adjusted.take_profit_order_type,
-            stop_loss_order_type=adjusted.stop_loss_order_type,
-            time_limit_order_type=adjusted.time_limit_order_type,
-        )
+        return self.config.triple_barrier_config.new_instance_with_adjusted_volatility(
+            volatility_factor=max(Decimal(factor), floor_factor))
 
     def get_executor_config(self, trade_type: TradeType, price: Decimal, amount: Decimal):
         """
         Get the executor config based on the trade_type, price and amount. This method can be overridden by the
         subclasses if required.
         """
-        factor = self._current_volatility_factor()
-        barriers = self._apply_barrier_floors(
-            self.config.triple_barrier_config.new_instance_with_adjusted_volatility(volatility_factor=factor))
+        barriers = self._apply_barrier_floors(self._current_volatility_factor())
         return PositionExecutorConfig(
             timestamp=self.market_data_provider.time(),
             connector_name=self.config.connector_name,

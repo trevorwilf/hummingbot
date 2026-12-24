@@ -44,10 +44,9 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 | Phase | Clears | Pre-existing at fork tip | Fails in upstream alone | New in the merge | Total |
 |---|---|---|---|---|---|
-| HB-3.1 | PositionExecutor | 0 | 0 | 5 | 5 |
 | HB-3.2 | Grid, DCA, XEMM, arbitrage, simulator | 0 | 0 | 4 | 4 |
 | HB-3.3 | Orchestrator and strategy base | 0 | 0 | 3 | 3 |
-| **All** | | 0 | 0 | 12 | 12 |
+| **All** | | 0 | 0 | 7 | 7 |
 
 ## Not run by the gate at all
 
@@ -63,7 +62,15 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 - 99 tests that passed at the fork tip are absent from the staged merge. All are accounted for: 50 were removed or renamed by upstream, 25 cover the AscendEx candle feed that upstream deleted, and 24 are the retired `pmm_mister` tests moved to `patches/unapplied/`.
 - HB-3.3, position profit and fees: the fork subtracts `cum_fees_quote` from a position's realized profit in the performance report, because `PositionHold` accumulates realized profit gross of fees. Upstream reports the same number without the deduction, under a comment that says it is already net. The staged merge keeps the fork's deduction, so upstream's `test_lp_volume_survives_position_hold_archival_and_reload` fails by exactly the fee. Establish which is right from `_process_order` and the stored amounts before changing either; do not drop the deduction just to make that test pass.
-- HB-3.1: upstream now rejects a zero stop loss, take profit or trailing stop when the config is built. The fork's controllers lift a zero barrier to a floor afterwards. Decide where the floor belongs so that a zero can neither be traded with nor stop a controller from starting.
+- A zero barrier (decided in HB-3.1): upstream rejects a zero stop loss, take profit or trailing stop when the config is built, and that check stays. `controllers/directional_trading/ai_livestream.py` lifted a zero to its floor afterwards, so it raised instead. It now applies the floor to the volatility factor, before any barrier is computed from it. `None` still means that there is no such barrier. The only other controller that scales its barriers, `dman_v3`, already puts a floor under its multiplier first.
+- What HB-3.1 settled for the position executor (`hummingbot/strategy_v2/executors/position_executor/position_executor.py`):
+  - The rules for a lost order below hold for its entry, close and take profit orders. The helpers they need moved from the order executor to `ExecutorBase` unchanged, so there is one version of them. The close order waits for a lost take profit order, also on a perpetual market. A late answer "filled" does not complete a lost close or take profit order either: only its fills count, and another order closes the rest.
+  - An entry that ends with a part of it filled stays as the position: it is protected by the barriers and not placed again. Before, the executor forgot the fill and bought the full amount once more. The entry price is the price it was filled at as soon as there is a fill. The price of a maker entry follows the market, and a stop loss measured from that never triggered. If the part is below the exchange minimum, no barrier but the time limit acts on it; without a time limit the executor waits until its controller or the bot stops it, and then holds the part.
+  - What take profit and earlier close orders have filled counts as closed, so the next close order is only for the rest.
+  - Running out of retries never ends the executor while an order can still fill. It is cancelled first, and the executor waits for the connector's answer. What has filled then ends as a held position, and FAILED means that nothing has filled. The same holds for a remainder below the exchange minimum.
+  - The orders of a held position are all those that executed anything, each once.
+  - Not settled, because the file is outside this phase: `get_levels_to_execute` in `hummingbot/strategy_v2/controllers/market_making_controller_base.py` pauses a level for `executor_refresh_time` when its last executor ended as FAILED with a `terminal_failure_reason`. An executor with a filled entry now ends as POSITION_HOLD in that case, so its level is not paused and can buy again on the next tick. `pmm_simple`, `pmm_dynamic` and `dman_maker_v2` use this method. The live ladders do not. The filter would have to accept both close types.
+  - No take profit limit order is placed in the tick in which the time limit closes the position, and a take profit order that is renewed is replaced only when its cancel is confirmed.
 - HB-3.3, a saved position goes back into its own row (HB-2.3): `ExecutorOrchestrator.store_all_positions` looked for the row by controller, connector, pair and side. A spot position that had changed sides since it was loaded was therefore saved as a second row, the old row stayed, and the next start loaded both: every fill up to the last restart then counted twice in volume, fees, profit and amount. `PositionHold.stored_id` now keeps the ID of the row, and `MarketsRecorder.update_or_store_position` looks for that ID first. Two things are left for HB-3.3. A database that already has a BUY and a SELL row for one spot pair keeps both, because the rows do not say which one is stale. And a new position without a row, such as one seeded from the wallet, is still saved over a loaded position of the same controller, pair and side.
 - HB-3.3, what else HB-2.3 changed in `hummingbot/strategy_v2/executors/executor_orchestrator.py`, because a fill was lost or counted twice there:
   - A flat position is saved under the side it is held under. It was always saved as a BUY, so the closed short of a hedge and a new long shared one row, and one of the two was lost at the next start.
@@ -80,7 +87,7 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - However often a report is made, volume, fees and total profit are the same. How the total is divided into realized and unrealized profit can depend on the order in which the fills became known, for example when a late fill follows a sale.
   - Known weakness: a fill that is reported after the executor was stored, which is 300 seconds after its end at the earliest, or after the bot stopped, reaches no position. The recorder still stores the fill itself. HB-5 reduces this in the NonKYC connector, which will not finish an order while fills are missing. Also left as it is: `store_executor` still accepts an executor of another type that is shutting down.
 - The profit of a running order executor (HB-2.3): `net_pnl_quote` was always zero, so the fees and the price change of its fills appeared only once it had ended. It is now the value of the fills at the mid price less their cost and the known fees, and zero again once a position has them. `is_trading` stays False as before, because the controllers refresh and stop only executors that are not trading.
-- HB-3.1, HB-3.2 and HB-3.3, a fee that has no conversion rate: `InFlightOrder.cumulative_fee_paid` logs the error and returns the part it could convert, which is zero for a single such fee. The recorder stores such a fee as unavailable. Since HB-2.3 the order executor names no `cum_fees_quote` in `custom_info` then, and its held order has no `cumulative_fee_paid_quote` but the part it could convert, as `known_fee_paid_quote`, with a warning. It converts the fee of each fill once, by the rule of the recorder and at the same moment, when the fill is reported: neither a later rate nor the time of a report changes anything, and a fee that had no rate then stays unavailable. Each charge of a fee is converted on its own, so one without a rate does not hide the others. The other executors still store the part as if it were the whole. The fee total of a position, of a report and the public `cum_fees_quote` of every executor must be a number, so there only the known part counts.
+- HB-3.2 and HB-3.3, a fee that has no conversion rate (since HB-3.1 the held orders of the position executor follow the same rule as those of the order executor): `InFlightOrder.cumulative_fee_paid` logs the error and returns the part it could convert, which is zero for a single such fee. The recorder stores such a fee as unavailable. Since HB-2.3 the order executor names no `cum_fees_quote` in `custom_info` then, and its held order has no `cumulative_fee_paid_quote` but the part it could convert, as `known_fee_paid_quote`, with a warning. It converts the fee of each fill once, by the rule of the recorder and at the same moment, when the fill is reported: neither a later rate nor the time of a report changes anything, and a fee that had no rate then stays unavailable. Each charge of a fee is converted on its own, so one without a rate does not hide the others. The other executors still store the part as if it were the whole. The fee total of a position, of a report and the public `cum_fees_quote` of every executor must be a number, so there only the known part counts.
 - HB-3.2b, the XEMM executor when a rate is missing: `get_tx_cost_in_asset` still answers zero for a network fee it cannot convert, so a trade can look cheaper than it is. HB-2.1 left it alone on the operator's instruction, because a correct answer also needs the executor to keep an order it is cancelling. HB-3.2b does both.
 
 - A lost order (HB-2.2): when the order tracker gives up looking for an order it reports a failure (or a completion, if the order is nearly complete) but keeps it among its lost orders. Later it drops the order without an event and without the reason: cancelled, filled, or once more not found. The connector decides and the order executor waits: while the order is among the lost orders, the executor keeps it, places no replacement and counts no failure. When the connector has dropped it from there, that is the final answer: the executor takes the amounts filled so far, counts one failed attempt and goes on. The executor only reads the tracker and never changes it.
@@ -91,6 +98,22 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - An amount counts as complete when less than the smallest quantity step of the trading rules is missing. A connector without a known step gets no such allowance.
   - The tracker does not say why it dropped a lost order. If the exchange answers "filled" before the connector has received the trades, the executor orders the missing amount again. The late trades are still counted. HB-5.2 checks the answers of NonKYC in the connector.
   - What is left for the order tracker or the connector: while an order is among the lost orders, the tracker ignores a late success of its creation request, so the exchange's order ID is not stored. Kraken needs that ID to cancel, so such an order cannot be cancelled by the bot; the executor still keeps it and does not replace it. NonKYC cancels and queries by the client order ID instead.
+
+### Known weaknesses of the position executor, left as they are
+
+HB-3.1 found these in `hummingbot/strategy_v2/executors/position_executor/position_executor.py`. They were there before the
+merge, and the brief does not name them.
+
+- A fill that is reported after the executor has ended reaches no position. Only the order executor goes on listening. This includes a close order that is still open at a forced stop: the stop does not cancel it, and what it fills afterwards is missing from the held position.
+- On a perpetual market the close order does not wait for the cancel of the take profit order, so both can fill. The position is then closed twice. The executor holds all the orders, so the record is right, but the account has the opposite position.
+- On a spot market the close order waits 15 seconds for that cancel and is then placed all the same. If the exchange has not released the balance, it can reject the order.
+- An entry that ends with a part of it filled is not topped up to the configured amount.
+- `filled_amount_quote` is zero for a held position executor. Its position has the amounts that were traded (owner decision D4), but the executor itself does not report them.
+- `cum_fees_quote` of the executor counts only the part of a fee that could be converted, and `custom_info` does not say when a part is missing. The held orders do.
+- The profit of a running executor values the whole entry at the market price, also when the take profit order has sold a part of it at another price. It is right once the position is closed.
+- A take profit limit order that was made smaller because the balance is short is compared with the whole amount left to close. If more than 1% is missing, it is cancelled and placed again at the same size, over and over, until the balance is there.
+- A close or take profit order that was made smaller because the balance is short counts as closing the whole position once it has filled (`open_and_close_volume_match`). What it did not close is in no held position. The rule covers a fee that was taken from the bought amount without being reported, but it also applies when other orders have locked the balance.
+- `_place_close_order_now` compares the mid price without a check. When the price is not a number, it raises an error, the control loop logs it and tries again on the next tick, and no retry is counted.
 
 ### Known weaknesses around a missing rate, left as they are
 
@@ -301,9 +324,29 @@ from being stored, now with a row that cannot be written.
 | `test/hummingbot/strategy_v2/executors/order_executor/test_order_executor.py::TestOrderExecutor::test_limit_chaser_order_refresh` | new in the merge | Order executor accounting after the merge. | AttributeError: Mock object has no attribute '_order_tracker' |
 | `test/hummingbot/strategy_v2/executors/order_executor/test_order_executor.py::TestOrderExecutor::test_position_hold_public_filled_zero_but_custom_info_populated` | new in the merge | Order executor accounting after the merge. | AssertionError: <MagicMock name='mock.average_executed_pr[66 chars]560'> != Decimal('0') |
 
-## Full list
+### Cleared by the brief's HB-3.1, PositionExecutor (5)
 
-### HB-3.1 PositionExecutor
+- The two `test_hbstratfix_p6_ailivestream` tests built the zero barrier first, which is no longer possible. They keep
+  their names and now test the same floors through the controller, with a volatility factor of zero.
+- `test_close_immediate_for_perpetual` had a connector without a position mode. Every perpetual connector has one, and
+  upstream reads it for the close order. The test also checks the one order that is placed now.
+- The two `test_take_profit_limit_order_uses_...` tests had a connector whose trading rules were mocks. They now have
+  numbers; no assertion changed.
+
+Tests that were not quarantined and changed as well. None of them asserts less than before:
+
+- `test_control_position_active_position_close_by_time_limit` expected the close order to be the second sell order. The
+  first was a take profit order placed in the same tick, so two live orders could sell one position. The close order is now
+  the only one, and the test checks that.
+- `test_force_stop_with_position_hold_holds_entry_fill` had an entry that was called filled but had executed nothing. Only
+  an executed amount is held, so it has a fill now, and the test also checks the amount.
+- `test_market_close_order_no_nan_price` and `test_market_close_uses_mid_price_for_reference`: the mock order has an amount
+  now, which the executor needs to tell whether the order is finished. The same goes for the mock orders in
+  `test_deferred_close_fix.py`.
+- `test_floor_does_not_touch_in_band_barriers` passes the factor to the floor instead of the barriers scaled by it, and
+  checks the trailing stop too.
+- `test_position_executor.py` and `test_tp_retry_fix.py` replace properties of the class `PositionExecutor`. They put them
+  back now, because every later test in the same run had the replaced ones.
 
 | Test | Class | Why | First line of the failure |
 |---|---|---|---|
@@ -312,6 +355,8 @@ from being stored, now with a row that cannot be written.
 | `test/hummingbot/strategy_v2/executors/position_executor/test_deferred_close_fix.py::TestDeferredCloseFix::test_close_immediate_for_perpetual` | new in the merge | Position executor barrier and close rules after the merge. | AttributeError: Mock object has no attribute 'position_mode' |
 | `test/hummingbot/strategy_v2/executors/position_executor/test_position_executor.py::TestPositionExecutor::test_take_profit_limit_order_uses_close_action_in_hedge` | new in the merge | Position executor barrier and close rules after the merge. | TypeError: '<' not supported between instances of 'decimal.Decimal' and 'MagicMock' |
 | `test/hummingbot/strategy_v2/executors/position_executor/test_position_executor.py::TestPositionExecutor::test_take_profit_limit_order_uses_open_action_in_oneway` | new in the merge | Position executor barrier and close rules after the merge. | TypeError: '<' not supported between instances of 'decimal.Decimal' and 'MagicMock' |
+
+## Full list
 
 ### HB-3.2 Grid, DCA, XEMM, arbitrage, simulator
 

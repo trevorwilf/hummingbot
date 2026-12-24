@@ -19,6 +19,10 @@ class TestTakeProfitRetryFix(IsolatedAsyncioWrapperTestCase):
     def setUp(self):
         super().setUp()
         self.strategy = self._create_mock_strategy()
+        # Some tests replace a property of the class itself. Put it back, or it changes every later test.
+        for name, value in list(vars(PositionExecutor).items()):
+            if isinstance(value, property):
+                self.addCleanup(setattr, PositionExecutor, name, value)
 
     def _create_mock_strategy(self):
         strategy = MagicMock(spec=StrategyV2Base)
