@@ -86,3 +86,29 @@ each on its own `hardening/phase-N-*` branch, merged into `nonkyc` with `--no-ff
   that can place, cancel, or move funds. The `createorder` references inside
   `test_nonkyc_live_api.py` are local request-signing tests that are never sent.
 - MEXC and candles suites were not run: no MEXC or data-feed code was touched in this pass.
+
+## Upgrade gate
+
+From this point, tests for the upgrade to upstream v2.18.0 run through an external gate
+launcher on a throwaway copy of the candidate, outside the repository. The working copy is
+never written.
+
+- The live and smoke modules of the NonKYC connector are excluded by path, and tests marked
+  `quarantined` or `live_api` are deselected.
+- The gate fails on a failed or errored test, on a collection error, on an unexpected skip,
+  on a conflict marker left in a source file, and when a required test module passes no test.
+- `test/upgrade_quarantine.txt` lists the test IDs the gate deselects because they are known
+  to contradict an upgrade step that a later phase repairs. The list may only shrink:
+  removing an entry means the test now passes, and adding one is never allowed.
+
+The gate runs one test group at a time, by ID:
+
+| ID | What it runs |
+|----|--------------|
+| `hb-collect` | Build, origin check, conflict-marker scan, and collection of every test under `test/` and `tests/` |
+| `hb-core` | `test/hummingbot/core`, the recorder, lifecycle and connector-base tests directly under `test/hummingbot/connector`, `remote_iface`, `model`, `persistence`, `logger`, `notifier` |
+| `hb-feeds` | `test/hummingbot/data_feed` (candle feeds, the market data provider) and `test/hummingbot/client` |
+| `hb-exec` | Strategy V2 executors, models and utilities, and the strategy base tests |
+| `hb-ctrl` | Strategy V2 controllers (including every ladder and purse test), backtesting, and the top-level `tests/` folder |
+| `hb-nonkyc` | The NonKYC connector tests, without the live and smoke modules |
+| `hb-carry` | Kraken, MEXC, Binance and paper-trade connector tests, the classic strategy tests, and `test/stack_files` |
