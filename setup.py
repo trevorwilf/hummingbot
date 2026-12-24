@@ -166,7 +166,9 @@ def main():
         package_data=package_data,
         install_requires=install_requires,
         # Only the connectors for the exchange Lighter use lighter-sdk. It has a compiled library with known
-        # weaknesses, and it requires a urllib3 below 2.1.0, which is older than the one above.
+        # weaknesses, and it requires a urllib3 below 2.1.0, which is older than the one above. pip therefore refuses
+        # to install this extra: whoever wants to use Lighter first has to find a version of lighter-sdk that allows
+        # the urllib3 above. Lowering that limit is no way out, because it keeps known weaknesses out.
         extras_require={"lighter": ["lighter-sdk==1.1.2"]},
         ext_modules=extensions,  # <--- Use the list we modified
         include_dirs=[

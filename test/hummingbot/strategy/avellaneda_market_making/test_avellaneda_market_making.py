@@ -1,9 +1,10 @@
 import datetime
 import math
-import unittest
 from copy import deepcopy
 from decimal import Decimal
+from test.isolated_asyncio_wrapper_test_case import LocalTestEventLoopWrapperTestCase
 from typing import Dict, List, Tuple
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
@@ -35,6 +36,7 @@ from hummingbot.strategy.avellaneda_market_making.avellaneda_market_making_confi
     MultiOrderLevelModel,
     TrackHangingOrdersModel,
 )
+from hummingbot.strategy.conditional_execution_state import RunInTimeConditionalExecutionState
 from hummingbot.strategy.data_types import PriceSize, Proposal
 from hummingbot.strategy.market_trading_pair_tuple import MarketTradingPairTuple
 from hummingbot.strategy.order_book_asset_price_delegate import OrderBookAssetPriceDelegate
@@ -45,7 +47,7 @@ s_decimal_nan = Decimal("NaN")
 s_decimal_neg_one = Decimal(-1)
 
 
-class AvellanedaMarketMakingUnitTests(unittest.TestCase):
+class AvellanedaMarketMakingUnitTests(LocalTestEventLoopWrapperTestCase):
 
     start: pd.Timestamp = pd.Timestamp("2019-01-01", tz="UTC")
     end: pd.Timestamp = pd.Timestamp("2019-01-01 01:00:00", tz="UTC")
@@ -718,9 +720,21 @@ class AvellanedaMarketMakingUnitTests(unittest.TestCase):
 
     def test_calculate_reservation_price_and_optimal_spread_timeframe_constrained(self):
         # Init params
-        self.config_map.execution_timeframe_mode = self.daily_window_around(
-            datetime.datetime.fromtimestamp(self.strategy.current_timestamp)
-        )
+        now = datetime.datetime.fromtimestamp(self.strategy.current_timestamp)
+        window = self.daily_window_around(now)
+        self.config_map.execution_timeframe_mode = window
+
+        # The strategy reads its configuration again at a tick, and shows its execution state to nobody. It gets a real
+        # state here that the test can move through the window, without a tick that would also add a price sample.
+        state = RunInTimeConditionalExecutionState(start_timestamp=window.start_time, end_timestamp=window.end_time)
+        with patch(
+            f"{AvellanedaMarketMakingStrategy.__module__}.RunInTimeConditionalExecutionState", return_value=state
+        ) as state_class:
+            self.strategy.get_config_map_execution_mode()
+        state_class.assert_called_once_with(start_timestamp=window.start_time, end_timestamp=window.end_time)
+        self.assertEqual("daily_between_times", self.strategy.execution_timeframe)
+        window_start = datetime.datetime.combine(now.date(), window.start_time).timestamp()
+        window_end = datetime.datetime.combine(now.date(), window.end_time).timestamp()
 
         # Simulate low volatility
         self.simulate_low_volatility(self.strategy)
@@ -728,7 +742,8 @@ class AvellanedaMarketMakingUnitTests(unittest.TestCase):
         # Simulate high liquidity
         self.simulate_high_liquidity(self.strategy)
 
-        # Execute measurements and calculations
+        # Execute measurements and calculations, at the start of the window
+        state.process_tick(window_start, Mock())
         self.strategy.measure_order_book_liquidity()
         self.strategy.calculate_reservation_price_and_optimal_spread()
 
@@ -737,6 +752,17 @@ class AvellanedaMarketMakingUnitTests(unittest.TestCase):
         self.assertAlmostEqual(Decimal("0.592"), self.strategy.optimal_spread, 2)
         self.assertAlmostEqual(Decimal("100.331"), self.strategy.optimal_ask, 2)
         self.assertAlmostEqual(Decimal("99.739"), self.strategy.optimal_bid, 2)
+
+        # With half of the time left, the part for the risk of holding the inventory is half as large. Without a window
+        # nothing would change.
+        price_at_start, spread_at_start = self.strategy.reservation_price, self.strategy.optimal_spread
+        state.process_tick((window_start + window_end) / 2, Mock())
+        self.strategy.calculate_reservation_price_and_optimal_spread()
+
+        risk = self.strategy.gamma * self.strategy.get_volatility()
+        self.assertGreater(risk, Decimal("0.05"))
+        self.assertAlmostEqual(spread_at_start - risk / 2, self.strategy.optimal_spread, 8)
+        self.assertAlmostEqual((price_at_start + self.strategy.get_price()) / 2, self.strategy.reservation_price, 8)
 
     def test_calculate_reservation_price_and_optimal_spread_timeframe_infinite(self):
         # Init params

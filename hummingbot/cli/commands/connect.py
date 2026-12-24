@@ -115,6 +115,7 @@ def connect(
     from hummingbot.client.config.config_helpers import ClientConfigAdapter, load_client_config_map_from_file
     from hummingbot.client.config.security import Security
     from hummingbot.client.settings import AllConnectorSettings
+    from hummingbot.connector.utilities.lighter_sdk import missing_sdk_message
 
     if connector is None:
         if show_all:
@@ -139,6 +140,10 @@ def connect(
         echo(render_table(described, columns=["field", "secret", "prompt"],
                           title=f"key fields for {connector}", max_widths={"prompt": 100}))
         return
+
+    missing_sdk = missing_sdk_message(connector)
+    if missing_sdk is not None:
+        fail(missing_sdk, ExitCode.CONFIG_ERROR)
 
     if Security.connector_config_file_exists(connector) and not replace:
         fail(f"keys for '{connector}' already exist; pass --replace to overwrite",

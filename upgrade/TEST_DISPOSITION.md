@@ -569,7 +569,7 @@ test had left. Only their set-up changed: every name, class and assertion is the
 |---|---|
 | `connector/exchange/mexc/test_mexc_auth.py`, `connector/exchange/nonkyc/test_nonkyc_auth.py`, `connector/exchange/nonkyc/test_nonkyc_phase7a.py`, `core/api_throttler/test_async_throttler.py`, `strategy/liquidity_mining/test_liquidity_mining.py` | Each test has an event loop of its own (`LocalTestEventLoopWrapperTestCase`). |
 | `connector/exchange/nonkyc/test_nonkyc_phase6.py` | The same. The price list that is kept for 30 seconds is also emptied before and after each test. |
-| `strategy/avellaneda_market_making/test_avellaneda_market_making.py` | The trading window of `test_calculate_reservation_price_and_optimal_spread_timeframe_constrained` ends at midnight, because the strategy refuses one that goes past it. |
+| `strategy/avellaneda_market_making/test_avellaneda_market_making.py` | Each test has an event loop of its own. The trading window of `test_calculate_reservation_price_and_optimal_spread_timeframe_constrained` ends at midnight, because the strategy refuses one that goes past it. The strategy also uses that window now: before, it still ran without one, so the test could not notice a wrong calculation. The old assertions hold at the start of the window, and new ones check the prices when half of the time is left. |
 | `persistence/test_pg_integration.py` | All model classes are loaded before the tables are created. The gate has no PostgreSQL and skips these tests. |
 | `connector/exchange/lighter/test_lighter_exchange.py`, `connector/derivative/lighter_perpetual/test_lighter_perpetual_derivative.py` | The connector is created without the package lighter-sdk, which is optional now. |
 
@@ -577,8 +577,8 @@ test had left. Only their set-up changed: every name, class and assertion is the
 
 New tests: `client/test_lighter_is_optional.py`, `model/test_sql_connection_manager.py` and
 `test_a_long_answer_is_read_whole` in `core/web_assistant/connections/test_rest_connection.py`, all below
-`test/hummingbot/`; two tests of the version limits in `test/upgrade/test_dependency_lists.py`; one of the Dockerfile in
-`test/stack_files/test_owner_scripts.py`.
+`test/hummingbot/`; the version limits in `test/stack_files/test_dependency_limits.py`, because the gate runs that folder
+and only collects `test/upgrade`; one of the Dockerfile in `test/stack_files/test_owner_scripts.py`.
 
 ## HB-7, after the switch: open findings in executors the ladders do not use
 

@@ -7,6 +7,7 @@ from hummingbot.client.config.client_config_map import ClientConfigMap
 from hummingbot.client.config.config_helpers import get_connector_class
 from hummingbot.client.config.security import Security
 from hummingbot.client.settings import AllConnectorSettings, gateway_connector_trading_pairs
+from hummingbot.connector.utilities.lighter_sdk import missing_sdk_message
 from hummingbot.core.utils.async_utils import safe_gather
 from hummingbot.core.utils.market_price import get_last_price
 from hummingbot.logger import HummingbotLogger
@@ -89,7 +90,7 @@ class UserBalances:
                 self.logger().debug(f"Failed to create connector for {exchange}", exc_info=True)
                 return str(e)
             if not market:
-                return "API keys have not been added."
+                return missing_sdk_message(exchange) or "API keys have not been added."
             err_msg = await UserBalances._update_balances(market)
             if err_msg is None:
                 self._markets[exchange] = market
