@@ -148,6 +148,10 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 ### Known weaknesses of the NonKYC connector, left as they are
 
+- **HB-5.1, closed by the operator after its third fix round** (last review: R2-001, R2-002, R2-006, R3-001, R3-002 and R3-003). What is left needs an answer
+  of the exchange that is complete and well formed but false: a trade report with the trade ID, the exchange ID, the side or the quantity of another trade; a report that names a manual
+  order's ID before the answer to the creation arrives; an answer to a creation that names another client order; a trade time below one millisecond. The
+  connector has nothing to check such an answer against, and NonKYC has not been seen to send one.
 - Two faults, a lost trade message and a trade row that stays unreadable: the order stays open, with the warning, and its trades are asked for in every polling cycle. It ends when the row can be read or when the operator steps in.
 - Two faults, an unreadable row and an order that is no longer tracked: the row is read again for ten minutes. After that the fill is missing.
 - Two faults, missing fills and an exchange that no longer knows the order: the order counts as lost after four answers "Order not found" and is dropped after the next one, with the fills missing. HB-5.2 takes a second look at that answer.
