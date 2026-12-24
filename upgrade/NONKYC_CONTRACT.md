@@ -43,6 +43,41 @@ Orders:
 - Status texts seen: `Active`, `Filled`, `Cancelled`. An order has `executedQuantity`, `remainQuantity`,
   `isActive`, `userProvidedId` and no expiry field.
 
+## The published description of 2026-12-04, read and tried on 2026-12-24
+
+NonKYC published a new description of its API on 2026-12-04 (`https://api.nonkyc.io/openapi.json`, version 1.5.0, and `/wsapi.json`). The base address and
+version `v2` are the same, and every endpoint and message this connector uses is still in it. **Tried** means that the operator also saw it live, read-only.
+
+One order, `GET /getorderwithtrades/ID` (**tried**):
+
+- `ID` is the exchange's id or the client order id. Both gave the same answer.
+- The answer is the order (`id`, `userProvidedId`, `market` with `id` and `symbol`, `side`, `type`, `price`, `quantity`, `executedQuantity`, `remainQuantity`, `status`, `isActive`,
+  `createdAt`, `updatedAt`) plus `trades`, a list of **all** its trades: `id`, `side`, `triggeredBy`, `price`, `quantity`, `fee`, `totalWithFee`, `alternateFeeAsset`,
+  `alternateFee`, `createdAt`, `updatedAt`. An order with 47 trades came back with 47, their sum was `executedQuantity`. Do not rely on their order.
+- The trade ids, quantities and fees are the same as in `/account/trades`; `createdAt` there is its `timestamp`.
+- An unknown id gets HTTP 400 with code 20002, as from `/getorder`.
+
+Creating an order, `POST /createorder`: `userProvidedId` is "your unique order id". Error codes: 400 (bad request), 2001 (market not found), 10001 (invalid or missing
+parameter), 20001 (insufficient funds), 403 (not allowed for this key or account), 1002 and HTTP 401 (not authorized), 1034 (key temporarily blocked), 429 (too many requests),
+503 (temporarily unavailable). `error.message` is not to be parsed. For the same request over the WebSocket the description says of 500 and 504 "check your orders before
+retrying". With `strictValidate` true the exchange rejects excess decimals; without it, it cuts them off.
+
+Cancelling, `POST /cancelorder`: by exchange id or client order id; answer `success` and `id`. Codes 400, 20002 ("order not found or not cancellable yet"), 20004, 429, 1002, 1034.
+
+Reading lists: `/account/orders` returns only active orders unless `status` says `filled`, `cancelled` or `all` (**tried**); `limit` goes up to 3000 (**tried**; the account's 813 orders came in one
+answer). Its `skip` still does not page cleanly (**tried**). `/account/trades` has `limit` up to 500, and `type` is `spot` by default.
+
+Fees: `GET /tradingfees` returns `makerFee` and `takerFee` in percent (**tried**: 0.2 and 0.2, exactly what 239 trades had paid).
+
+Limits: HTTP 429, wait for `Retry-After` when it is sent. "A key that keeps sending invalid requests can be blocked for a while" (code 1034).
+
+Order book over the WebSocket: drop updates with a sequence not above the snapshot's. **The first kept update may skip numbers**; after it the sequence grows by one. On a later gap, or a
+lower sequence, subscribe again. The snapshot's `sequence` comes as text (**tried**). In eight short looks the first update was always the next number (**tried**).
+
+Reports: `report` has `reportType` `new`, `trade`, `update` or `cancelled`, and for a trade `tradeId`, `tradePrice`, `tradeQuantity`, `tradeFee` (in the quote asset) and `tradeTime`. The answer to
+`subscribeReports` is `activeOrders` with the open orders. `subscribeBalances`, `currentBalances` and `balanceUpdate` are documented now. After a reconnect, log in and subscribe again.
+Login errors: 10001, 1004, 1002, 1034, 1029 (too many attempts), 503.
+
 ## Unverified
 
 - Whether an order can expire or be removed by the exchange without a cancel request (no expiry field was
