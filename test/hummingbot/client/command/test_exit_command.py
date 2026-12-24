@@ -3,22 +3,21 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from hummingbot.client.command.exit_command import ExitCommand
+from hummingbot.client.config.client_config_map import ClientConfigMap
+from hummingbot.core.trading_core import TradingCore
 
 
 class ExitCommandRecorderTests(IsolatedAsyncioWrapperTestCase):
     def setUp(self):
         super().setUp()
         self.recorder = Mock()
-        self.core = SimpleNamespace(
-            strategy=None,
-            _strategy_running=False,
-            _is_running=True,
-            markets_recorder=self.recorder,
-            cancel_outstanding_orders=AsyncMock(return_value=True),
-            stop_clock=AsyncMock(return_value=True),
-            gateway_monitor=None,
-            notifiers=[],
-        )
+        with patch("hummingbot.core.gateway.gateway_http_client.GatewayHttpClient.start_monitor"):
+            self.core = TradingCore(ClientConfigMap())
+        self.core._gateway_monitor = None
+        self.core._is_running = True
+        self.core.markets_recorder = self.recorder
+        self.core.cancel_outstanding_orders = AsyncMock(return_value=True)
+        self.core.stop_clock = AsyncMock(return_value=True)
         self.app = SimpleNamespace(
             trading_core=self.core, notify=Mock(), app=Mock(), mqtt_stop=Mock()
         )

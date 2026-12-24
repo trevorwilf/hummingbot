@@ -72,6 +72,10 @@ async def _write_snapshot(hb: HummingbotApplication, name: str, *, running: bool
     except Exception:
         snapshot["engine"] = None
     snapshot["format_status"] = await _format_status_text(hb)
+    stop_record = hb.trading_core.stop_record
+    if stop_record is not None:
+        # What the status reply says over MQTT, which this engine does not have
+        snapshot["stop"] = stop_record.to_dict()
     if running:
         snapshot["balances"] = await _collect_balances(hb)
     bot.write_status(snapshot)
@@ -101,6 +105,7 @@ async def _serve(hb: HummingbotApplication, name: str) -> None:
         except Exception:
             logging.getLogger().error("Error during graceful stop.", exc_info=True)
         try:
+            # Goes on with the record of stop_loop, and does what that has not done.
             await hb.trading_core.shutdown()
         except Exception:
             logging.getLogger().error("Error during shutdown.", exc_info=True)

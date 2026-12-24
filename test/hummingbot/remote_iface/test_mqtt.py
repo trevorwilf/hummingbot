@@ -18,6 +18,7 @@ from hummingbot.connector.test_support.mock_paper_exchange import MockPaperExcha
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.limit_order import LimitOrder
 from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent, OrderExpiredEvent, SellOrderCreatedEvent
+from hummingbot.core.trading_core import StopRecord
 from hummingbot.core.utils.async_utils import call_sync
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
@@ -1079,6 +1080,35 @@ class RemoteIfaceMQTTTests(TestCase):
         heartbeat = self.fake_mqtt_broker.received_msgs[heartbeat_topic][0]
         self.assertIs(int, type(heartbeat['ts']))
         self.assertAlmostEqual(time.time(), heartbeat['ts'] / 1e6, delta=60)
+
+    @patch("hummingbot.client.command.status_command.StatusCommand.strategy_status", new_callable=AsyncMock,
+           return_value="the status text")
+    def test_status_says_how_far_the_stop_has_come(self, _):
+        """The code and the text stay as they are. The fields come with the first stop."""
+        trading_core = self.hbapp.trading_core
+        trading_core.connector_manager.connectors.clear()
+        self.start_mqtt()
+        no_strategy = {'status': 400, 'msg': 'No strategy is currently running!', 'data': ''}
+        self.assertEqual(no_strategy, self.request(self.STATUS_URI, {})['data'])
+
+        order = {'connector': 'nonkyc', 'order_id': 'OID1'}
+        trading_core.stop_record = StopRecord(
+            bot_run_id='run 1', cancel_failures=[{**order, 'reason': 'failed'}], in_flight_orders=[order],
+            errors={'A step': 'an error'})
+        stop_fields = {
+            'bot_run_id': 'run 1', 'stop_complete': False, 'cancel_failures': [{**order, 'reason': 'failed'}],
+            'in_flight_orders': [order], 'errors': ['A step: an error'], 'bookings': {}}
+        trading_core.strategy = {}  # its stop hook is still running
+        self.assertEqual({'status': 200, 'msg': 'the status text', 'data': '', **stop_fields},
+                         self.request(self.STATUS_URI, {'async_backend': 0})['data'])
+        trading_core.strategy = None  # its orders are being cancelled
+        self.assertEqual({**no_strategy, **stop_fields}, self.request(self.STATUS_URI, {})['data'])
+
+        with patch.object(self.hbapp, "notify"):
+            reply = self.request(self.STOP_URI, {'async_backend': 0})
+        self.assertEqual({'status': 200, 'msg': ''}, reply['data'])
+        self.assertEqual({**no_strategy, **stop_fields, 'stop_complete': True},
+                         self.request(self.STATUS_URI, {})['data'])
 
     @patch("hummingbot.client.command.status_command.StatusCommand.strategy_status", new_callable=AsyncMock)
     def test_each_reply_goes_to_the_topic_of_its_request(self, strategy_status_mock: AsyncMock):

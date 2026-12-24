@@ -4,7 +4,6 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from hummingbot.core.utils.async_utils import safe_ensure_future
-from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 
 if TYPE_CHECKING:
     from hummingbot.client.hummingbot_application import HummingbotApplication  # noqa: F401
@@ -17,30 +16,26 @@ class ExitCommand:
 
     async def exit_loop(self,  # type: HummingbotApplication
                         force: bool = False):
-        # Stop strategy FIRST to prevent new orders during shutdown
-        if self.trading_core.strategy and isinstance(self.trading_core.strategy, StrategyV2Base):
-            await self.trading_core.strategy.on_stop()
-        if self.trading_core._strategy_running:
-            await self.trading_core.stop_strategy()
+        async with self.trading_core.stopping() as record:
+            # Stop strategy FIRST to prevent new orders during shutdown
+            success = await self.trading_core.stop_trading(skip_order_cancellation=force)
+            if force is False:
+                if not success:
+                    # The connectors and the recorder stay, so that another "exit" can cancel what is left.
+                    self.notify('Wind down process terminated: Failed to cancel all outstanding orders. '
+                                f'\n{record.what_is_left()}'
+                                '\nYou may need to manually cancel remaining orders by logging into your chosen exchanges'
+                                '\n\nTo force exit the app, enter "exit -f"')
+                    return
+                # Freeze screen 1 second for better UI
+                await asyncio.sleep(1)
 
-        if force is False:
-            success = await self.trading_core.cancel_outstanding_orders()
-            if not success:
-                self.notify('Wind down process terminated: Failed to cancel all outstanding orders. '
-                            '\nYou may need to manually cancel remaining orders by logging into your chosen exchanges'
-                            '\n\nTo force exit the app, enter "exit -f"')
-                return
-            # Freeze screen 1 second for better UI
-            await asyncio.sleep(1)
+            # Keep recorder listeners through cancellation, then close this run before exit.
+            await self.trading_core.close_down()
 
-        # Stop clock to halt all remaining ticks
-        if self.trading_core._is_running:
-            await self.trading_core.stop_clock()
-
-        # Keep recorder listeners through cancellation, then close this run before exit.
-        if self.trading_core.markets_recorder:
-            self.trading_core.markets_recorder.stop()
-            self.trading_core.markets_recorder = None
+        what_is_left = record.what_is_left()
+        if what_is_left:
+            self.notify(f"\nNot everything went well during the stop:\n{what_is_left}")
 
         if self.trading_core.gateway_monitor is not None:
             self.trading_core.gateway_monitor.stop_monitor()

@@ -5,10 +5,12 @@ import logging
 import sys
 import time
 import uuid
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type, Union
+from typing import Any, AsyncIterator, Callable, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple, Type, Union
 
 from sqlalchemy.orm import Query, Session
 
@@ -44,6 +46,60 @@ class StrategyType(Enum):
     REGULAR = "regular"
 
 
+@dataclass
+class StopRecord:
+    """
+    How far a stop has come, and what it has left behind. ``TradingCore`` makes it when a stop begins. A second stop
+    goes on with the same record, and a new start clears it.
+
+    The status reply is made in another thread. So every list and dictionary in here is replaced and never changed,
+    and ``stop_complete`` is written last and read first.
+    """
+    bot_run_id: Optional[str] = None
+    stop_complete: bool = False
+    # An order is named by its connector and its client order ID. A failure also has a reason: "failed", or
+    # "not confirmed" if the exchange has accepted the cancellation and the order did not end.
+    cancel_failures: List[Dict[str, str]] = field(default_factory=list)
+    in_flight_orders: List[Dict[str, str]] = field(default_factory=list)
+    # For HB-4.3: the result of the last booking, by controller ID
+    bookings: Dict[str, Any] = field(default_factory=dict)
+    # What went wrong, by the step in which it did
+    errors: Dict[str, str] = field(default_factory=dict)
+    # The steps without which the stop is not complete, and that have raised an error
+    failed_steps: FrozenSet[str] = frozenset()
+
+    def note(self, step: str, error: Optional[str] = None, is_required: bool = False):
+        """Keep the error of a step. Without an error the step has gone well, and an earlier error is forgotten."""
+        errors = {name: text for name, text in self.errors.items() if name != step}
+        failed_steps = self.failed_steps - {step}
+        if error is not None:
+            errors[step] = error
+            if is_required:
+                failed_steps |= {step}
+        self.errors, self.failed_steps = errors, failed_steps
+
+    @property
+    def error_texts(self) -> List[str]:
+        return [f"{step}: {error}"[:200] for step, error in self.errors.items()]
+
+    def to_dict(self) -> Dict[str, Any]:
+        """The fields that the status reply gains."""
+        return {
+            "stop_complete": self.stop_complete,
+            "bot_run_id": self.bot_run_id,
+            "cancel_failures": self.cancel_failures,
+            "in_flight_orders": self.in_flight_orders,
+            "errors": self.error_texts,
+            "bookings": self.bookings,
+        }
+
+    def what_is_left(self) -> str:
+        """What the user has to know after the stop, one line each. Empty if there is nothing."""
+        orders = [f"Order {order['order_id']} on {order['connector']} may still be open."
+                  for order in self.in_flight_orders]
+        return "\n".join(orders + self.error_texts)
+
+
 s_logger = None
 
 
@@ -60,6 +116,10 @@ class TradingCore:
     """
 
     KILL_TIMEOUT = 20.0
+    # How long a stop waits for an order to end after the exchange has answered the cancellation. The order tracker
+    # itself waits 5 seconds for the trades of an order that was filled.
+    CANCEL_CONFIRMATION_TIMEOUT = 6.0
+    _INTERRUPTED_STEP = "The stop"
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -115,6 +175,11 @@ class TradingCore:
         self._is_running: bool = False
         self._strategy_running: bool = False
         self._trading_required: bool = True
+        self._bot_run_id: Optional[str] = None
+
+        # The stop that is running, or the last one. None as long as nobody has stopped the bot since its start.
+        self.stop_record: Optional[StopRecord] = None
+        self._stop_lock = asyncio.Lock()
 
         # Config storage for flexible config loading
         self._config_source: Optional[str] = None
@@ -460,7 +525,12 @@ class TradingCore:
             if self._strategy_running:
                 self.logger().warning("Strategy is already running")
                 return False
+            if self._stop_lock.locked():
+                # The stop would take the connectors away from the new strategy, and its record is still needed.
+                self.logger().warning("The last stop has not finished yet. Start the strategy again after it.")
+                return False
 
+            self.stop_record = None
             self.strategy_name = strategy_name
             self._strategy_file_name = strategy_file_name or strategy_name
 
@@ -609,21 +679,190 @@ class TradingCore:
             self.logger().error(f"Failed to stop strategy: {e}")
             return False
 
-    async def cancel_outstanding_orders(self) -> bool:
-        """Cancel all outstanding orders."""
+    @asynccontextmanager
+    async def stopping(self) -> AsyncIterator[StopRecord]:
+        """
+        Every way to stop the bot runs ``stop_trading`` and ``close_down`` inside of this. A second stop waits for the
+        first one. Then it goes on with the same record: it finds nothing to do, or it does what the first one did not.
+        """
+        async with self._stop_lock:
+            if self.stop_record is None:
+                record = StopRecord(bot_run_id=self._bot_run_id if self.markets_recorder else None)
+                self._note_orders_in_flight(record)
+                self.stop_record = record
+            record = self.stop_record
+            record.note(self._INTERRUPTED_STEP)
+            try:
+                yield record
+            except asyncio.CancelledError:
+                record.note(self._INTERRUPTED_STEP, "interrupted before it had finished")
+                raise
+
+    @contextmanager
+    def _required_step(self, step: str) -> Iterator[None]:
+        """
+        A step without which the stop is not complete. If it raises an error, the stop goes on all the same, because
+        the orders still have to be cancelled and the records closed.
+        """
         try:
-            cancellation_tasks = []
-            for connector in self.connector_manager.connectors.values():
-                if len(connector.limit_orders) > 0:
-                    cancellation_tasks.append(connector.cancel_all(self.KILL_TIMEOUT))
-
-            if cancellation_tasks:
-                await asyncio.gather(*cancellation_tasks, return_exceptions=True)
-
-            return True
+            yield
         except Exception as e:
-            self.logger().error(f"Error cancelling orders: {e}")
-            return False
+            self.logger().error(f"{step} has failed during the stop: {e}", exc_info=True)
+            self.stop_record.note(step, repr(e), is_required=True)
+        else:
+            self.stop_record.note(step)
+
+    async def stop_trading(self, skip_order_cancellation: bool = False) -> bool:
+        """
+        The first part of a stop: the strategy ends, and its orders are cancelled.
+
+        :return: False if orders are left that should have been cancelled.
+        """
+        # Handle V2 strategy specific cleanup first
+        if self.strategy and isinstance(self.strategy, StrategyV2Base):
+            with self._required_step("The stop hook of the strategy"):
+                await self.strategy.on_stop()
+
+        # Stop strategy if running
+        if self._strategy_running:
+            is_stopped = await self.stop_strategy()
+            self.stop_record.note("Stopping the strategy", None if is_stopped else "failed, see the log")
+
+        return True if skip_order_cancellation else await self.cancel_outstanding_orders()
+
+    async def close_down(self):
+        """The second part of a stop: connectors, clock and records. After it the stop is complete."""
+        record = self.stop_record
+        self._note_orders_in_flight(record)
+        if record.in_flight_orders:
+            self.logger().warning(
+                f"The bot stops while its connectors still track these orders. They can still be open or fill, and "
+                f"nothing records it: {record.in_flight_orders}")
+
+        # Stop all metrics collectors first
+        for connector_name, collector in list(self._metrics_collectors.items()):
+            try:
+                if self.clock:
+                    self.clock.remove_iterator(collector)
+                self.logger().debug(f"Stopped metrics collector for {connector_name}")
+            except Exception as e:
+                self.logger().error(f"Error stopping metrics collector for {connector_name}: {e}")
+
+        self._metrics_collectors.clear()
+
+        # Remove all connectors
+        for name in list(self.connector_manager.connectors.keys()):
+            with self._required_step(f"Removing the connector {name}"):
+                self.remove_connector(name)
+
+        # Stop clock if running
+        if self._is_running:
+            is_stopped = await self.stop_clock()
+            record.note("Stopping the clock", None if is_stopped else "failed, see the log")
+
+        # Stop markets recorder
+        if self.markets_recorder:
+            with self._required_step("Stopping the recorder"):
+                self.markets_recorder.stop()
+                self.markets_recorder = None
+
+        # Clear strategy references
+        self.strategy = None
+        self.strategy_name = None
+        self.strategy_config_map = None
+        self._strategy_file_name = None
+        self._config_source = None
+        self._config_data = None
+
+        record.stop_complete = not record.failed_steps
+
+    async def cancel_outstanding_orders(self) -> bool:
+        """
+        Cancel all outstanding orders. Each connector is asked once. What is left goes into the record of the stop.
+
+        :return: True if no connector tracks an order any more.
+        """
+        record = self.stop_record or StopRecord()
+        self._note_orders_in_flight(record)
+        connectors = dict(self.connector_manager.connectors)
+        failures = await asyncio.gather(
+            *(self._cancel_orders(name, connector, record) for name, connector in connectors.items()))
+        # What an earlier try says about a connector that is gone stays.
+        record.cancel_failures = [failure for failure in record.cancel_failures
+                                  if failure["connector"] not in connectors] + sum(failures, [])
+        return self._note_orders_in_flight(record)
+
+    async def _cancel_orders(self, name: str, connector: ExchangeBase, record: StopRecord) -> List[Dict[str, str]]:
+        """
+        Ask one connector to cancel its orders, and give them a moment to end. Whether an order has ended is what the
+        connector tracks, not the answer to the cancellation: an accepted one can still have to be confirmed, and one
+        fails if the order has just been filled. The connector must stay until that fill has reached the recorder.
+
+        :return: the orders that have not ended.
+        """
+        step = f"Cancelling the orders on {name}"
+        asked, accepted = set(), set()
+        try:
+            asked.update(order.client_order_id for order in connector.limit_orders)
+            if asked:
+                # A connector keeps the time limit by itself. The second limit is for one that does not.
+                results = await asyncio.wait_for(
+                    connector.cancel_all(self.KILL_TIMEOUT), self.KILL_TIMEOUT + self.CANCEL_CONFIRMATION_TIMEOUT)
+                asked.update(result.order_id for result in results)
+                accepted.update(result.order_id for result in results if result.success)
+            record.note(step)
+        except Exception as e:
+            self.logger().error(f"{step} has failed: {e!r}", exc_info=True)
+            record.note(step, repr(e))
+
+        deadline = time.monotonic() + self.CANCEL_CONFIRMATION_TIMEOUT
+        try:
+            left = asked.intersection(self._tracked_order_ids(connector))
+            while left and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+                left = asked.intersection(self._tracked_order_ids(connector))
+        except Exception:  # _note_orders_in_flight reports it
+            left = asked - accepted
+
+        failures = [{"connector": name, "order_id": order_id,
+                     "reason": "not confirmed" if order_id in accepted else "failed"} for order_id in sorted(left)]
+        if failures:
+            self.logger().error(f"The cancellation of these orders failed or was not confirmed: {failures}")
+        return failures
+
+    @staticmethod
+    def _tracked_order_ids(connector: ExchangeBase) -> List[str]:
+        """The orders that a connector tracks, also those it has lost, because they can still be open."""
+        try:
+            order_ids = list(connector.in_flight_orders)
+        except NotImplementedError:  # a paper trade exchange only has a list of its open orders
+            order_ids = [order.client_order_id for order in connector.limit_orders]
+        tracker = getattr(connector, "_order_tracker", None)
+        if tracker is not None:
+            order_ids.extend(tracker.lost_orders)
+        return order_ids
+
+    def _note_orders_in_flight(self, record: StopRecord) -> bool:
+        """
+        Put the orders that the connectors track into the record. What it already says about a connector that is gone,
+        or that cannot be read, stays.
+
+        :return: True if there is certainly none.
+        """
+        connectors = self.connector_manager.connectors
+        tracked: Dict[str, List[str]] = {}
+        for name, connector in connectors.items():
+            step = f"Reading the orders on {name}"
+            try:
+                tracked[name] = self._tracked_order_ids(connector)
+                record.note(step)
+            except Exception as e:
+                self.logger().error(f"{step} has failed: {e!r}", exc_info=True)
+                record.note(step, repr(e))
+        record.in_flight_orders = [
+            order for order in record.in_flight_orders if order["connector"] not in tracked
+        ] + [{"connector": name, "order_id": order_id} for name, order_ids in tracked.items() for order_id in order_ids]
+        return len(tracked) == len(connectors) and not any(tracked.values())
 
     def _initialize_markets_for_strategy(self):
         """Initialize market data structures for backward compatibility."""
@@ -792,62 +1031,24 @@ class TradingCore:
 
         Args:
             skip_order_cancellation: Whether to skip cancelling outstanding orders
+
+        Returns:
+            bool: True if the stop is complete. ``stop_record`` has the orders that are left.
         """
         try:
-            # Handle V2 strategy specific cleanup first
-            if self.strategy and isinstance(self.strategy, StrategyV2Base):
-                await self.strategy.on_stop()
-
-            # Stop strategy if running
-            if self._strategy_running:
-                await self.stop_strategy()
-
-            # Cancel outstanding orders
-            if not skip_order_cancellation:
-                await self.cancel_outstanding_orders()
-
-            # Stop all metrics collectors first
-            for connector_name, collector in list(self._metrics_collectors.items()):
-                try:
-                    if self.clock:
-                        self.clock.remove_iterator(collector)
-                    self.logger().debug(f"Stopped metrics collector for {connector_name}")
-                except Exception as e:
-                    self.logger().error(f"Error stopping metrics collector for {connector_name}: {e}")
-
-            self._metrics_collectors.clear()
-
-            # Remove all connectors
-            connector_names = list(self.connector_manager.connectors.keys())
-            for name in connector_names:
-                try:
-                    self.remove_connector(name)
-                except Exception as e:
-                    self.logger().error(f"Error stopping connector {name}: {e}")
-
-            # Stop clock if running
-            if self._is_running:
-                await self.stop_clock()
-
-            # Stop markets recorder
-            if self.markets_recorder:
-                self.markets_recorder.stop()
-                self.markets_recorder = None
+            async with self.stopping() as record:
+                await self.stop_trading(skip_order_cancellation)
+                await self.close_down()
 
             # Stop gateway monitor
             if self._gateway_monitor:
                 self._gateway_monitor.stop_monitor()
 
-            # Clear strategy references
-            self.strategy = None
-            self.strategy_name = None
-            self.strategy_config_map = None
-            self._strategy_file_name = None
-            self._config_source = None
-            self._config_data = None
-
-            self.logger().info("Trading core shutdown complete")
-            return True
+            if record.stop_complete:
+                self.logger().info("Trading core shutdown complete")
+            else:
+                self.logger().error(f"Trading core shutdown is not complete: {'; '.join(record.error_texts)}")
+            return record.stop_complete
 
         except Exception as e:
             self.logger().error(f"Error during shutdown: {e}")

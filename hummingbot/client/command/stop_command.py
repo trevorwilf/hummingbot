@@ -3,7 +3,6 @@ import threading
 from typing import TYPE_CHECKING
 
 from hummingbot.core.utils.async_utils import safe_ensure_future
-from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 
 if TYPE_CHECKING:
     from hummingbot.client.hummingbot_application import HummingbotApplication  # noqa: F401
@@ -27,41 +26,14 @@ class StopCommand:
             import appnope
             appnope.nap()
 
-        # Handle script strategy specific cleanup first
-        if self.trading_core.strategy and isinstance(self.trading_core.strategy, StrategyV2Base):
-            await self.trading_core.strategy.on_stop()
+        async with self.trading_core.stopping() as record:
+            await self.trading_core.stop_trading(skip_order_cancellation)
+            await self.trading_core.close_down()
 
-        # Stop strategy if running
-        if self.trading_core._strategy_running:
-            await self.trading_core.stop_strategy()
-
-        # Cancel outstanding orders
-        if not skip_order_cancellation:
-            await self.trading_core.cancel_outstanding_orders()
-
-        # Remove all connectors
-        connector_names = list(self.trading_core.connectors.keys())
-        for name in connector_names:
-            try:
-                self.trading_core.remove_connector(name)
-            except Exception as e:
-                self.logger().error(f"Error stopping connector {name}: {e}")
-
-        # Stop clock if running
-        if self.trading_core._is_running:
-            await self.trading_core.stop_clock()
-
-        # Stop markets recorder
-        if self.trading_core.markets_recorder:
-            self.trading_core.markets_recorder.stop()
-            self.trading_core.markets_recorder = None
-
-        # Clear strategy references
-        self.trading_core.strategy = None
-        self.trading_core.strategy_name = None
-        self.trading_core.strategy_config_map = None
-        self.trading_core._strategy_file_name = None
-        self.trading_core._config_source = None
-        self.trading_core._config_data = None
-
+        what_is_left = record.what_is_left()
+        if what_is_left:
+            self.notify(f"\nNot everything went well during the stop:\n{what_is_left}")
+        if not record.stop_complete:
+            # The caller of a synchronous stop gets this as its answer
+            raise RuntimeError(f"The stop is not complete. {'; '.join(record.error_texts)}")
         self.notify("Hummingbot stopped.")

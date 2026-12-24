@@ -13,6 +13,7 @@ from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from hummingbot.connector.connector_metrics_collector import DummyMetricsCollector, MetricsCollector
 from hummingbot.connector.exchange_base import ExchangeBase
 from hummingbot.core.clock import Clock
+from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import MarketDict
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.core.rate_oracle.sources.failover_rate_source import DEFAULT_FAILOVER_PRIORITY, FailoverRateSource
@@ -325,11 +326,12 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
     async def test_cancel_outstanding_orders(self):
         """Test cancelling outstanding orders"""
         # Set up connectors with orders
-        mock_connector1 = Mock()
-        mock_connector1.limit_orders = [Mock(), Mock()]
-        mock_connector1.cancel_all = AsyncMock(return_value=None)
+        mock_connector1 = Mock(in_flight_orders={}, _order_tracker=Mock(lost_orders={}))
+        mock_connector1.limit_orders = [Mock(client_order_id="OID1"), Mock(client_order_id="OID2")]
+        mock_connector1.cancel_all = AsyncMock(
+            return_value=[CancellationResult("OID1", True), CancellationResult("OID2", True)])
 
-        mock_connector2 = Mock()
+        mock_connector2 = Mock(in_flight_orders={}, _order_tracker=Mock(lost_orders={}))
         mock_connector2.limit_orders = []
 
         self.trading_core.connector_manager.connectors = {

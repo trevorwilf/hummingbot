@@ -111,6 +111,19 @@ class TopicSpecs:
     EXTERNAL_EVENTS: str = '/external/event/#'
 
 
+class StatusAfterStopResponse(StatusCommandMessage.Response):
+    """
+    The status reply once a stop has begun. Before that, and after a new start, the reply does not have these fields,
+    so a reader must not need them. ``TradingCore.stop_record`` says what they mean.
+    """
+    bot_run_id: Optional[str] = None
+    stop_complete: bool = False
+    cancel_failures: List[Dict[str, str]] = []
+    in_flight_orders: List[Dict[str, str]] = []
+    errors: List[str] = []
+    bookings: Dict[str, Any] = {}
+
+
 class MQTTCommands:
     def __init__(self,
                  hb_app: "HummingbotApplication",
@@ -298,8 +311,14 @@ class MQTTCommands:
         response = StatusCommandMessage.Response()
         timeout = 30  # seconds
         try:
-            # Fork: strategy state is read from TradingCore.
-            if self._hb_app.trading_core.strategy is None:
+            # Fork: strategy state is read from TradingCore. This is not the event loop's thread, so the strategy is
+            # read first: a stop makes its record before it clears the strategy, and a reply that says that no strategy
+            # is running must have the fields of that stop.
+            strategy = self._hb_app.trading_core.strategy
+            stop_record = self._hb_app.trading_core.stop_record
+            if stop_record is not None:
+                response = StatusAfterStopResponse(**stop_record.to_dict())
+            if strategy is None:
                 response.status = MQTT_STATUS_CODE.ERROR
                 response.msg = 'No strategy is currently running!'
                 return response
