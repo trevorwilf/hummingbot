@@ -105,6 +105,12 @@ class TestCancelTimeout(_BaseHardeningTest):
 class TestServerDisconnectBackoff(_BaseHardeningTest):
     """Fix 6: Server disconnect triggers order submission backoff."""
 
+    def _run_queued_order_update(self):
+        """_on_order_failure queues one order update on the loop; run it before the loop is closed."""
+        queued = asyncio.all_tasks(self.local_event_loop)
+        self.assertEqual(1, len(queued), "A failed order should queue exactly one order update")
+        self.local_event_loop.run_until_complete(asyncio.gather(*queued))
+
     def test_disconnect_backoff_field_exists(self):
         self.assertEqual(self.exchange._last_server_disconnect_time, 0.0)
         self.assertEqual(self.exchange._SERVER_DISCONNECT_BACKOFF, 10.0)
@@ -122,6 +128,7 @@ class TestServerDisconnectBackoff(_BaseHardeningTest):
             price=Decimal("50000"),
             exception=Exception("ServerDisconnectedError: connection lost"),
         )
+        self._run_queued_order_update()
         self.assertGreater(self.exchange._last_server_disconnect_time, before)
 
     def test_non_disconnect_error_does_not_set_backoff(self):
@@ -137,6 +144,7 @@ class TestServerDisconnectBackoff(_BaseHardeningTest):
             price=Decimal("50000"),
             exception=Exception("Insufficient funds"),
         )
+        self._run_queued_order_update()
         self.assertEqual(self.exchange._last_server_disconnect_time, 0.0)
 
 

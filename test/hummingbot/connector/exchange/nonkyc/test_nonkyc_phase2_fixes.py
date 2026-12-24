@@ -17,8 +17,10 @@ from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
 from hummingbot.connector.exchange.nonkyc.nonkyc_order_book import NonkycOrderBook
 from hummingbot.connector.exchange.nonkyc.nonkyc_api_order_book_data_source import NonkycAPIOrderBookDataSource
 from hummingbot.connector.exchange.nonkyc import nonkyc_web_utils as web_utils
-from hummingbot.core.data_type.common import OrderType
+from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.web_assistant.connections.ws_connection import WSConnection
+from hummingbot.core.web_assistant.ws_assistant import WSAssistant
 
 
 # ============================================================================
@@ -96,6 +98,37 @@ class TestFix1TradeQueryPagination(LocalTestEventLoopWrapperTestCase):
 
         self.assertNotIn("since", captured_params,
                           "REST params should NOT include 'since' when creation_timestamp is 0")
+
+    def test_fills_are_still_fetched_when_no_creation_timestamp(self):
+        """An order without a creation time still has its fills requested and returned, only without 'since'."""
+        for creation_timestamp in (0, 0.0):
+            with self.subTest(creation_timestamp=creation_timestamp):
+                order = MagicMock(spec=InFlightOrder)
+                order.exchange_order_id = "target_order"
+                order.client_order_id = "HBOT-test"
+                order.trading_pair = "BTC-USDT"
+                order.trade_type = TradeType.BUY
+                order.creation_timestamp = creation_timestamp
+
+                self.exchange._api_get = AsyncMock(return_value=[
+                    {"id": "t1", "orderid": "target_order", "quantity": "1.0", "price": "100.0",
+                     "fee": "0.15", "timestamp": 1700000001000},
+                    {"id": "t2", "orderid": "other_order", "quantity": "2.0", "price": "200.0",
+                     "fee": "0.30", "timestamp": 1700000002000},
+                ])
+                self.exchange.exchange_symbol_associated_to_pair = AsyncMock(return_value="BTC/USDT")
+
+                result = self.run_async_with_timeout(self.exchange._all_trade_updates_for_order(order))
+
+                self.exchange._api_get.assert_awaited_once_with(
+                    path_url=CONSTANTS.ACCOUNT_TRADES_PATH_URL,
+                    params={"symbol": "BTC/USDT"},
+                    is_auth_required=True,
+                )
+                self.assertEqual(["t1"], [trade_update.trade_id for trade_update in result])
+                self.assertEqual("HBOT-test", result[0].client_order_id)
+                self.assertEqual(Decimal("1.0"), result[0].fill_base_amount)
+                self.assertEqual(Decimal("100.0"), result[0].fill_price)
 
     def test_trades_filtered_by_order_id(self):
         """Trades should still be filtered by orderid even with 'since' param."""
@@ -267,6 +300,21 @@ class TestFix3OrderBookReconnectBackoff(LocalTestEventLoopWrapperTestCase):
         )
 
         ws_assistant.disconnect.assert_called_once()
+
+    def test_on_interruption_closes_the_underlying_connection(self):
+        """The disconnect has to be awaited: with a real WSAssistant, only that closes the connection."""
+        data_source = NonkycAPIOrderBookDataSource(
+            trading_pairs=["BTC-USDT"],
+            connector=MagicMock(),
+            api_factory=MagicMock(),
+        )
+        connection = AsyncMock(spec=WSConnection)
+
+        self.run_async_with_timeout(
+            data_source._on_order_stream_interruption(WSAssistant(connection=connection))
+        )
+
+        connection.disconnect.assert_awaited_once_with()
 
     def test_on_interruption_handles_none_ws(self):
         """Should not crash when ws_assistant is None."""
