@@ -224,6 +224,34 @@ class TestArbitrageConversionRate(UnavailableRateTestCase):
         self.strategy.buy.assert_called_once()
         self.strategy.sell.assert_called_once()
 
+    async def test_a_live_depeg_is_not_traded_as_if_usdt_were_usd(self):
+        # Bought at 100 USD and sold at 110 USDT. At 0.8 USD for a USDT that is a loss of 12 %, not a profit of 10 %.
+        executor = ArbitrageExecutor(self.strategy, ArbitrageExecutorConfig(
+            timestamp=1234,
+            order_amount=Decimal("10"),
+            min_profitability=Decimal("0.01"),
+            buying_market=ConnectorPair(connector_name="binance", trading_pair="ETH-USD"),
+            selling_market=ConnectorPair(connector_name="kucoin", trading_pair="ETH-USDT"),
+        ))
+        executor._status = RunnableStatus.RUNNING
+        self.oracle.set_price("USDT-USD", Decimal("0"))
+        live_market = MagicMock(order_books={"USDT-USD": MagicMock()})
+        live_market.name = "live_market"
+        live_market.get_price_by_type.return_value = Decimal("0.8")
+        self.oracle.register_connector(live_market)
+
+        await executor.control_task()
+        self.assertEqual(Decimal("-0.12"), executor._trade_pnl_pct)
+        self.assertEqual(RunnableStatus.RUNNING, executor.status)
+        self.strategy.buy.assert_not_called()
+        self.strategy.sell.assert_not_called()
+
+        live_market.get_price_by_type.return_value = Decimal("1")
+        await executor.control_task()
+        self.assertEqual(RunnableStatus.SHUTTING_DOWN, executor.status)
+        self.strategy.buy.assert_called_once()
+        self.strategy.sell.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

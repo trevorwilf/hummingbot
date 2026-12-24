@@ -44,9 +44,10 @@ def combined_rate(operation: Callable[[Decimal, Decimal], Decimal],
         return None
 
 
-def _route_rates(prices: Dict[str, Decimal], pair: str) -> Iterator[Optional[Decimal]]:
+def _route_rates(prices: Dict[str, Decimal], pair: str, usd_equivalence: bool = True) -> Iterator[Optional[Decimal]]:
     """
     Yields the rate of each route for the pair in order of preference, and None for a route that is not usable.
+    Without usd_equivalence it leaves out every route that takes a USD-equivalent token for USDT.
     """
     direct_rate = usable_rate(prices.get(pair))
     if not validate_trading_pair(pair):
@@ -62,8 +63,10 @@ def _route_rates(prices: Dict[str, Decimal], pair: str) -> Iterator[Optional[Dec
     # A real market of the pair itself, in either direction, comes before the USDT market that stands in for it.
     yield direct_rate
     yield combined_rate(truediv, Decimal("1"), prices.get(combine_to_hb_trading_pair(base=quote, quote=base)))
-    base = normalize_token_symbol(base)
-    quote = normalize_token_symbol(quote)
+    normalized_tokens = normalize_token_symbol(base), normalize_token_symbol(quote)
+    if normalized_tokens != (base, quote) and not usd_equivalence:
+        return
+    base, quote = normalized_tokens
     if base == quote:
         yield Decimal("1")
         return
@@ -81,14 +84,16 @@ def _route_rates(prices: Dict[str, Decimal], pair: str) -> Iterator[Optional[Dec
         yield combined_rate(truediv, proxy_price, common_denom_price)
 
 
-def find_rate(prices: Dict[str, Decimal], pair: str) -> Optional[Decimal]:
+def find_rate(prices: Dict[str, Decimal], pair: str, usd_equivalence: bool = True) -> Optional[Decimal]:
     '''
     Finds exchange rate for a given trading pair from a dictionary of prices.
     Returns a finite, positive rate, or None when no usable route exists; it never returns zero for
     "not available". A price that is zero, negative, NaN or infinite is treated as missing on every leg,
     and the search goes on to the next route. Callers must handle None explicitly.
+    A caller that has another source of real prices passes usd_equivalence=False to ask that source before
+    it takes a USD-equivalent token for USDT.
     '''
-    return next((rate for rate in _route_rates(prices, pair) if rate is not None), None)
+    return next((rate for rate in _route_rates(prices, pair, usd_equivalence) if rate is not None), None)
 
 
 def find_inverted_rate(prices: Dict[str, Decimal], pair: str) -> Optional[Decimal]:

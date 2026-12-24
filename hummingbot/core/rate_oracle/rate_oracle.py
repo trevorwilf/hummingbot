@@ -250,21 +250,25 @@ class RateOracle(NetworkBase):
     def get_pair_rate(self, pair: str) -> Optional[Decimal]:
         """
         Finds a conversion rate for a given trading pair. The lookup tries, in order:
-          1. the configured rate source cache (direct pair)
+          1. the configured rate source cache, without taking a USD-equivalent token for USDT
           2. registered connectors' live order books (direct and reverse pair)
-          3. the configured rate source cache (reverse pair, inverted)
+          3. the configured rate source cache, with the USDT market standing in for a USD-equivalent token
+          4. the configured rate source cache (reverse pair, inverted)
+        The stand-in comes after the order books, because it would hide a real USD price that differs from USDT.
         Returns ``None`` when no rate can be resolved.
 
         :param pair: A trading pair, e.g. BTC-USDT
         :return A finite, positive conversion rate, or ``None`` if no rate is available
         """
-        rate = find_rate(self._prices, pair)
+        rate = find_rate(self._prices, pair, usd_equivalence=False)
         if rate is not None or not validate_trading_pair(pair):
             return rate
-        connector_rate = self._get_rate_from_connectors(pair)
-        if connector_rate is not None:
-            return connector_rate
-        return find_inverted_rate(self._prices, pair)
+        rate = self._get_rate_from_connectors(pair)
+        if rate is None:
+            rate = find_rate(self._prices, pair)
+        if rate is None:
+            rate = find_inverted_rate(self._prices, pair)
+        return rate
 
     async def stored_or_live_rate(self, pair: str) -> Optional[Decimal]:
         """

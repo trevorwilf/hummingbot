@@ -301,6 +301,48 @@ class RateOracleTest(IsolatedAsyncioWrapperTestCase):
                 rate_oracle._prices = {"USDT-USD": Decimal(stored_price), "USD-USDT": Decimal("1.25")}
                 self.assertEqual(Decimal("0.8"), rate_oracle.get_pair_rate("USDT-USD"))
 
+    def test_get_pair_rate_asks_the_order_books_before_it_takes_usd_for_usdt(self):
+        live_books = {
+            "direct": {"USDT-USD": Decimal("0.8"), "HYPE-USD": Decimal("48")},
+            "reverse": {"USD-USDT": Decimal("1.25"), "USD-HYPE": Decimal("1") / Decimal("48")},
+        }
+        for stored_price in (None, "0", "-1", "NaN", "Infinity"):
+            for side, order_books in live_books.items():
+                with self.subTest(stored_price=stored_price, side=side):
+                    rate_oracle = RateOracle(source=DummyRateSource(price_dict={}))
+                    rate_oracle.set_price("HYPE-USDT", Decimal("60"))
+                    if stored_price is not None:
+                        for pair in ("USDT-USD", "USD-USDT", "HYPE-USD", "USD-HYPE"):
+                            rate_oracle.set_price(pair, Decimal(stored_price))
+                    # Without a real USD price, the USDT market stands in for it.
+                    self.assertEqual(Decimal("1"), rate_oracle.get_pair_rate("USDT-USD"))
+                    self.assertEqual(Decimal("1"), rate_oracle.get_pair_rate("USD-USDT"))
+                    self.assertEqual(Decimal("60"), rate_oracle.get_pair_rate("HYPE-USD"))
+
+                    # An order book without a usable price changes nothing.
+                    rate_oracle.register_connector(
+                        self._make_connector("a_connector", {pair: Decimal("NaN") for pair in order_books}))
+                    self.assertEqual(Decimal("1"), rate_oracle.get_pair_rate("USDT-USD"))
+                    self.assertEqual(Decimal("60"), rate_oracle.get_pair_rate("HYPE-USD"))
+
+                    rate_oracle.register_connector(self._make_connector("b_connector", order_books))
+                    self.assertEqual(Decimal("0.8"), rate_oracle.get_pair_rate("USDT-USD"))
+                    self.assertEqual(Decimal("1.25"), rate_oracle.get_pair_rate("USD-USDT"))
+                    self.assertAlmostEqual(Decimal("48"), rate_oracle.get_pair_rate("HYPE-USD"), 20)
+
+    def test_get_pair_rate_prefers_every_real_stored_route_over_the_order_books(self):
+        stored_routes = {
+            "direct USD market": ({"USDT-USD": Decimal("0.9")}, "USDT-USD", Decimal("0.9")),
+            "reverse USD market": ({"USD-USDT": Decimal("1.25")}, "USDT-USD", Decimal("0.8")),
+            "bridge": ({"HBOT-USDT": Decimal("100"), "USDT-GBP": Decimal("0.75")}, "HBOT-GBP", Decimal("75")),
+        }
+        for route, (prices, pair, expected_rate) in stored_routes.items():
+            with self.subTest(route=route):
+                rate_oracle = RateOracle(source=DummyRateSource(price_dict={}))
+                rate_oracle._prices = prices
+                rate_oracle.register_connector(self._make_connector("binance", {pair: Decimal("7")}))
+                self.assertEqual(expected_rate, rate_oracle.get_pair_rate(pair))
+
     async def test_a_token_with_a_hyphen_and_no_stored_price_has_no_rate(self):
         # The balance command asks for the rate of every token in the wallet, whatever its symbol looks like.
         rate_oracle = RateOracle(

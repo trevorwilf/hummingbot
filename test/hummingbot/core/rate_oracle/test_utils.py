@@ -91,6 +91,18 @@ class TestFindRate(TestCase):
                 for bad in UNUSABLE:
                     self.assertEqual(Decimal("1"), find_rate({**stored, "USD-USDT": bad}, "USDT-USD"))
 
+    def test_without_the_usd_equivalence_only_real_usd_markets_count(self):
+        prices = {"HYPE-USDT": Decimal("60"), "USDT-GBP": Decimal("0.75")}
+        for pair, stand_in_rate in {"USDT-USD": "1", "USD-USDT": "1", "HYPE-USD": "60", "USD-GBP": "0.75"}.items():
+            with self.subTest(pair=pair):
+                self.assertEqual(Decimal(stand_in_rate), find_rate(prices, pair))
+                self.assertIsNone(find_rate(prices, pair, usd_equivalence=False))
+                self.assertEqual(Decimal("7"), find_rate({**prices, pair: Decimal("7")}, pair, usd_equivalence=False))
+        self.assertEqual(Decimal("0.8"), find_rate({"USD-USDT": Decimal("1.25")}, "USDT-USD", usd_equivalence=False))
+        # Pairs without a USD-equivalent token keep all their routes, and a token is still worth one of itself.
+        self.assertEqual(Decimal("45"), find_rate(prices, "HYPE-GBP", usd_equivalence=False))
+        self.assertEqual(Decimal("1"), find_rate(prices, "USD-USD", usd_equivalence=False))
+
     def test_a_bridge_whose_link_is_unusable_can_use_its_common_denominator(self):
         prices = {"HBOT-USDT": Decimal("100"), "USDT-GBP": Decimal("0"), "GBP-USDT": Decimal("1.25")}
         self.assertEqual(Decimal("80"), find_rate(prices, "HBOT-GBP"))
