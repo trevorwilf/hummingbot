@@ -7,20 +7,6 @@ from hummingbot.core.utils.async_utils import safe_ensure_future
 if TYPE_CHECKING:
     from hummingbot.client.hummingbot_application import HummingbotApplication  # noqa: F401
 
-START_IS_REVOKED = "revoked"
-
-
-def revoke_start(app: "HummingbotApplication"):
-    """
-    A start can still wait in ``start_check`` when the bot is stopped, for example for Gateway. The trading core does not
-    know of it yet, so the stop cannot end it, and it would trade after the stop. Its only trace is the flag
-    ``_in_start_check``: that start sets it to False when it ends, and only then can another one set it to True. So a
-    third value, which counts as True, marks exactly the start that was there before the stop.
-    """
-    if app._in_start_check:
-        app._in_start_check = START_IS_REVOKED
-        app.trading_core.is_start_revoked = lambda: app._in_start_check == START_IS_REVOKED
-
 
 class StopCommand:
     def stop(self,  # type: HummingbotApplication
@@ -40,7 +26,6 @@ class StopCommand:
             import appnope
             appnope.nap()
 
-        revoke_start(self)
         async with self.trading_core.stopping() as record:
             await self.trading_core.stop_trading(skip_order_cancellation)
             await self.trading_core.close_down()

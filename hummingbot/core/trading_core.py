@@ -62,6 +62,8 @@ class StopRecord:
     # "not confirmed" if the exchange has accepted the cancellation and the order did not end.
     cancel_failures: List[Dict[str, str]] = field(default_factory=list)
     in_flight_orders: List[Dict[str, str]] = field(default_factory=list)
+    # The connectors that did not say which orders they track when they were asked last, so there can be more orders
+    unread_connectors: FrozenSet[str] = frozenset()
     # For HB-4.3: the result of the last booking, by controller ID
     bookings: Dict[str, Any] = field(default_factory=dict)
     # What went wrong, by the step in which it did
@@ -96,7 +98,7 @@ class StopRecord:
 
     def what_is_left(self) -> str:
         """What the user has to know after the stop, one line each. Empty if there is nothing."""
-        # An order can be in one list only: a connector that cannot be read does not say what it tracks.
+        # Most orders are in both lists, but one can be in one of them only.
         orders = dict.fromkeys(
             (order["connector"], order["order_id"]) for order in self.in_flight_orders + self.cancel_failures)
         return "\n".join([f"Order {order_id} on {connector} may still be open." for connector, order_id in orders]
@@ -109,6 +111,10 @@ class ConnectorShutdown:
     connector: ExchangeBase
     # The websocket of its order books. The task that reads it closes it, but the connector does not wait for that.
     order_book_stream: Optional[WSAssistant]
+    # The task that checks its network, and stops and starts it when the connection is lost and is back
+    network_monitor: Optional[asyncio.Task]
+    # False until the connector was told to stop. If that raises an error, the next stop tells it again.
+    is_stopped: bool = False
     # The tasks that it had before, and those that it has started to close its connections
     tasks: Set[asyncio.Task] = field(default_factory=set)
     # Waits for these tasks, and sees to it that everything is closed
@@ -136,6 +142,9 @@ class TradingCore:
     CANCEL_CONFIRMATION_TIMEOUT = 6.0
     # How long a stop waits for the trades of orders that have just ended, as long as the order tracker does
     LATE_FILLS_TIMEOUT = 5.0
+    # How long a stop waits until a connector has looked at every message it has received. After a message that it cannot
+    # read, a connector pauses for 5 seconds.
+    UNREAD_MESSAGES_TIMEOUT = 6.0
     # How long a stop waits for a connector to close its connections. A websocket alone can take 10 seconds.
     CONNECTOR_STOP_TIMEOUT = 15.0
     _INTERRUPTED_STEP = "The stop"
@@ -202,11 +211,12 @@ class TradingCore:
         self._stop_lock = asyncio.Lock()
         # The stops that are running or wait for another one
         self._stop_requests: int = 0
+        # How many stops there were. Whoever waits for something before start_strategy compares it with the number from
+        # before, because the bot can have been stopped in the meantime, and the core does not know of that start yet.
+        self.stop_count: int = 0
         # The start that is running. A stop ends it.
         self._start_task: Optional[asyncio.Task] = None
-        # The application says with this that it was stopped while it still checked the start that comes next
-        self.is_start_revoked: Callable[[], bool] = lambda: False
-        # The removed connectors that have not closed their connections yet, by name
+        # The connectors that a stop has begun to remove and that have not closed their connections yet, by name
         self._connector_shutdowns: Dict[str, ConnectorShutdown] = {}
 
         # Config storage for flexible config loading
@@ -382,29 +392,36 @@ class TradingCore:
         connector = self.connector_manager.get_connector(connector_name)
 
         if connector:
-            # Stop and remove metrics collector first
-            if connector_name in self._metrics_collectors:
-                collector = self._metrics_collectors[connector_name]
-
-                # Remove from clock if it was added
-                if self.clock:
-                    self.clock.remove_iterator(collector)
-
-                # Remove from mapping
-                del self._metrics_collectors[connector_name]
-
-                self.logger().debug(f"Metrics collector stopped for {connector_name}")
-
-            # Remove from clock if exists
-            connector.stop(self.clock)
-            if self.clock:
-                self.clock.remove_iterator(connector)
+            # A stop of the bot has already stopped the connector, and has waited before it removes it
+            shutdown = self._connector_shutdowns.get(connector_name)
+            if shutdown is None or not shutdown.is_stopped:
+                self._stop_connector(connector_name, connector)
 
             # Remove from markets recorder if exists
             if self.markets_recorder:
                 self.markets_recorder.remove_market(connector)
 
         return self.connector_manager.remove_connector(connector_name)
+
+    def _stop_connector(self, connector_name: str, connector: ExchangeBase):
+        """Stop a connector and take it off the clock. The recorder still listens to it."""
+        # Stop and remove metrics collector first
+        if connector_name in self._metrics_collectors:
+            collector = self._metrics_collectors[connector_name]
+
+            # Remove from clock if it was added
+            if self.clock:
+                self.clock.remove_iterator(collector)
+
+            # Remove from mapping
+            del self._metrics_collectors[connector_name]
+
+            self.logger().debug(f"Metrics collector stopped for {connector_name}")
+
+        # Remove from clock if exists
+        connector.stop(self.clock)
+        if self.clock:
+            self.clock.remove_iterator(connector)
 
     def detect_strategy_type(self, strategy_name: str) -> StrategyType:
         """Detect the type of strategy."""
@@ -559,9 +576,6 @@ class TradingCore:
             # The stop would take the connectors away from the new strategy, and its record is still needed. This
             # includes a stop that waits for another one: the lock is free for a moment between the two.
             self.logger().warning("The last stop has not finished yet. Start the strategy again after it.")
-            return False
-        if self.is_start_revoked():
-            self.logger().warning(f"The bot was stopped before strategy {strategy_name} had started")
             return False
         if self._has_unfinished_stop():
             # The new strategy would trade with the connectors of the last run and write under its run identifier.
@@ -749,6 +763,7 @@ class TradingCore:
         Every way to stop the bot runs ``stop_trading`` and ``close_down`` inside of this. A second stop waits for the
         first one. Then it goes on with the same record: it finds nothing to do, or it does what the first one did not.
         """
+        self.stop_count += 1
         self._stop_requests += 1
         try:
             async with self._stop_lock:
@@ -818,7 +833,12 @@ class TradingCore:
         which it is not has failed. Another stop tries that step again.
         """
         record = self.stop_record
-        await self._wait_for_late_fills()
+        # An exchange can confirm a cancellation before it reports the last trade of that order. The order tracker still
+        # takes such a trade, but once the connector is removed nothing records it. Most orders are cancelled in the stop
+        # hook and not in the sweep, so what counts is which orders the trackers have seen end.
+        await self._wait_while(
+            lambda: any(self._can_get_late_fills(connector) for connector in self.connector_manager.connectors.values()),
+            self.LATE_FILLS_TIMEOUT)
 
         # Stop all metrics collectors first
         for connector_name, collector in list(self._metrics_collectors.items()):
@@ -832,9 +852,14 @@ class TradingCore:
         self._metrics_collectors.clear()
 
         # Remove all connectors, also those that an earlier stop has removed and that still close their connections
+        is_recorder_needed = False
         for name in {**self.connector_manager.connectors, **self._connector_shutdowns}:
-            with self._required_step(f"Removing the connector {name}"):
+            step = f"Removing the connector {name}"
+            with self._required_step(step):
                 await self._close_connector(name)
+            # One that could not be stopped still reports fills
+            if step in record.failed_steps and name in self.connector_manager.connectors:
+                is_recorder_needed = True
 
         if record.in_flight_orders:
             self.logger().warning(
@@ -846,9 +871,10 @@ class TradingCore:
             is_stopped = await self.stop_clock()
             record.note("Stopping the clock", None if is_stopped else "failed, see the log", is_required=True)
 
-        # Stop markets recorder
-        if self.markets_recorder:
+        # Stop markets recorder. If a fill still cannot be written, the recorder stays and keeps it for the next stop.
+        if self.markets_recorder and not is_recorder_needed:
             with self._required_step("Stopping the recorder"):
+                self.markets_recorder.write_missed_fills()
                 self.markets_recorder.stop()
                 self.markets_recorder = None
 
@@ -862,15 +888,10 @@ class TradingCore:
 
         record.stop_complete = not record.failed_steps
 
-    async def _wait_for_late_fills(self):
-        """
-        An exchange can confirm a cancellation before it reports the last trade of that order. The order tracker still
-        takes such a trade, but once the connector is removed nothing records it. Most orders are cancelled in the stop
-        hook and not in the sweep, so what counts is which orders the trackers have seen end.
-        """
-        deadline = time.monotonic() + self.LATE_FILLS_TIMEOUT
-        while (any(self._can_get_late_fills(connector) for connector in self.connector_manager.connectors.values())
-               and time.monotonic() < deadline):
+    @staticmethod
+    async def _wait_while(condition: Callable[[], bool], timeout: float):
+        deadline = time.monotonic() + timeout
+        while condition() and time.monotonic() < deadline:
             await asyncio.sleep(0.1)
 
     @staticmethod
@@ -885,29 +906,47 @@ class TradingCore:
         except Exception:  # nobody knows then, and to wait does no harm
             return True
 
+    @staticmethod
+    def _unread_messages(connector: ExchangeBase) -> int:
+        """How many messages of the exchange a connector has received and not looked at yet. One can be a trade."""
+        messages = getattr(getattr(connector, "_user_stream_tracker", None), "user_stream", None)
+        return messages.qsize() if isinstance(messages, asyncio.Queue) else 0
+
     async def _close_connector(self, name: str):
         """
-        Remove a connector and wait until it has closed its connections. ``remove_connector`` returns before that: a
-        connector that is stopped only starts tasks for it.
+        Stop a connector, wait until it has closed its connections, and only then remove it. A connector that is stopped
+        only starts tasks for that. Until they have ended it can still report a trade, and the recorder has to get it.
         """
         connector = self.connector_manager.connectors.get(name)
-        if connector is not None:
-            # Its orders can have ended while another connector was being closed. Once it is removed, nobody sees that.
-            self._note_orders_in_flight(self.stop_record)
+        shutdown = self._connector_shutdowns.get(name)
+        if shutdown is None:
             order_book_source = getattr(getattr(connector, "order_book_tracker", None), "data_source", None)
-            shutdown = self._connector_shutdowns.setdefault(
-                name, ConnectorShutdown(connector, getattr(order_book_source, "_ws_assistant", None)))
-            shutdown.tasks |= self._tasks_of(connector)
+            shutdown = self._connector_shutdowns[name] = ConnectorShutdown(
+                connector, getattr(order_book_source, "_ws_assistant", None),
+                getattr(connector, "check_network_task", None))
+        if not shutdown.is_stopped:
+            # A connector that is stopped soon cancels the task that looks at its messages
+            await self._wait_while(lambda: self._unread_messages(connector) > 0, self.UNREAD_MESSAGES_TIMEOUT)
+            self._note_tasks(shutdown)
             tasks_before = asyncio.all_tasks()
             try:
-                self.remove_connector(name)
+                self._stop_connector(name, connector)
             finally:  # nothing else can have started a task in between
                 shutdown.tasks |= asyncio.all_tasks() - tasks_before
+            shutdown.is_stopped = True
 
-        shutdown = self._connector_shutdowns[name]
         if shutdown.end is None or shutdown.end.done():
             shutdown.end = asyncio.ensure_future(self._finish_shutdown(shutdown))
         await asyncio.wait({shutdown.end}, timeout=self.CONNECTOR_STOP_TIMEOUT)
+
+        if connector is not None:
+            # Its orders can have ended since the sweep. Once it is removed, nobody sees that.
+            self._note_orders_in_flight(self.stop_record)
+            unread_messages = self._unread_messages(connector)
+            self.stop_record.note(
+                f"Reading the messages of {name}",
+                f"{unread_messages} left, and one can be a trade" if unread_messages else None)
+            self.remove_connector(name)
         if not shutdown.end.done():
             raise asyncio.TimeoutError("its connections are still being closed")
         shutdown.end.result()  # raises what has gone wrong
@@ -919,17 +958,40 @@ class TradingCore:
         after them, and here an error counts. A connector allows that, because a clock that runs also stops it twice. It
         finds nothing to do, or it does what is left. The same goes for the websocket of the order books.
         """
+        await self._end_network_monitor(shutdown.network_monitor)
         await self._wait_for_ended_tasks(shutdown)
+        self._note_tasks(shutdown)  # the network monitor can have started the network again before it ended
         await shutdown.connector.stop_network()
         await self._wait_for_ended_tasks(shutdown)
         if shutdown.order_book_stream is not None:
             await shutdown.order_book_stream.disconnect()
+
+    @staticmethod
+    async def _end_network_monitor(network_monitor: Optional[asyncio.Task]):
+        """
+        If the connection was just lost or is just back, this task is stopping the network itself when the connector
+        cancels it. ``UserStreamTracker.stop`` takes that for the end of its own task, so the monitor goes on, and it
+        would start the network again. It is cancelled until it ends. What it leaves open is closed after it.
+        """
+        while isinstance(network_monitor, asyncio.Task) and not network_monitor.done():
+            network_monitor.cancel()
+            await asyncio.wait({network_monitor}, timeout=0.1)
 
     async def _wait_for_ended_tasks(self, shutdown: ConnectorShutdown):
         """Wait for the tasks that the connector has cancelled, but not for one that it still has."""
         tasks = shutdown.tasks - self._tasks_of(shutdown.connector)
         if tasks:
             await asyncio.wait(tasks)
+
+    def _note_tasks(self, shutdown: ConnectorShutdown):
+        """
+        Note the tasks that a connector has now, and those that its order book tracker has cancelled before and that have
+        not ended. A connector whose connection is lost stops its network by itself, and one can still close a websocket.
+        """
+        cancelled_tasks = getattr(getattr(shutdown.connector, "order_book_tracker", None), "_cancelled_tasks", None)
+        shutdown.tasks |= self._tasks_of(shutdown.connector)
+        if isinstance(cancelled_tasks, list):
+            shutdown.tasks |= set(cancelled_tasks)
 
     @staticmethod
     def _tasks_of(connector: ExchangeBase) -> Set[asyncio.Task]:
@@ -950,8 +1012,8 @@ class TradingCore:
         self._note_orders_in_flight(record)
         await asyncio.gather(*(self._cancel_orders(name, connector, record)
                                for name, connector in self.connector_manager.connectors.items()))
-        are_all_read = self._note_orders_in_flight(record)
-        return are_all_read and not record.in_flight_orders and not record.cancel_failures
+        self._note_orders_in_flight(record)
+        return not (record.unread_connectors or record.in_flight_orders or record.cancel_failures)
 
     async def _cancel_orders(self, name: str, connector: ExchangeBase, record: StopRecord):
         """
@@ -1012,16 +1074,23 @@ class TradingCore:
             order_ids.extend(tracker.lost_orders)
         return order_ids
 
-    def _note_orders_in_flight(self, record: StopRecord) -> bool:
+    @staticmethod
+    def _listed_order_ids(connector: ExchangeBase) -> List[str]:
+        """The open orders by the other list of a connector, for one that does not say which orders it tracks."""
+        try:
+            return [order.client_order_id for order in connector.limit_orders]
+        except Exception:  # the record already says that this connector cannot be read
+            return []
+
+    def _note_orders_in_flight(self, record: StopRecord):
         """
         Put the orders that the connectors track into the record, and drop the failed cancellations of orders that have
-        ended since. What it already says about a connector that is gone, or that cannot be read, stays.
-
-        :return: True if every connector could be read.
+        ended since. What it already says about a connector that is gone stays. If one cannot be read, what the record
+        says stays too, and the orders that the connector lists as open are added.
         """
-        connectors = self.connector_manager.connectors
         tracked: Dict[str, List[str]] = {}
-        for name, connector in connectors.items():
+        unread: Dict[str, List[str]] = {}
+        for name, connector in self.connector_manager.connectors.items():
             step = f"Reading the orders on {name}"
             try:
                 tracked[name] = self._tracked_order_ids(connector)
@@ -1029,13 +1098,16 @@ class TradingCore:
             except Exception as e:
                 self.logger().error(f"{step} has failed: {e!r}", exc_info=True)
                 record.note(step, repr(e))
+                noted = [order["order_id"] for order in record.in_flight_orders if order["connector"] == name]
+                unread[name] = list(dict.fromkeys(noted + self._listed_order_ids(connector)))
+        in_flight = {**tracked, **unread}
         record.in_flight_orders = [
-            order for order in record.in_flight_orders if order["connector"] not in tracked
-        ] + [{"connector": name, "order_id": order_id} for name, order_ids in tracked.items() for order_id in order_ids]
+            order for order in record.in_flight_orders if order["connector"] not in in_flight
+        ] + [{"connector": name, "order_id": order_id} for name, order_ids in in_flight.items() for order_id in order_ids]
         record.cancel_failures = [
             failure for failure in record.cancel_failures
             if failure["connector"] not in tracked or failure["order_id"] in tracked[failure["connector"]]]
-        return len(tracked) == len(connectors)
+        record.unread_connectors = (record.unread_connectors - set(tracked)) | set(unread)
 
     def _initialize_markets_for_strategy(self):
         """Initialize market data structures for backward compatibility."""

@@ -352,8 +352,8 @@ class OrderBookTracker:
         self._tracking_tasks.clear()
         self._order_books_initialized.clear()
 
-        # Store for optional async await
-        self._cancelled_tasks = cancelled_tasks
+        # Store for optional async await. A task from before can still close its websocket: start() stops once more.
+        self._cancelled_tasks = [task for task in self._cancelled_tasks if not task.done()] + cancelled_tasks
 
     async def async_stop(self):
         """Stop all tasks and await their termination."""

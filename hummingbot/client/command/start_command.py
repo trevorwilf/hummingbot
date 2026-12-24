@@ -66,6 +66,7 @@ class StartCommand(GatewayChainApiManager):
             return
 
         self._in_start_check = True
+        stop_count = self.trading_core.stop_count
 
         if settings.required_rate_oracle:
             # If the strategy to run requires using the rate oracle to find FX rates, validate there is a rate for
@@ -101,6 +102,13 @@ class StartCommand(GatewayChainApiManager):
         elif not await self.status_check_all(notify_success=False):
             self.notify("Status checks failed. Start aborted.")
             self._in_start_check = False
+            return
+        if self.trading_core.stop_count != stop_count:
+            # That stop could not end this start, because the core does not know of it yet. Nothing waits from here on.
+            self.notify("The bot was stopped before the strategy had started. Start aborted.")
+            self._in_start_check = False
+            self.trading_core.strategy_name = None
+            self.strategy_file_name = None
             return
         init_logging("hummingbot_logs.yml",
                      self.client_config_map,

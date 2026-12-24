@@ -23,6 +23,7 @@ from hummingbot.client.config.client_config_map import MarketDataCollectionConfi
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.utils import TradeFillOrderDetails
 from hummingbot.core.data_type.common import PriceType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.event.event_forwarder import SourceInfoEventForwarder
 from hummingbot.core.event.events import (
@@ -125,6 +126,8 @@ class MarketsRecorder:
         self._market_data_collection_task: Optional[asyncio.Task] = None
         self._bot_run_id: Optional[str] = bot_run_id
         self._lifecycle_writer: Optional[LifecycleWriter] = None
+        # The fills that could not be written. Each has its order, because the order tracker forgets one after a while.
+        self._missed_fills: List[Tuple[int, ConnectorBase, OrderFilledEvent, Optional[InFlightOrder]]] = []
         # Internal collection of trade fills in connector will be used for remote/local history reconciliation
         for market in self._markets:
             trade_fills = self.get_trades_for_config(self._config_file_path, 2000)
@@ -135,7 +138,7 @@ class MarketsRecorder:
             market.add_exchange_order_ids_from_market_recorder(self._exchange_order_ids_that_can_fill(market))
 
         self._create_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_create_order)
-        self._fill_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_fill_order)
+        self._fill_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._record_fill)
         self._cancel_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_cancel_order)
         self._fail_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_fail_order)
         self._complete_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_complete_order)
@@ -744,12 +747,43 @@ class MarketsRecorder:
             except Exception:
                 pass
 
+    def _record_fill(self,
+                     event_tag: int,
+                     market: ConnectorBase,
+                     evt: OrderFilledEvent):
+        """
+        Nobody reports a fill a second time: the order tracker takes each trade once, and the sender of an event only
+        logs the error of a listener. So a fill that cannot be written is kept for ``write_missed_fills``.
+        """
+        try:
+            self._did_fill_order(event_tag, market, evt)
+        except Exception:
+            tracker = getattr(market, "_order_tracker", None)
+            order = tracker.all_fillable_orders.get(evt.order_id) if tracker is not None else None
+            self._missed_fills.append((event_tag, market, evt, order))
+            raise
+
+    def write_missed_fills(self):
+        """Try again to write the fills that could not be written. Raises an error if one still cannot be."""
+        missed_fills, self._missed_fills = self._missed_fills, []
+        for missed_fill in missed_fills:
+            try:
+                self._did_fill_order(*missed_fill)
+            except Exception:
+                self.logger().error(f"This fill still cannot be written: {missed_fill[2]}", exc_info=True)
+                self._missed_fills.append(missed_fill)
+        if self._missed_fills:
+            trades = ", ".join(f"{evt.exchange_trade_id} of order {evt.order_id}" for _, _, evt, _ in self._missed_fills)
+            raise RuntimeError(f"These trades are not in the database: {trades}")
+
     def _did_fill_order(self,
                         event_tag: int,
                         market: ConnectorBase,
-                        evt: OrderFilledEvent):
+                        evt: OrderFilledEvent,
+                        tracked_order: Optional[InFlightOrder] = None):
+        """:param tracked_order: the order of the fill, if the order tracker can have forgotten it"""
         if threading.current_thread() != threading.main_thread():
-            self._ev_loop.call_soon_threadsafe(self._did_fill_order, event_tag, market, evt)
+            self._ev_loop.call_soon_threadsafe(self._record_fill, event_tag, market, evt)
             return
 
         base_asset, quote_asset = evt.trading_pair.split("-")
@@ -808,7 +842,8 @@ class MarketsRecorder:
                     )
                     # Enrich with provenance data from the in-flight order tracker
                     try:
-                        tracked_order = market._order_tracker.all_orders.get(order_id)
+                        if tracked_order is None:
+                            tracked_order = market._order_tracker.all_orders.get(order_id)
                         if tracked_order is None:
                             tracked_order = market._order_tracker._lost_orders.get(order_id)
                         trade_update = None
