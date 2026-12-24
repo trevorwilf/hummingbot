@@ -1,14 +1,17 @@
 import asyncio
 import json
 import logging
+import math
 import os.path
 import platform
+import sys
 import threading
 import time
 import uuid
+from dataclasses import replace
 from decimal import Decimal
 from shutil import move
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import pandas as pd
 from sqlalchemy.exc import IntegrityError
@@ -36,6 +39,7 @@ from hummingbot.core.event.events import (
     SellOrderCompletedEvent,
     SellOrderCreatedEvent,
 )
+from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.logger import HummingbotLogger
 from hummingbot.logger.structured_event_logger import get_structured_logger
 from hummingbot.model.controllers import Controllers
@@ -56,6 +60,19 @@ from hummingbot.strategy_v2.controllers.controller_base import ControllerConfigB
 from hummingbot.strategy_v2.models.executors_info import ExecutorInfo
 
 
+class _FeeRateSource:
+    """
+    The rate oracle, except that a rate of zero counts as no rate. TradeFeeBase leaves a flat fee out of the total when
+    its rate is zero, and the recorder must not store a total that a charge is missing from.
+    """
+
+    def get_pair_rate(self, trading_pair: str) -> Optional[Decimal]:
+        return RateOracle.get_instance().get_pair_rate(trading_pair) or None
+
+    def __str__(self) -> str:
+        return str(RateOracle.get_instance())
+
+
 class MarketsRecorder:
     _logger = None
     _shared_instance: "MarketsRecorder" = None
@@ -70,8 +87,11 @@ class MarketsRecorder:
         MarketEvent.SellOrderCompleted: "completed",
         MarketEvent.OrderExpired: "expired",
     }
-    # TradeFill.trade_fee_in_quote is stored as a 64-bit count of millionths. A larger value cannot be written.
-    _MAX_FEE_IN_QUOTE = Decimal(2 ** 63 - 1) / 10 ** 6
+    _MAX_BIGINT = 2 ** 63 - 1
+    # The largest trade_fee_in_quote each table can hold: TradeFill stores a 64-bit count of millionths,
+    # RangePositionUpdate stores a float.
+    _MAX_FILL_FEE_IN_QUOTE = Decimal(_MAX_BIGINT) / 10 ** 6
+    _MAX_RANGE_FEE_IN_QUOTE = Decimal(sys.float_info.max)
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -435,16 +455,31 @@ class MarketsRecorder:
     def save_market_states(self, config_file_path: str, market: ConnectorBase, session: Session):
         market_states: Optional[MarketState] = self.get_market_states(config_file_path, market, session=session)
         timestamp: int = self.db_timestamp
+        saved_state = self._strict_json(market.tracking_states)
 
         if market_states is not None:
-            market_states.saved_state = market.tracking_states
+            market_states.saved_state = saved_state
             market_states.timestamp = timestamp
         else:
             market_states = MarketState(config_file_path=config_file_path,
                                         market=market.display_name,
                                         timestamp=timestamp,
-                                        saved_state=market.tracking_states)
+                                        saved_state=saved_state)
             session.add(market_states)
+
+    @classmethod
+    def _strict_json(cls, value: Any) -> Any:
+        """
+        Returns the value with None in place of every NaN or infinite float. JSON has no such numbers and PostgreSQL
+        refuses them. The states are saved in the same transaction as a fill, so the fill would be lost with them.
+        """
+        if isinstance(value, float):
+            return value if math.isfinite(value) else None
+        if isinstance(value, dict):
+            return {key: cls._strict_json(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [cls._strict_json(item) for item in value]
+        return value
 
     def restore_market_states(self, config_file_path: str, market: ConnectorBase):
         with self._sql_manager.get_new_session() as session:
@@ -484,39 +519,47 @@ class MarketsRecorder:
                       trade_fee: TradeFeeBase,
                       trading_pair: str,
                       price: Decimal,
-                      amount: Decimal) -> Optional[Decimal]:
+                      amount: Decimal,
+                      max_fee: Decimal) -> Optional[Decimal]:
         """
         Returns the fee expressed in the quote asset, or None when it cannot be converted. None is stored as
         "unavailable" and is not the same as zero, which means that no fee was charged. A conversion that fails
         never raises here, so it cannot stop the record from being written.
+
+        :param max_fee: the largest value the column can hold. A larger fee is unavailable too.
         """
         try:
+            # A charge of zero is known without a rate, so a missing rate for it must not hide the other charges.
+            flat_fees = [flat_fee for flat_fee in trade_fee.flat_fees if flat_fee.amount != 0]
+            if trade_fee.percent == 0 and not flat_fees:
+                return Decimal("0")
+            if len(flat_fees) < len(trade_fee.flat_fees):
+                trade_fee = replace(trade_fee, flat_fees=flat_fees)
             _, quote_asset = trading_pair.split("-")
             fee_in_quote = trade_fee.fee_amount_in_token(
                 trading_pair=trading_pair,
                 price=price,
                 order_amount=amount,
                 token=quote_asset,
+                rate_source=_FeeRateSource(),
             )
-            if fee_in_quote.is_finite() and abs(fee_in_quote) <= self._MAX_FEE_IN_QUOTE:
+            if fee_in_quote.is_finite() and abs(fee_in_quote) <= max_fee:
                 return fee_in_quote
             reason = f"the result is {fee_in_quote}"
         except Exception as e:
             reason = e
-        if trade_fee.percent == 0 and all(flat_fee.amount == 0 for flat_fee in trade_fee.flat_fees):
-            return Decimal("0")  # Nothing was charged. That is known without a rate.
         self.logger().error(f"Error calculating fee in quote for {trading_pair}: {reason}. "
                             f"It will be stored in the DB as unavailable.")
         return None
 
-    @staticmethod
-    def _seconds_to_ms(timestamp: Optional[float]) -> Optional[int]:
-        """Returns None for a time that is missing or cannot be read."""
+    @classmethod
+    def _seconds_to_ms(cls, timestamp: Optional[float]) -> Optional[int]:
+        """Returns None for a time that is missing, cannot be read or does not fit in its column."""
         try:
             timestamp_ms = int(float(timestamp) * 1e3)
         except (TypeError, ValueError, OverflowError):
             return None
-        return timestamp_ms if timestamp_ms > 0 else None
+        return timestamp_ms if 0 < timestamp_ms <= cls._MAX_BIGINT else None
 
     def _did_create_order(self,
                           event_tag: int,
@@ -656,7 +699,8 @@ class MarketsRecorder:
                                                             status=event_type.name,
                                                             exchange_order_id=exchange_order_id,
                                                             bot_run_id=self._bot_run_id)
-                    fee_in_quote = self._fee_in_quote(evt.trade_fee, evt.trading_pair, evt.price, evt.amount)
+                    fee_in_quote = self._fee_in_quote(
+                        evt.trade_fee, evt.trading_pair, evt.price, evt.amount, max_fee=self._MAX_FILL_FEE_IN_QUOTE)
                     trade_fill_record: TradeFill = TradeFill(
                         config_file_path=self.config_file_path,
                         strategy=self.strategy_name,
@@ -676,6 +720,7 @@ class MarketsRecorder:
                         exchange_trade_id=evt.exchange_trade_id,
                         position=evt.position if evt.position else PositionAction.NIL.value,
                         exchange_order_id=exchange_order_id,
+                        received_timestamp_ms=int(time.time() * 1e3),
                         bot_run_id=self._bot_run_id,
                     )
                     # Enrich with provenance data from the in-flight order tracker
@@ -683,8 +728,15 @@ class MarketsRecorder:
                         tracked_order = market._order_tracker.all_orders.get(order_id)
                         if tracked_order is None:
                             tracked_order = market._order_tracker._lost_orders.get(order_id)
+                        trade_update = None
                         if tracked_order is not None:
                             trade_update = tracked_order.order_fills.get(evt.exchange_trade_id)
+                        if trade_update is None:
+                            # The tracker did not raise this event. The connector rebuilt the fill from the trade
+                            # history of the exchange, and such an event carries the exchange's own fill time. An
+                            # event of the tracker carries the local clock instead.
+                            trade_fill_record.exchange_timestamp_ms = self._seconds_to_ms(evt.timestamp)
+                        if tracked_order is not None:
                             if trade_update is not None:
                                 trade_fill_record.exchange_timestamp_ms = self._seconds_to_ms(trade_update.fill_timestamp)
                                 trade_fill_record.received_timestamp_ms = getattr(trade_update, 'received_timestamp_ms', None) or int(time.time() * 1e3)
@@ -961,7 +1013,11 @@ class MarketsRecorder:
         trading_pair = getattr(evt, 'trading_pair', None)
         mid_price = Decimal(str(getattr(evt, 'mid_price', 0) or 0))
         base_amount = Decimal(str(getattr(evt, 'base_amount', 0) or 0))
-        fee_in_quote = self._fee_in_quote(evt.trade_fee, trading_pair, mid_price, base_amount)
+        # A mid price of zero means that there was none. With NaN in its place, a fee that needs the price comes out
+        # as unavailable, and a fee that does not need it is still converted.
+        fee_price = mid_price if mid_price.is_finite() and mid_price > 0 else Decimal("NaN")
+        fee_in_quote = self._fee_in_quote(
+            evt.trade_fee, trading_pair, fee_price, base_amount, max_fee=self._MAX_RANGE_FEE_IN_QUOTE)
 
         with self._sql_manager.get_new_session() as session:
             with session.begin():

@@ -6,10 +6,12 @@ raises the event, and the recorder writes the row, here to an in-memory database
 
 import copy
 import csv
+import json
 import tempfile
 import time
 import unittest
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from unittest.mock import patch
@@ -24,7 +26,13 @@ from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
-from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent, RangePositionLiquidityAddedEvent
+from hummingbot.core.event.events import (
+    BuyOrderCreatedEvent,
+    MarketEvent,
+    OrderFilledEvent,
+    RangePositionLiquidityAddedEvent,
+    RangePositionLiquidityRemovedEvent,
+)
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.range_position_update import RangePositionUpdate
@@ -74,8 +82,9 @@ class FillRecordingTestCase(IsolatedAsyncioWrapperTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-        with patch("hummingbot.model.sql_connection_manager.create_engine",
-                   return_value=create_engine("sqlite:///:memory:")):
+        # PostgreSQL refuses NaN and Infinity in a JSON column and SQLite does not. The serializer refuses them here.
+        engine = create_engine("sqlite:///:memory:", json_serializer=partial(json.dumps, allow_nan=False))
+        with patch("hummingbot.model.sql_connection_manager.create_engine", return_value=engine):
             self.manager = SQLConnectionManager(
                 ClientConfigAdapter(ClientConfigMap()), SQLConnectionType.TRADE_FILLS, db_name="fill_recording")
         self.addCleanup(self.manager.engine.dispose)
@@ -157,11 +166,45 @@ class TestFeeInQuote(FillRecordingTestCase):
 
     def test_a_rate_that_gives_an_unusable_fee_does_not_lose_the_fill(self):
         # The column cannot hold these values: writing one would fail and take the fill with it.
-        for trade_id, rate in (("T1", "Infinity"), ("T2", "NaN"), ("T3", "1E+30")):
+        for trade_id, rate in (("T1", "Infinity"), ("T2", "NaN"), ("T3", "1E+30"), ("T4", "1E+400")):
             with self.subTest(rate=rate):
                 self.oracle.set_price("BNB-USDT", Decimal(rate))
                 self.receive_fill(flat_fee("BNB", "0.001"), trade_id=trade_id)
                 self.assertIsNone(self.recorded_fill(trade_id).trade_fee_in_quote)
+
+    def test_an_infinite_fee_is_null_in_the_saved_order(self):
+        # The order is saved in the same transaction as the fill, with its own total of the fees.
+        self.oracle.set_price("BNB-USDT", Decimal("Infinity"))
+        self.receive_fill(flat_fee("BNB", "0.001"))
+        self.assertIsNone(self.recorded_fill().trade_fee_in_quote)
+        with self.manager.get_new_session() as session:
+            saved = session.query(MarketState).one().saved_state[ORDER_ID]
+        self.assertIsNone(saved["cumulative_fee_paid_quote"])
+        self.assertEqual("4", saved["executed_amount_base"])
+        self.assertEqual(["T1"], list(saved["order_fills"]))
+
+    def test_a_fee_amount_that_cannot_be_compared_does_not_lose_the_fill(self):
+        # A signaling NaN raises in every calculation and in every comparison.
+        self.assert_recorded_as_unavailable(flat_fee("USDT", "sNaN"))
+
+    def test_a_price_of_zero_for_the_fee_asset_is_unavailable(self):
+        self.oracle.set_price("BNB-USDT", Decimal("0"))
+        self.assert_recorded_as_unavailable(flat_fee("BNB", "0.001"))
+
+    def test_a_rate_of_zero_is_unavailable(self):
+        # The oracle answers zero when it inverts an infinite price.
+        self.oracle.set_price("USDT-BNB", Decimal("Infinity"))
+        self.assertEqual(Decimal("0"), self.oracle.get_pair_rate("BNB-USDT"))
+        self.assert_recorded_as_unavailable(flat_fee("BNB", "0.001"))
+
+    def test_a_charge_with_a_rate_of_zero_is_not_left_out_of_the_fee(self):
+        with patch.object(self.oracle, "get_pair_rate", return_value=Decimal("0")):
+            self.assert_recorded_as_unavailable(AddedToCostTradeFee(
+                percent=Decimal("0.001"), flat_fees=[TokenAmount(token="BNB", amount=Decimal("0.001"))]))
+
+    def test_a_charge_of_zero_without_a_rate_does_not_hide_the_rest_of_the_fee(self):
+        self.assert_recorded(Decimal("0.03"), AddedToCostTradeFee(percent=Decimal("0.001"), flat_fees=[
+            TokenAmount(token="BNB", amount=Decimal("0")), TokenAmount(token="USDT", amount=Decimal("0.02"))]))
 
     def test_a_true_zero_fee_is_zero(self):
         self.assert_recorded(Decimal("0"), AddedToCostTradeFee())
@@ -218,6 +261,33 @@ class TestFillTimesAndRole(FillRecordingTestCase):
         self.assertEqual("maker", fill.liquidity_role)
         self.assertEqual("ladder-1", fill.controller_id)
 
+    def test_an_exchange_time_that_does_not_fit_the_column_is_unknown_and_the_fill_is_kept(self):
+        self.receive_fill(self.fee, fill_timestamp=1e16, is_taker=False)
+        fill = self.recorded_fill()
+        self.assertIsNone(fill.exchange_timestamp_ms)
+        self.assertEqual(RECEIVED_MS, fill.received_timestamp_ms)
+        self.assertEqual("maker", fill.liquidity_role)
+        self.assertEqual("ladder-1", fill.controller_id)
+
+    def test_a_fill_rebuilt_from_the_exchange_history_has_both_times(self):
+        # A connector raises this event itself, with the time of the exchange, for a trade the tracker did not process.
+        def rebuild_fill(trade_id):
+            before = int(time.time() * 1e3)
+            self.connector.trigger_event(MarketEvent.OrderFilled, OrderFilledEvent(
+                timestamp=FILLED_ON_EXCHANGE, order_id=ORDER_ID, trading_pair=PAIR, trade_type=TradeType.BUY,
+                order_type=OrderType.LIMIT, price=Decimal("2.5"), amount=Decimal("4"), trade_fee=self.fee,
+                exchange_trade_id=trade_id))
+            fill = self.recorded_fill(trade_id)
+            self.assertEqual(1640001112223, fill.exchange_timestamp_ms)
+            self.assertTrue(before <= fill.received_timestamp_ms <= int(time.time() * 1e3))
+
+        rebuild_fill("T1")
+        tracker = self.connector._order_tracker
+        tracker.stop_tracking_order(ORDER_ID)
+        tracker._cached_orders.clear()
+        self.assertEqual({}, tracker.all_fillable_orders)
+        rebuild_fill("T2")
+
     def test_a_maker_fill_survives_a_save_and_a_load(self):
         trade_update = self.receive_fill(self.fee, is_taker=False)
         self.assertEqual("maker", self.recorded_fill().liquidity_role)
@@ -247,6 +317,17 @@ class TestLiquidityPositionFee(FillRecordingTestCase):
             lower_price=Decimal("2"), upper_price=Decimal("3"), amount=Decimal("4"), fee_tier="pool",
             creation_timestamp=CREATED, trade_fee=fee, mid_price=Decimal("2.5"), base_amount=Decimal("4"),
             quote_amount=Decimal("10")))
+        return self.stored_fee(fee)
+
+    def recorded_removal_fee(self, fee, mid_price):
+        """Removes the liquidity as the LP executor does it: without a current price it sends a mid price of zero."""
+        self.connector.trigger_event(MarketEvent.RangePositionLiquidityRemoved, RangePositionLiquidityRemovedEvent(
+            timestamp=CREATED, order_id="range-1", exchange_order_id="tx-1", trading_pair=PAIR, token_id="0",
+            creation_timestamp=CREATED, trade_fee=fee, mid_price=Decimal(mid_price), base_amount=Decimal("4"),
+            quote_amount=Decimal("10")))
+        return self.stored_fee(fee)
+
+    def stored_fee(self, fee):
         with self.manager.get_new_session() as session:
             update = session.query(RangePositionUpdate).one()
         self.assertEqual(fee.to_json(), update.trade_fee)
@@ -262,6 +343,24 @@ class TestLiquidityPositionFee(FillRecordingTestCase):
     def test_a_zero_fee_without_a_rate_is_zero(self):
         # The LP executor reports this for a position that was already closed on the chain.
         self.assertEqual(0, self.recorded_fee(flat_fee("SOL", "0")))
+
+    def test_a_fee_in_base_is_converted_at_the_mid_price(self):
+        self.assertAlmostEqual(0.25, self.recorded_removal_fee(flat_fee("COINALPHA", "0.1"), mid_price="2.5"))
+
+    def test_a_fee_in_base_without_a_mid_price_is_unavailable(self):
+        self.assertIsNone(self.recorded_removal_fee(flat_fee("COINALPHA", "0.1"), mid_price="0"))
+
+    def test_a_zero_fee_in_base_without_a_mid_price_is_zero(self):
+        self.assertEqual(0, self.recorded_removal_fee(flat_fee("COINALPHA", "0"), mid_price="0"))
+
+    def test_a_fee_in_quote_needs_no_mid_price(self):
+        self.assertAlmostEqual(0.02, self.recorded_removal_fee(flat_fee("USDT", "0.02"), mid_price="0"))
+
+    def test_a_fee_that_only_the_fill_table_cannot_hold_is_kept(self):
+        self.assertEqual(1e13, self.recorded_fee(flat_fee("USDT", "10000000000000")))
+
+    def test_a_fee_that_is_too_large_for_a_float_is_unavailable(self):
+        self.assertIsNone(self.recorded_fee(flat_fee("USDT", "1E+400")))
 
 
 if __name__ == "__main__":

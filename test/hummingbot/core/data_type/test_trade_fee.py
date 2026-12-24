@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
@@ -386,6 +386,41 @@ class TradeUpdateTests(TestCase):
         rate_source.get_pair_rate.assert_called_once_with("GBP-HBOT")
         # Should return 0 (fee skipped), not raise
         self.assertEqual(Decimal("0"), result)
+
+    def test_flat_fee_with_a_zero_rate_is_not_multiplied(self):
+        """The fee must be skipped, not multiplied by zero: for an infinite amount the product is an error."""
+        with self.assertRaises(InvalidOperation):
+            Decimal("Infinity") * Decimal("0")
+        fee = DeductedFromReturnsTradeFee(flat_fees=[TokenAmount(token="GBP", amount=Decimal("Infinity"))])
+        rate_source = MagicMock()
+        rate_source.get_pair_rate.return_value = Decimal("0")
+        result = fee.fee_amount_in_token(
+            trading_pair="HBOT-USDT",
+            price=Decimal("100"),
+            order_amount=Decimal("1"),
+            token="HBOT",
+            rate_source=rate_source,
+        )
+        rate_source.get_pair_rate.assert_called_once_with("GBP-HBOT")
+        self.assertEqual(Decimal("0"), result)
+
+    def test_flat_fee_with_a_zero_rate_leaves_the_other_fees_in_the_total(self):
+        fee = DeductedFromReturnsTradeFee(
+            percent=Decimal("0.01"),
+            flat_fees=[TokenAmount(token="GBP", amount=Decimal("10")), TokenAmount(token="USDT", amount=Decimal("3"))],
+        )
+        rate_source = MagicMock()
+        rate_source.get_pair_rate.return_value = Decimal("0")
+        result = fee.fee_amount_in_token(
+            trading_pair="HBOT-USDT",
+            price=Decimal("100"),
+            order_amount=Decimal("2"),
+            token="USDT",
+            rate_source=rate_source,
+        )
+        rate_source.get_pair_rate.assert_called_once_with("GBP-USDT")
+        # 1% of 200 USDT and 3 USDT. Only the GBP fee is skipped.
+        self.assertEqual(Decimal("5"), result)
 
     def test_flat_fee_without_a_conversion_rate_raises(self):
         """No rate is not a rate of zero: the caller must learn that the fee is not known."""

@@ -190,9 +190,12 @@ still collected.
 
 The test is about a rate of zero, but it relied on the lookup answering zero for a pair it does not know. The merged
 lookup raises there, as the brief wants, and the recorder stores such a fee as unavailable. The test now gives the
-conversion a rate source that answers zero, and its assertion is unchanged. A companion test,
-`test_flat_fee_without_a_conversion_rate_raises`, covers the missing rate. What the recorder stores in each case is
-tested in `test/upgrade/test_fill_recording.py`.
+conversion a rate source that answers zero, and its assertion is unchanged. That assertion alone would also hold if the
+fee were multiplied by zero, so `test_flat_fee_with_a_zero_rate_is_not_multiplied` and
+`test_flat_fee_with_a_zero_rate_leaves_the_other_fees_in_the_total` prove that the fee is skipped and nothing else is.
+`test_flat_fee_without_a_conversion_rate_raises` covers the missing rate. The recorder treats a rate of zero as no rate
+and stores the fee as unavailable in both cases; `test/upgrade/test_fill_recording.py` tests a missing rate, a price of
+zero in the oracle, and a rate of zero from the oracle.
 
 | Test | Class | Why | First line of the failure |
 |---|---|---|---|
