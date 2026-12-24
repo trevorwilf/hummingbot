@@ -343,7 +343,7 @@ class TestExecutorOrchestrator(unittest.TestCase):
         self.orchestrator.positions_held = {
             "main": [position_held]
         }
-        # Should use 0 as mid_price when NaN
+        # Without a price the unrealized profit is not known, and everything else is stored
         self.orchestrator.store_all_positions()
         self.assertEqual(len(self.orchestrator.positions_held), 0)
 

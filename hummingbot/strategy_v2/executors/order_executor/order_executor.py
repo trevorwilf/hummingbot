@@ -48,6 +48,17 @@ class _OrderFromCompletion(InFlightOrder):
         fills = self.order_fills.values()
         return not fills or sum(fill.fill_base_amount for fill in fills) < self.executed_amount_base
 
+    def raise_totals_to_fills(self):
+        """
+        The tracker can report an order as completed before it has every fill. Once the known fills are
+        more than the totals of the event, they are the totals. Until then they only explain them.
+        """
+        fills = self.order_fills.values()
+        filled_base = sum((fill.fill_base_amount for fill in fills), Decimal("0"))
+        if filled_base > self.executed_amount_base:
+            self.executed_amount_base = filled_base
+            self.executed_amount_quote = sum((fill.fill_quote_amount for fill in fills), Decimal("0"))
+
 
 class OrderExecutor(ExecutorBase):
     _logger = None
@@ -424,7 +435,9 @@ class OrderExecutor(ExecutorBase):
                 return tracked
             order = copy.copy(order)
             order.order_fills = {**order.order_fills, **missing}
-            if not isinstance(order, _OrderFromCompletion):  # whose totals include every fill
+            if isinstance(order, _OrderFromCompletion):  # its totals can include them already
+                order.raise_totals_to_fills()
+            else:
                 order.executed_amount_base += sum(fill.fill_base_amount for fill in missing.values())
                 order.executed_amount_quote += sum(fill.fill_quote_amount for fill in missing.values())
         complete = TrackedOrder(tracked.order_id)
@@ -459,6 +472,7 @@ class OrderExecutor(ExecutorBase):
         if event_fills is not None:
             # They are part of the total. Listed here, they are not added to it again.
             order.order_fills.update(event_fills.order_fills)
+            order.raise_totals_to_fills()
         return order
 
     def place_open_order(self):

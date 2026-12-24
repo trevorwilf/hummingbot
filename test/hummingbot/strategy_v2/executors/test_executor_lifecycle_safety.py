@@ -417,12 +417,28 @@ class TestOrchestratorStopPersistence(unittest.TestCase):
             position.add_orders_from_executor(executor_info)
             return position
 
-        # First position's mid-price read raises (empty book at shutdown), second stores fine.
+        # First position's mid-price read raises (empty book at shutdown), second stores fine. The first used to
+        # be skipped, and its fills were lost at the restart. What it holds is known without a price, so it is
+        # stored as well.
         self.strategy.market_data_provider.get_price_by_type.side_effect = [
             EnvironmentError("Order book is empty"), Decimal(230)]
         self.orchestrator.positions_held = {"main": [make_position("ETH-USDT"), make_position("BTC-USDT")]}
         self.orchestrator.store_all_positions()
-        recorder.update_or_store_position.assert_called_once()
+        stored = [call.args[0] for call in recorder.update_or_store_position.call_args_list]
+        self.assertEqual(
+            [("ETH-USDT", Decimal(10), Decimal(230), Decimal(2300)),
+             ("BTC-USDT", Decimal(10), Decimal(230), Decimal(2300))],
+            [(row.trading_pair, row.amount, row.breakeven_price, row.volume_traded_quote) for row in stored])
+
+        # A row that cannot be written does not keep the next position from being stored.
+        recorder.update_or_store_position.reset_mock()
+        recorder.update_or_store_position.side_effect = [RuntimeError("db error"), None]
+        self.strategy.market_data_provider.get_price_by_type.side_effect = [Decimal(230), Decimal(230)]
+        self.orchestrator.positions_held = {"main": [make_position("ETH-USDT"), make_position("BTC-USDT")]}
+        self.orchestrator.store_all_positions()
+        self.assertEqual(
+            ["ETH-USDT", "BTC-USDT"],
+            [call.args[0].trading_pair for call in recorder.update_or_store_position.call_args_list])
 
     @patch.object(MarketsRecorder, "get_instance")
     def test_store_all_executors_per_item_guard(self, markets_recorder_mock):

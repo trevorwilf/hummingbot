@@ -111,6 +111,21 @@ class PositionHold:
                 self.avg_entry_price = total_cost / new_abs
                 self.net_amount_base = new_abs if is_buy else -new_abs
 
+    def _correct_quote_amount(self, is_buy: bool, amount_quote: Decimal):
+        """
+        Take a new quote amount for an order whose base amount has not changed. An event tells only the
+        quantity and the price of a fill, and some exchanges round what the order gets for it later.
+
+        It changes what the open position has cost, or, if nothing of that side is open any more, what
+        has been earned. The total profit is the same as if the amount had been known at once.
+        """
+        if amount_quote == 0:
+            return
+        if self.net_amount_base != 0 and (self.net_amount_base > 0) == is_buy:
+            self.avg_entry_price += amount_quote / abs(self.net_amount_base)
+        else:
+            self.realized_pnl_quote += -amount_quote if is_buy else amount_quote
+
     def add_orders_from_executor(self, executor: ExecutorInfo):
         custom_info = executor.custom_info
         if "held_position_orders" not in custom_info or len(custom_info["held_position_orders"]) == 0:
@@ -172,7 +187,10 @@ class PositionHold:
             self.cum_fees_quote += fee_quote
 
             # Process order for incremental PnL calculation
-            self._process_order(is_buy, executed_amount_base, executed_amount_quote)
+            if counted is not None and executed_amount_base == 0:
+                self._correct_quote_amount(is_buy, executed_amount_quote)
+            else:
+                self._process_order(is_buy, executed_amount_base, executed_amount_quote)
 
             logging.getLogger(__name__).debug(
                 f"PositionHold.add_orders: {self.trading_pair} | "
@@ -186,13 +204,14 @@ class PositionHold:
                 f"buy_total={self.buy_amount_base} sell_total={self.sell_amount_base}"
             )
 
-    def get_position_summary(self, mid_price: Decimal):
+    def get_position_summary(self, mid_price: Optional[Decimal]):
         abs_amount = abs(self.net_amount_base)
         is_net_long = self.net_amount_base >= 0
 
-        # Calculate unrealized PnL for remaining open position
+        # Calculate unrealized PnL for remaining open position. Without a price it is not known, and a price
+        # of zero would report the whole position as lost. A running order executor does the same.
         unrealized_pnl_quote = Decimal("0")
-        if abs_amount > 0:
+        if abs_amount > 0 and mid_price is not None:
             if is_net_long:
                 unrealized_pnl_quote = (mid_price - self.avg_entry_price) * abs_amount
             else:
@@ -213,7 +232,7 @@ class PositionHold:
             f"PositionHold.summary: {self.trading_pair} | "
             f"net={'LONG' if is_net_long else 'SHORT'} {abs_amount} @ entry={self.avg_entry_price:.4f} | "
             f"unrealized_pnl={unrealized_pnl_quote:.4f} realized_pnl={self.realized_pnl_quote:.4f} | "
-            f"mid_price={mid_price:.4f} orders={len(self.order_ids)}"
+            f"mid_price={mid_price} orders={len(self.order_ids)}"
         )
         return summary
 
@@ -566,6 +585,15 @@ class ExecutorOrchestrator:
                         f"{getattr(executor.config, 'id', 'unknown')} during stop().", exc_info=True)
         return all_done
 
+    def _get_mid_price(self, position: PositionHold) -> Optional[Decimal]:
+        """The price a position is valued at, or None if there is none. An order executor asks the same way."""
+        try:
+            mid_price = self.strategy.market_data_provider.get_price_by_type(
+                position.connector_name, position.trading_pair, PriceType.MidPrice)
+            return mid_price if mid_price > Decimal("0") else None
+        except Exception:  # no order book, an empty one, or a price that is not a number
+            return None
+
     def store_all_positions(self):
         """
         Store or update all positions in the database.
@@ -583,10 +611,14 @@ class ExecutorOrchestrator:
                                           f"not available in current strategy markets")
                     continue
                 try:
-                    mid_price = self.strategy.market_data_provider.get_price_by_type(
-                        position.connector_name, position.trading_pair, PriceType.MidPrice)
-                    position_summary = position.get_position_summary(
-                        mid_price if not mid_price.is_nan() else Decimal("0"))
+                    # What was traded is known without a price, and must be saved: after the restart only this
+                    # row counts it.
+                    mid_price = self._get_mid_price(position)
+                    if mid_price is None:
+                        self.logger().warning(
+                            f"There is no price for {position.connector_name}.{position.trading_pair}. Its position "
+                            f"is stored without an unrealized profit.")
+                    position_summary = position.get_position_summary(mid_price)
 
                     # A flat position has no side of its own, and is summarized as a BUY. It keeps the side
                     # it is held under: saved as a BUY, the closed short of a hedge would share its row with
@@ -1127,10 +1159,13 @@ class ExecutorOrchestrator:
                 )
 
                 # Find or create position. The one that has orders of this executor already stays the one, also
-                # when the position mode has changed since.
+                # when the position mode has changed since. Two markets can use the same order ID.
                 held_ids = {o.get("client_order_id") for o in held_orders} - {None}
                 existing_position = next(
-                    (position for position in positions if held_ids & position.order_ids), None
+                    (position for position in positions
+                     if held_ids & position.order_ids and
+                     position.connector_name == executor_info.connector_name and
+                     position.trading_pair == executor_info.trading_pair), None
                 ) or self._find_existing_position(positions, executor_info, position_side)
 
                 if existing_position:
@@ -1268,10 +1303,7 @@ class ExecutorOrchestrator:
         for controller_id, positions_list in self.positions_held.items():
             positions_summary = []
             for position in positions_list:
-                mid_price = self.strategy.market_data_provider.get_price_by_type(
-                    position.connector_name, position.trading_pair, PriceType.MidPrice)
-                positions_summary.append(position.get_position_summary(
-                    mid_price if not mid_price.is_nan() else Decimal("0")))
+                positions_summary.append(position.get_position_summary(self._get_mid_price(position)))
             report[controller_id] = positions_summary
         return report
 
@@ -1345,9 +1377,7 @@ class ExecutorOrchestrator:
                 self.logger().warning(f"Skipping position in performance report for {position.connector_name}.{position.trading_pair} - "
                                       f"not available in current strategy markets")
                 continue
-            mid_price = self.strategy.market_data_provider.get_price_by_type(
-                position.connector_name, position.trading_pair, PriceType.MidPrice)
-            position_summary = position.get_position_summary(mid_price if not mid_price.is_nan() else Decimal("0"))
+            position_summary = position.get_position_summary(self._get_mid_price(position))
 
             # Update report with position data.
             # PositionSummary.realized_pnl_quote is GROSS of fees (it is the matched-volume

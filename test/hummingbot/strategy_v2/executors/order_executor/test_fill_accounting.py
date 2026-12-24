@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import textwrap
 from decimal import Decimal
+from itertools import repeat
 from test.hummingbot.strategy_v2.executors.order_executor.test_terminal_exposure import (
     ExecutorOnAConnectorTestCase,
     a_config,
@@ -64,6 +65,14 @@ class FillAccountingTestCase(ExecutorOnAConnectorTestCase):
     def set_mid_price(self, price):
         self.strategy.market_data_provider.get_price_by_type.return_value = Decimal(price)
 
+    def ways_to_have_no_price(self):
+        """Every way a price can be missing, one after the other. Afterwards there is one again."""
+        get_price = self.strategy.market_data_provider.get_price_by_type
+        for outage in (ValueError("there is no order book"), Decimal("NaN"), Decimal("0")):
+            get_price.side_effect = repeat(outage)
+            yield repr(outage)
+        get_price.side_effect = None
+
     def an_orchestrated_executor(self, **config) -> OrderExecutor:
         executor = OrderExecutor(self.strategy, a_config(**config), update_interval=0, max_retries=2)
         executor._status = RunnableStatus.RUNNING
@@ -74,8 +83,8 @@ class FillAccountingTestCase(ExecutorOnAConnectorTestCase):
     async def a_filled_order(self, side, amount, price, quote_amount=None, fee="0.04", **config) -> OrderExecutor:
         """A running executor whose only order has filled, but is not reported as completed yet."""
         amount, price = Decimal(amount), Decimal(price)
-        executor = self.an_orchestrated_executor(
-            id=f"executor-{len(self.placed) + 1}", side=side, amount=amount, **config)
+        config.setdefault("id", f"executor-{len(self.placed) + 1}")
+        executor = self.an_orchestrated_executor(side=side, amount=amount, **config)
         await self.poll(executor)
         order_id = executor._order.order_id
         self.tracker.start_tracking_order(InFlightOrder(
@@ -121,6 +130,26 @@ class FillAccountingTestCase(ExecutorOnAConnectorTestCase):
         self.ask_to_store(executor)
         self.assertEqual([executor], self.orchestrator.active_executors["main"])
         self.assertEqual([], self.recorder.get_all_executors())
+
+    def assert_saved(self, executor, *orders):
+        """
+        What the row of the executor says, order by order: ID, base amount, quote amount and quote fee. After a
+        restart the reports take the amounts of a held executor from its position, so they do not prove this.
+        """
+        expected = [(order_id, *map(Decimal, amounts)) for order_id, *amounts in orders]
+        base, quote, fees = (sum(column) for column in list(zip(*expected))[1:])
+        row, = [info for info in self.recorder.get_all_executors() if info.id == executor.config.id]
+        self.assertEqual(CloseType.POSITION_HOLD, row.close_type)
+        self.assertEqual((float(quote), float(fees)), (float(row.filled_amount_quote), float(row.cum_fees_quote)))
+        self.assertEqual(
+            [base, quote, fees],
+            [Decimal(str(row.custom_info[key]))
+             for key in ("filled_amount_base", "filled_amount_quote", "cum_fees_quote")])
+        self.assertEqual(
+            expected,
+            [(order["client_order_id"], *(Decimal(str(order[key])) for key in (
+                "executed_amount_base", "executed_amount_quote", "cumulative_fee_paid_quote")))
+             for order in row.custom_info["held_position_orders"]])
 
     @staticmethod
     def a_rate(rate):
@@ -204,6 +233,53 @@ class TestAFillCountsOnce(FillAccountingTestCase):
         self.assert_counted(volume="210", fees="0.08", profit="9.92")
         await self.restart()
         self.assert_counted(volume="210", fees="0.08", profit="9.92")
+
+    async def test_when_there_is_no_price_at_the_end(self):
+        """The position was valued at a price of zero then, as if everything that was bought had been lost."""
+        for outage in self.ways_to_have_no_price():
+            for side in (TradeType.BUY, TradeType.SELL):
+                with self.subTest(outage, side=side):
+                    self.connect(ExchangePyBase)
+                    self.orchestrator = ExecutorOrchestrator(strategy=self.strategy)
+                    executor = await self.a_filled_order(side, "0.4", "100")
+                    self.assert_counted(volume="40", fees="0.04", profit="-0.04")
+
+                    await self.update(executor._order.order_id, OrderState.FILLED)
+
+                    self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+                    self.assert_counted(volume="40", fees="0.04", profit="-0.04")
+                    self.assertEqual(Decimal("-0.04"), self.position().global_pnl_quote)
+
+    async def test_when_there_is_no_price_at_the_stop(self):
+        """The position was not saved then, and nothing else counts the fill after the restart."""
+        await self.trade(TradeType.BUY, "1", "90")
+        self.assert_counted(volume="90", fees="0.04", profit="9.96")
+
+        for outage in self.ways_to_have_no_price():
+            with self.subTest(outage):
+                await self.restart()
+                self.assert_counted(volume="90", fees="0.04", profit="-0.04")
+
+        self.assert_counted(volume="90", fees="0.04", profit="9.96")
+
+    async def test_when_two_markets_use_the_same_order_id(self):
+        """Some connectors number their orders by the time alone. The position of one market took both."""
+        self.strategy.markets["kraken"] = {"ETH-USDT"}
+        await self.trade(TradeType.BUY, "1", "100")
+        binance = self.connector
+        self.connect(ExchangePyBase)  # it numbers its orders from 1 again
+        self.strategy.connectors = {"binance": binance, "kraken": self.connector}
+
+        executor = await self.trade(TradeType.BUY, "1", "100", id="executor-on-kraken", connector_name="kraken")
+
+        self.assertEqual("OID-BUY-1", executor._order.order_id)
+        for _ in range(2):
+            self.assert_counted(volume="200", fees="0.08", profit="-0.08")
+            self.assertEqual(
+                [("binance", Decimal("1")), ("kraken", Decimal("1"))],
+                sorted((position.connector_name, position.amount)
+                       for position in self.orchestrator.get_all_reports()["main"]["positions"]))
+            await self.restart()
 
     async def test_when_a_stop_arrives_after_the_end(self):
         """A controller asks for it while the executor runs, and it is carried out later."""
@@ -312,6 +388,7 @@ class TestAFillCountsOnce(FillAccountingTestCase):
         self.assertIn("OID-BUY-2", self.tracker.active_orders)
         self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
         self.assertEqual([("OID-BUY-1", "0.4"), ("OID-BUY-2", "0.2")], self.held(executor))
+        self.assert_saved(executor, ("OID-BUY-1", "0.4", "40", "0.04"), ("OID-BUY-2", "0.2", "20", "0.04"))
         self.assert_counted(volume="60", fees="0.08", profit="-0.08")
 
 
@@ -339,6 +416,7 @@ class TestAFillReportedAfterTheEnd(FillAccountingTestCase):
         self.assertEqual(Decimal(amount), executor.get_custom_info()["filled_amount_base"])
         self.assert_counted(**counted)
         self.store(executor)
+        self.assert_saved(executor, ("OID-BUY-1", amount, counted["volume"], counted["fees"]))
         self.assert_counted(**counted)
         await self.restart()
         self.assert_counted(**counted)
@@ -391,6 +469,40 @@ class TestAFillReportedAfterTheEnd(FillAccountingTestCase):
         self.fill_from_history("OID-BUY-1", Decimal("0.2"))
 
         await self.assert_held(executor, "0.2", volume="20", fees="0.04", profit="-0.04")
+
+    async def test_the_executor_is_stored_300_seconds_after_its_end(self):
+        """The operator settled this time, so it is written out here and not read from the code."""
+        executor = await self.an_ended_executor(filled="0.4")
+
+        self.strategy.current_timestamp = executor.close_timestamp + 299
+        self.assert_not_stored_yet(executor)
+
+        self.strategy.current_timestamp = executor.close_timestamp + 300
+        self.ask_to_store(executor)
+        self.assertEqual([], self.orchestrator.active_executors["main"])
+        self.assert_saved(executor, ("OID-BUY-1", "0.4", "40", "0.04"))
+
+    async def test_when_the_executor_is_still_in_the_reports_long_after_that(self):
+        """The strategy keeps the newest executors there, however long ago they ended."""
+        executor = await self.an_ended_executor(filled="0.4")
+        self.assert_counted(volume="40", fees="0.04", profit="-0.04")
+        self.tracker._cached_orders.clear()
+        self.strategy.current_timestamp = executor.close_timestamp + 3000
+
+        self.fill_from_history("OID-BUY-1", Decimal("0.2"), trade="T2")
+
+        await self.assert_held(executor, "0.6", volume="60", fees="0.08", profit="-0.08")
+
+    async def test_when_the_executor_is_stored_right_after_it(self):
+        """No report is made in between, so storing it has to count the fill."""
+        executor = await self.an_ended_executor(filled="0.4")
+        self.assert_counted(volume="40", fees="0.04", profit="-0.04")
+        self.fill("OID-BUY-1", Decimal("0.2"), trade="T2")
+
+        self.store(executor)
+
+        self.assert_saved(executor, ("OID-BUY-1", "0.6", "60", "0.08"))
+        self.assert_counted(volume="60", fees="0.08", profit="-0.08")
 
     async def test_an_executor_that_is_still_stopping_is_not_stored(self):
         executor = self.an_orchestrated_executor()
@@ -447,6 +559,76 @@ class TestAFillReportedAfterTheEnd(FillAccountingTestCase):
 
         self.assertEqual(Decimal("0.08"), executor.get_custom_info()["cum_fees_quote"])
         await self.assert_held(executor, "1", volume="100", fees="0.08", profit="-0.08")
+
+    async def test_when_the_order_was_completed_with_less_than_it_executed(self):
+        """The completion event has the total the tracker knew then. More fills than that are the total."""
+        for total, filled_before in (("0", False), ("0", True), ("0.4", False)):
+            with self.subTest(total=total, filled_before=filled_before):
+                self.connect(ExchangePyBase)
+                self.orchestrator = ExecutorOrchestrator(strategy=self.strategy)
+                executor = self.an_orchestrated_executor()
+                await self.poll(executor)
+                if filled_before:
+                    self.fill_from_history("OID-BUY-1", Decimal("0.4"))
+                self.connector.trigger_event(MarketEvent.BuyOrderCompleted, BuyOrderCompletedEvent(
+                    timestamp=1000.0, order_id="OID-BUY-1", base_asset="ETH", quote_asset="USDT",
+                    base_asset_amount=Decimal(total), quote_asset_amount=Decimal(total) * 100,
+                    order_type=OrderType.LIMIT))
+                self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+                if not filled_before:
+                    self.assert_counted(volume=Decimal(total) * 100, fees="0", profit="0")
+                    self.fill_from_history("OID-BUY-1", Decimal("0.4"))
+                self.assert_counted(volume="40", fees="0.04", profit="-0.04")
+
+                self.fill_from_history("OID-BUY-1", Decimal("0.6"), trade="T2")
+
+                self.assert_counted(volume="100", fees="0.08", profit="-0.08")
+                self.assertEqual(Decimal("1"), executor.executed_amount_base)
+                self.assertEqual(Decimal("1"), self.position().amount)
+
+    async def test_when_the_order_gets_another_quote_amount_for_the_same_trade(self):
+        """An event tells only quantity and price, here 13.332. The exchange rounded it to 13.33 for the order."""
+        def from_history():
+            self.fill_from_history("OID-BUY-1", Decimal("0.4"), price=Decimal("33.33"))
+
+        def from_the_tracker():
+            self.tracker.process_trade_update(TradeUpdate(
+                trade_id="T-OID-BUY-1",
+                client_order_id="OID-BUY-1",
+                exchange_order_id="E-OID-BUY-1",
+                trading_pair="ETH-USDT",
+                fill_timestamp=1000.0,
+                fill_price=Decimal("33.33"),
+                fill_base_amount=Decimal("0.4"),
+                fill_quote_amount=Decimal("13.33"),
+                fee=AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", Decimal("0.04"))]),
+            ))
+
+        # What is sold in between, at 100: nothing, a part, all of it, and more than was bought.
+        sales = (
+            (None, dict(volume="13.33", fees="0.04", profit="26.63")),
+            ("0.2", dict(volume="33.33", fees="0.08", profit="26.59")),
+            ("0.4", dict(volume="53.33", fees="0.08", profit="26.59")),
+            ("0.6", dict(volume="73.33", fees="0.08", profit="26.59")),
+        )
+        for first, second in ((from_history, from_the_tracker), (from_the_tracker, from_history)):
+            for sold, counted in sales:
+                for with_reports in (False, True):
+                    with self.subTest(first.__name__, sold=sold, with_reports=with_reports):
+                        self.connect(ExchangePyBase)
+                        self.orchestrator = ExecutorOrchestrator(strategy=self.strategy)
+                        await self.an_ended_executor()
+                        first()
+                        if with_reports:
+                            self.performance()
+                        if sold is not None:
+                            await self.trade(TradeType.SELL, sold, "100")
+                            if with_reports:
+                                self.performance()
+
+                        second()
+
+                        self.assert_counted(**counted)
 
     async def test_the_reports_made_before_do_not_change(self):
         executor = await self.an_ended_executor(filled="0.4")
