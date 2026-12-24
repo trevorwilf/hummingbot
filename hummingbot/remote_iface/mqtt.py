@@ -69,6 +69,8 @@ def _make_primitive(val: Any) -> Any:
     elif isinstance(val, (list, tuple)):
         return [_make_primitive(v) for v in val]
     elif isinstance(val, (Decimal, float)):
+        if isinstance(val, Decimal) and val.is_snan():
+            return None  # float() raises ValueError on a signaling NaN
         as_float = float(val)
         return as_float if math.isfinite(as_float) else None
     elif isinstance(val, int) and str(val).isdigit():

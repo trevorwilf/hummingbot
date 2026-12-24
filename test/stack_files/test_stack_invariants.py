@@ -945,10 +945,14 @@ class TestGatewayProbeRerunRule(unittest.TestCase):
     """A crash of Node on Windows is run again, at most twice more; an answer never is.
 
     Only the process call and the platform name are stand-ins. The rule under test is
-    the one inside TestGatewayProbeBehaviour._run_probe.
+    the one inside TestGatewayProbeBehaviour._run_probe. The exit codes are written out
+    here, not taken from NATIVE_CRASH_EXIT, so that a wrong limit there fails.
     """
 
     FAIL_FAST = 0xC0000409  # 3221226505, the crash seen in the gate's environment
+    ACCESS_VIOLATION = 0xC0000005
+    LOWEST_CRASH = 0xC0000000
+    HIGHEST_ORDINARY = 0xBFFFFFFF
 
     def _run_probe(self, platform, exit_codes):
         """Feed `exit_codes` to the helper one per run; return (its result, runs used)."""
@@ -964,7 +968,8 @@ class TestGatewayProbeRerunRule(unittest.TestCase):
             ([self.FAIL_FAST, 0], (0, 2)),
             ([self.FAIL_FAST, 1, 0], (1, 2)),
             ([self.FAIL_FAST, self.FAIL_FAST, 0], (0, 3)),
-            ([NATIVE_CRASH_EXIT, 1], (1, 2)),
+            ([self.ACCESS_VIOLATION, 0], (0, 2)),
+            ([self.LOWEST_CRASH, 1], (1, 2)),
         ):
             with self.subTest(exit_codes=exit_codes):
                 self.assertEqual(expected, self._run_probe("win32", exit_codes))
@@ -977,7 +982,7 @@ class TestGatewayProbeRerunRule(unittest.TestCase):
 
     def test_answers_and_ordinary_exit_codes_are_never_run_again(self):
         for platform in ("win32", "linux"):
-            for code, other in ((0, 1), (1, 0), (2, 0), (NATIVE_CRASH_EXIT - 1, 0)):
+            for code, other in ((0, 1), (1, 0), (2, 0), (self.HIGHEST_ORDINARY, 0)):
                 with self.subTest(platform=platform, code=code):
                     self.assertEqual((code, 1), self._run_probe(platform, [code, other]))
 

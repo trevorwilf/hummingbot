@@ -41,6 +41,13 @@ class TestMqttSerializerStrictJson(unittest.TestCase):
         self.assertIsNone(parsed["neg_inf_float"])
         self.assertEqual(1.5, parsed["finite"])
 
+    def test_signaling_nan_serializes_to_null(self):
+        # float() raises ValueError on a signaling NaN, which would drop the message and
+        # make the bridge reconnect.
+        payload = {"snan": Decimal("sNaN"), "negative": [Decimal("-sNaN123")], "finite": Decimal("1.5")}
+        parsed = _strict_loads(mqtt_serialize(payload))
+        self.assertEqual({"snan": None, "negative": [None], "finite": 1.5}, parsed)
+
     def test_non_finite_numbers_nested_in_lists_and_dicts(self):
         payload = {"positions": [{"unrealized_pnl_quote": Decimal("NaN")}, {"unrealized_pnl_quote": Decimal("3")}]}
         parsed = _strict_loads(mqtt_serialize(payload))

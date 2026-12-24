@@ -60,6 +60,16 @@ class TestRateSourceRegistry(unittest.TestCase):
             sorted(cls.__name__ for cls in RATE_ORACLE_SOURCES.values()),
         )
 
+    def test_each_source_is_registered_under_its_own_name(self):
+        # Two sources under each other's names pass every check above. The name is read
+        # without running the constructor, because some constructors need arguments.
+        # Failover reports the name of its active source; the next test covers it.
+        registered = {name: cls for name, cls in RATE_ORACLE_SOURCES.items() if cls is not FailoverRateSource}
+        self.assertEqual(
+            {name: name for name in registered},
+            {name: cls.__new__(cls).name for name, cls in registered.items()},
+        )
+
     def test_the_forks_own_sources_are_registered(self):
         self.assertIs(NonkycRateSource, RATE_ORACLE_SOURCES.get("nonkyc"))
         self.assertIs(FailoverRateSource, RATE_ORACLE_SOURCES.get("failover"))
