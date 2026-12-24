@@ -17,7 +17,7 @@ from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, PositionMode, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
-from hummingbot.core.event.events import BuyOrderCompletedEvent, MarketEvent
+from hummingbot.core.event.events import BuyOrderCompletedEvent, MarketEvent, OrderCancelledEvent
 from hummingbot.strategy_v2.executors.executor_orchestrator import PositionHold
 from hummingbot.strategy_v2.executors.position_executor.data_types import (
     PositionExecutorConfig,
@@ -72,7 +72,8 @@ class PositionOnAConnectorTestCase(ExecutorOnAConnectorTestCase):
         self.connector.trading_rules = {"ETH-USDT": TradingRule(
             "ETH-USDT", min_order_size=MIN_ORDER_SIZE, min_notional_size=Decimal("5"),
             min_base_amount_increment=step)}
-        self.connector.available_balances = {"ETH": Decimal("1000"), "USDT": Decimal("100000")}
+        self.hold_balance("1000")
+        self.sell_order_types = {}  # order ID -> the type the executor asked for
         self.connector.get_price_by_type.side_effect = lambda trading_pair, price_type: self.price
         self.connector.quantize_order_amount.side_effect = \
             lambda trading_pair, amount: amount.quantize(step, rounding=ROUND_DOWN)
@@ -86,9 +87,13 @@ class PositionOnAConnectorTestCase(ExecutorOnAConnectorTestCase):
         self.strategy.connectors = {"binance_perpetual": self.connector}
         return "binance_perpetual"
 
+    def hold_balance(self, base):
+        self.connector.available_balances = {"ETH": Decimal(base), "USDT": Decimal("100000")}
+
     def _sell(self, connector_name, trading_pair, amount, order_type, price, position_action) -> str:
         order_id = f"OID-SELL-{len(self.placed) + 1}"
         self.placed[order_id] = amount
+        self.sell_order_types[order_id] = order_type
         if self.on_placed is not None:
             self.on_placed(order_id)
         return order_id
@@ -97,7 +102,7 @@ class PositionOnAConnectorTestCase(ExecutorOnAConnectorTestCase):
         order = InFlightOrder(
             client_order_id=order_id,
             trading_pair="ETH-USDT",
-            order_type=OrderType.LIMIT,
+            order_type=self.sell_order_types.get(order_id, OrderType.LIMIT),
             trade_type=TradeType.SELL if "SELL" in order_id else TradeType.BUY,
             price=self.price,
             amount=self.placed[order_id],
@@ -189,7 +194,7 @@ class PositionOnAConnectorTestCase(ExecutorOnAConnectorTestCase):
 
 class TestBarriersActOnce(PositionOnAConnectorTestCase):
     async def test_two_barriers_that_trigger_together(self):
-        """The time limit is reached in the same tick as another barrier. One order closes the position."""
+        """The time limit is reached in the same tick as another barrier. One market order closes the position."""
         trailing = TrailingStop(activation_price=Decimal("0.02"), trailing_delta=Decimal("0.01"))
         cases = {
             "stop loss": (CloseType.STOP_LOSS, ["90"], dict()),
@@ -213,6 +218,7 @@ class TestBarriersActOnce(PositionOnAConnectorTestCase):
                 await self.poll(executor, 3)
 
                 self.assert_placed(OID_SELL_2="1")
+                self.assertEqual({"OID-SELL-2": OrderType.MARKET}, self.sell_order_types)
                 self.assertEqual(close_type, executor.close_type)
                 await self.complete("OID-SELL-2")
                 await self.poll(executor)
@@ -227,23 +233,57 @@ class TestBarriersActOnce(PositionOnAConnectorTestCase):
         await self.poll(executor, 3)
 
         self.assert_placed(OID_SELL_2="0.1")
+        self.assertEqual({"OID-SELL-2": OrderType.MARKET}, self.sell_order_types)
         await self.complete("OID-SELL-2")
         await self.poll(executor)
         self.assert_ended(executor, CloseType.STOP_LOSS)
 
     async def test_an_amount_just_below_the_exchange_minimum(self):
-        """No order can close it, so no barrier tries. The time limit still acts: it ends as a held position."""
-        executor = await self.a_position(filled="0.0999", entry_state=OrderState.CANCELED)
-        self.price = Decimal("90")
+        """No order can close it, so no barrier tries. The time limit still acts: it ends as a held position.
+
+        That takes no price, so it must not wait for one either while the order book is empty.
+        """
+        for price in ("90", "NaN"):
+            with self.subTest(price=price):
+                self.connect(ExchangePyBase)
+                executor = await self.a_position(filled="0.0999", entry_state=OrderState.CANCELED)
+                self.price = Decimal(price)
+                await self.poll(executor, 3)
+                self.assertEqual(RunnableStatus.RUNNING, executor.status)
+
+                self.expire(executor)
+                await self.poll(executor)
+
+                self.assert_placed()
+                self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "0.0999")])
+                self.assertIn("below exchange minimums", executor.get_custom_info()["terminal_failure_reason"])
+
+    async def test_a_value_at_the_exchange_minimum(self):
+        """0.5 at 10 is worth 5, the smallest value the exchange takes. The amount is far above its minimum."""
+        executor = await self.a_position(filled="0.5", entry_state=OrderState.CANCELED)
+        self.price = Decimal("10")
+
         await self.poll(executor, 3)
+
+        self.assert_placed(OID_SELL_2="0.5")
+        self.assertEqual({"OID-SELL-2": OrderType.MARKET}, self.sell_order_types)
+        await self.complete("OID-SELL-2")
+        await self.poll(executor)
+        self.assert_ended(executor, CloseType.STOP_LOSS)
+
+    async def test_a_value_just_below_the_exchange_minimum(self):
+        """0.5 at 9.99 is worth less than 5. The stop loss does not try, and the time limit still acts."""
+        executor = await self.a_position(filled="0.5", entry_state=OrderState.CANCELED)
+        self.price = Decimal("9.99")
+        await self.poll(executor, 3)
+        self.assert_placed()
         self.assertEqual(RunnableStatus.RUNNING, executor.status)
 
         self.expire(executor)
         await self.poll(executor)
 
         self.assert_placed()
-        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "0.0999")])
-        self.assertIn("below exchange minimums", executor.get_custom_info()["terminal_failure_reason"])
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "0.5")])
 
     async def test_the_time_limit_below_the_minimum_with_the_entry_still_open(self):
         executor = await self.a_position(filled="0.05", entry_state=OrderState.OPEN)
@@ -304,6 +344,106 @@ class TestBarriersActOnce(PositionOnAConnectorTestCase):
         self.assertEqual(Decimal("96"), executor.close_price)  # 0.3 at 110 and 0.7 at 90
         self.assertEqual(Decimal("196"), executor.filled_amount_quote)
         self.assertEqual(Decimal("-4.12"), executor.net_pnl_quote)  # with three fees of 0.04
+
+
+class TestAClosingOrderForLessThanThePosition(PositionOnAConnectorTestCase):
+    """The order fills completely, and yet it does not close the position."""
+
+    async def test_the_rest_is_closed_by_another_order(self):
+        """The balance covers only a part when the stop loss or the take profit order is placed."""
+        cases = {
+            "close order": (CloseType.STOP_LOSS, "90", dict(take_profit=None)),
+            "take profit order": (CloseType.TAKE_PROFIT, "100", dict()),
+        }
+        for name, (close_type, price, config) in cases.items():
+            with self.subTest(name):
+                self.connect(ExchangePyBase)
+                executor = await self.a_position(**config)
+                self.price = Decimal(price)
+                self.hold_balance("0.4")
+                await self.poll(executor)
+                await self.complete("OID-SELL-2")
+                self.hold_balance("1000")
+
+                await self.poll(executor, 3)
+
+                self.assert_placed(OID_SELL_2="0.4", OID_SELL_3="0.6")
+                self.assertEqual(OrderType.MARKET, self.sell_order_types["OID-SELL-3"])
+                await self.complete("OID-SELL-3")
+                await self.poll(executor)
+                self.assert_ended(executor, close_type)
+
+    async def test_the_rest_is_held_when_the_retries_are_used_up(self):
+        executor = await self.a_position(take_profit=None)
+        self.price = Decimal("90")
+        self.hold_balance("0.4")
+        await self.poll(executor)
+        executor._current_retries = executor._max_retries
+
+        await self.complete("OID-SELL-2")
+        await self.poll(executor)
+
+        self.assert_placed(OID_SELL_2="0.4")
+        self.assert_ended(
+            executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "1"), ("OID-SELL-2", "0.4")])
+        self.assertEqual(["max_retries_exceeded_in_shutdown"], self.reported_failures())
+        self.assertEqual(Decimal("0.6"), self.position_of(executor).net_amount_base)
+
+    async def test_a_rest_below_the_exchange_minimum_does_not_change_how_it_ends(self):
+        """A fee the exchange took from the balance without reporting it looks like this."""
+        executor = await self.a_position(take_profit=None)
+        self.price = Decimal("90")
+        self.hold_balance("0.95")
+        await self.poll(executor)
+        await self.complete("OID-SELL-2")
+
+        await self.poll(executor, 3)
+
+        self.assert_placed(OID_SELL_2="0.95")
+        self.assert_ended(executor, CloseType.STOP_LOSS)
+
+    async def test_a_fill_of_the_entry_after_the_close_order_was_placed(self):
+        """What can be closed is closed by another order, and what is too small for one is held."""
+        for late in ("0.2", "0.05"):
+            with self.subTest(late=late):
+                self.connect(ExchangePyBase)
+                executor = await self.a_position(filled="0.4", entry_state=OrderState.CANCELED, take_profit=None)
+                self.price = Decimal("90")
+                await self.poll(executor)
+                self.assert_placed(OID_SELL_2="0.4")
+
+                self.fill("OID-BUY-1", late, trade="LATE")
+                await self.complete("OID-SELL-2")
+                await self.poll(executor)
+
+                if late == "0.2":
+                    self.assert_placed(OID_SELL_2="0.4", OID_SELL_3="0.2")
+                    await self.complete("OID-SELL-3")
+                    await self.poll(executor)
+                    self.assert_ended(executor, CloseType.STOP_LOSS)
+                else:
+                    self.assert_placed(OID_SELL_2="0.4")
+                    self.assert_ended(
+                        executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "0.45"), ("OID-SELL-2", "0.4")])
+
+    async def test_what_a_filled_order_closed_without_its_fills_is_not_closed_again(self):
+        """The exchange says that the order has filled. Its trades have not arrived, but it did sell 0.4."""
+        self.tracker.TRADE_FILLS_WAIT_TIMEOUT = 0.01
+        executor = await self.a_position(take_profit=None)
+        self.price = Decimal("90")
+        self.hold_balance("0.4")
+        await self.poll(executor)
+        await self.open("OID-SELL-2")
+        await self.update("OID-SELL-2", OrderState.FILLED)
+        self.hold_balance("1000")
+
+        await self.poll(executor)
+
+        self.assert_placed(OID_SELL_2="0.4", OID_SELL_3="0.6")
+        await self.complete("OID-SELL-3")
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="0.4", OID_SELL_3="0.6")
+        self.assert_ended(executor, CloseType.STOP_LOSS)
 
 
 class TestRetriesExhausted(PositionOnAConnectorTestCase):
@@ -454,6 +594,19 @@ class TestLostOrders(PositionOnAConnectorTestCase):
         self.assert_placed(OID_BUY_2="1")
         self.assertEqual(1, executor._current_retries)
 
+    async def test_a_lost_entry_is_not_replaced_once_the_time_limit_is_reached(self):
+        executor = self.a_running_executor()
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        await self.lose("OID-BUY-1")
+        await self.drop("OID-BUY-1")
+        self.expire(executor)
+
+        await self.poll(executor, 2)
+
+        self.assert_placed()
+        self.assert_ended(executor, CloseType.TIME_LIMIT)
+
     async def test_a_lost_entry_with_a_fill_is_the_position_once_it_is_dropped(self):
         executor = await self.a_position(filled="0.4", entry_state=OrderState.OPEN, take_profit=None)
         await self.lose("OID-BUY-1")
@@ -488,6 +641,33 @@ class TestLostOrders(PositionOnAConnectorTestCase):
                 await self.drop("OID-SELL-2")
                 await self.poll(executor, 3)
                 self.assert_placed(OID_SELL_2="1", OID_SELL_3="0.7")
+                await self.complete("OID-SELL-3")
+                await self.poll(executor)
+                self.assert_ended(executor, CloseType.STOP_LOSS)
+
+    async def test_no_close_order_is_placed_while_the_take_profit_order_is_not_confirmed(self):
+        """It cannot be cancelled yet, and it may be live. Once it is confirmed the cancel is asked for first."""
+        for connect in (lambda: "binance", self.connect_perpetual):
+            self.connect(ExchangePyBase)
+            connector_name = connect()
+            with self.subTest(connector_name):
+                executor = await self.a_position(connector_name=connector_name)
+                await self.poll(executor)
+                self.price = Decimal("90")
+
+                await self.poll(executor, MANY_POLLS)
+                self.assertEqual(CloseType.STOP_LOSS, executor.close_type)
+                self.assert_placed(OID_SELL_2="1")
+                self.strategy.cancel.assert_not_called()
+
+                await self.open("OID-SELL-2")
+                await self.poll(executor)
+                self.strategy.cancel.assert_called_once_with(
+                    connector_name=connector_name, trading_pair="ETH-USDT", order_id="OID-SELL-2")
+                self.assert_placed(OID_SELL_2="1")
+
+                await self.update("OID-SELL-2", OrderState.CANCELED)
+                self.assert_placed(OID_SELL_2="1", OID_SELL_3="1")
                 await self.complete("OID-SELL-3")
                 await self.poll(executor)
                 self.assert_ended(executor, CloseType.STOP_LOSS)
@@ -662,6 +842,61 @@ class TestEveryFillIsRecordedOnce(PositionOnAConnectorTestCase):
 
         self.assert_placed(OID_SELL_2="0.4")
 
+    async def test_a_fill_reported_after_the_entry_was_replaced_is_the_position(self):
+        """The replacement is cancelled, and no other entry follows it."""
+        executor = self.a_running_executor()
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        await self.update("OID-BUY-1", OrderState.CANCELED)
+        await self.poll(executor)
+        await self.open("OID-BUY-2")
+
+        self.fill("OID-BUY-1", "0.4")
+        await self.poll(executor)
+        self.strategy.cancel.assert_called_once_with(
+            connector_name="binance", trading_pair="ETH-USDT", order_id="OID-BUY-2")
+        await self.update("OID-BUY-2", OrderState.CANCELED)
+        await self.poll(executor, 3)
+
+        self.assert_placed(OID_BUY_2="1", OID_SELL_3="0.4")
+        await self.complete("OID-SELL-3")
+        await self.poll(executor)
+        self.assert_ended(executor, CloseType.TAKE_PROFIT)
+
+    async def test_an_entry_only_events_tell_of_ends_with_its_cancel(self):
+        """The executor never had the connector's order, only a fill of it and then the cancel."""
+        def cancel():
+            self.connector.trigger_event(
+                MarketEvent.OrderCancelled, OrderCancelledEvent(timestamp=1000.0, order_id="OID-BUY-1"))
+
+        with self.subTest("the close order waits for the cancel"):
+            executor = self.a_running_executor(take_profit=None)
+            await self.poll(executor)
+            self.fill_from_history("OID-BUY-1", Decimal("0.4"))
+            self.price = Decimal("90")
+            await self.poll(executor)
+            self.assert_placed()
+
+            cancel()
+            self.assert_placed(OID_SELL_2="0.4")
+            await self.complete("OID-SELL-2")
+            await self.poll(executor)
+            self.assert_ended(executor, CloseType.STOP_LOSS)
+
+        with self.subTest("the retries are used up"):
+            self.connect(ExchangePyBase)
+            executor = self.a_running_executor(take_profit=None)
+            await self.poll(executor)
+            self.fill_from_history("OID-BUY-1", Decimal("0.4"))
+            executor._current_retries = executor._max_retries
+            await self.poll(executor, 3)
+            self.assertEqual(RunnableStatus.SHUTTING_DOWN, executor.status)
+
+            cancel()
+            await self.poll(executor)
+            self.assert_placed()
+            self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "0.4")])
+
     async def test_an_entry_the_executor_only_hears_of_when_it_is_complete(self):
         executor = self.a_running_executor()
         await self.poll(executor)
@@ -711,6 +946,43 @@ class TestTakeProfitOrder(PositionOnAConnectorTestCase):
         await self.complete("OID-SELL-3")
         await self.poll(executor)
         self.assert_ended(executor, CloseType.TAKE_PROFIT)
+
+    async def test_it_is_cancelled_when_an_earlier_one_leaves_less_than_the_minimum(self):
+        """0.05 is left. That is too small for another order, but the one in the book would sell 0.7."""
+        executor = await self.a_position()
+        await self.poll(executor)
+        await self.open("OID-SELL-2")
+        self.fill("OID-SELL-2", "0.3")
+        await self.update("OID-SELL-2", OrderState.CANCELED)
+        await self.poll(executor)
+        await self.open("OID-SELL-3")
+        self.strategy.cancel.assert_not_called()
+
+        self.fill("OID-SELL-2", "0.65", trade="LATE")
+        await self.poll(executor)
+        self.strategy.cancel.assert_called_once_with(
+            connector_name="binance", trading_pair="ETH-USDT", order_id="OID-SELL-3")
+        await self.update("OID-SELL-3", OrderState.CANCELED)
+        await self.poll(executor, 3)
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="0.7")
+
+        self.expire(executor)
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="0.7")
+        self.assert_ended(
+            executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "1"), ("OID-SELL-2", "0.95")])
+
+    async def test_a_partial_fill_below_the_minimum_leaves_it_in_the_book(self):
+        """It is still for exactly what is left to close."""
+        executor = await self.a_position()
+        await self.poll(executor)
+        await self.open("OID-SELL-2")
+        self.fill("OID-SELL-2", "0.95")
+
+        await self.poll(executor, 3)
+
+        self.strategy.cancel.assert_not_called()
+        self.assert_placed(OID_SELL_2="1")
 
     async def test_a_partial_fill_of_the_order_itself_does_not_renew_it(self):
         executor = await self.a_position()
