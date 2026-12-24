@@ -75,7 +75,7 @@ ONE_DAY = 86400
 # asks for more, never more than 500. `skip` pages by rows, `since` filters by time in milliseconds.
 ACCOUNT_TRADES_PAGE_LIMIT = 500
 # Pages that all walks through the trades together may read per polling cycle. What is left is read in the next cycle.
-# Only an order that the exchange does not find always gets one page, also when the others have used them up.
+# While the exchange does not find an order, one of them is kept for the walks that look for such orders.
 ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE = 10
 # Seconds read again at every poll, for trades that are listed late and for clocks that differ.
 ACCOUNT_TRADES_OVERLAP = 10 * ONE_MINUTE
@@ -221,6 +221,10 @@ RATE_LIMITS = [
 ]
 
 INSUFFICIENT_FUNDS_ERROR_CODE = 20001
+# The HTTP statuses that say that a creation was refused, also as the code of an error in an answer with HTTP 200. Any
+# other one leaves it open whether the order exists: with 408 and 499, for example, only the connection has ended, and
+# 409 can mean that the exchange has the order already.
+REFUSAL_HTTP_STATUSES = frozenset({"400", "401", "403", "404", "405", "413", "415", "422", "429"})
 
 ORDER_NOT_EXIST_ERROR_CODE = 20002
 ORDER_NOT_EXIST_MESSAGE = "Order not found"
