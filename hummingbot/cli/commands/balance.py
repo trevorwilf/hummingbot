@@ -16,10 +16,18 @@ from hummingbot.cli.password import login
 
 
 async def _all_prices() -> Tuple[Dict[str, Decimal], str]:
-    """Fetch the rate-oracle price list ONCE (not per token, which `get_rate` would do)."""
+    """Fetch the rate-oracle price list ONCE (not per token, which `get_rate` would do).
+
+    A rate source that fails gives no prices: the balances are still shown, and an asset without a price has a
+    value of zero."""
     from hummingbot.core.rate_oracle.rate_oracle import RateOracle
     ro = RateOracle.get_instance()
-    prices = await ro._source.get_prices(quote_token=ro.quote_token)
+    try:
+        prices = await ro._source.get_prices(quote_token=ro.quote_token)
+    except Exception as e:
+        typer.echo(f"Could not fetch prices, so an asset without a price has a value of zero. {type(e).__name__}: {e}",
+                   err=True)
+        prices = {}
     return prices, ro.quote_token
 
 

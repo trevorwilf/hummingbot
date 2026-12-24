@@ -13,9 +13,11 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Dict, Optional
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+import hummingbot.cli.commands.balance as balance_command
 from hummingbot.client.config import config_helpers
 from hummingbot.client.config.client_config_map import RATE_SOURCE_MODES, ClientConfigMap, FailoverRateSourceMode
 from hummingbot.core.rate_oracle.rate_oracle import RATE_ORACLE_SOURCES, RateOracle
@@ -199,28 +201,74 @@ class TestFailoverRateSource(unittest.TestCase):
         self.assertIsNone(asyncio.run(oracle.rate_async("BTC-USDT")))
         self.assertIsNone(asyncio.run(oracle.get_rate("BTC")))
 
+    def test_the_balance_command_shows_the_balances_when_every_source_is_down(self):
+        # The command fetches the prices once for all assets, so it asks the pool itself and not the oracle.
+        balances = {"nonkyc": {"BTC": Decimal("2"), "USDT": Decimal("5")}}
+        user_balances = SimpleNamespace(
+            update_exchange_balance=AsyncMock(return_value=None),
+            all_balances=lambda exchange: balances[exchange],
+            all_balances_all_exchanges=AsyncMock(return_value=balances),
+            all_available_balances_all_exchanges=lambda: balances,
+            duplicate_account_sources=lambda exchanges: {},
+            _markets={},
+        )
+        source = _FakeSource("nonkyc")
+
+        async def fetch_one():
+            result, error = await balance_command._fetch_one(None, "nonkyc", timeout=5)
+            self.assertIsNone(error)
+            return result
+
+        fetches = {"one connector": fetch_one, "all connectors": lambda: balance_command._fetch_all(None, timeout=5)}
+        for name, fetch in fetches.items():
+            for down, btc_value in ((False, Decimal("200")), (True, Decimal("0"))):
+                with self.subTest(fetch=name, down=down):
+                    source.down, source.calls = down, 0
+                    oracle = RateOracle(source=self._pool(source), quote_token="USDT")
+                    with patch.object(RateOracle, "_shared_instance", oracle), \
+                            patch("hummingbot.user.user_balances.UserBalances") as user_balances_cls, \
+                            patch.object(balance_command.typer, "echo") as echo:
+                        user_balances_cls.instance.return_value = user_balances
+                        result = asyncio.run(fetch())
+
+                    assets = {row["asset"]: row for row in result["nonkyc"]["assets"]}
+                    self.assertEqual({"BTC": Decimal("2"), "USDT": Decimal("5")},
+                                     {asset: row["total"] for asset, row in assets.items()})
+                    self.assertEqual(btc_value, assets["BTC"]["value"])
+                    self.assertEqual(Decimal("5"), assets["USDT"]["value"])     # the quote token needs no price
+                    self.assertEqual(1, source.calls)
+                    if down:
+                        echo.assert_called_once()
+                        self.assertIn("All rate sources in the failover pool failed", echo.call_args.args[0])
+                        self.assertTrue(echo.call_args.kwargs["err"])       # standard output stays valid JSON
+                    else:
+                        echo.assert_not_called()
+
     # ------------------------------------------------------------ construction & config
 
     def test_a_saved_client_config_that_names_the_failover_source_still_loads(self):
-        with TemporaryDirectory() as folder:
-            path = Path(folder) / "conf_client.yml"
-            path.write_text(
-                "rate_oracle_source:\n"
-                "  name: failover\n"
-                "  priority:\n"
-                "  - nonkyc\n"
-                "  - kucoin\n",
-                encoding="utf-8")
-            with patch.object(config_helpers, "CLIENT_CONFIG_PATH", path), \
-                    patch.object(RateOracle, "_shared_instance", None):
-                # Loading writes the file again, so the second pass reads what the first one saved.
-                for _ in range(2):
-                    config = config_helpers.load_client_config_map_from_file()
-                    self.assertIsInstance(config.rate_oracle_source.hb_config, FailoverRateSourceMode)
-                    source = RateOracle.get_instance().source
-                    self.assertIsInstance(source, FailoverRateSource)
-                    self.assertEqual(["nonkyc", "kucoin"], source.pool_names)
-                    RateOracle._shared_instance = None
+        priorities = {
+            "list": "\n  - nonkyc\n  - kucoin\n",
+            "comma-delimited": " nonkyc, kucoin\n",
+        }
+        for form, priority in priorities.items():
+            with self.subTest(form=form), TemporaryDirectory() as folder:
+                path = Path(folder) / "conf_client.yml"
+                path.write_text(
+                    "rate_oracle_source:\n"
+                    "  name: failover\n"
+                    f"  priority:{priority}",
+                    encoding="utf-8")
+                with patch.object(config_helpers, "CLIENT_CONFIG_PATH", path), \
+                        patch.object(RateOracle, "_shared_instance", None):
+                    # Loading writes the file again, so the second pass reads what the first one saved.
+                    for _ in range(2):
+                        config = config_helpers.load_client_config_map_from_file()
+                        self.assertIsInstance(config.rate_oracle_source.hb_config, FailoverRateSourceMode)
+                        source = RateOracle.get_instance().source
+                        self.assertIsInstance(source, FailoverRateSource)
+                        self.assertEqual(["nonkyc", "kucoin"], source.pool_names)
+                        RateOracle._shared_instance = None
 
     def test_default_pool_matches_requested_preference_order(self):
         pool = FailoverRateSource()

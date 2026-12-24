@@ -1,6 +1,6 @@
 from decimal import Decimal
 from operator import mul, truediv
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Iterator, Optional
 
 from hummingbot.connector.utils import combine_to_hb_trading_pair, split_hb_trading_pair, validate_trading_pair
 
@@ -44,6 +44,43 @@ def combined_rate(operation: Callable[[Decimal, Decimal], Decimal],
         return None
 
 
+def _route_rates(prices: Dict[str, Decimal], pair: str) -> Iterator[Optional[Decimal]]:
+    """
+    Yields the rate of each route for the pair in order of preference, and None for a route that is not usable.
+    """
+    direct_rate = usable_rate(prices.get(pair))
+    if not validate_trading_pair(pair):
+        # A token symbol can hold a hyphen of its own. Such a pair does not split into two tokens, so its own stored
+        # price is its only route.
+        yield direct_rate
+        return
+    base, quote = split_hb_trading_pair(trading_pair=pair)
+    # A token is worth one of itself, whatever is stored.
+    if base == quote:
+        yield Decimal("1")
+        return
+    # A real market of the pair itself, in either direction, comes before the USDT market that stands in for it.
+    yield direct_rate
+    yield combined_rate(truediv, Decimal("1"), prices.get(combine_to_hb_trading_pair(base=quote, quote=base)))
+    base = normalize_token_symbol(base)
+    quote = normalize_token_symbol(quote)
+    if base == quote:
+        yield Decimal("1")
+        return
+    # Re-check the pair after normalizing (e.g. HYPE-USD -> HYPE-USDT) before attempting path-bridging lookups.
+    yield usable_rate(prices.get(combine_to_hb_trading_pair(base=base, quote=quote)))
+    yield combined_rate(truediv, Decimal("1"), prices.get(combine_to_hb_trading_pair(base=quote, quote=base)))
+    # Some sources pass symbols with a hyphen on as they are. Such a stored pair is no bridge for this base and must
+    # not end the search with an error.
+    base_prices = {k: v for k, v in prices.items() if k.startswith(f"{base}-") and validate_trading_pair(k)}
+    for base_pair, proxy_price in base_prices.items():
+        link_quote = split_hb_trading_pair(base_pair)[1]
+        link_price = prices.get(combine_to_hb_trading_pair(base=link_quote, quote=quote))
+        yield combined_rate(mul, proxy_price, link_price)
+        common_denom_price = prices.get(combine_to_hb_trading_pair(base=quote, quote=link_quote))
+        yield combined_rate(truediv, proxy_price, common_denom_price)
+
+
 def find_rate(prices: Dict[str, Decimal], pair: str) -> Optional[Decimal]:
     '''
     Finds exchange rate for a given trading pair from a dictionary of prices.
@@ -51,41 +88,15 @@ def find_rate(prices: Dict[str, Decimal], pair: str) -> Optional[Decimal]:
     "not available". A price that is zero, negative, NaN or infinite is treated as missing on every leg,
     and the search goes on to the next route. Callers must handle None explicitly.
     '''
-    rate = usable_rate(prices.get(pair))
-    if not validate_trading_pair(pair):
-        # A token symbol can hold a hyphen of its own. Such a pair does not split into two tokens, so its own stored
-        # price is its only route.
-        return rate
+    return next((rate for rate in _route_rates(prices, pair) if rate is not None), None)
+
+
+def find_inverted_rate(prices: Dict[str, Decimal], pair: str) -> Optional[Decimal]:
+    """
+    Finds the rate of a pair of two tokens through the routes of its reverse pair. A route whose rate cannot be
+    inverted is not usable, and the search goes on to the next one.
+    """
     base, quote = split_hb_trading_pair(trading_pair=pair)
-    # A token is worth one of itself, whatever is stored.
-    if base == quote:
-        return Decimal("1")
-    if rate is not None:
-        return rate
-    base = normalize_token_symbol(base)
-    quote = normalize_token_symbol(quote)
-    if base == quote:
-        return Decimal("1")
-    # Re-check the direct pair after normalizing (e.g. HYPE-USD -> HYPE-USDT) before
-    # attempting reverse-pair or path-bridging lookups.
-    rate = usable_rate(prices.get(combine_to_hb_trading_pair(base=base, quote=quote)))
-    if rate is not None:
-        return rate
-    reverse_price = prices.get(combine_to_hb_trading_pair(base=quote, quote=base))
-    rate = combined_rate(truediv, Decimal("1"), reverse_price)
-    if rate is not None:
-        return rate
-    # Some sources pass symbols with a hyphen on as they are. Such a stored pair is no bridge for this base and must
-    # not end the search with an error.
-    base_prices = {k: v for k, v in prices.items() if k.startswith(f"{base}-") and validate_trading_pair(k)}
-    for base_pair, proxy_price in base_prices.items():
-        link_quote = split_hb_trading_pair(base_pair)[1]
-        link_price = prices.get(combine_to_hb_trading_pair(base=link_quote, quote=quote))
-        rate = combined_rate(mul, proxy_price, link_price)
-        if rate is not None:
-            return rate
-        common_denom_price = prices.get(combine_to_hb_trading_pair(base=quote, quote=link_quote))
-        rate = combined_rate(truediv, proxy_price, common_denom_price)
-        if rate is not None:
-            return rate
-    return None
+    reverse_rates = _route_rates(prices, combine_to_hb_trading_pair(base=quote, quote=base))
+    inverted_rates = (combined_rate(truediv, Decimal("1"), rate) for rate in reverse_rates)
+    return next((rate for rate in inverted_rates if rate is not None), None)

@@ -68,6 +68,29 @@ class TestFindRate(TestCase):
                 with self.subTest(leg=leg, price=str(bad)):
                     self.assertEqual(Decimal("75"), find_rate({**bad_bridge, **good_bridge}, "HBOT-GBP"))
 
+    def test_two_negative_legs_do_not_make_a_rate(self):
+        # The product and the quotient of two negative prices are positive, so checking only the result is not enough.
+        bridges = {
+            "product": {"HBOT-BTC": Decimal("-2"), "BTC-GBP": Decimal("-3")},
+            "quotient": {"HBOT-BTC": Decimal("-2"), "GBP-BTC": Decimal("-4")},
+        }
+        good_bridge = {"HBOT-USDT": Decimal("100"), "USDT-GBP": Decimal("0.75")}
+        for operation, prices in bridges.items():
+            with self.subTest(operation=operation):
+                self.assertIsNone(find_rate(prices, "HBOT-GBP"))
+                self.assertEqual(Decimal("75"), find_rate({**prices, **good_bridge}, "HBOT-GBP"))
+
+    def test_a_real_reverse_market_comes_before_the_usd_equivalence(self):
+        for direct in [None, *UNUSABLE]:
+            stored = {} if direct is None else {"USDT-USD": direct, "HYPE-USD": direct}
+            with self.subTest(direct=str(direct)):
+                self.assertEqual(Decimal("0.8"), find_rate({**stored, "USD-USDT": Decimal("1.25")}, "USDT-USD"))
+                self.assertEqual(
+                    Decimal("50"),
+                    find_rate({**stored, "USD-HYPE": Decimal("0.02"), "HYPE-USDT": Decimal("60")}, "HYPE-USD"))
+                for bad in UNUSABLE:
+                    self.assertEqual(Decimal("1"), find_rate({**stored, "USD-USDT": bad}, "USDT-USD"))
+
     def test_a_bridge_whose_link_is_unusable_can_use_its_common_denominator(self):
         prices = {"HBOT-USDT": Decimal("100"), "USDT-GBP": Decimal("0"), "GBP-USDT": Decimal("1.25")}
         self.assertEqual(Decimal("80"), find_rate(prices, "HBOT-GBP"))

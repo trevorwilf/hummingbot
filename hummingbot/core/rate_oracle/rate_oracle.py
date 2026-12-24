@@ -12,6 +12,7 @@ from hummingbot.core.network_base import NetworkBase
 
 if typing.TYPE_CHECKING:  # avoid circular import problems
     from hummingbot.connector.connector_base import ConnectorBase
+    from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.rate_oracle.sources.aevo_rate_source import AevoRateSource
 from hummingbot.core.rate_oracle.sources.architect_perpetual_rate_source import ArchitectPerpetualRateSource
@@ -33,7 +34,7 @@ from hummingbot.core.rate_oracle.sources.mexc_rate_source import MexcRateSource
 from hummingbot.core.rate_oracle.sources.nonkyc_rate_source import NonkycRateSource
 from hummingbot.core.rate_oracle.sources.pacifica_perpetual_rate_source import PacificaPerpetualRateSource
 from hummingbot.core.rate_oracle.sources.rate_source_base import RateSourceBase
-from hummingbot.core.rate_oracle.utils import combined_rate, find_rate, usable_rate
+from hummingbot.core.rate_oracle.utils import combined_rate, find_inverted_rate, find_rate, usable_rate
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.logger import HummingbotLogger
 
@@ -113,7 +114,7 @@ class RateOracle(NetworkBase):
         reverse_pair = combine_to_hb_trading_pair(base=quote, quote=base)
         for name in sorted(self._connectors):
             connector = self._connectors[name]
-            order_books = getattr(connector, "order_books", None) or {}
+            order_books = self._get_order_books(connector)
             if pair in order_books:
                 rate = self._get_mid_price(connector, pair)
                 if rate is not None:
@@ -123,6 +124,17 @@ class RateOracle(NetworkBase):
                 if rate is not None:
                     return rate
         return None
+
+    def _get_order_books(self, connector: "ConnectorBase") -> Dict[str, "OrderBook"]:
+        """
+        Returns no order books for a connector that has none or cannot give them, so that the search goes on to the
+        next connector. The property of the exchange base class raises until a connector implements it.
+        """
+        try:
+            return getattr(connector, "order_books", None) or {}
+        except Exception as e:
+            self.logger().debug(f"Could not read the order books of {connector.name}: {e!r}")
+            return {}
 
     def _get_mid_price(self, connector: "ConnectorBase", pair: str) -> Optional[Decimal]:
         """
@@ -252,9 +264,7 @@ class RateOracle(NetworkBase):
         connector_rate = self._get_rate_from_connectors(pair)
         if connector_rate is not None:
             return connector_rate
-        base, quote = split_hb_trading_pair(pair)
-        reverse_pair = combine_to_hb_trading_pair(base=quote, quote=base)
-        return combined_rate(truediv, Decimal("1"), find_rate(self._prices, reverse_pair))
+        return find_inverted_rate(self._prices, pair)
 
     async def stored_or_live_rate(self, pair: str) -> Optional[Decimal]:
         """

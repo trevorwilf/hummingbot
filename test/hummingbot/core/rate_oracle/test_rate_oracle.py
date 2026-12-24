@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import hummingbot.core.rate_oracle.utils as rate_oracle_utils
 from hummingbot.client.config.client_config_map import ClientConfigMap
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
+from hummingbot.connector.exchange_base import ExchangeBase
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.data_type.common import PriceType
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
@@ -271,6 +272,34 @@ class RateOracleTest(IsolatedAsyncioWrapperTestCase):
 
                 rate_oracle.register_connector(self._make_connector("b_connector", {"HBOT-USDT": Decimal("2")}))
                 self.assertEqual(Decimal("2"), rate_oracle.get_pair_rate("HBOT-USDT"))
+
+    def test_get_pair_rate_goes_on_after_order_books_that_cannot_be_read(self):
+        # The order_books property of the exchange base class raises NotImplementedError.
+        rate_oracle = RateOracle(source=DummyRateSource(price_dict={}))
+        rate_oracle.register_connector(ExchangeBase())
+        self.assertIsNone(rate_oracle.get_pair_rate("HBOT-USDT"))
+
+        rate_oracle.register_connector(self._make_connector("b_connector", {"HBOT-USDT": Decimal("2")}))
+        self.assertEqual(["ExchangeBase", "b_connector"], sorted(rate_oracle._connectors))
+        self.assertEqual(Decimal("2"), rate_oracle.get_pair_rate("HBOT-USDT"))
+
+    def test_get_pair_rate_goes_on_after_a_reverse_bridge_that_cannot_be_inverted(self):
+        # The reverse rate over BTC is 1E-1000000. That is a usable price, but its inverse is too large.
+        tiny = Decimal("1E-500000")
+        rate_oracle = RateOracle(source=DummyRateSource(price_dict={}))
+        rate_oracle._prices = {"USDT-BTC": tiny, "BTC-HBOT": tiny}
+        self.assertEqual(Decimal("1E-1000000"), find_rate(rate_oracle.prices, "USDT-HBOT"))
+        self.assertIsNone(rate_oracle.get_pair_rate("HBOT-USDT"))
+
+        rate_oracle._prices.update({"USDT-ETH": Decimal("2"), "ETH-HBOT": Decimal("4")})
+        self.assertEqual(Decimal("0.125"), rate_oracle.get_pair_rate("HBOT-USDT"))
+
+    def test_get_pair_rate_keeps_a_depeg_when_only_the_reverse_market_is_usable(self):
+        for stored_price in ("0", "-1", "NaN", "Infinity"):
+            with self.subTest(stored_price=stored_price):
+                rate_oracle = RateOracle(source=DummyRateSource(price_dict={}))
+                rate_oracle._prices = {"USDT-USD": Decimal(stored_price), "USD-USDT": Decimal("1.25")}
+                self.assertEqual(Decimal("0.8"), rate_oracle.get_pair_rate("USDT-USD"))
 
     async def test_a_token_with_a_hyphen_and_no_stored_price_has_no_rate(self):
         # The balance command asks for the rate of every token in the wallet, whatever its symbol looks like.

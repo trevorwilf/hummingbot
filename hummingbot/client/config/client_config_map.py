@@ -772,7 +772,9 @@ class FailoverRateSourceMode(RateSourceModeBase):
     model_config = ConfigDict(title="failover")
 
     def build_rate_source(self) -> RateSourceBase:
-        return FailoverRateSource(priority=self.priority)
+        # A saved client config is loaded with model_construct, which skips the field validator, so a comma-delimited
+        # priority arrives here as it was written.
+        return FailoverRateSource(priority=self.validate_priority(self.priority))
 
     @field_validator("priority", mode="before")
     @classmethod
