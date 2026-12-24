@@ -5,10 +5,11 @@ import re
 import time
 from collections import OrderedDict
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, DivisionByZero, InvalidOperation
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+import aiohttp
 from async_timeout import timeout
 from bidict import ValueDuplicationError, bidict
 from sqlalchemy.exc import SQLAlchemyError
@@ -58,6 +59,25 @@ class _TradePageBudget:
         return self.pages_read >= CONSTANTS.ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE
 
 
+@dataclass
+class _SecondLook:
+    """What the looks at an order that the exchange does not find have shown so far, see _end_of_missing_order."""
+    misses: int = 0  # looks in a row that were complete and did not show the order
+    first_miss: float = 0.0
+    known: Optional[Tuple[Any, ...]] = None  # what was known of the order at the last miss
+    walk: Optional[_TradeHistoryWalk] = None  # a walk that has reached the page bound and goes on in the next look
+    trades: List[Dict[str, Any]] = field(default_factory=list)  # what that walk has found: trades that can be its own
+    other_orders: set = field(default_factory=set)  # exchange ids that turned out to be of other orders
+
+
+# Errors of a request that was never sent, because there was no connection to send it on.
+_NOT_SENT_ERRORS = (
+    aiohttp.ClientConnectorError,
+    getattr(aiohttp, "ConnectionTimeoutError", aiohttp.ClientConnectorError),  # since aiohttp 3.10
+    ConnectionRefusedError,
+)
+
+
 # The budget of the running round of the loop of the lost orders, None everywhere else. A round first cancels these
 # orders and then asks for their status, and both can ask for trades. The status poll can run at the same time and asks
 # for the lost orders too, so not the order decides which budget pays for a page but the loop that asks. That loop is a
@@ -82,7 +102,7 @@ class NonkycExchange(ExchangePyBase):
     ENABLE_BALANCE_WS = True  # Undocumented WS methods (subscribeBalances/currentBalances/balanceUpdate).
                                # Confirmed working 2026-03-29. Auto-disables if no response within 60s.
                                # unsubscribeBalances does NOT exist (404). Do not attempt to unsubscribe.
-    # Sentinel stored as exchange_order_id when createorder returns an ambiguous 503 (the order may
+    # Sentinel stored as exchange_order_id when nobody can say whether createorder has placed the order (it may
     # exist server-side). It is never a real NonKYC id and must never be sent to the API as one.
     UNKNOWN_EXCHANGE_ORDER_ID = "UNKNOWN"
     # NKC-9: unknown status strings coerce to OPEN (fail-open on state) but must be loud in logs.
@@ -122,6 +142,10 @@ class NonkycExchange(ExchangePyBase):
         # The largest executed quantity the exchange has reported, by client order id. The answer that ends an order
         # need not repeat it.
         self._reported_executions: Dict[str, Decimal] = {}
+        # Client ids of the orders whose creation is not answered yet. The exchange may not even have the request.
+        self._creations_in_progress: set = set()
+        # Orders that the exchange does not find, by client order id.
+        self._second_looks: Dict[str, _SecondLook] = {}
         # Trade rows that could not be read and were logged. The overlap reads them again, one line is enough.
         self._trade_rows_set_aside: set = set()
         self._bulk_fills_fetched_this_cycle: bool = False
@@ -614,6 +638,12 @@ class NonkycExchange(ExchangePyBase):
         )
         if is_time_related:
             self._on_nonce_error_detected()
+            # True sends the request a second time. A creation must not be sent again if the exchange may have the order.
+            # An error of the connection does not name the request, and it is no complaint about the clock anyway.
+            if isinstance(request_exception, aiohttp.ClientError) or (
+                    CONSTANTS.CREATE_ORDER_PATH_URL in error_description
+                    and self._is_creation_outcome_unknown(request_exception)):
+                return False
         return is_time_related
 
     def _is_order_not_found_during_status_update_error(self, status_update_exception: Exception) -> bool:
@@ -694,7 +724,10 @@ class NonkycExchange(ExchangePyBase):
                            order_type: OrderType,
                            price: Decimal,
                            **kwargs) -> Tuple[str, float]:
-        order_result = None
+        """
+        Creates the order. Raises if it was not sent or if the exchange has rejected it. If nobody can say whether the
+        exchange has it, the order is kept with the exchange id "UNKNOWN" and looked up by its client order id.
+        """
         amount_str = f"{amount:f}"
         type_str = NonkycExchange.nonkyc_order_type(order_type)
         side_str = CONSTANTS.SIDE_BUY if trade_type is TradeType.BUY else CONSTANTS.SIDE_SELL
@@ -710,58 +743,108 @@ class NonkycExchange(ExchangePyBase):
             api_params["price"] = price_str
 
         t_start = time.monotonic()
+        self._creations_in_progress.add(order_id)
         try:
             order_result = await self._api_post(
                 path_url=CONSTANTS.CREATE_ORDER_PATH_URL,
                 data=api_params,
                 is_auth_required=True)
-            t_elapsed = (time.monotonic() - t_start) * 1000
-            # An empty id must not become the id of the order: no message and no trade would match it.
-            o_id = str(order_result["id"] or self.UNKNOWN_EXCHANGE_ORDER_ID)
-            transact_time = order_result["createdAt"] * 1e-3
-            tracked_order = self._order_tracker.fetch_tracked_order(order_id)
-            if tracked_order is not None:
-                o_id = await self._exchange_order_id_after_creation(tracked_order, order_result)
-            self._record_api_latency("createorder", t_elapsed)
-            self.logger().debug(
-                f"REST latency: createorder {trading_pair} {trade_type.name} -> "
-                f"{t_elapsed:.0f}ms (id={o_id})"
-            )
-            # 2500ms: NonKYC createorder averages 771-1329ms with normal peaks to ~2549ms;
-            # the previous 2000ms threshold flagged routine traffic.
-            if t_elapsed > 2500:
-                self.logger().warning(
-                    f"REST SLOW: createorder {trading_pair} took {t_elapsed:.0f}ms "
-                    f"(threshold: 2500ms)"
-                )
-            self._log_order_lifecycle(order_id, "PLACED",
-                f"{trade_type.name} {amount} {trading_pair} @ {price} -> exch_id={o_id}")
-            try:
-                from hummingbot.logger.structured_event_logger import get_structured_logger
-                get_structured_logger().emit("order_submit_requested",
-                    connector="nonkyc",
-                    client_order_id=order_id,
-                    trading_pair=trading_pair,
-                    trade_type=trade_type.name,
-                    order_type=order_type.name,
-                    price=str(price),
-                    amount=str(amount),
-                    exchange_order_id=o_id,
-                )
-            except Exception:
-                pass
-        except IOError as e:
-            t_elapsed = (time.monotonic() - t_start) * 1000
-            self._record_api_latency("createorder", t_elapsed)
-            error_description = str(e)
-            is_server_overloaded = ("503" in error_description
-                                    and "Unknown error, please check your request or try again later." in error_description)
-            if is_server_overloaded:
-                o_id = self.UNKNOWN_EXCHANGE_ORDER_ID
-                transact_time = self._time_synchronizer.time()
-            else:
+        except Exception as e:
+            self._record_api_latency("createorder", (time.monotonic() - t_start) * 1000)
+            if not self._is_creation_outcome_unknown(e):
                 raise
+            return self._keep_order_of_unknown_outcome(order_id, e)
+        finally:
+            self._creations_in_progress.discard(order_id)
+            # The time in which the exchange has to show the order begins only now.
+            self._second_looks.pop(order_id, None)
+        t_elapsed = (time.monotonic() - t_start) * 1000
+        self._record_api_latency("createorder", t_elapsed)
+        if self._is_rejection(order_result):
+            raise IOError(f"The exchange has rejected the order: {order_result}")
+
+        try:
+            transact_time = order_result["createdAt"] * 1e-3
+        except (KeyError, TypeError):
+            transact_time = self._time_synchronizer.time()
+        tracked_order = self._order_tracker.fetch_tracked_order(order_id)
+        if tracked_order is not None:
+            o_id = await self._exchange_order_id_after_creation(tracked_order, order_result)
+        else:
+            # An empty id must not become the id of the order: no message and no trade would match it.
+            o_id = str((order_result.get("id") if isinstance(order_result, dict) else None)
+                       or self.UNKNOWN_EXCHANGE_ORDER_ID)
+        if o_id == self.UNKNOWN_EXCHANGE_ORDER_ID:
+            self._poll_notifier.set()  # the status poll looks the order up by its client order id
+        self.logger().debug(
+            f"REST latency: createorder {trading_pair} {trade_type.name} -> "
+            f"{t_elapsed:.0f}ms (id={o_id})"
+        )
+        # 2500ms: NonKYC createorder averages 771-1329ms with normal peaks to ~2549ms;
+        # the previous 2000ms threshold flagged routine traffic.
+        if t_elapsed > 2500:
+            self.logger().warning(
+                f"REST SLOW: createorder {trading_pair} took {t_elapsed:.0f}ms "
+                f"(threshold: 2500ms)"
+            )
+        self._log_order_lifecycle(order_id, "PLACED",
+            f"{trade_type.name} {amount} {trading_pair} @ {price} -> exch_id={o_id}")
+        try:
+            from hummingbot.logger.structured_event_logger import get_structured_logger
+            get_structured_logger().emit("order_submit_requested",
+                connector="nonkyc",
+                client_order_id=order_id,
+                trading_pair=trading_pair,
+                trade_type=trade_type.name,
+                order_type=order_type.name,
+                price=str(price),
+                amount=str(amount),
+                exchange_order_id=o_id,
+            )
+        except Exception:
+            pass
         return o_id, transact_time
+
+    @staticmethod
+    def _is_creation_outcome_unknown(error: Exception) -> bool:
+        """
+        True if the exchange may have the order although the request that creates it has ended with this error. It does
+        not have it if there was no connection, or if it has refused the request (HTTP 4xx). A 408 is no refusal, and
+        neither is the text that NonKYC sends with the code 503: it has placed orders all the same.
+        """
+        if isinstance(error, _NOT_SENT_ERRORS):
+            return False
+        description = str(error)
+        if "503" in description and "Unknown error, please check your request or try again later." in description:
+            return True
+        http_status = re.search(r"HTTP status is (\d+)", description)
+        return http_status is None or not re.fullmatch(r"4\d\d", http_status[1]) or http_status[1] == "408"
+
+    @staticmethod
+    def _is_rejection(answer: Any) -> bool:
+        """True if the answer to a creation (HTTP 200) names no order but an error with a code, and not one of a failure
+        inside the exchange (5xx)."""
+        if not isinstance(answer, dict) or answer.get("id") or not isinstance(answer.get("error"), dict):
+            return False
+        code = str(answer["error"].get("code"))
+        return code.isdigit() and not re.fullmatch(r"5\d\d", code)
+
+    def _keep_order_of_unknown_outcome(self, order_id: str, error: Exception) -> Tuple[str, float]:
+        """The exchange id and the time of an order that may be live although its creation has ended with an error."""
+        category, classification = self._classify_order_error(error)
+        if category != "order_reject_other":
+            self._increment_error(category)
+        # Not repr(error): that of an aiohttp error can have the headers of the request, and with them the API key.
+        reason = f"{classification}: {type(error).__name__} {str(error)[:150]}"
+        self._log_order_lifecycle(order_id, "OUTCOME UNKNOWN", reason)
+        self.logger().warning(
+            f"Nobody can say whether the exchange has placed order {order_id} ({reason}). The order is kept, and looked "
+            f"up by its client order id.")
+        self._poll_notifier.set()
+        # A message of the stream or a status poll can have found the order while the answer was awaited.
+        tracked_order = self._order_tracker.fetch_tracked_order(order_id)
+        exchange_order_id = tracked_order.exchange_order_id if tracked_order is not None else None
+        return exchange_order_id or self.UNKNOWN_EXCHANGE_ORDER_ID, self._time_synchronizer.time()
 
     async def _place_order_and_process_update(self, order: InFlightOrder, **kwargs) -> str:
         """
@@ -878,6 +961,21 @@ class NonkycExchange(ExchangePyBase):
 
         return exchange_order_id
 
+    def _classify_order_error(self, exception: Exception) -> Tuple[str, str]:
+        """The error counter and the name for an error of a creation. A lost connection also starts the pause that
+        _place_order_and_process_update makes before the next order."""
+        error_str = str(exception).lower()
+        if "serverdisconnectederror" in error_str or "server disconnected" in error_str:
+            self._last_server_disconnect_time = time.time()
+            return "rest_5xx", "Server disconnected"
+        if "insufficient" in error_str or "20001" in str(exception):
+            return "order_reject_insufficient", "Insufficient funds"
+        if any(t in error_str for t in ("500", "502", "503", "504", "server error")):
+            return "rest_5xx", "Exchange server error"
+        if isinstance(exception, asyncio.TimeoutError) or any(t in error_str for t in ("timeout", "timed out")):
+            return "rest_timeout", "Timeout"
+        return "order_reject_other", "Other"
+
     def _on_order_failure(
         self,
         order_id: str,
@@ -891,22 +989,8 @@ class NonkycExchange(ExchangePyBase):
     ):
         # Classify and count for error summary
         error_str = str(exception).lower()
-        if "serverdisconnectederror" in error_str or "server disconnected" in error_str:
-            self._last_server_disconnect_time = time.time()
-            self._increment_error("rest_5xx")
-            classification = "Server disconnected"
-        elif "insufficient" in error_str or "20001" in str(exception):
-            self._increment_error("order_reject_insufficient")
-            classification = "Insufficient funds"
-        elif any(t in error_str for t in ("500", "502", "503", "504", "server error")):
-            self._increment_error("rest_5xx")
-            classification = "Exchange server error"
-        elif any(t in error_str for t in ("timeout", "timed out")):
-            self._increment_error("rest_timeout")
-            classification = "Timeout"
-        else:
-            self._increment_error("order_reject_other")
-            classification = "Other"
+        category, classification = self._classify_order_error(exception)
+        self._increment_error(category)
 
         self._log_order_lifecycle(order_id, "REJECTED", f"{classification}: {str(exception)[:150]}")
         try:
@@ -1009,6 +1093,15 @@ class NonkycExchange(ExchangePyBase):
                 "order_id": order_id,
                 "timeout_s": CANCEL_REQUEST_TIMEOUT,
             })
+            return False
+        except Exception as cancel_error:
+            if not self._is_order_not_found_during_cancelation_error(cancel_error):
+                raise
+            # The order has filled, was cancelled before, or cannot be found. Only a status answer says which of them,
+            # so this one does not count as a sign that the order is gone.
+            self.logger().warning(f"Failed to cancel order {order_id} (order not found). Its status is asked for.")
+            if order_id in self._order_tracker.active_orders:  # the loop of the lost orders asks by itself
+                self._poll_notifier.set()
             return False
         t_elapsed = (time.monotonic() - t_start) * 1000
         self._record_api_latency("cancelorder", t_elapsed)
@@ -1727,6 +1820,8 @@ class NonkycExchange(ExchangePyBase):
                                   if order_id in fillable_orders}
         self._reported_executions = {order_id: quantity for order_id, quantity in self._reported_executions.items()
                                      if order_id in fillable_orders}
+        self._second_looks = {order_id: look for order_id, look in self._second_looks.items()
+                              if order_id in fillable_orders}
         for order in fillable_orders.values():
             if order.exchange_order_id is None:
                 unidentified_orders.append(order)
@@ -2254,13 +2349,16 @@ class NonkycExchange(ExchangePyBase):
         finally:
             _lost_orders_round_budget.set(None)
 
+    @property
+    def _current_page_budget(self) -> _TradePageBudget:
+        """The budget of the loop that asks, see _lost_orders_round_budget."""
+        return _lost_orders_round_budget.get() or self._cycle_page_budget
+
     async def _fetch_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         """The fills of the order that the pages left of this cycle contain. What was not read is asked for in the next
         cycle, and until then an order with missing fills does not finish."""
         rows: List[Tuple[Dict[str, Any], Optional[str]]] = []  # the trades of the order, each with its market
-        budget = _lost_orders_round_budget.get()
-        if budget is None:
-            budget = self._cycle_page_budget
+        budget = self._current_page_budget
         if budget.is_spent:
             return []
 
@@ -2446,6 +2544,13 @@ class NonkycExchange(ExchangePyBase):
             path_url=f"{CONSTANTS.ORDER_INFO_PATH_URL}/{order_id_for_query}",
             is_auth_required=True,
             limit_id=CONSTANTS.ORDER_INFO_PATH_URL)
+        order_update = await self._order_update_from_answer(tracked_order, updated_order_data)
+        self._second_looks.pop(tracked_order.client_order_id, None)  # the exchange finds the order again
+        return order_update
+
+    async def _order_update_from_answer(
+            self, tracked_order: InFlightOrder, updated_order_data: Dict[str, Any]) -> OrderUpdate:
+        """What an answer of the exchange says about the state of the order."""
         # An answer about another order raises here. The order stays as it is, and the next cycle asks again.
         await self._check_names_order(tracked_order, updated_order_data)
 
@@ -2467,6 +2572,234 @@ class NonkycExchange(ExchangePyBase):
         )
 
         return order_update
+
+    # --- "Order not found" ------------------------------------------------------------------------
+
+    async def _handle_update_error_for_active_order(self, order: InFlightOrder, error: Exception):
+        if self._is_order_not_found_during_status_update_error(status_update_exception=error):
+            await self._handle_order_not_found(order, error)
+        else:
+            await super()._handle_update_error_for_active_order(order, error)
+
+    async def _handle_update_error_for_lost_order(self, order: InFlightOrder, error: Exception):
+        if self._is_order_not_found_during_status_update_error(status_update_exception=error):
+            await self._handle_order_not_found(order, error)
+        else:
+            await super()._handle_update_error_for_lost_order(order, error)
+
+    async def _handle_order_not_found(self, order: InFlightOrder, error: Exception):
+        """The status request says "Order not found". That alone ends no order: the second look decides."""
+        client_order_id = order.client_order_id
+        try:
+            final_state = await self._end_of_missing_order(order)
+        except asyncio.CancelledError:
+            raise
+        except Exception as reason:
+            self._warn_about_missing_order(order, f"{type(reason).__name__} {reason}")
+            return
+        if final_state is None or client_order_id not in self._order_tracker.all_updatable_orders:
+            return
+        self._second_looks.pop(client_order_id, None)
+        self._unknown_status_last_warn.pop(f"not-found:{client_order_id}", None)
+        self.logger().warning(
+            f"Order {client_order_id} ({order.exchange_order_id}) has ended as {final_state.name}: the exchange does "
+            f"not find it, it is not among the active orders, and its trades add up to {order.executed_amount_base} "
+            f"of {order.amount}.")
+        if final_state == OrderState.FILLED:
+            self._order_tracker.process_order_update(OrderUpdate(
+                client_order_id=client_order_id,
+                exchange_order_id=order.exchange_order_id,
+                trading_pair=order.trading_pair,
+                update_timestamp=self._time_synchronizer.time(),
+                new_state=final_state,
+            ))
+        else:
+            self._update_order_after_failure(client_order_id, order.trading_pair, exception=error)
+
+    async def _end_of_missing_order(self, order: InFlightOrder) -> Optional[OrderState]:
+        """
+        The second look at an order that the exchange says it does not find. It says so of an order that never existed
+        and also of one that it cannot find at the moment. So the order has ended only if neither the active orders nor
+        the trades since its creation show it, several times and for long enough. What they show is used.
+
+        :return: the state in which the order has ended, None if it may still be live. Raises if one of the two checks
+            fails or may be incomplete: that look does not count.
+        """
+        client_order_id = order.client_order_id
+        if client_order_id in self._creations_in_progress:
+            return None
+
+        def what_is_known():
+            return order.exchange_order_id, order.current_state, len(order.order_fills)
+
+        look = self._second_looks.setdefault(client_order_id, _SecondLook())
+        known_before = look.known or what_is_known()
+
+        active_order = await self._find_active_order(order)
+        if active_order is not None:
+            self._second_looks.pop(client_order_id, None)
+            self._order_tracker.process_order_update(await self._order_update_from_answer(order, active_order))
+            return None
+
+        trades = await self._find_trades_of_missing_order(order, look)
+        if trades is None:
+            return None
+        await self._apply_trades(order, trades)
+
+        # Nothing more can come of an order that has filled. The unit of the amount of a market buy is not verified.
+        is_market_buy = order.order_type is OrderType.MARKET and order.trade_type is TradeType.BUY
+        if (order.executed_amount_base > 0 and not is_market_buy
+                and not self._is_more(order.amount, order.executed_amount_base, order.trading_pair)):
+            return OrderState.FILLED
+        if self._are_fills_missing(order, OrderState.FAILED, {}):
+            raise ValueError(
+                f"the exchange has reported an executed quantity of {self._reported_executions.get(client_order_id)}, "
+                f"but the recorded fills add up to {order.executed_amount_base}")
+
+        if what_is_known() != known_before:
+            # This look, or the stream since the last one, has brought something of the order. The count starts over.
+            self._second_looks.pop(client_order_id, None)
+            return None
+        look.known = known_before
+        now = self._time_synchronizer.time()
+        if look.misses == 0:
+            look.first_miss = now
+        look.misses += 1
+        seconds = now - look.first_miss
+        if (look.misses >= CONSTANTS.ORDER_NOT_FOUND_MIN_LOOKS
+                and seconds >= CONSTANTS.ORDER_NOT_FOUND_MIN_SECONDS):
+            return OrderState.FAILED
+        self._warn_about_missing_order(order, f"no trace of it in {look.misses} looks over {seconds:.0f} seconds")
+        return None
+
+    def _warn_about_missing_order(self, order: InFlightOrder, reason: str):
+        warn_key = f"not-found:{order.client_order_id}"
+        now = time.time()
+        if now - self._unknown_status_last_warn.get(warn_key, 0.0) >= self._UNKNOWN_STATUS_WARN_INTERVAL_S:
+            self._unknown_status_last_warn[warn_key] = now
+            self.logger().warning(
+                f"NonKYC does not find order {order.client_order_id} ({order.exchange_order_id}), but that does not prove "
+                f"yet that it has ended ({reason}). The order is kept.")
+
+    async def _request_active_orders(self) -> Tuple[List[Dict[str, Any]], bool]:
+        """Returns the active orders of the account, and whether these are all of them. An order that is not among them
+        may be active all the same if the list is as long as the limit, or if an entry of it cannot be read."""
+        answer = await self._api_get(
+            path_url=CONSTANTS.ACCOUNT_ORDERS_PATH_URL,
+            params={"status": "active", "limit": CONSTANTS.ACCOUNT_ORDERS_LIMIT},
+            is_auth_required=True)
+        if not isinstance(answer, list):
+            raise IOError(f"the answer of {CONSTANTS.ACCOUNT_ORDERS_PATH_URL} is not a list but {type(answer).__name__}")
+        orders = []
+        for order_data in answer:
+            try:
+                self._read_id(order_data, "id")
+                self._read_client_order_id(order_data)
+                orders.append(order_data)
+            except (KeyError, TypeError, ValueError) as reason:
+                self.logger().debug(f"An entry of the active orders cannot be read ({reason!r}): {order_data}")
+        return orders, len(orders) == len(answer) < CONSTANTS.ACCOUNT_ORDERS_LIMIT
+
+    @classmethod
+    def _read_client_order_id(cls, order_data: Dict[str, Any]) -> Optional[str]:
+        """Returns the client order id of an order, None if it has none. Raises if the answer does not say."""
+        if order_data["userProvidedId"] in (None, ""):
+            return None
+        return cls._read_id(order_data, "userProvidedId")
+
+    async def _find_active_order(self, order: InFlightOrder) -> Optional[Dict[str, Any]]:
+        """Returns the entry of the order in the list of active orders, None if it is not active. Raises if the list
+        cannot say so."""
+        active_orders, is_complete = await self._request_active_orders()
+        for order_data in active_orders:
+            if (self._read_client_order_id(order_data) == order.client_order_id
+                    or self._read_id(order_data, "id") == order.exchange_order_id):
+                return order_data
+        if not is_complete:
+            raise ValueError("the list of active orders may be incomplete")
+        return None
+
+    async def _find_trades_of_missing_order(
+            self, order: InFlightOrder, look: _SecondLook) -> Optional[List[Dict[str, Any]]]:
+        """Returns all trades of the order since its creation, None if the pages of this cycle were not enough: the next
+        look goes on there. Raises if a page or the order of a trade cannot be read. Then the next look starts over."""
+        budget = self._current_page_budget
+        walk, trades = look.walk, look.trades
+        look.walk, look.trades = None, []
+        if walk is None:
+            created = self._oldest_creation_time([order])
+            since_ms = None if created is None else int(max(created - CONSTANTS.ACCOUNT_TRADES_OVERLAP, 0) * 1e3)
+            walk = _TradeHistoryWalk(params={} if since_ms is None else {"since": since_ms}, since_ms=since_ms)
+        while not walk.is_complete:
+            if budget.is_spent:
+                look.walk, look.trades = walk, trades
+                return None
+            page = await self._read_account_trades_page(walk, budget)
+            known_ids = {exchange_id for exchange_id, owner in self._exchange_order_ids.items()
+                         if owner != order.client_order_id}
+            known_ids.update(other.exchange_order_id for other in self._order_tracker.all_fillable_orders.values()
+                             if other.client_order_id != order.client_order_id)
+            for trade in page:
+                exchange_order_id = self._read_id(trade, "orderid")
+                if exchange_order_id == order.exchange_order_id or (
+                        exchange_order_id not in known_ids and await self._is_same_market_and_side(order, trade)):
+                    trades.append(trade)
+
+        exchange_order_id = order.exchange_order_id
+        if exchange_order_id in (None, "", self.UNKNOWN_EXCHANGE_ORDER_ID):
+            exchange_order_id = await self._find_exchange_order_id_in_trades(order, trades, look.other_orders)
+        return [trade for trade in trades if str(trade["orderid"]) == exchange_order_id]
+
+    async def _is_same_market_and_side(self, order: InFlightOrder, trade: Dict[str, Any]) -> bool:
+        """False only if the trade says that its market or its side is another one than that of the order."""
+        side = str(trade.get("side", "")).lower()
+        if side in (CONSTANTS.SIDE_BUY, CONSTANTS.SIDE_SELL) and side != order.trade_type.name.lower():
+            return False
+        return await self._safe_resolve_trading_pair(trade) in (None, order.trading_pair)
+
+    async def _find_exchange_order_id_in_trades(
+            self, order: InFlightOrder, trades: List[Dict[str, Any]], other_orders: set) -> Optional[str]:
+        """A trade names only the exchange id of its order. While that of this order is not known, every trade whose
+        order nobody knows can be its own. So those orders are asked for: their answer names the client order id. The
+        ids that turn out to be of other orders are added to `other_orders` and not asked for again."""
+        exchange_order_ids = dict.fromkeys(str(trade["orderid"]) for trade in trades)
+        candidates = [exchange_order_id for exchange_order_id in exchange_order_ids
+                      if exchange_order_id not in other_orders]
+        for exchange_order_id in candidates[:CONSTANTS.ORDER_NOT_FOUND_MAX_LOOKUPS]:
+            order_data = await self._api_get(
+                path_url=f"{CONSTANTS.ORDER_INFO_PATH_URL}/{exchange_order_id}",
+                is_auth_required=True,
+                limit_id=CONSTANTS.ORDER_INFO_PATH_URL)
+            if self._read_client_order_id(order_data) == order.client_order_id:
+                await self._check_names_order(order, order_data)
+                self._repair_unknown_exchange_order_id(order, order_data["id"])
+                self._note_reported_execution(order, order_data)
+                return order.exchange_order_id
+            other_orders.add(exchange_order_id)
+        if len(candidates) > CONSTANTS.ORDER_NOT_FOUND_MAX_LOOKUPS:
+            raise ValueError("the owner of some trades in its market is not known yet")
+        return None
+
+    async def _apply_trades(self, order: InFlightOrder, trades: List[Dict[str, Any]]):
+        """Records the trades that the order does not have yet. Raises if one cannot be recorded, after the others."""
+        fills_before = set(order.order_fills)
+        unusable = 0
+        try:
+            for trade in trades:
+                try:
+                    resolved_pair = await self._safe_resolve_trading_pair(trade)
+                    if self._read_id(trade, "id") not in order.order_fills:
+                        self._order_tracker.process_trade_update(
+                            self._trade_update_from_row(trade, order, resolved_pair))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as row_error:
+                    self._set_trade_row_aside(trade, row_error)
+                    unusable += 1
+        finally:
+            self._mark_new_fills_processed(order, fills_before)
+        if unusable:
+            raise ValueError(f"{unusable} of its trades cannot be recorded")
 
     async def _update_balances(self):
 

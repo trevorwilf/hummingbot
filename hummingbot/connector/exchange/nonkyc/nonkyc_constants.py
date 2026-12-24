@@ -81,6 +81,17 @@ ACCOUNT_TRADES_OVERLAP = 10 * ONE_MINUTE
 # Seconds the first poll after a start looks back at least. The owner allows outages of up to five days.
 ACCOUNT_TRADES_START_LOOKBACK = 6 * ONE_DAY
 
+# Reading /account/orders (observed 2026-12-24): there is no paging. A list as long as the limit may be incomplete. For a
+# limit of 1000 only 800 rows came, and nobody knows whether that was all, so the limit stays below that.
+ACCOUNT_ORDERS_LIMIT = 500
+
+# "Order not found" ends an order only after this many looks that did not show it anywhere, over at least this many
+# seconds. A request is given up after five minutes (the default of aiohttp), so an order can appear that late.
+ORDER_NOT_FOUND_MIN_LOOKS = 3
+ORDER_NOT_FOUND_MIN_SECONDS = 5 * ONE_MINUTE
+# Orders of unknown owner that one such look asks for at most. The next look asks for the others.
+ORDER_NOT_FOUND_MAX_LOOKUPS = 10
+
 # Order params
 SIDE_BUY = "buy"
 SIDE_SELL = "sell"

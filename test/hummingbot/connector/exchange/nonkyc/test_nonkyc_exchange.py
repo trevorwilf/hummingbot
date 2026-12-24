@@ -3,7 +3,7 @@ import json
 import re
 from decimal import Decimal
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aioresponses import aioresponses
 from aioresponses.core import RequestCall
@@ -377,6 +377,74 @@ class NonkycExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests)
         self.assertEqual(order.client_order_id, buy_event.order_id)
         self.assertEqual(Decimal("1"), buy_event.base_asset_amount)
         self.assertEqual(Decimal("10000"), buy_event.quote_asset_amount)
+
+    def _track_an_order(self) -> InFlightOrder:
+        self.exchange._set_current_timestamp(1640780000)
+        self.exchange.start_tracking_order(
+            order_id=self.client_order_id_prefix + "1",
+            exchange_order_id=str(self.expected_exchange_order_id),
+            trading_pair=self.trading_pair,
+            order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY,
+            price=Decimal("10000"),
+            amount=Decimal("1"),
+        )
+        return self.exchange.in_flight_orders[self.client_order_id_prefix + "1"]
+
+    @aioresponses()
+    async def test_cancel_order_not_found_in_the_exchange(self, mock_api):
+        """
+        HB-5.2: the answer to a cancel does not say whether the order has filled, was cancelled or never existed. It asks
+        for a status poll and no longer counts towards losing the order. The inherited test expects it to count once.
+        """
+        request_sent_event = asyncio.Event()
+        order = self._track_an_order()
+        self.exchange._poll_notifier.clear()
+        self.configure_order_not_found_error_cancelation_response(
+            order=order, mock_api=mock_api, callback=lambda *args, **kwargs: request_sent_event.set())
+
+        self.exchange.cancel(trading_pair=self.trading_pair, client_order_id=order.client_order_id)
+        await asyncio.wait_for(request_sent_event.wait(), timeout=1)
+        await asyncio.sleep(0.1)
+
+        self.assertFalse(order.is_done)
+        self.assertFalse(order.is_failure)
+        self.assertFalse(order.is_cancelled)
+        self.assertIn(order.client_order_id, self.exchange._order_tracker.all_updatable_orders)
+        self.assertEqual(0, self.exchange._order_tracker._order_not_found_records.get(order.client_order_id, 0))
+        self.assertTrue(self.exchange._poll_notifier.is_set())
+
+    @aioresponses()
+    async def test_lost_order_removed_if_not_found_during_order_status_update(self, mock_api):
+        """
+        HB-5.2: one answer "Order not found" no longer removes a lost order. It is removed once neither the active orders
+        nor the trades have shown it in several looks over five minutes. The inherited test expects it to be gone after
+        the first answer.
+        """
+        order = self._track_an_order()
+        for _ in range(self.exchange._order_tracker._lost_order_count_limit + 1):
+            await self.exchange._order_tracker.process_order_not_found(client_order_id=order.client_order_id)
+        self.assertNotIn(order.client_order_id, self.exchange.in_flight_orders)
+
+        now = 1640780000
+        self.exchange._time_synchronizer = MagicMock()
+        self.exchange._time_synchronizer.time.side_effect = lambda: now
+        for path_url in (CONSTANTS.ACCOUNT_ORDERS_PATH_URL, CONSTANTS.ACCOUNT_TRADES_PATH_URL):
+            url = web_utils.private_rest_url(path_url=path_url)
+            mock_api.get(re.compile(f"^{url}".replace(".", r"\.")), body="[]", repeat=True)
+
+        for seconds in (0, 100, 200, 300):
+            self.assertIn(order.client_order_id, self.exchange._order_tracker.lost_orders)
+            now = 1640780000 + seconds
+            self.configure_order_not_found_error_order_status_response(order=order, mock_api=mock_api)
+            await self.exchange._update_lost_orders_status()
+            await asyncio.sleep(0.1)
+
+        self.assertTrue(order.is_done)
+        self.assertTrue(order.is_failure)
+        self.assertEqual(0, len(self.buy_order_completed_logger.event_log))
+        self.assertNotIn(order.client_order_id, self.exchange._order_tracker.all_fillable_orders)
+        self.assertFalse(self.is_logged("INFO", f"BUY order {order.client_order_id} completely filled."))
 
     def configure_successful_cancelation_response(
         self,
