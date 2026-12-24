@@ -271,7 +271,16 @@ class TestOrderExecutorShutdownWatchdog(IsolatedAsyncioWrapperTestCase, LoggerMi
         self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
         self.assertEqual(RunnableStatus.TERMINATED, executor.status)
         self.assertEqual(1, len(executor._held_position_orders))
-        self.assertEqual("OID-DONE", executor._held_position_orders[0]["client_order_id"])
+        held = executor._held_position_orders[0]
+        self.assertEqual("OID-DONE", held["client_order_id"])
+        # The event is the only record of the fill: its amounts reach the hold and the reports.
+        self.assertEqual("BUY", held["trade_type"])
+        self.assertEqual(("1", "100"), (held["executed_amount_base"], held["executed_amount_quote"]))
+        info = executor.get_custom_info()
+        self.assertEqual(
+            (Decimal("1"), Decimal("100")), (info["filled_amount_base"], info["filled_amount_quote"]))
+        # It says nothing about the fee, and neither does the hold.
+        self.assertNotIn("cumulative_fee_paid_quote", held)
 
     @patch.object(OrderExecutor, "_sleep", new_callable=AsyncMock)
     async def test_shutdown_with_evicted_partial_fills_does_not_raise(self, _):

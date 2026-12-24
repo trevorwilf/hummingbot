@@ -44,12 +44,11 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 | Phase | Clears | Pre-existing at fork tip | Fails in upstream alone | New in the merge | Total |
 |---|---|---|---|---|---|
-| HB-2.2 | OrderExecutor resolution and retries | 0 | 0 | 6 | 6 |
 | HB-2.3 | OrderExecutor accounting | 0 | 0 | 2 | 2 |
 | HB-3.1 | PositionExecutor | 0 | 0 | 5 | 5 |
 | HB-3.2 | Grid, DCA, XEMM, arbitrage, simulator | 0 | 0 | 4 | 4 |
 | HB-3.3 | Orchestrator and strategy base | 0 | 0 | 3 | 3 |
-| **All** | | 0 | 0 | 20 | 20 |
+| **All** | | 0 | 0 | 14 | 14 |
 
 ## Not run by the gate at all
 
@@ -66,9 +65,14 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 - 99 tests that passed at the fork tip are absent from the staged merge. All are accounted for: 50 were removed or renamed by upstream, 25 cover the AscendEx candle feed that upstream deleted, and 24 are the retired `pmm_mister` tests moved to `patches/unapplied/`.
 - HB-3.3, position profit and fees: the fork subtracts `cum_fees_quote` from a position's realized profit in the performance report, because `PositionHold` accumulates realized profit gross of fees. Upstream reports the same number without the deduction, under a comment that says it is already net. The staged merge keeps the fork's deduction, so upstream's `test_lp_volume_survives_position_hold_archival_and_reload` fails by exactly the fee. Establish which is right from `_process_order` and the stored amounts before changing either; do not drop the deduction just to make that test pass.
 - HB-3.1: upstream now rejects a zero stop loss, take profit or trailing stop when the config is built. The fork's controllers lift a zero barrier to a floor afterwards. Decide where the floor belongs so that a zero can neither be traded with nor stop a controller from starting.
-- HB-2.2: the tests in `TestShutdownWithAnIndeterminateOrder` describe upstream's executor-level forced stop, which owner decision D2 removes. They are to be rewritten to the owner's rule at the orchestrator level, not satisfied.
 - HB-2.3, a fee that has no conversion rate: `InFlightOrder.cumulative_fee_paid` logs the error and returns the part it could convert, which is zero for a single such fee. The executors add that number to their totals, and the held orders they store carry it. The recorder does not use it: it stores the fee of a fill, and since HB-2.1 the fee totals of a saved order, as unavailable.
 - HB-3.2b, the XEMM executor when a rate is missing: `get_tx_cost_in_asset` still answers zero for a network fee it cannot convert, so a trade can look cheaper than it is. HB-2.1 left it alone on the operator's instruction, because a correct answer also needs the executor to keep an order it is cancelling. HB-3.2b does both.
+
+- A lost order (HB-2.2): when the order tracker gives up looking for an order it reports a failure (or a completion, if the order is nearly complete) but keeps it among its lost orders. Later it drops the order without an event and without the reason: cancelled, filled, or once more not found. The connector decides and the order executor waits: while the order is among the lost orders, the executor keeps it, places no replacement and counts no failure. When the connector has dropped it from there, that is the final answer: the executor takes the amounts filled so far, counts one failed attempt and goes on. The executor only reads the tracker and never changes it.
+  - An order that is neither open, nor lost, nor in a final state is kept without a replacement, with a warning every 30 seconds, until the connector learns its end or the bot stops (owner decision D2).
+  - An amount counts as complete when less than the smallest quantity step of the trading rules is missing. A connector without a known step gets no such allowance.
+  - The tracker does not say why it dropped a lost order. If the exchange answers "filled" before the connector has received the trades, the executor orders the missing amount again. The late trades are still counted. HB-5.2 checks the answers of NonKYC in the connector.
+  - What is left for the order tracker or the connector: while an order is among the lost orders, the tracker ignores a late success of its creation request, so the exchange's order ID is not stored. Kraken needs that ID to cancel, so such an order cannot be cancelled by the bot; the executor still keeps it and does not replace it. NonKYC cancels and queries by the client order ID instead.
 
 ### Known weaknesses around a missing rate, left as they are
 
@@ -229,9 +233,16 @@ The contract also decides two expectations in tests that were not quarantined:
 | `test/hummingbot/core/rate_oracle/test_utils.py::TestFindRate::test_find_rate_missing` | new in the merge | Rate lookup contract (owner decision D3: no value, never zero). | AssertionError: Decimal('0') != None |
 | `test/hummingbot/core/rate_oracle/test_utils.py::TestFindRate::test_find_rate_reverse_zero_denominator` | new in the merge | Rate lookup contract (owner decision D3: no value, never zero). | AssertionError: Decimal('0') != None |
 
-## Full list
+### Cleared by the brief's HB-2.2, OrderExecutor resolution and retries (6)
 
-### HB-2.2 OrderExecutor resolution and retries
+- The three `TestRetryExhaustion` tests never set the executor to RUNNING, and the merged method stops only a running one.
+  Their setup now does; no assertion changed. `test_a_filled_active_order_is_carried_into_the_hold` also needed the code:
+  an order the connector has closed as filled is no longer an order to wait for, so it joins the hold. Its stand-in order
+  now also carries the FILLED state, because the method no longer trusts an executed amount alone.
+- The three `TestShutdownWithAnIndeterminateOrder` tests described upstream's executor-level forced stop, which the
+  owner's decision D2 rejects. They keep their names and now prove the owner's rule: the executor keeps the order past
+  twelve polls, and `ExecutorOrchestrator.stop` waits a bounded time, stops it and records the known fills. The unused
+  `MAX_SHUTDOWN_TICKS` and `_shutdown_ticks` are gone from the executor.
 
 | Test | Class | Why | First line of the failure |
 |---|---|---|---|
@@ -241,6 +252,8 @@ The contract also decides two expectations in tests that were not quarantined:
 | `test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestShutdownWithAnIndeterminateOrder::test_forcing_still_carries_any_known_fills` | new in the merge | Upstream test of the executor-level forced stop that owner decision D2 removes. | AssertionError: None != <CloseType.POSITION_HOLD: 10> |
 | `test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestShutdownWithAnIndeterminateOrder::test_it_force_stops_once_the_bound_is_reached` | new in the merge | Upstream test of the executor-level forced stop that owner decision D2 removes. | AssertionError: None != <CloseType.FAILED: 8> |
 | `test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestShutdownWithAnIndeterminateOrder::test_it_waits_before_forcing` | new in the merge | Upstream test of the executor-level forced stop that owner decision D2 removes. | AssertionError: 0 != 1 |
+
+## Full list
 
 ### HB-2.3 OrderExecutor accounting
 

@@ -2,14 +2,6 @@
 # This list may only shrink. Each entry is cleared by the phase named above it; see
 # upgrade/TEST_DISPOSITION.md for the reason. Lines starting with # are comments.
 
-# HB-2.2 OrderExecutor resolution and retries (6)
-test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestRetryExhaustion::test_a_filled_active_order_is_carried_into_the_hold
-test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestRetryExhaustion::test_exhausting_retries_after_a_partial_fill_holds_the_position
-test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestRetryExhaustion::test_exhausting_retries_with_nothing_filled_is_a_plain_failure
-test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestShutdownWithAnIndeterminateOrder::test_forcing_still_carries_any_known_fills
-test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestShutdownWithAnIndeterminateOrder::test_it_force_stops_once_the_bound_is_reached
-test/hummingbot/strategy_v2/executors/order_executor/test_terminal_exposure.py::TestShutdownWithAnIndeterminateOrder::test_it_waits_before_forcing
-
 # HB-2.3 OrderExecutor accounting (2)
 test/hummingbot/strategy_v2/executors/order_executor/test_order_executor.py::TestOrderExecutor::test_limit_chaser_order_refresh
 test/hummingbot/strategy_v2/executors/order_executor/test_order_executor.py::TestOrderExecutor::test_position_hold_public_filled_zero_but_custom_info_populated

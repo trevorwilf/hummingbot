@@ -3,9 +3,11 @@ import logging
 from decimal import Decimal
 from typing import Dict, List, Optional, Union
 
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.gateway.gateway_base import GatewayBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
@@ -56,18 +58,12 @@ class OrderExecutor(ExecutorBase):
         self._failed_orders: list[TrackedOrder] = []
         self._canceled_orders: list[TrackedOrder] = []
         self._partial_filled_orders: list[TrackedOrder] = []
-        self._shutdown_ticks: int = 0
         self._shutdown_start_timestamp: Optional[float] = None
-        self._shutdown_last_warning_timestamp: Optional[float] = None
+        self._last_warning_timestamp: Optional[float] = None
         # The tolerance the next Gateway swap will carry. Gateway connectors only — a CEX
         # order has a price and a book and nothing to be tolerant about. Widens only on a
         # failure Gateway attributed to slippage, never past max_slippage_pct.
         self._slippage_pct: Decimal = config.slippage_pct
-
-    # Shutdown ticks (5s apart) tolerated for an order stuck in a state that is
-    # neither open nor filled (e.g. the created event never arrived) before the
-    # executor force-stops with whatever exposure it knows about.
-    MAX_SHUTDOWN_TICKS = 12
 
     @property
     def current_market_price(self) -> Decimal:
@@ -126,6 +122,7 @@ class OrderExecutor(ExecutorBase):
         """
         Control the order execution process based on the execution strategy.
         """
+        self._settle_dropped_order()
         if self.status == RunnableStatus.RUNNING:
             # Check before placing a retry; stopping after placement can abandon
             # the newly submitted order before it receives its creation event.
@@ -190,17 +187,19 @@ class OrderExecutor(ExecutorBase):
         """Snapshot residual exposure for a forced stop at the shutdown deadline.
 
         Same fills control_shutdown_process would retain: the tracked order if
-        filled, plus any partial fills from renewals.
+        filled, plus any partial fills from renewals. An order the connector lost, or
+        whose state is unknown, is no longer open; what it has filled is retained too.
         """
         held = list(self._held_position_orders)
         seen = {order.get("client_order_id") for order in held}
         candidates = list(self._partial_filled_orders)
-        if self._order and self._order.is_filled:
+        if self._order and (self._order.is_filled or (
+                not self._order.is_open and self._order.executed_amount_base > Decimal("0"))):
             candidates.append(self._order)
         for tracked in candidates:
-            if tracked.order and tracked.order.client_order_id not in seen:
-                seen.add(tracked.order.client_order_id)
-                held.append(tracked.order.to_json())
+            if tracked.order_id not in seen:
+                seen.add(tracked.order_id)
+                held.append(self._order_json_safe(tracked))
         return held
 
     async def control_shutdown_process(self):
@@ -220,12 +219,9 @@ class OrderExecutor(ExecutorBase):
         if self._order:
             if self._order.is_open:
                 self.cancel_order()
-            elif self._order.is_filled:
-                self.close_type = CloseType.POSITION_HOLD
-                self._held_position_orders.append(self._order_json_safe(self._order))
-                self._held_position_orders.extend([self._order_json_safe(order) for order in self._partial_filled_orders])
-                self.stop()
-            # else: neither open nor filled (usually the created event never arrived).
+            elif self._order.is_filled and self._is_finished():
+                self._hold_completed_order(self._order_json_safe(self._order))
+            # else: neither open nor finished (usually the created event never arrived).
             # Owner decision D2: during normal trading the executor keeps such an order and
             # stays in SHUTTING_DOWN, repeating the warning below; it is never force-stopped
             # here. Only the bot-level stop in ExecutorOrchestrator.stop() bounds the wait and
@@ -244,17 +240,21 @@ class OrderExecutor(ExecutorBase):
 
     def _warn_shutdown_pending(self):
         """Keep ownership and event listeners until the connector confirms closure."""
-        now = self._strategy.current_timestamp
-        if self._shutdown_last_warning_timestamp is not None and \
-                now - self._shutdown_last_warning_timestamp < self._SHUTDOWN_TIMEOUT_S:
-            return
-        self._shutdown_last_warning_timestamp = now
         order_id = self._order.order_id if self._order else None
-        self.logger().warning(
+        self._repeat_warning(
             f"Executor {self.config.id} ({self.config.trading_pair} on {self.config.connector_name}): shutdown did "
             f"not complete within {self._SHUTDOWN_TIMEOUT_S:.0f}s — order {order_id} may still be live on the "
             f"exchange. Retaining ownership and retrying cancellation until closure is confirmed."
         )
+
+    def _repeat_warning(self, message: str):
+        """Log a warning that is due on every poll, but only once in _SHUTDOWN_TIMEOUT_S."""
+        now = self._strategy.current_timestamp
+        if self._last_warning_timestamp is not None and \
+                now - self._last_warning_timestamp < self._SHUTDOWN_TIMEOUT_S:
+            return
+        self._last_warning_timestamp = now
+        self.logger().warning(message)
 
     def _order_json_safe(self, tracked: TrackedOrder) -> Dict:
         """
@@ -266,7 +266,7 @@ class OrderExecutor(ExecutorBase):
                 return tracked.order.to_json()
         except Exception:
             pass
-        return {
+        record = {
             "client_order_id": tracked.order_id,
             "exchange_order_id": None,
             "trading_pair": self.config.trading_pair,
@@ -276,6 +276,36 @@ class OrderExecutor(ExecutorBase):
             "executed_amount_base": str(tracked.executed_amount_base),
             "executed_amount_quote": str(tracked.executed_amount_quote),
         }
+        if tracked.order is not None:
+            # The position adds up this fee and takes a missing one for zero.
+            try:
+                record["cumulative_fee_paid_quote"] = float(tracked.cum_fees_quote)
+            except Exception:
+                self.logger().warning(f"The fee of held order {tracked.order_id} is not available.", exc_info=True)
+        return record
+
+    def _order_from_completion(self, event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]) -> InFlightOrder:
+        """
+        Rebuild a filled order the connector no longer knows. Its completion event is the
+        only record left of what it executed; the event does not say what it cost in fees.
+        """
+        base, quote = event.base_asset_amount, event.quote_asset_amount
+        order = InFlightOrder(
+            client_order_id=event.order_id,
+            exchange_order_id=event.exchange_order_id,
+            trading_pair=self.config.trading_pair,
+            order_type=event.order_type,
+            trade_type=self.config.side,
+            price=quote / base if base > Decimal("0") else self.config.price,
+            amount=base,
+            creation_timestamp=event.timestamp,
+            initial_state=OrderState.FILLED,
+            leverage=self.config.leverage,
+            position=self.config.position_action,
+        )
+        order.executed_amount_base = base
+        order.executed_amount_quote = quote
+        return order
 
     def place_open_order(self):
         """
@@ -283,12 +313,12 @@ class OrderExecutor(ExecutorBase):
         Accounts for previously filled amounts so renewals only order the remaining quantity.
         """
         remaining = self.config.amount - self.executed_amount_base
-        if remaining <= Decimal("0"):
+        if self._is_complete(self.config.amount, self.executed_amount_base):
             self.logger().info(
                 f"Executor {self.config.id}: fully filled ({self.executed_amount_base}/{self.config.amount}). "
                 f"No new order needed."
             )
-            self._held_position_orders.extend([order.order.to_json() for order in self._partial_filled_orders])
+            self._held_position_orders.extend([self._order_json_safe(order) for order in self._partial_filled_orders])
             self.close_type = CloseType.POSITION_HOLD
             self.stop()
             return
@@ -316,6 +346,8 @@ class OrderExecutor(ExecutorBase):
                 position_action=self.config.position_action,
             )
         self._order = TrackedOrder(order_id=order_id)
+        # The connector needs a moment to confirm a new order: no warning about it until then.
+        self._last_warning_timestamp = self._strategy.current_timestamp
         self.logger().debug(
             f"Executor ID: {self.config.id} - Placing order {order_id} "
             f"(remaining: {remaining}, filled: {self.executed_amount_base}/{self.config.amount})"
@@ -413,6 +445,43 @@ class OrderExecutor(ExecutorBase):
         Process the order filled event.
         """
         self.update_tracked_order_with_order_id(event.order_id)
+        self._add_fill_the_order_missed(event)
+        self._keep_late_fill(event.order_id)
+
+    def _add_fill_the_order_missed(self, event: OrderFilledEvent):
+        """
+        The tracker updates the order before it reports a fill. For an order the tracker has
+        dropped, a connector can still find the fill in the trade history of the exchange. It
+        then only sends the event, so the fill has to be added here. The trade ID keeps the
+        same fill from being added twice.
+        """
+        for tracked in [self._order, *self._failed_orders, *self._canceled_orders, *self._partial_filled_orders]:
+            if tracked is not None and tracked.order_id == event.order_id and tracked.order is not None and \
+                    event.exchange_trade_id:
+                tracked.order.update_with_trade_update(TradeUpdate(
+                    trade_id=event.exchange_trade_id,
+                    client_order_id=tracked.order_id,
+                    exchange_order_id=tracked.order.exchange_order_id,
+                    trading_pair=event.trading_pair,
+                    fill_timestamp=event.timestamp,
+                    fill_price=event.price,
+                    fill_base_amount=event.amount,
+                    fill_quote_amount=event.amount * event.price,
+                    fee=event.trade_fee,
+                ))
+                return
+
+    def _keep_late_fill(self, order_id: str):
+        """
+        The connector can report a fill after the order it belongs to has failed or was
+        cancelled. That order then counts as partly filled, like one that closed with fills.
+        """
+        for closed_orders in (self._failed_orders, self._canceled_orders):
+            for tracked in closed_orders:
+                if tracked.order_id == order_id and tracked.executed_amount_base > Decimal("0"):
+                    closed_orders.remove(tracked)
+                    self._partial_filled_orders.append(tracked)
+                    return
 
     def process_order_completed_event(self, _, market, event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
         """
@@ -422,13 +491,34 @@ class OrderExecutor(ExecutorBase):
             return
         self.update_tracked_order_with_order_id(event.order_id)
         if self._order and self._order.order_id == event.order_id:
-            # Hold the completed order AND every earlier partial fill from renewals —
-            # the position store must see the executor's full exposure.
-            self._held_position_orders.append(self._order_json_safe(self._order))
-            self._held_position_orders.extend(
-                [self._order_json_safe(order) for order in self._partial_filled_orders])
-            self.close_type = CloseType.POSITION_HOLD
-            self.stop()
+            fee_is_unknown = self._order.order is None
+            if fee_is_unknown:
+                self._order.order = self._order_from_completion(event)
+            elif not self._is_finished():
+                # The tracker also calls an order complete that is only nearly so, even when it
+                # has just lost it. The rest can still fill (see _settle_dropped_order).
+                return
+            held_order = self._order_json_safe(self._order)
+            if fee_is_unknown:
+                self.logger().warning(
+                    f"Order {event.order_id} completed but the connector no longer has it. "
+                    f"Its amounts come from the event; its fee is not available."
+                )
+                # No fill is known, so the rebuilt order says zero. Zero would be a claim.
+                held_order.pop("cumulative_fee_paid_base", None)
+                held_order.pop("cumulative_fee_paid_quote", None)
+            self._hold_completed_order(held_order)
+
+    def _hold_completed_order(self, held_order: Dict):
+        """
+        Hold the completed order AND every earlier partial fill from renewals —
+        the position store must see the executor's full exposure.
+        """
+        self._held_position_orders.append(held_order)
+        self._held_position_orders.extend(
+            [self._order_json_safe(order) for order in self._partial_filled_orders])
+        self.close_type = CloseType.POSITION_HOLD
+        self.stop()
 
     def process_order_canceled_event(self, _, market: ConnectorBase, event: OrderCancelledEvent):
         """
@@ -450,25 +540,127 @@ class OrderExecutor(ExecutorBase):
         Process the order failed event.
         """
         if self._order and event.order_id == self._order.order_id:
-            # An order that failed AFTER partially filling carries real exposure:
-            # keep those fills in the partial list so they count toward
-            # executed_amount_base (sizing) and the terminal hold.
-            if self._order.executed_amount_base > Decimal("0"):
-                self._partial_filled_orders.append(self._order)
-            else:
-                self._failed_orders.append(self._order)
-            self._order = None
-            self._widen_slippage_if_that_was_it(event.order_id)
-            self.logger().error(f"Order failed {event.order_id}. Retrying {self._current_retries}/{self._max_retries}")
-            self._current_retries += 1
+            if self._order.order is None and \
+                    hasattr(self.connectors.get(self.config.connector_name), "_order_tracker"):
+                # It failed before its creation event. Attach it now, while the tracker still
+                # finds it, so that a fill reported later is seen.
+                self.update_tracked_order_with_order_id(event.order_id)
+            if not self._is_lost(event.order_id):
+                self._record_failed_order()
+
+    @property
+    def _exchange_order_tracker(self) -> Optional[ClientOrderTracker]:
+        """
+        The tracker of a connector that can lose an order it may find again. Gateway cannot: it
+        counts a miss only once the transaction can no longer land, and does not look at the
+        order again. There a lost order is a failed one.
+        """
+        connector = self.connectors.get(self.config.connector_name)
+        return None if isinstance(connector, GatewayBase) else getattr(connector, "_order_tracker", None)
+
+    def _is_lost(self, order_id: str) -> bool:
+        """
+        Whether the connector reported the order as failed only because it could not find it.
+
+        That is not a failure the exchange confirmed. The tracker keeps such an order among
+        its lost orders, where it can still fill, and the connector goes on cancelling and
+        polling it until the exchange has answered. The event is sent just before the order
+        joins the lost orders; at that moment only the number of misses tells.
+        """
+        tracker = self._exchange_order_tracker
+        return tracker is not None and (
+            order_id in tracker.lost_orders or
+            tracker._order_not_found_records.get(order_id, 0) > tracker.lost_order_count_limit)
+
+    def _is_finished(self) -> bool:
+        """
+        Whether nothing more of the current order can fill. InFlightOrder.is_filled does not say
+        so: it also answers yes, in any state, for an order that is only nearly complete.
+        """
+        order = self._order.order
+        return (order.current_state in (OrderState.CANCELED, OrderState.FILLED, OrderState.COMPLETED)
+                or (order.is_failure and not self._is_lost(self._order.order_id))
+                or self._is_complete(order.amount, order.executed_amount_base))
+
+    def _is_complete(self, amount: Decimal, executed_amount: Decimal) -> bool:
+        """
+        Whether the amount is executed, apart from a remainder that cannot fill because it is
+        smaller than the smallest quantity step of the trading rules.
+        """
+        missing = amount - executed_amount
+        if missing <= Decimal("0"):
+            return True
+        if executed_amount <= Decimal("0"):
+            return False
+        try:
+            rule = self.get_trading_rules(self.config.connector_name, self.config.trading_pair)
+            return missing < Decimal(rule.min_base_amount_increment)
+        except (AttributeError, KeyError, TypeError):
+            # Gateway has no trading rules, and some rules leave the step out.
+            return False
+
+    def _settle_dropped_order(self):
+        """
+        Go on once the connector no longer follows the current order.
+
+        The connector decides when an order is finished; the executor only reads its tracker
+        and waits (owner decision D2). The end of a tracked order comes with an event. A lost
+        order is dropped without one, and without the reason: cancelled, filled, or once more
+        not found. Its state still says failed, and it counts as one failed attempt with the
+        fills it has. An order that is lost, or whose state is unknown, is kept.
+        """
+        tracker = self._exchange_order_tracker
+        if self.is_closed or self._order is None or tracker is None:
+            return
+        order = self._order.order
+        if order is not None and self._order.order_id in tracker.active_orders:
+            return
+        if order is None or not self._is_finished():
+            if self.status == RunnableStatus.RUNNING:  # a shutdown has its own warning
+                self._repeat_warning(
+                    f"Executor {self.config.id} ({self.config.trading_pair} on {self.config.connector_name}): the "
+                    f"connector has not said whether order {self._order.order_id} is still live. Keeping it, "
+                    f"without a replacement, until the connector does or the bot stops."
+                )
+        elif order.is_cancelled:
+            self._record_cancelled_order()
+        elif order.is_failure and not self._is_complete(order.amount, order.executed_amount_base):
+            self._record_failed_order()
+        else:
+            self._hold_completed_order(self._order_json_safe(self._order))
+
+    def _record_failed_order(self):
+        order_id = self._order.order_id
+        self.logger().error(f"Order failed {order_id}. Retrying {self._current_retries}/{self._max_retries}")
+        # Count the failure before the order is cleared: a cleared order that was not
+        # counted would be replaced on the next tick without using up a retry.
+        self._current_retries += 1
+        # An order that failed AFTER partially filling carries real exposure:
+        # keep those fills in the partial list so they count toward
+        # executed_amount_base (sizing) and the terminal hold.
+        if self._order.executed_amount_base > Decimal("0"):
+            self._partial_filled_orders.append(self._order)
+        else:
+            self._failed_orders.append(self._order)
+        self._order = None
+        try:
+            self._widen_slippage_if_that_was_it(order_id)
+        except Exception:
+            # The ramp only tunes the next attempt; it must never decide whether the
+            # failure was handled.
+            self.logger().exception(
+                f"Could not check whether slippage caused the failure of order {order_id}. "
+                f"The next attempt keeps {self._slippage_pct}%."
+            )
 
     def _aggregate_fills(self):
         """Sum executed base/quote and quote fees across this executor's fill-bearing orders.
 
         The executor places one order at a time. ``self._order`` is retained on a full fill
         (``process_order_completed_event`` sets ``POSITION_HOLD`` without clearing it), and
-        ``self._partial_filled_orders`` holds orders cancelled after a partial fill. Cancelled
-        and failed orders carry no fills, so they are intentionally excluded.
+        ``self._partial_filled_orders`` holds orders that closed after a partial fill, or got one
+        reported later. The other cancelled and failed orders carry no fills, so they are
+        intentionally excluded.
         """
         tracked = []
         if self._order is not None:
@@ -525,20 +717,31 @@ class OrderExecutor(ExecutorBase):
         Stop after the retry budget, but never discard real exposure and never abandon
         an order that may still be live.
 
-        Fork rule: stop only while RUNNING and with no current order; an order that is
-        live or whose state is unknown keeps the executor (and its listeners) alive.
+        Fork rule: stop only while RUNNING and with no order left to resolve. An order
+        that is live or whose state is unknown keeps the executor (and its listeners)
+        alive. One the connector has closed as FILLED has nothing left to resolve: it is
+        exposure, and joins the hold. Only that state counts: is_filled also answers yes for
+        an order in an unknown state whose executed amount happens to reach its size.
         Upstream rule: retry exhaustion with partial fills terminates POSITION_HOLD
         carrying them; FAILED only when nothing filled.
+
+        This runs twice per tick: control_task calls it before it places an order, so no
+        order goes out after the limit, and ExecutorBase.control_loop calls it again
+        afterwards. The second call cannot stop an executor that has just placed an order,
+        nor change the close type of one that has already stopped.
         """
-        if self._current_retries > self._max_retries and self._order is None \
-                and self.status == RunnableStatus.RUNNING:
-            self._held_position_orders.extend(
-                [self._order_json_safe(order) for order in self._partial_filled_orders])
-            if self._held_position_orders:
-                self.close_type = CloseType.POSITION_HOLD
-            else:
-                self.close_type = CloseType.FAILED
-            self.stop()
+        if self._current_retries <= self._max_retries or self.status != RunnableStatus.RUNNING:
+            return
+        if self._order and (self._order.order is None or self._order.order.current_state != OrderState.FILLED):
+            return
+        filled_orders = [self._order] if self._order else []
+        filled_orders.extend(self._partial_filled_orders)
+        self._held_position_orders.extend([self._order_json_safe(order) for order in filled_orders])
+        if self._held_position_orders:
+            self.close_type = CloseType.POSITION_HOLD
+        else:
+            self.close_type = CloseType.FAILED
+        self.stop()
 
     def get_custom_info(self) -> Dict:
         """
