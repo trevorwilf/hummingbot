@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from abc import ABC
+from typing import Optional
 
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.logger import HummingbotLogger
@@ -29,6 +30,10 @@ class RunnableBase(ABC):
         self.update_interval = update_interval
         self._status: RunnableStatus = RunnableStatus.NOT_STARTED
         self.terminated = asyncio.Event()
+        # The control loop that was started last, so that a stop can wait for its end
+        self.control_loop_task: Optional[asyncio.Task] = None
+        # Whoever stops the component sets this to call on_stop() itself, some time after the control loop has ended
+        self.is_on_stop_deferred: bool = False
 
     @property
     def status(self):
@@ -47,7 +52,7 @@ class RunnableBase(ABC):
         if self._status == RunnableStatus.NOT_STARTED:
             self.terminated.clear()
             self._status = RunnableStatus.RUNNING
-            safe_ensure_future(self.control_loop())
+            self.control_loop_task = safe_ensure_future(self.control_loop())
 
     def stop(self):
         """
@@ -71,7 +76,8 @@ class RunnableBase(ABC):
                 self.logger().error(e, exc_info=True)
             finally:
                 await asyncio.sleep(self.update_interval)
-        self.on_stop()
+        if not self.is_on_stop_deferred:
+            self.on_stop()
 
     def on_stop(self):
         """

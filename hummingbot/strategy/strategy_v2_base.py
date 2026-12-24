@@ -4,6 +4,7 @@ import importlib
 import inspect
 import logging
 import os
+import time
 from decimal import Decimal
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -15,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 from hummingbot.client import settings
 from hummingbot.client.config.config_data_types import BaseClientModel
 from hummingbot.client.ui.interface_utils import format_df_for_printout
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.utils import split_hb_trading_pair
@@ -22,6 +24,7 @@ from hummingbot.core.clock import Clock
 from hummingbot.core.data_type.common import MarketDict, PositionMode, PriceType, TradeType
 from hummingbot.core.data_type.limit_order import LimitOrder
 from hummingbot.core.event.events import OrderType, PositionAction
+from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.exceptions import InvalidController
@@ -233,6 +236,10 @@ class StrategyV2Base(StrategyPyBase):
     _last_config_update_ts: float = 0
     closed_executors_buffer: int = 100
     max_executors_close_attempts: int = 10
+    # How many seconds a stop waits for the control loops of all controllers to end, and once more after cancelling them
+    controller_stop_timeout: float = 5.0
+    # How many seconds a stop waits for the trades of orders that have just ended. The order tracker waits as long.
+    late_fills_timeout: float = 5.0
     config_update_interval: int = 10
 
     @classmethod
@@ -322,6 +329,10 @@ class StrategyV2Base(StrategyPyBase):
         self.controller_reports: Dict[str, Dict] = {}
         self.market_data_provider = MarketDataProvider(connectors)
         self._is_stop_triggered = False
+        # The executors that a stop has found, by controller ID
+        self._stopped_executors: Dict[str, List] = {}
+        # How each controller has booked its last fills, by controller ID (see ControllerBase.finish)
+        self.controller_bookings: Dict[str, Dict[str, Any]] = {}
         self.mqtt_enabled = False
         self._pub: Optional[ETopicPublisher] = None
 
@@ -434,16 +445,21 @@ class StrategyV2Base(StrategyPyBase):
 
     async def on_stop(self):
         """
-        Called when the strategy is stopped. Shuts down controllers, executors, and market data provider.
+        Called when the strategy is stopped. Every step relies on the ones before it:
+
+        1. From the first moment on, no new action is carried out.
+        2. The control loop of every controller ends.
+        3. The executors stop, and their orders are cancelled.
+        4. Every controller gets the final information about its executors, and books what they have filled.
+        5. Only then does the market data provider stop, because the booking reads the wallet and the clock with it.
+
+        A stop can be interrupted before it has finished. The next one calls this again, and it does what is left.
         """
         self._is_stop_triggered = True
-
-        # Stop controllers FIRST to prevent new executor actions
-        for controller in self.controllers.values():
-            controller.stop()
-
         if self.listen_to_executor_actions_task:
             self.listen_to_executor_actions_task.cancel()
+
+        await self._end_control_loops()
 
         # Executors may still need to place position-closing orders during shutdown.
         # A clock/strategy teardown racing with this coroutine can remove StrategyBase's
@@ -460,12 +476,128 @@ class StrategyV2Base(StrategyPyBase):
                 "Restoring market registrations required to close active executors during shutdown.")
             self.add_markets(missing_markets)
 
-        await self.executor_orchestrator.stop(self.max_executors_close_attempts)
+        # The orchestrator lets go of all executors at the end of its stop, and the controllers still need them.
+        for controller_id, executors in self.executor_orchestrator.active_executors.items():
+            stopped = self._stopped_executors.setdefault(controller_id, [])
+            stopped.extend([executor for executor in executors if executor not in stopped])
+        try:
+            await self.executor_orchestrator.stop(self.max_executors_close_attempts)
+        except Exception:  # nobody calls this again after an error, only after an interruption
+            self._finish_controllers()
+            raise
+        try:
+            await self._wait_for_late_fills()
+        finally:  # an interruption may be the end, and there is nothing left to do but to book
+            self._finish_controllers()
+
         self.market_data_provider.stop()
         self.executor_orchestrator.store_all_executors()
         if self.mqtt_enabled:
             self._pub({controller_id: {} for controller_id in self.controllers.keys()})
             self._pub = None
+
+    async def _end_control_loops(self):
+        """
+        Stop every controller, and wait until its control loop has ended. That takes up to one update interval. A loop
+        that takes too long is cancelled, so that it does nothing any more while the last fills are booked. None of them
+        calls on_stop(), because _finish_controllers does.
+        """
+        tasks: Dict[asyncio.Future, str] = {}
+        for controller_id, controller in list(self.controllers.items()):
+            controller.is_on_stop_deferred = True
+            try:
+                stopping = controller.stop()
+                if asyncio.iscoroutine(stopping):  # a controller can override it with a coroutine
+                    tasks[safe_ensure_future(stopping)] = controller_id
+            except Exception:
+                self.logger().error(f"Error stopping controller {controller_id}.", exc_info=True)
+            if isinstance(controller.control_loop_task, asyncio.Task):
+                tasks[controller.control_loop_task] = controller_id
+        if not tasks:
+            return
+        _, running = await asyncio.wait(set(tasks), timeout=self.controller_stop_timeout)
+        if running:
+            self.logger().warning(
+                f"The control loops of these controllers did not end in time and are cancelled: "
+                f"{sorted({tasks[task] for task in running})}")
+            for task in running:
+                task.cancel()
+            _, running = await asyncio.wait(running, timeout=self.controller_stop_timeout)
+        if running:
+            self.logger().error(
+                f"The control loops of these controllers are still running, and the stop goes on without them: "
+                f"{sorted({tasks[task] for task in running})}")
+
+    async def _wait_for_late_fills(self):
+        """
+        An exchange can confirm a cancellation before it reports the last trade of that order. The order tracker still
+        takes such a trade, and a controller that keeps books has to see it. An executor that was stopped by force has
+        only just asked for the cancellation once more.
+        """
+        if not any(controller.keeps_books for controller in self.controllers.values()):
+            return
+        deadline = time.monotonic() + self.late_fills_timeout
+        while self._can_get_late_fills() and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+
+    def _can_get_late_fills(self) -> bool:
+        """True if an order is open, or has ended a moment ago, was not rejected and did not fill completely."""
+        for connector in self.connectors.values():
+            tracker = getattr(connector, "_order_tracker", None)
+            if isinstance(tracker, ClientOrderTracker) and (tracker.active_orders or any(
+                    not order.is_failure and order.executed_amount_base < order.amount
+                    for order in tracker.cached_orders.values())):
+                return True
+        return False
+
+    def _finish_controllers(self):
+        """
+        Hand the final information about its executors to every controller, and let it book what they have filled. This
+        happens once for each of them. Whatever goes wrong with one does not concern the others, and is in its result.
+        """
+        for controller_id, controller in list(self.controllers.items()):
+            if controller_id in self.controller_bookings:
+                continue
+            executors_info, unresolved_orders, errors = [], [], []
+            for executor in self._stopped_executors.get(controller_id, []):
+                try:
+                    executor._attach_missed_orders()  # it also takes note of a fill that came after the executor ended
+                    unresolved_orders.extend(self._orders_left_open(executor))
+                    executors_info.append(executor.executor_info)
+                except Exception as e:
+                    self.logger().error(
+                        f"What executor {executor.config.id} of controller {controller_id} has filled cannot be read.",
+                        exc_info=True)
+                    if controller.keeps_books:
+                        errors.append(f"executor {executor.config.id} cannot be read: {e!r}")
+            try:
+                booking = controller.finish(executors_info, unresolved_orders)
+            except Exception as e:
+                self.logger().error(f"The last step of controller {controller_id} has failed.", exc_info=True)
+                errors.append(repr(e))
+                booking = {"reason": None, "unresolved_orders": unresolved_orders}
+            if errors:
+                if booking["reason"]:
+                    errors.append(booking["reason"])
+                booking = {**booking, "result": "failed", "reason": "; ".join(errors)}
+            self.controller_bookings[controller_id] = booking
+
+    @staticmethod
+    def _orders_left_open(executor) -> List[Dict[str, str]]:
+        """The orders of an executor that can still fill, each with what is known to have filled of it."""
+        order = getattr(executor, "_order", None)  # the one order that an order executor has at a time
+        left_open = []
+        for tracked in executor._current_orders if order is None else [order]:
+            if not executor._is_finished(tracked):
+                known = executor._with_event_fills(tracked)
+                left_open.append({
+                    "connector": executor.config.connector_name,
+                    "order_id": tracked.order_id,
+                    "executor_id": executor.config.id,
+                    "filled_base": str(known.executed_amount_base),
+                    "filled_quote": str(known.executed_amount_quote),
+                })
+        return left_open
 
     def buy(self,
             connector_name: str,

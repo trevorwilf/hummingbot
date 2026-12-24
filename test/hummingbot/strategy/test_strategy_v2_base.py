@@ -206,6 +206,34 @@ class TestStrategyV2Base(IsolatedAsyncioWrapperTestCase):
             self.strategy.max_executors_close_attempts)
         self.assertIn(self.connector, self.strategy.active_markets)
 
+    async def test_on_stop_finishes_the_controllers_although_the_orchestrator_raises(self):
+        self.strategy.executor_orchestrator.active_executors = {}
+        self.strategy.executor_orchestrator.stop = AsyncMock(side_effect=RuntimeError("not now"))
+
+        with self.assertRaisesRegex(RuntimeError, "not now"):
+            await self.strategy.on_stop()
+
+        for controller in self.strategy.controllers.values():
+            controller.finish.assert_called_once_with([], [])
+
+    @patch.object(StrategyV2Base, "update_controllers_configs")
+    @patch.object(StrategyV2Base, "update_executors_info")
+    @patch.object(StrategyV2Base, "determine_executor_actions", return_value=[])
+    async def test_a_tick_during_the_stop_proposes_no_actions(self, determine_executor_actions, *_):
+        self.strategy._wallet_balances_seeded = True
+        self.strategy.on_tick()
+        determine_executor_actions.assert_called_once_with()
+
+        async def tick(*_):
+            self.strategy.on_tick()
+
+        self.strategy.executor_orchestrator.stop = AsyncMock(side_effect=tick)
+
+        await self.strategy.on_stop()
+
+        self.strategy.executor_orchestrator.stop.assert_awaited_once()
+        determine_executor_actions.assert_called_once_with()
+
     def test_parse_markets_str_valid(self):
         test_input = "binance.JASMY-USDT,RLC-USDT:kucoin.BTC-USDT"
         expected_output = {

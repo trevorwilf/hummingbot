@@ -66,7 +66,9 @@ class StopRecord:
     in_flight_orders: List[Dict[str, str]] = field(default_factory=list)
     # The connectors that did not say which orders they track when they were asked last, so there can be more orders
     unread_connectors: FrozenSet[str] = frozenset()
-    # For HB-4.3: the result of the last booking, by controller ID
+    # How each controller has booked its last fills, by controller ID. The result is "booked", "nothing_to_book", or
+    # "failed" with a reason. unresolved_orders are those that could still be open at that moment. What they have filled
+    # since then is not in the books, also if the stop has cancelled them after all.
     bookings: Dict[str, Any] = field(default_factory=dict)
     # What went wrong, by the step in which it did
     errors: Dict[str, str] = field(default_factory=dict)
@@ -833,8 +835,11 @@ class TradingCore:
         """
         # Handle V2 strategy specific cleanup first
         if self.strategy and isinstance(self.strategy, StrategyV2Base):
-            with self._required_step("The stop hook of the strategy"):
-                await self.strategy.on_stop()
+            try:
+                with self._required_step("The stop hook of the strategy"):
+                    await self.strategy.on_stop()
+            finally:  # the controllers have booked by then, also if the hook is interrupted soon after
+                self._note_bookings()
 
         # Stop strategy if running. If its start did not finish, it can be on the clock already, so it counts as running.
         self._strategy_running = self._strategy_running or self.strategy is not None
@@ -844,6 +849,18 @@ class TradingCore:
                 "Stopping the strategy", None if is_stopped else "failed, see the log", is_required=True)
 
         return True if skip_order_cancellation else await self.cancel_outstanding_orders()
+
+    def _note_bookings(self):
+        """
+        Put into the record how every controller has booked its last fills. One that failed is an error that the user has
+        to know, but another stop could not repair it, so the stop is complete without it.
+        """
+        bookings = getattr(self.strategy, "controller_bookings", None) or {}
+        self.stop_record.bookings = dict(bookings)
+        for controller_id, booking in bookings.items():
+            self.stop_record.note(
+                f"Booking the last fills of {controller_id}",
+                booking["reason"] if booking["result"] == "failed" else None)
 
     async def close_down(self):
         """

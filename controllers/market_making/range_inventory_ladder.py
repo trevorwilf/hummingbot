@@ -1700,6 +1700,9 @@ class RangeInventoryLadderController(ControllerBase):
       structured JSONL events keep full granularity.
     """
 
+    # The stop of the bot waits a moment for late fills, and on_stop() books them.
+    keeps_books = True
+
     STATE_SCHEMA_VERSION = 10
     SUPPORTED_STATE_SCHEMA_VERSIONS = {6, 7, 8, 9, 10}
     STATE_MAX_FUTURE_SKEW_SECONDS = Decimal("86400")  # 1 day
@@ -1767,6 +1770,7 @@ class RangeInventoryLadderController(ControllerBase):
         # until the next successful save clears it. Existing resting orders are never touched.
         self._accounting_degraded: bool = False
         self._state_io_failures: int = 0
+        self._last_state_error: str = ""  # why the last commit that failed did so
 
         # Same-pair orders present in the connector but absent from this controller's live
         # executors are an ownership break, not spare wallet inventory. This is the exact
@@ -2776,6 +2780,19 @@ class RangeInventoryLadderController(ControllerBase):
         self._carried_prune_drift_quote_cum = self._d(
             self._state.get("carried_prune_drift_quote_cum"), "0"
         )
+        self._report_orders_left_open()
+
+    def _report_orders_left_open(self) -> None:
+        """Name the orders that the last stop of the bot could not resolve, with what was booked of
+        them. The state keeps them until the bot stops again. Nothing is booked or queried here."""
+        orders = self._state.get("unresolved_orders")
+        if not orders:
+            return
+        self.logger().warning(
+            f"{self.config.id}: these orders could still be open when the bot was stopped last. What they "
+            f"have filled after that is not in the ledger: {orders!r}"
+        )
+        self._emit_structured("range_ladder_orders_left_open", orders=orders)
 
     def _ensure_state_owner_marker(self):
         """First-save sidecar `<state>.owner` marker (controller id + PID + start timestamp).
@@ -2890,6 +2907,7 @@ class RangeInventoryLadderController(ControllerBase):
         except Exception as exc:
             self._state_io_failures += 1
             self._accounting_degraded = True
+            self._last_state_error = repr(exc)
             self.logger().error(
                 f"{self.config.id}: state commit FAILED ({reason}); the in-memory ledger is left "
                 f"UNCHANGED and new orders are suppressed until the next durable save "
@@ -4246,14 +4264,20 @@ class RangeInventoryLadderController(ControllerBase):
 
         return fee_in_quote, alt_fees
 
-    def _sample_order_execution(self, executor: ExecutorInfo, quote_asset: str, base_asset: str):
+    def _sample_order_execution(self, executor: ExecutorInfo, quote_asset: str, base_asset: str,
+                                is_final: bool = False):
         """Sample one of OUR orders' CUMULATIVE executed figures, source-robust.
 
         Returns (exec_base, exec_quote, exec_fees_quote, alt_fees). These are cumulative
         totals (not increments); the booking loop diffs them against the persisted progress.
+
+        is_final: the executor has ended and its own totals are final. They cover every order that
+        it has had, while the connector may still track the last of them, so they come first.
         """
-        order = self._get_executor_in_flight_order(executor)
         info = getattr(executor, "custom_info", {}) or {}
+        order = None
+        if not is_final or info.get("filled_amount_base") is None:
+            order = self._get_executor_in_flight_order(executor)
         order_price = self._d(getattr(executor.config, "price", "0") or "0")
 
         # exec_base: in-flight executed_amount_base -> custom_info.filled_amount_base
@@ -4401,7 +4425,36 @@ class RangeInventoryLadderController(ControllerBase):
                 mutations[ts_key] = float(now)
         return mutations
 
-    def _book_fills_from_orders(self):
+    def _orders_left_open(self, progress: Any) -> List[Dict[str, str]]:
+        """The orders that the stop of the bot could not resolve, each with what `progress` (see
+        booked_fill_progress) has of its executor."""
+        progress = progress if isinstance(progress, dict) else {}
+        orders = []
+        for order in self.unresolved_orders:
+            entry = progress.get(order["executor_id"]) or {}
+            orders.append({**order, **{f"booked_{key}": str(entry.get(key, "0"))
+                                       for key in ("base", "quote", "fees")}})
+        return orders
+
+    def _write_purse_at_last(self) -> Optional[str]:
+        """The last chance of this run to write what the purse journal lacks. Returns why it still
+        lacks something, or None if it is complete."""
+        # An entry that the journal has refused is lost, and a clean pass of _ensure_purse forgets it.
+        refused = self._purse_degraded_reason in ("purse_append_failed", "purse_rollup_failed")
+
+        def is_incomplete() -> bool:
+            return bool(self._purse_pending_records) or self._purse_pending_rollup is not None or (
+                self._purse is not None and self._purse.loaded and self._purse.dirty)
+
+        reason = self._purse_degraded_reason
+        if is_incomplete() and self._purse_last_ref_price > Decimal("0"):
+            self._ensure_purse(self._purse_last_ref_price)
+            reason = self._purse_degraded_reason or reason
+        if refused or is_incomplete():
+            return f"the purse journal lacks what was booked last ({reason or 'it is not available'})"
+        return None
+
+    def _book_fills_from_orders(self, is_final: bool = False):
         """v13 Part A: robust per-order incremental fill booking.
 
         Book each of OUR OWN orders' CUMULATIVE executed amounts (sampled every cycle) into
@@ -4413,6 +4466,10 @@ class RangeInventoryLadderController(ControllerBase):
         OPTIONAL key -- no schema bump). Monotonic guards mean a momentary 0/missing read never
         un-books. A closing executor gets a final sampling pass before its progress entry is
         pruned (so the map never grows unbounded).
+
+        is_final: the bot is being stopped and every executor has ended. The orders that could not
+        be resolved are then kept in the same commit under "unresolved_orders" (OPTIONAL as well),
+        in place of those of the stop before.
         """
         if not self._state.get("initialized"):
             return
@@ -4491,7 +4548,7 @@ class RangeInventoryLadderController(ControllerBase):
             side = getattr(executor.config, "side", None)
 
             exec_base, exec_quote, exec_fees, alt_fees = self._sample_order_execution(
-                executor, quote_asset, base_asset
+                executor, quote_asset, base_asset, is_final
             )
 
             entry = progress.get(eid) or {}
@@ -4642,7 +4699,13 @@ class RangeInventoryLadderController(ControllerBase):
         for eid in pruned_ids:
             del progress[eid]
 
-        if changed or pruned_ids or reseed_priming or offset_dirty or uncommitted_lost:
+        left_open = self._orders_left_open(progress) if is_final else []
+        is_left_open_new = is_final and left_open != (self._state.get("unresolved_orders") or [])
+        # Nothing comes after the final pass, so it also tries a commit again that has failed before.
+        is_last_try = is_final and self._accounting_degraded
+
+        if (changed or pruned_ids or reseed_priming or offset_dirty or uncommitted_lost
+                or is_left_open_new or is_last_try):
             # Keep the legacy cumulative marker unchanged for retirement of durable progress.
             # Only an observed, uncommitted delta establishes a quantifiable loss. Persist that
             # addition in the same commit as the prune so it survives restart exactly once.
@@ -4664,6 +4727,8 @@ class RangeInventoryLadderController(ControllerBase):
             }
             if uncommitted_lost:
                 booking_mutations["carried_prune_drift_quote_cum"] = str(new_carried_cum)
+            if is_left_open_new:
+                booking_mutations["unresolved_orders"] = left_open
             committed = self._commit_state(booking_mutations, reason="fill_booking")
             if not committed:
                 # Degraded: owned_*/progress/offsets and _reseed_just_applied stay at their prior
@@ -4826,7 +4891,13 @@ class RangeInventoryLadderController(ControllerBase):
         This pass books trailing fills from the last-known executors_info and flushes the purse --
         it ONLY books (state commit + purse rollup); it proposes NO executor actions (the loop is
         already gone). Fail-safe: it never raises out of the stop hook, so a booking/IO error can
-        never wedge shutdown; an unbooked trailing fill is caught on resume by checkpoint drift."""
+        never wedge shutdown; an unbooked trailing fill is caught on resume by checkpoint drift.
+
+        When the BOT stops, finish() calls this instead, once every executor has ended, with their
+        final executors_info and the orders that could not be resolved. final_booking then says how
+        it went: a state or a purse that could not be written is a failure, with the reason."""
+        is_final = self.unresolved_orders is not None
+        failures: List[str] = []
         try:
             super().on_stop()
         except Exception:
@@ -4835,7 +4906,11 @@ class RangeInventoryLadderController(ControllerBase):
             if not self._state.get("initialized"):
                 return
             self._emit_structured("range_ladder_stop_book_pass_started")
-            self._book_fills_from_orders()
+            self._book_fills_from_orders(is_final)
+            if is_final and self._accounting_degraded:
+                self._book_fills_from_orders(is_final)  # there is no next cycle that would try again
+            if is_final and self._accounting_degraded:
+                failures.append(f"the state could not be written ({self._last_state_error})")
             # hbpurse P5 (CDX-R05): a stop-path drift reanchor already gets its per-event checkpoint
             # inside _purse_append_record; drain any DEFERRED checkpoint intent (a strict wallet read
             # that failed mid-pass) before the final save so the stop observation is not dropped.
@@ -4848,16 +4923,33 @@ class RangeInventoryLadderController(ControllerBase):
             if self._purse is not None and self._purse.loaded and self._purse.dirty \
                     and not self._purse_degraded:
                 self._purse_try_save()
+            if is_final:
+                purse_failure = self._write_purse_at_last()
+                if purse_failure is not None:
+                    failures.append(purse_failure)
             self._emit_structured(
                 "range_ladder_stop_book_pass_complete",
                 owned_quote=str(self._d(self._state.get("owned_quote"), "0")),
                 owned_base=str(self._d(self._state.get("owned_base"), "0")),
                 purse_degraded=self._purse_degraded,
             )
-        except Exception:
+        except Exception as e:
             self.logger().error(
                 f"{self.config.id}: stop-path final booking pass failed", exc_info=True
             )
+            failures.append(repr(e))
+        if is_final:
+            has_booked = self._booked_buy_fill_this_cycle or self._booked_sell_fill_this_cycle
+            self.final_booking = {
+                "result": "failed" if failures else "booked" if has_booked else "nothing_to_book",
+                "reason": "; ".join(failures) or None,
+                "unresolved_orders": self._orders_left_open(self._state.get("booked_fill_progress")),
+            }
+            if self.unresolved_orders:
+                self.logger().warning(
+                    f"{self.config.id}: these orders can still be open, and the bot has stopped. What they "
+                    f"fill from now on is not in the ledger: {self.final_booking['unresolved_orders']!r}"
+                )
 
     def _update_ledger_from_completed_executors(self):
         """Deprecated v12 name; thin alias for the v13 per-order booking. Kept so any external

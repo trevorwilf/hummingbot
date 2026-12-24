@@ -3,7 +3,7 @@ import importlib
 import inspect
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from pydantic import ConfigDict, Field, field_validator
 
@@ -214,10 +214,16 @@ class ControllerBase(RunnableBase):
     )
     """
 
+    # Whether on_stop() books fills. The strategy then waits a moment for late ones before it calls finish().
+    keeps_books: bool = False
+
     def __init__(self, config: ControllerConfigBase, market_data_provider: MarketDataProvider,
                  actions_queue: asyncio.Queue, update_interval: float = 1.0):
         super().__init__(update_interval=update_interval)
         self.config = config
+        # Both are set by finish(). As long as unresolved_orders is None, the bot itself is not being stopped.
+        self.unresolved_orders: Optional[List[Dict[str, str]]] = None
+        self.final_booking: Dict[str, Any] = {}
         self.executors_info: List[ExecutorInfo] = []
         self.positions_held: List[PositionSummary] = []
         self.performance_report: Optional[PerformanceReport] = None
@@ -236,8 +242,29 @@ class ControllerBase(RunnableBase):
             self.terminated.clear()
             self._status = RunnableStatus.RUNNING
             self.executors_update_event.set()
-            safe_ensure_future(self.control_loop())
+            self.control_loop_task = safe_ensure_future(self.control_loop())
         self.initialize_candles()
+
+    def finish(self, executors_info: List[ExecutorInfo], unresolved_orders: List[Dict[str, str]]) -> Dict[str, Any]:
+        """
+        The end of the controller when the bot stops. The strategy calls this once, whichever way the control loop has
+        ended: after every executor has stopped, and as long as the market data provider still works. on_stop() is the
+        hook for it. One that books fills replaces final_booking.
+
+        A controller that is stopped while the bot runs, for example by its kill switch, can be started again. Its
+        control loop calls on_stop() then, as it always did, and this still follows when the bot stops.
+
+        :param executors_info: The executors with everything they have filled, also those that were stopped by force.
+        :param unresolved_orders: The orders that can still be open, by connector, order_id and executor_id, each with
+            what is known to have filled of it: filled_base and filled_quote.
+        :return: For the record of the stop: the result, which is "booked", "nothing_to_book" or "failed", the reason
+            if it has failed, and the unresolved orders.
+        """
+        self.executors_info = executors_info
+        self.unresolved_orders = unresolved_orders
+        self.final_booking = {"result": "nothing_to_book", "reason": None, "unresolved_orders": unresolved_orders}
+        self.on_stop()
+        return self.final_booking
 
     def set_startup_gate(self, gate: asyncio.Event):
         self._startup_gate = gate

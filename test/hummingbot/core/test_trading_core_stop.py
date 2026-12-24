@@ -1404,6 +1404,29 @@ class TradingCoreStopTests(IsolatedAsyncioWrapperTestCase):
         with self.start_that():
             self.assertTrue(await self.core.start_strategy("a_strategy"))
 
+    async def test_the_record_says_how_each_controller_has_booked_its_last_fills(self):
+        """HB-4.3. Another stop could not repair a booking that failed, so the stop is complete with that error."""
+        bookings = {
+            "ladder": {"result": "failed", "reason": "the disk is full", "unresolved_orders": []},
+            "other": {"result": "nothing_to_book", "reason": None, "unresolved_orders": []},
+        }
+        error = "Booking the last fills of ladder: the disk is full"
+        for does_the_hook_raise, errors in (
+                (False, [error]),
+                (True, ["The stop hook of the strategy: RuntimeError('no hook')", error]),
+        ):
+            with self.subTest(does_the_hook_raise=does_the_hook_raise):
+                self.start_bot()
+                self.strategy.controller_bookings = bookings
+                if does_the_hook_raise:
+                    self.strategy.on_stop.side_effect = RuntimeError("no hook")
+
+                self.assertEqual(not does_the_hook_raise, await self.core.shutdown())
+
+                self.assertEqual(
+                    fields(stop_complete=not does_the_hook_raise, bookings=bookings, errors=errors),
+                    self.core.stop_record.to_dict())
+
     async def test_a_stop_is_not_complete_if_the_strategy_or_the_clock_did_not_stop(self):
         """Another stop makes up for it. Before that, a start is refused."""
         def refuse_the_strategy(iterator):
