@@ -28,8 +28,8 @@ class LimitOrderUnitTest(unittest.TestCase):
         self.assertEqual(-1, order.age())
 
     def test_order_creation_with_all_values(self):
-        # Use fixed timestamps that fit in C long (32-bit on Windows).
-        # creation_timestamp is in microseconds; use small values to avoid overflow.
+        # Use fixed timestamps. creation_timestamp is in microseconds.
+        # A real, present-day value is covered in test/upgrade/test_limit_order_timestamp.py.
         created = 1_000_000_000  # 1000 seconds in microseconds
         end_time_now = created + int(100 * 1e6)  # 100 seconds later
         order = LimitOrder(client_order_id="HBOT_1",
@@ -54,7 +54,7 @@ class LimitOrderUnitTest(unittest.TestCase):
         self.assertEqual(-1, order.age_til(end_time))
 
     def test_to_pandas(self):
-        # Use a timestamp that fits in C long (32-bit on Windows, max ~2.1 billion)
+        # Use a fixed timestamp
         created = 1_000_000_000  # 1000 seconds in microseconds
         now_ts = created + int(100 * 1e6)
         self.maxDiff = None

@@ -13,7 +13,7 @@ class LimitOrder {
     PyObject *price;
     PyObject *quantity;
     PyObject *filledQuantity;
-    long creationTimestamp;
+    long long creationTimestamp;
     short int status;
     std::string position;
 
@@ -34,7 +34,7 @@ class LimitOrder {
                    PyObject *price,
                    PyObject *quantity,
                    PyObject *filledQuantity,
-                   long creationTimestamp,
+                   long long creationTimestamp,
                    short int status,
                    std::string position);
         ~LimitOrder();
@@ -50,7 +50,7 @@ class LimitOrder {
         PyObject *getPrice() const;
         PyObject *getQuantity() const;
         PyObject *getFilledQuantity() const;
-        long getCreationTimestamp() const;
+        long long getCreationTimestamp() const;
         short int getStatus() const;
         std::string getPosition() const;
 };

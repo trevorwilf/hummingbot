@@ -38,9 +38,12 @@ upstream v2.18.0, and the staged merge. A test that fails on the merge is:
 
 ## Quarantined tests by phase
 
+The labels HB-1.2 and HB-1.3 in this file and in `test/upgrade_quarantine.txt` are one behind the task brief: the
+brief clears the retired controllers in HB-1.3 and the fee conversion in HB-1.4. The 46 tests first listed here as
+HB-1.1 were cleared by the brief's HB-1.2; see "Cleared tests" below.
+
 | Phase | Clears | Pre-existing at fork tip | Fails in upstream alone | New in the merge | Total |
 |---|---|---|---|---|---|
-| HB-1.1 | Build and test configuration | 45 | 1 | 0 | 46 |
 | HB-1.2 | Retired controllers and carried fixes | 0 | 0 | 34 | 34 |
 | HB-1.3 | Fee conversion and fill recording | 0 | 0 | 1 | 1 |
 | HB-2.1 | Rate lookup contract | 0 | 0 | 4 | 4 |
@@ -49,7 +52,7 @@ upstream v2.18.0, and the staged merge. A test that fails on the merge is:
 | HB-3.1 | PositionExecutor | 0 | 0 | 5 | 5 |
 | HB-3.2 | Grid, DCA, XEMM, arbitrage, simulator | 0 | 0 | 4 | 4 |
 | HB-3.3 | Orchestrator and strategy base | 0 | 0 | 3 | 3 |
-| **All** | | 45 | 1 | 59 | 105 |
+| **All** | | 0 | 0 | 59 | 59 |
 
 ## Not run by the gate at all
 
@@ -67,11 +70,23 @@ upstream v2.18.0, and the staged merge. A test that fails on the merge is:
 - HB-3.1: upstream now rejects a zero stop loss, take profit or trailing stop when the config is built. The fork's controllers lift a zero barrier to a floor afterwards. Decide where the floor belongs so that a zero can neither be traded with nor stop a controller from starting.
 - HB-1.3: a flat fee whose conversion rate is missing raises in the merged lookup. The invariant is that such a fee is recorded as unavailable, never as zero, and that recording the fill does not fail.
 - HB-2.2: the tests in `TestShutdownWithAnIndeterminateOrder` describe upstream's executor-level forced stop, which owner decision D2 removes. They are to be rewritten to the owner's rule at the orchestrator level, not satisfied.
-- HB-1.1: the NonKYC failures come from tests that call `asyncio.get_event_loop()` after an earlier test closed the loop. They test real connector behaviour and must be repaired, not retired.
+- HB-2.1: the cross-exchange market making strategy checks once, in `tick`, that both conversion rates exist before it starts to trade. The sizing and hedging methods that run afterwards use the rate without a check, so a rate that later becomes unavailable raises a `TypeError` there. That is left to the phase that handles the rate lookup callers.
 
-## Full list
+## Cleared tests
 
-### HB-1.1 Build and test configuration
+These tests have left `test/upgrade_quarantine.txt`. The rows keep the failure as it was on the staged merge.
+
+### Cleared by the brief's HB-1.2, tests that already failed before the merge (46)
+
+No test was retired, skipped or loosened, and none is left for the Linux image alone.
+
+| Cause | Tests | What was changed |
+|---|---|---|
+| `hummingbot/core/cpp/LimitOrder.h` and `LimitOrder.cpp` declared the order creation time as `long`, which is 32 bits with Microsoft's compiler, while `LimitOrder.pxd` says `long long`. The microsecond time was cut, so every order looked decades old and was cancelled at once. | 25: `pure_market_making` (20), `avellaneda_market_making` (2), `liquidity_mining` (1), `perpetual_market_making` (1), `test_order_age` (1) | The code: `long long` in the member, the constructor and the getter. `long` is already 64 bits on Linux, so the bot is unaffected. The other time values under `hummingbot/core/cpp/` are `double`. |
+| The tests used the shared event loop after an earlier test had closed it. | 18: NonKYC | The tests: each one runs on its own loop (`LocalTestEventLoopWrapperTestCase`). Every assertion is kept and no connector code changed. |
+| The expected log line did not list the three fields the fork added to `OrderUpdate` (`exchange_timestamp_ms`, `received_timestamp_ms`, `source_channel`), which are part of its printed text. | 1: `test_update_order_status_when_failed` (Binance) | The test: it expects the full text, as the Kraken and MEXC tests already do. |
+| The config leaves `conversion_rate_mode` at its default, the rate oracle, and the test never gave the oracle an ETH-WETH price. The oracle answers `None` for an unknown pair. The strategy does not trade until it has the rates (`tick`), but the test calls the sizing methods directly. | 1: `test_price_and_size_limit_calculation_with_slippage_buffer` | The test: it puts the 1 ETH = 1 WETH rate its expected values assume into an oracle of its own. |
+| The test puts a folder of stand-in tools on the script's search path and asked `cygpath` for the folder's name. In the gate `cygpath` answered `/cygdrive/c/...`, which the bash that runs the script could not open, so no tool was found and the script printed `hash-unavailable`. Why the two disagree was not established. | 1: `test_provenance_falls_back_to_md5_when_sha256sum_unavailable` | The test: it asks that same bash for the folder's name, and now also checks that the stand-in tools are found and that the script prints no error. The stack files are unchanged. |
 
 | Test | Class | Why | First line of the failure |
 |---|---|---|---|
@@ -121,6 +136,8 @@ upstream v2.18.0, and the staged merge. A test that fails on the merge is:
 | `test/hummingbot/strategy/pure_market_making/test_pmm_take_if_cross.py::PureMMTakeIfCrossUnitTest::test_strategy_take_if_crossed_bid_order` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 1 != 0 |
 | `test/hummingbot/strategy/utils/test_utils.py::StrategyUtilsTests::test_order_age` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 2 != 1640003199 |
 | `test/stack_files/test_stack_invariants.py::TestProvenanceBlockBehaviour::test_provenance_falls_back_to_md5_when_sha256sum_unavailable` | pre-existing at the fork tip | Fails at the fork tip too, before any upgrade change. | AssertionError: 'services/docker_service.py md5:56cbb5968b61c00e4343f48cdcc5fef3' not found in '[provenance] i |
+
+## Full list
 
 ### HB-1.2 Retired controllers and carried fixes
 

@@ -9,6 +9,7 @@ import asyncio
 import time
 import unittest
 from decimal import Decimal
+from test.isolated_asyncio_wrapper_test_case import LocalTestEventLoopWrapperTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS
@@ -23,10 +24,11 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 # ============================================================================
 # Fix 1: _all_trade_updates_for_order uses 'since' parameter
 # ============================================================================
-class TestFix1TradeQueryPagination(unittest.TestCase):
+class TestFix1TradeQueryPagination(LocalTestEventLoopWrapperTestCase):
     """Fix 1: _all_trade_updates_for_order should pass 'since' timestamp to limit query."""
 
     def setUp(self):
+        super().setUp()
         self.exchange = NonkycExchange(
             nonkyc_api_key="test_key",
             nonkyc_api_secret="test_secret",
@@ -130,10 +132,11 @@ class TestFix1TradeQueryPagination(unittest.TestCase):
 # ============================================================================
 # Fix 2: _update_trading_fees uses cache + since filter
 # ============================================================================
-class TestFix2FeeCachingAndSinceFilter(unittest.TestCase):
+class TestFix2FeeCachingAndSinceFilter(LocalTestEventLoopWrapperTestCase):
     """Fix 2: Fee computation should be cached and use 'since' to limit trade window."""
 
     def setUp(self):
+        super().setUp()
         self.exchange = NonkycExchange(
             nonkyc_api_key="test_key",
             nonkyc_api_secret="test_secret",
@@ -217,7 +220,7 @@ class TestFix2FeeCachingAndSinceFilter(unittest.TestCase):
 # ============================================================================
 # Fix 3: Order Book WS reconnect clears sequence tracking
 # ============================================================================
-class TestFix3OrderBookReconnectBackoff(unittest.TestCase):
+class TestFix3OrderBookReconnectBackoff(LocalTestEventLoopWrapperTestCase):
     """Fix 3: WS interruption should clear _last_sequence to force fresh snapshot."""
 
     def test_on_interruption_clears_sequence_tracking(self):

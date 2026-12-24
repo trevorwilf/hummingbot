@@ -45,7 +45,7 @@ LimitOrder::LimitOrder(std::string clientOrderID,
                        PyObject *price,
                        PyObject *quantity,
                        PyObject *filledQuantity,
-                       long creationTimestamp,
+                       long long creationTimestamp,
                        short int status,
                        std::string position
                        ) {
@@ -151,7 +151,7 @@ PyObject *LimitOrder::getFilledQuantity() const {
     return this->filledQuantity;
 }
 
-long LimitOrder::getCreationTimestamp() const{
+long long LimitOrder::getCreationTimestamp() const{
     return this->creationTimestamp;
 }
 

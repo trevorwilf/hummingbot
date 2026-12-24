@@ -12,6 +12,7 @@ import asyncio
 import time
 import unittest
 from decimal import Decimal
+from test.isolated_asyncio_wrapper_test_case import LocalTestEventLoopWrapperTestCase
 from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
 
 from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
@@ -20,10 +21,11 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
 
 
-class TestFix1TradeUpdatesSinceParam(unittest.TestCase):
+class TestFix1TradeUpdatesSinceParam(LocalTestEventLoopWrapperTestCase):
     """P1-1: _all_trade_updates_for_order should use 'since' parameter."""
 
     def setUp(self):
+        super().setUp()
         self.exchange = NonkycExchange(
             nonkyc_api_key="test_key",
             nonkyc_api_secret="test_secret",
@@ -132,10 +134,11 @@ class TestFix1TradeUpdatesSinceParam(unittest.TestCase):
         self.assertEqual(len(result), 0)
 
 
-class TestFix2TradingFeesTTLCache(unittest.TestCase):
+class TestFix2TradingFeesTTLCache(LocalTestEventLoopWrapperTestCase):
     """P2-4: _update_trading_fees should use TTL cache."""
 
     def setUp(self):
+        super().setUp()
         self.exchange = NonkycExchange(
             nonkyc_api_key="test_key",
             nonkyc_api_secret="test_secret",

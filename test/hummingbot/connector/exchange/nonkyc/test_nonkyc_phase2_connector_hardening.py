@@ -12,15 +12,17 @@ import asyncio
 import time
 import unittest
 from decimal import Decimal
+from test.isolated_asyncio_wrapper_test_case import LocalTestEventLoopWrapperTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
 
 
-class _BaseHardeningTest(unittest.TestCase):
-    """Shared setup for hardening tests."""
+class _BaseHardeningTest(LocalTestEventLoopWrapperTestCase):
+    """Shared setup for hardening tests. Each test gets its own event loop."""
 
     def setUp(self):
+        super().setUp()
         self.exchange = NonkycExchange(
             nonkyc_api_key="test_key",
             nonkyc_api_secret="test_secret",

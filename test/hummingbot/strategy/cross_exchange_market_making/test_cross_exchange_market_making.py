@@ -29,6 +29,7 @@ from hummingbot.core.event.events import (
     SellOrderCompletedEvent,
     SellOrderCreatedEvent,
 )
+from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.strategy.cross_exchange_market_making.cross_exchange_market_making import (
     CrossExchangeMarketMakingStrategy,
     LogOption,
@@ -841,6 +842,15 @@ class HedgedMarketMakingUnitTest(unittest.TestCase):
 
         get_exchange_names_mock.return_value = set(self.get_mock_connector_settings().keys())
         get_connector_settings_mock.return_value = self.get_mock_connector_settings()
+
+        # The configuration below leaves conversion_rate_mode at its default, the rate oracle. The
+        # expected values assume 1 ETH = 1 WETH, so the oracle has to hold that rate: without a
+        # price it answers None, and ETH and WETH are two different tokens to it.
+        rate_oracle = RateOracle()
+        rate_oracle.set_price("ETH-WETH", Decimal("1"))
+        rate_oracle_patch = patch.object(RateOracle, "_shared_instance", rate_oracle)
+        rate_oracle_patch.start()
+        self.addCleanup(rate_oracle_patch.stop)
 
         config_map_with_slippage_buffer = ClientConfigAdapter(
             CrossExchangeMarketMakingConfigMap(

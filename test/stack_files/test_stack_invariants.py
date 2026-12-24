@@ -361,20 +361,20 @@ class TestProvenanceBlockBehaviour(unittest.TestCase):
         end_marker = "# --- 2. Version-aware seed: controllers ---" if stack is VPN_STACK else 'CTRL_SRC=""'
         return command[start:command.index(end_marker)]
 
-    @staticmethod
-    def _path_for_bash(path):
+    def _path_for_bash(self, path):
         """Render a path in the form bash's PATH understands.
 
         On Windows `as_posix()` still yields `C:/...`, and the drive-letter colon
-        is a PATH separator -- the entry would silently never be searched. cygpath
-        maps it to `/c/...`; on a real Linux host it is absent and unnecessary.
+        is a PATH separator -- the entry would silently never be searched. The bash
+        that runs the script is asked for its own name of the folder. `cygpath` is
+        not: it is a separate program, and it has answered `/cygdrive/c/...` where
+        this bash could not open such a path.
         """
         probe = subprocess.run(
-            [BASH, "-c", f'cygpath -u "{path}"'], capture_output=True, text=True
+            [BASH, "-c", 'cd "$1" && pwd -P', "bash", path], capture_output=True, text=True
         )
-        if probe.returncode == 0 and probe.stdout.strip():
-            return probe.stdout.strip()
-        return path
+        self.assertEqual(0, probe.returncode, f"bash cannot enter {path}: {probe.stderr}")
+        return probe.stdout.strip()
 
     def _md5_only_path(self, tmpdir):
         """Build a PATH exposing md5sum/awk/grep but NOT sha256sum.
@@ -403,6 +403,12 @@ class TestProvenanceBlockBehaviour(unittest.TestCase):
         self.assertNotEqual(
             0, leaked.returncode, "shim PATH still exposes sha256sum; md5 branch unreachable"
         )
+        # ...and only if the shims are found: an entry bash cannot open hides every tool.
+        for tool in ("md5sum", "awk", "grep"):
+            found = subprocess.run(
+                [BASH, "-c", f'export PATH="{shim}"; command -v {tool}'], capture_output=True, text=True
+            )
+            self.assertEqual(f"{shim}/{tool}", found.stdout.strip(), f"bash does not find the {tool} shim")
         return shim
 
     def _run(self, stack, fake_root, path_shim=None):
@@ -421,6 +427,9 @@ class TestProvenanceBlockBehaviour(unittest.TestCase):
                 [BASH, Path(script_path).as_posix()], capture_output=True, text=True
             )
             self.assertEqual(0, result.returncode, f"{stack.name}: {result.stderr}")
+            # A tool that fails inside "$(...)" leaves the exit code at 0, so its message
+            # is kept for the assertions on the output.
+            self.shell_errors = result.stderr
             return result.stdout
         finally:
             Path(script_path).unlink(missing_ok=True)
@@ -463,9 +472,9 @@ class TestProvenanceBlockBehaviour(unittest.TestCase):
                     (services / "docker_service.py").write_bytes(docker_service)
                     (services / "resume_service.py").write_bytes(resume_service)
 
-                    out = self._run(
-                        stack, Path(tmp).as_posix(), path_shim=self._md5_only_path(tmp)
-                    )
+                    shim = self._md5_only_path(tmp)
+                    out = self._run(stack, Path(tmp).as_posix(), path_shim=shim)
+                    self.assertEqual("", self.shell_errors, out)
 
                     # Digest tied to its file: a fabricated constant fails both.
                     self.assertIn(
