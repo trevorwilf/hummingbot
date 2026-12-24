@@ -64,18 +64,18 @@ class _Misses:
 class _CreationHold:
     """What an order holds of the balance, from the moment it is sent until the outcome of its creation is known."""
     asset: str
-    amount: Decimal  # with the fee, as it was when the order was sent
+    amount: Decimal  # with the fee, as it was when the order was sent, or what its fills have cost if that is more
     # The number of the last balance request that was sent before the outcome was known, None until it is known.
     settled_at: Optional[int] = None
+    has_ended: bool = False  # the balance in use has it already, and what the fills of the order cost, too
 
-    def unspent(self, order: InFlightOrder) -> Decimal:
-        """What is left of it once the recorded fills of the order are paid, with the fees that were paid in the same
-        asset."""
+    def spent(self, order: InFlightOrder) -> Decimal:
+        """What the recorded fills of the order have cost of this asset, with the fees that were paid in it."""
         spent = Decimal("0")
         for fill in order.order_fills.values():
             spent += fill.fill_base_amount if order.trade_type is TradeType.SELL else fill.fill_quote_amount
             spent += sum((fee.amount for fee in fill.fee.flat_fees if fee.token == self.asset), Decimal("0"))
-        return max(Decimal("0"), self.amount - spent)
+        return spent
 
 
 # Errors of a request that was never sent: there was no connection to send it on, or it was held back here.
@@ -121,6 +121,10 @@ class _NonkycOrderTracker(ClientOrderTracker):
     def process_trade_update(self, trade_update: TradeUpdate):
         self._report_creation(trade_update.client_order_id)
         super().process_trade_update(trade_update)
+
+    def _trigger_order_fills(self, tracked_order: InFlightOrder, **kwargs):
+        self._connector._extend_creation_hold(tracked_order)  # before anybody hears of the fill
+        super()._trigger_order_fills(tracked_order=tracked_order, **kwargs)
 
     def _report_creation(self, client_order_id: str):
         """Reports an order as created before its first fill and before its end. The exchange can name an order whose
@@ -207,6 +211,9 @@ class NonkycExchange(ExchangePyBase):
         self._balance_requests: int = 0
         # The request whose answer has ended such a hold last. An earlier one that is answered after it is ignored.
         self._oldest_usable_balance_request: int = 0
+        # By asset, the last balance request that was sent before the creation of an order was answered. Its answer may
+        # have neither what the order holds nor what it has spent, whatever the stream brings in between.
+        self._outdated_balance_requests: Dict[str, int] = {}
         # Orders that the exchange does not find, by client order id.
         self._misses: Dict[str, _Misses] = {}
         # Holds requests back while the exchange asks for a pause.
@@ -1013,11 +1020,12 @@ class NonkycExchange(ExchangePyBase):
             raise
         finally:
             self._creations_in_progress.pop(order_id, None)
-            given_back = Decimal("0") if is_held else hold.unspent(order)
+            given_back = Decimal("0") if is_held else max(Decimal("0"), hold.amount - hold.spent(order))
             self._change_available_balance(hold.asset, given_back)
             if given_back < hold.amount:
                 # A balance that was asked for before may have neither the hold nor what has filled.
                 self._pre_adjusted_assets[hold.asset] = time.time()
+                self._outdated_balance_requests[hold.asset] = self._balance_requests
                 if not is_held:
                     self._poll_notifier.set()  # only a new balance says what the fills have cost
 
@@ -1035,6 +1043,17 @@ class NonkycExchange(ExchangePyBase):
         if fee_pct is None:  # a rate of zero is a rate, too
             fee_pct = Decimal(str(self.estimate_fee_pct(is_maker=False)))
         return _CreationHold(quote_asset, amount * price * (1 + fee_pct))
+
+    def _extend_creation_hold(self, order: InFlightOrder):
+        """The fills of an order can cost more than it holds: its fee rate was only the default, or it is a market buy,
+        which holds nothing. The difference is taken off the balance once the fill is recorded."""
+        hold = self._all_creation_holds.get(order.client_order_id)
+        if hold is None or hold.has_ended:
+            return
+        excess = hold.spent(order) - hold.amount
+        if excess > 0:
+            hold.amount += excess
+            self._change_available_balance(hold.asset, -excess)
 
     def _change_available_balance(self, asset: str, change: Decimal):
         """Takes what an order holds off the available balance, or gives it back. The balance is never shown below zero.
@@ -1085,7 +1104,8 @@ class NonkycExchange(ExchangePyBase):
         for order_id, hold in self._all_creation_holds.items():
             if hold.settled_at is not None and request > hold.settled_at:
                 self._creation_holds.pop(order_id, None)
-                hold.amount = Decimal("0")  # nothing is left to give back when the creation is answered later
+                # Nothing is left to give back when the creation is answered later.
+                hold.amount, hold.has_ended = Decimal("0"), True
                 self._oldest_usable_balance_request = request
 
     def _classify_order_error(self, exception: Exception) -> Tuple[str, str]:
@@ -2810,6 +2830,12 @@ class NonkycExchange(ExchangePyBase):
                     f"is newer than the REST snapshot request start "
                     f"({pre_adjust_ts - poll_start_time:+.3f}s).")
                 self._account_balances[asset_name] = total_balance
+                continue
+            if request <= self._outdated_balance_requests.get(asset_name, 0):
+                # Such an answer, too, but a message of the stream has replaced the local value since. The total of that
+                # message is newer as well: it can have what has filled.
+                self.logger().debug(
+                    f"Skipping the REST balance of {asset_name}: it was asked for before the last order was confirmed.")
                 continue
 
             available_balance = self._less_creation_holds(asset_name, Decimal(balance_entry["available"]), request)

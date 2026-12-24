@@ -344,6 +344,8 @@ class TestMarketBuyPreAdjust(_Base):
         exchange._new_creation_hold = NonkycExchange._new_creation_hold.__get__(exchange, NonkycExchange)
         exchange._creations_in_progress = {}
         exchange._missing_balances = {}
+        exchange._balance_requests = 0
+        exchange._outdated_balance_requests = {}
         exchange._change_available_balance = NonkycExchange._change_available_balance.__get__(exchange, NonkycExchange)
         return exchange
 

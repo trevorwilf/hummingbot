@@ -45,6 +45,8 @@ class TestLocalBalancePreAdjust(IsolatedAsyncioWrapperTestCase):
         exchange.logger = MagicMock(return_value=MagicMock())
         exchange._creations_in_progress = {}
         exchange._missing_balances = {}
+        exchange._balance_requests = 0
+        exchange._outdated_balance_requests = {}
 
         # Bind the real method to our mock, and those that calculate what the order holds and take it off the balance
         exchange._place_order_and_process_update = NonkycExchange._place_order_and_process_update.__get__(
@@ -503,6 +505,8 @@ class TestBuyPreAdjustIncludesFee(IsolatedAsyncioWrapperTestCase):
         exchange.estimate_fee_pct = MagicMock(return_value=0.0)
         exchange._creations_in_progress = {}
         exchange._missing_balances = {}
+        exchange._balance_requests = 0
+        exchange._outdated_balance_requests = {}
 
         # Bind the real method to our mock, and those that calculate what the order holds and take it off the balance
         exchange._place_order_and_process_update = NonkycExchange._place_order_and_process_update.__get__(

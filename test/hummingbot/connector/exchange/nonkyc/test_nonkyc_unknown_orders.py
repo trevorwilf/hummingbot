@@ -472,7 +472,9 @@ class TestTheHoldOfAnUnknownCreation(_UnknownOrdersTestCase):
                 (TradeType.BUY, "10", {}, "USDT", "899.98"),
                 (TradeType.BUY, "4", {}, "USDT", "959.98"),
                 (TradeType.BUY, "10", paid_in_another_asset, "USDT", "900"),
+                (TradeType.BUY, "10", {"tradeFee": "0.2"}, "USDT", "899.8"),  # it holds only 0.15 for the fee
                 (TradeType.SELL, "10", {}, "XMR", "40"),
+                (TradeType.SELL, "10", {"alternateFeeAsset": "XMR", "alternateFee": "0.5"}, "XMR", "39.5"),
                 (TradeType.SELL, "4", {}, "XMR", "46")):
             for answer in ({"id": "EX-1", "createdAt": 1}, asyncio.TimeoutError()):
                 for has_new_balance in (False, True):
@@ -516,6 +518,102 @@ class TestTheHoldOfAnUnknownCreation(_UnknownOrdersTestCase):
                         self.exchange.balances[asset] = ("33", "0")
                         await self.ex._update_balances()
                         self.assert_available("33", asset)
+
+    async def test_a_message_of_the_stream_lets_no_older_balance_answer_through(self):
+        # The balance is asked for before the order is sent, and answered last. In between the creation is answered, and
+        # the stream brings the right balance.
+        for has_filled, available, held in ((True, "899.98", "0"), (False, "899.85", "100.15")):
+            for message in self.balance_messages(available, held)[:2]:
+                with self.subTest(has_filled=has_filled, message=message):
+                    self.start_over()
+                    event = self.exchange.hold_back_next_balances = asyncio.Event()
+                    old_request = asyncio.ensure_future(self.ex._update_balances())
+                    await self.let_the_tracker_finish()
+
+                    pending, creation = await self.start_creation()
+                    if has_filled:
+                        await self.receive(self.report("Filled", "10", trade_id="t-1", quantity="10"))
+                        self.assertNotIn("c-1", self.ex.in_flight_orders)
+                    pending.set_result({"id": "EX-1", "createdAt": 1})
+                    await creation
+                    await self.receive(message)
+                    self.assert_available(available)
+
+                    self.assertFalse(old_request.done())
+                    event.set()
+                    await old_request
+                    self.assert_available(available)
+                    self.assertEqual(Decimal(available) + Decimal(held), self.ex.get_balance("USDT"))
+
+                    self.exchange.balances["USDT"] = ("33", "0")
+                    await self.ex._update_balances()
+                    self.assert_available("33")
+
+    async def test_fills_that_cost_more_than_the_order_holds(self):
+        # The rates of the account are not known, so the order holds the default of 0.15 percent. The exchange takes 0.2.
+        fill = self.report("Active", "10", trade_id="t-1", quantity="10")
+        fill["params"]["tradeFee"] = "0.2"
+        for answer, fills_first in (
+                ({"id": "EX-1", "createdAt": 1}, True), (asyncio.TimeoutError(), True), (asyncio.TimeoutError(), False)):
+            with self.subTest(answer=answer, fills_first=fills_first):
+                self.start_over()
+                pending, creation = await self.start_creation()
+                if not fills_first:
+                    pending.set_exception(answer)
+                    await creation
+                self.assert_available("899.85")
+
+                await self.receive(fill)
+                self.assert_available("899.8")
+                for message in self.balance_messages("1000", "0"):  # nobody can say from when they are
+                    await self.receive(message)
+                    self.assert_available("899.8")
+
+                if fills_first:
+                    if isinstance(answer, Exception):
+                        pending.set_exception(answer)
+                    else:
+                        pending.set_result(answer)
+                    await creation
+                await self.receive(fill)  # the same fill costs nothing more
+                self.assert_available("899.8")
+
+                self.ex._pre_adjusted_assets.clear()  # the next request comes later, see create_unknown
+                self.exchange.balances["USDT"] = ("899.8", "0")
+                await self.ex._update_balances()
+                self.assert_available("899.8")
+                self.assertEqual({}, self.ex._creation_holds)
+
+    async def test_a_fill_is_not_taken_off_a_balance_that_has_the_hold(self):
+        pending, creation = await self.start_creation()
+        await self.receive(self.report("Active", "0"))
+        self.exchange.balances["USDT"] = ("899.8", "100.2")
+        await self.ex._update_balances()
+        self.assert_available("899.8")
+
+        await self.receive(self.report("Filled", "10", trade_id="t-1", quantity="10"))
+        self.assert_available("899.8")
+        pending.set_result({"id": "EX-1", "createdAt": 1})
+        await creation
+        self.assert_available("899.8")
+
+    async def test_a_market_buy_holds_what_its_fills_have_cost(self):
+        # It has no price, so nothing is held when it is sent.
+        self.ex.start_tracking_order(
+            order_id="c-1", exchange_order_id=None, trading_pair=PAIR, order_type=OrderType.MARKET,
+            trade_type=TradeType.BUY, price=Decimal("NaN"), amount=Decimal("10"))
+        pending = asyncio.get_running_loop().create_future()
+        self.exchange.creation_answers.append(pending)
+        placement = asyncio.ensure_future(self.ex._place_order_and_process_update(self.ex.in_flight_orders["c-1"]))
+        await self.let_the_tracker_finish()
+        self.assert_available("1000")
+
+        await self.receive(self.report("Filled", "10", trade_id="t-1", quantity="10"))
+        self.assert_available("899.98")
+        pending.set_result({"id": "EX-1", "createdAt": 1})
+        await placement
+        await self.let_the_tracker_finish()
+        self.assert_available("899.98")
 
     async def test_the_creation_is_interrupted(self):
         # The task that waits for the answer is cancelled. Nobody can say then whether the exchange has the order.
