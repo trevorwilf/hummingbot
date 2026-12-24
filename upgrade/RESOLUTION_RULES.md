@@ -109,6 +109,7 @@ both parents. The verdict is about the staged file. "Changed in HB-3.2" says wha
 | Upstream | The retry counters moved to `ExecutorBase`; the configuration validates itself. | Upstream | Right. |
 | Upstream | The base loop calls `evaluate_max_retries()` after every turn. | The grid had no version of its own. | **Defect of the merge.** The grid ended as FAILED with filled levels and live orders. Changed in HB-3.2. |
 | Both, before the merge | A cancelled or failed order was forgotten with what it had filled. A hold had only one order of each level. | Unchanged | **A filled amount was lost, or closed twice.** Changed in HB-3.2. |
+| Both, before the merge | A completed round forgot what it had not closed, and a fill that was reported for it later. A held grid reported no volume and no fees. | Unchanged | **A filled amount was lost.** Changed in HB-3.2. |
 
 `hummingbot/strategy_v2/executors/grid_executor/data_types.py`
 
@@ -126,6 +127,7 @@ both parents. The verdict is about the staged file. "Changed in HB-3.2" says wha
 | Upstream | The retry counters moved to `ExecutorBase`; the configuration validates itself. | Upstream | Right. |
 | Both, before the merge | Its own `evaluate_max_retries` (`>=`) ended it as FAILED. | Kept | **Defect.** It ignored live orders and fills, and since the merge it also runs while the executor shuts down. `>=` stays. Changed in HB-3.2. |
 | Both, before the merge | A failed order left its list with what it had filled, and the next order took its level from the length of that list. | Unchanged | **A filled amount was lost, and a level could be bought twice.** Changed in HB-3.2. |
+| Both, before the merge | The close price included close orders without a fill. A market order has no price, so the profit and the volume were not a number, and were reported as zero. | Unchanged | **Defect.** Changed in HB-3.2. |
 
 `hummingbot/strategy_v2/executors/xemm_executor/xemm_executor.py`
 
@@ -134,6 +136,7 @@ both parents. The verdict is about the staged file. "Changed in HB-3.2" says wha
 | Fork (97aa74428) | No maker order for a target price that makes no sense, with a warning at most every 30 seconds. A shutdown with a missing leg does not raise. | Kept | Right. |
 | Upstream | The retry counters moved to `ExecutorBase`; the configuration validates itself. | Upstream | Right. |
 | Upstream | The base loop calls `evaluate_max_retries()` after every turn. | XEMM had no version of its own. | **Defect of the merge.** It ended as FAILED with a filled maker order that was not hedged. Changed in HB-3.2. The rest of the file belongs to HB-3.2b. |
+| Both, before the merge | A lost order counted as failed: a lost hedge was placed again, and a lost maker order was replaced and never hedged. The next hedge was for the whole amount, also if the failed one had filled partly. | Unchanged | **An amount could be traded twice, or not be hedged.** Changed in HB-3.2. |
 
 `hummingbot/strategy_v2/executors/arbitrage_executor/arbitrage_executor.py`
 
@@ -142,6 +145,7 @@ both parents. The verdict is about the staged file. "Changed in HB-3.2" says wha
 | Fork (97aa74428) | A failure is counted before the next order is placed, so a burst of failures cannot pass the limit. | Kept, reading `_max_retries` | Right. The two reads of the removed `max_retries` were corrected at staging, and the two tests that still read it in HB-3.2. |
 | Upstream | The retry limit moved to `ExecutorBase`. | Upstream | Right. The executor counts in `_cumulative_failures` and never in `_current_retries`, so the evaluation of the base loop never ends it. |
 | Both, before the merge | Past the limit it ended as FAILED at once. A failed order was replaced for the whole amount, also when it was only lost or had filled partly. | Unchanged | **A filled leg was dropped, and a leg could be traded twice.** Changed in HB-3.2. |
+| Both, before the merge | Events were matched by the order ID alone, and `InFlightOrder.is_filled` completed a leg whose order was still live. | Unchanged | **Two exchanges can give the same ID, and what filled last was lost.** Changed in HB-3.2, the first point in XEMM too. |
 
 `hummingbot/strategy_v2/backtesting/executors_simulator/position_executor_simulator.py`
 
@@ -166,6 +170,10 @@ filled ends as POSITION_HOLD, and FAILED means that nothing has filled. XEMM and
 because a held position has one connector and one pair. `upgrade/TEST_DISPOSITION.md` lists what HB-3.3 has to do about that.
 
 The limits differ, as they did before: DCA stops at `>=`, the others at `>`.
+
+`hummingbot/strategy_v2/executors/twap_executor/twap_executor.py` had one more defect from before the merge: a maker order
+that rested for too long was replaced in the same tick in which its cancel was asked for, so both could fill. The next one
+now waits for the end of the old one. Changed in HB-3.2.
 
 ## Orchestrator and strategy base (audited in HB-3.3; owner decision D2)
 

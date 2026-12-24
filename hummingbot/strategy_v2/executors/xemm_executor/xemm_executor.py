@@ -1,16 +1,17 @@
 import asyncio
 import logging
 from decimal import Decimal
-from typing import Dict
+from typing import Dict, List, Optional, Tuple
 
 from hummingbot.connector.connector_base import ConnectorBase, Union
 from hummingbot.connector.utils import split_hb_trading_pair
-from hummingbot.core.data_type.common import OrderType, PriceType, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
 from hummingbot.core.data_type.order_candidate import OrderCandidate
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
     MarketOrderFailureEvent,
+    OrderFilledEvent,
     SellOrderCompletedEvent,
     SellOrderCreatedEvent,
 )
@@ -79,6 +80,7 @@ class XEMMExecutor(ExecutorBase):
         self.maker_order = None
         self.taker_order = None
         self.failed_orders = []
+        self._failed_taker_orders: List[TrackedOrder] = []  # those of the failed orders that were a hedge
         self._degenerate_target_warning_ts: float = 0.0
         super().__init__(strategy=strategy,
                          connectors=[config.buying_market.connector_name, config.selling_market.connector_name],
@@ -109,16 +111,77 @@ class XEMMExecutor(ExecutorBase):
             self.stop()
 
     async def control_task(self):
-        both_filled = all(order and order.is_filled for order in (self.maker_order, self.taker_order))
+        self._settle_orders()
+        both_filled = all(orders and self._is_leg_filled(orders, self.config.order_amount, connector_name)
+                          for orders, connector_name in ((self._maker_orders, self.maker_connector),
+                                                         (self._taker_orders, self.taker_connector)))
         if self._is_past_retry_limit and not both_filled:
             return  # no more orders; evaluate_max_retries ends the executor, or says why it waits
         if self.status == RunnableStatus.RUNNING:
             prices_ok = await self.update_prices_and_tx_costs()
-            if not prices_ok:
-                return
+            if not prices_ok or self.status != RunnableStatus.RUNNING:
+                return  # no price, or the maker order has filled while the prices were read
             await self.control_maker_order()
         elif self.status == RunnableStatus.SHUTTING_DOWN:
             await self.control_shutdown_process()
+
+    @property
+    def _maker_orders(self) -> List[TrackedOrder]:
+        return [self.maker_order] if self.maker_order else []
+
+    @property
+    def _taker_orders(self) -> List[TrackedOrder]:
+        """Every hedge, the current one last. The failed ones can have traded a part of the amount."""
+        current = [self.taker_order] if self.taker_order else []
+        return [order for order in self._failed_taker_orders if order not in current] + current
+
+    def _settle_orders(self):
+        """
+        Deal with what no event says: the creation event of an order was missed, a lost order has filled, or the
+        connector has dropped it.
+        """
+        if self.is_closed:
+            return
+        for tracked, connector_name in ((self.maker_order, self.maker_connector),
+                                        (self.taker_order, self.taker_connector)):
+            if tracked and tracked not in self.failed_orders and self._order_tracker_of(connector_name) is not None:
+                self._attach_order(tracked, connector_name=connector_name)
+                self._settle_order(tracked, connector_name)
+
+    def _settle_order(self, tracked: TrackedOrder, connector_name: str, has_failed: bool = False):
+        """
+        A maker order that has filled is hedged, and an order that has failed is replaced. One that is lost, or whose
+        state is unknown, can still fill. It is kept, and not replaced.
+        """
+        is_maker = tracked is self.maker_order
+        if self._is_leg_filled(
+                self._maker_orders if is_maker else self._taker_orders, self.config.order_amount, connector_name):
+            if is_maker:
+                self._hedge_maker_order()
+        elif self._is_lost(tracked.order_id, connector_name):
+            self._repeat_warning(
+                f"Executor {self.config.id}: {connector_name} has lost order {tracked.order_id}, which can still fill. "
+                f"Keeping it, without a replacement, until the connector says what became of it or the bot stops.")
+        elif has_failed or (self._is_finished(tracked, connector_name) and tracked.order.is_failure):
+            self._replace_failed_order(tracked)
+
+    def _hedge_maker_order(self):
+        """Its completion event and _settle_orders can both say that the maker order has filled. It is hedged once."""
+        if self.taker_order is None:
+            self.logger().info(f"Maker order {self.maker_order.order_id} completed. Executing taker order.")
+            self.place_taker_order()
+            self._status = RunnableStatus.SHUTTING_DOWN
+
+    def _replace_failed_order(self, tracked: TrackedOrder):
+        """Nothing more of the order can fill. The next maker order waits for a price, and the next hedge does not."""
+        self.failed_orders.append(tracked)
+        self._current_retries += 1
+        if tracked is self.maker_order:
+            self.maker_order = None
+        else:
+            self._failed_taker_orders.append(tracked)
+            if not self._is_past_retry_limit:
+                self.place_taker_order()
 
     @property
     def _is_past_retry_limit(self) -> bool:
@@ -126,16 +189,11 @@ class XEMMExecutor(ExecutorBase):
 
     def _owns_order_or_fill(self) -> bool:
         """Whether an order of either leg can still fill, or has filled. A lost order has not failed for certain."""
-        failed_ids = {order.order_id for order in self.failed_orders}
-        if any(order and order.order_id not in failed_ids for order in (self.maker_order, self.taker_order)):
+        if any(order and order not in self.failed_orders for order in (self.maker_order, self.taker_order)):
             return True
-        for failed_order in self.failed_orders:
-            for connector_name in (self.maker_connector, self.taker_connector):
-                order = failed_order.order or self._find_in_tracker(failed_order.order_id, connector_name)
-                if self._is_lost(failed_order.order_id, connector_name) or (
-                        order is not None and order.executed_amount_base > Decimal("0")):
-                    return True
-        return False
+        return any(
+            self._executed_base(order, self.taker_connector if order in self._failed_taker_orders
+                                else self.maker_connector) > Decimal("0") for order in self.failed_orders)
 
     def evaluate_max_retries(self):
         """
@@ -155,7 +213,7 @@ class XEMMExecutor(ExecutorBase):
     async def control_maker_order(self):
         if self.maker_order is None:
             await self.create_maker_order()
-        else:
+        elif not self._is_lost(self.maker_order.order_id, self.maker_connector):
             await self.control_update_maker_order()
 
     async def update_prices_and_tx_costs(self) -> bool:
@@ -261,11 +319,17 @@ class XEMMExecutor(ExecutorBase):
     async def control_shutdown_process(self):
         # Either leg can be None here (a maker failure clears maker_order; a taker
         # re-place can fail before a TrackedOrder exists) — a None leg counts as done.
-        maker_done = self.maker_order is None or self.maker_order.is_done
-        taker_done = self.taker_order is None or self.taker_order.is_done
+        maker_done = self.maker_order is None or self._is_done(self.maker_order, self.maker_connector)
+        taker_done = self.taker_order is None or self._is_done(self.taker_order, self.taker_connector)
         if maker_done and taker_done:
             self.logger().info("Both orders are done, executor terminated.")
             self.stop()
+
+    def _is_done(self, tracked: TrackedOrder, connector_name: str) -> bool:
+        """Whether nothing more of the order can fill. InFlightOrder.is_done also says so of a lost order."""
+        if self._order_tracker_of(connector_name) is None:
+            return tracked.is_done
+        return self._is_finished(tracked, connector_name)
 
     async def control_update_maker_order(self):
         await self.update_current_trade_profitability()
@@ -303,41 +367,53 @@ class XEMMExecutor(ExecutorBase):
                                     event_tag: int,
                                     market: ConnectorBase,
                                     event: Union[BuyOrderCreatedEvent, SellOrderCreatedEvent]):
-        if self.maker_order and event.order_id == self.maker_order.order_id:
+        if self._is_about(event, market, self.maker_order, self.maker_connector):
             self.logger().info(f"Maker order {event.order_id} created.")
             self.maker_order.order = self.get_in_flight_order(self.maker_connector, event.order_id)
-        elif self.taker_order and event.order_id == self.taker_order.order_id:
+        elif self._is_about(event, market, self.taker_order, self.taker_connector):
             self.logger().info(f"Taker order {event.order_id} created.")
             self.taker_order.order = self.get_in_flight_order(self.taker_connector, event.order_id)
+
+    def _is_about(self, event, market, tracked: Optional[TrackedOrder], connector_name: str) -> bool:
+        return tracked is not None and event.order_id == tracked.order_id and self._is_event_of(market, connector_name)
+
+    def process_order_filled_event(self, _, market, event: OrderFilledEvent):
+        """The order can have the fill already, or only the event reports it, also for an order that has failed."""
+        failed_maker_orders = [order for order in self.failed_orders if order not in self._failed_taker_orders]
+        for orders, connector_name, side in (
+                (self._maker_orders + failed_maker_orders, self.maker_connector, self.maker_order_side),
+                (self._taker_orders, self.taker_connector, self.taker_order_side)):
+            tracked = next((order for order in orders if self._is_about(event, market, order, connector_name)), None)
+            self._keep_event_fill(event, tracked, side, PositionAction.NIL, connector_name)
 
     def process_order_completed_event(self,
                                       event_tag: int,
                                       market: ConnectorBase,
                                       event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
-        if self.maker_order and event.order_id == self.maker_order.order_id:
-            self.logger().info(f"Maker order {event.order_id} completed. Executing taker order.")
-            self.place_taker_order()
-            self._status = RunnableStatus.SHUTTING_DOWN
+        if self._is_about(event, market, self.maker_order, self.maker_connector):
+            self._hedge_maker_order()
 
     def place_taker_order(self):
+        """Hedge the amount, apart from what the failed hedges have traded of it."""
+        hedged = sum((self._executed_base(order, self.taker_connector) for order in self._failed_taker_orders),
+                     Decimal("0"))
+        if self._is_complete(self.config.order_amount, hedged, self.taker_connector, self.taker_trading_pair):
+            return
         taker_order_id = self.place_order(
             connector_name=self.taker_connector,
             trading_pair=self.taker_trading_pair,
             order_type=OrderType.MARKET,
             side=self.taker_order_side,
-            amount=self.config.order_amount)
+            amount=self.config.order_amount - hedged)
         self.taker_order = TrackedOrder(order_id=taker_order_id)
 
     def process_order_failed_event(self, _, market, event: MarketOrderFailureEvent):
-        if self.maker_order and self.maker_order.order_id == event.order_id:
-            self.failed_orders.append(self.maker_order)
-            self.maker_order = None
-            self._current_retries += 1
-        elif self.taker_order and self.taker_order.order_id == event.order_id:
-            self.failed_orders.append(self.taker_order)
-            self._current_retries += 1
-            if not self._is_past_retry_limit:
-                self.place_taker_order()
+        for tracked, connector_name in ((self.maker_order, self.maker_connector),
+                                        (self.taker_order, self.taker_connector)):
+            if self._is_about(event, market, tracked, connector_name) and tracked not in self.failed_orders:
+                self._attach_order(tracked, is_last_chance=True, connector_name=connector_name)
+                self._settle_order(tracked, connector_name, has_failed=True)
+                return
 
     def get_custom_info(self) -> Dict:
         # Since we can't make this method async, we'll skip the profitability calculation
@@ -369,17 +445,27 @@ class XEMMExecutor(ExecutorBase):
 
     def get_cum_fees_quote(self) -> Decimal:
         if self.is_closed and self.maker_order and self.taker_order:
-            return self.maker_order.cum_fees_quote + self.taker_order.cum_fees_quote
+            maker_orders, taker_orders = self._orders_with_all_fills()
+            return sum(order.cum_fees_quote for order in maker_orders + taker_orders)
         else:
             return Decimal("0")
 
     def get_net_pnl_quote(self) -> Decimal:
-        if self.is_closed and self.maker_order and self.taker_order and self.maker_order.is_done and self.taker_order.is_done:
-            maker_pnl = self.maker_order.executed_amount_base * self.maker_order.average_executed_price
-            taker_pnl = self.taker_order.executed_amount_base * self.taker_order.average_executed_price
+        if self.is_closed and self.maker_order and self.taker_order \
+                and self._is_done(self.maker_order, self.maker_connector) \
+                and self._is_done(self.taker_order, self.taker_connector):
+            # An order without a fill is left out: a market order can have no price at all, and 0 times NaN is NaN.
+            maker_pnl, taker_pnl = (
+                sum(order.executed_amount_base * order.average_executed_price for order in orders
+                    if order.executed_amount_base > Decimal("0")) for orders in self._orders_with_all_fills())
             return taker_pnl - maker_pnl - self.get_cum_fees_quote()
         else:
             return Decimal("0")
+
+    def _orders_with_all_fills(self) -> Tuple[List[TrackedOrder], List[TrackedOrder]]:
+        """The maker order, and every hedge of it, each with the fills that only an event reported."""
+        return ([self._with_event_fills(order, self.maker_connector) for order in self._maker_orders],
+                [self._with_event_fills(order, self.taker_connector) for order in self._taker_orders])
 
     def get_net_pnl_pct(self) -> Decimal:
         pnl_quote = self.get_net_pnl_quote()

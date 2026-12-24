@@ -87,8 +87,9 @@ class ExecutorBase(RunnableBase):
         self._max_retries = max_retries
         self._current_retries = 0
         self._held_position_orders = []  # Keep track of orders that become held positions
-        # Fills that only an event reported, by order ID (see _keep_event_fill).
-        self._event_fills: Dict[str, InFlightOrder] = {}
+        # Fills that only an event reported, by connector and order ID (see _keep_event_fill). The connector is None
+        # for an executor whose configuration names a single one.
+        self._event_fills: Dict[Tuple[Optional[str], str], InFlightOrder] = {}
         # The known fee of each fill and whether that is all of it, by order ID, trade ID and whether
         # it is in the quote asset (see _known_fee).
         self._fees: Dict[Tuple[str, str, bool], Tuple[Decimal, bool]] = {}
@@ -501,10 +502,33 @@ class ExecutorBase(RunnableBase):
         """
         if tracked.order is None:
             return False
-        return self._is_order_complete(tracked) or (
+        return self._is_order_complete(tracked, connector_name) or (
             not self._is_lost(tracked.order_id, connector_name)
             and tracked.order.current_state in (
                 OrderState.CANCELED, OrderState.FILLED, OrderState.COMPLETED, OrderState.FAILED))
+
+    def _is_event_of(self, market: ConnectorBase, connector_name: str) -> bool:
+        """
+        Whether an event of this market can be about an order at this connector. The order ID alone does not say so:
+        two exchanges can each have given the same one, because some connectors only count up from the time.
+        """
+        return market is self.connectors.get(connector_name) or \
+            not any(market is connector for connector in self.connectors.values())
+
+    def _is_leg_filled(self, orders: List[TrackedOrder], amount: Decimal, connector_name: str) -> bool:
+        """
+        Whether one side of a trade on two markets is done: the last of its orders is filled, or all of them together
+        have filled the amount, and nothing more of the last one can fill.
+        """
+        tracked = orders[-1]
+        if self._order_tracker_of(connector_name) is None:
+            return tracked.is_filled
+        if not self._is_finished(tracked, connector_name):
+            return False
+        executed = sum((self._executed_base(order, connector_name) for order in orders), Decimal("0"))
+        return (self._with_event_fills(tracked, connector_name).is_filled
+                or self._is_order_complete(tracked, connector_name)
+                or self._is_complete(amount, executed, connector_name, tracked.order.trading_pair))
 
     def _filled_base(self, tracked: TrackedOrder) -> Decimal:
         """
@@ -518,13 +542,16 @@ class ExecutorBase(RunnableBase):
             return max(order.amount, executed)
         return executed
 
-    def _is_order_complete(self, tracked: TrackedOrder) -> bool:
-        return self._is_complete(tracked.order.amount, self._executed_base(tracked))
+    def _is_order_complete(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> bool:
+        return self._is_complete(tracked.order.amount, self._executed_base(tracked, connector_name),
+                                 connector_name, connector_name and tracked.order.trading_pair)
 
-    def _is_complete(self, amount: Decimal, executed_amount: Decimal) -> bool:
+    def _is_complete(self, amount: Decimal, executed_amount: Decimal, connector_name: Optional[str] = None,
+                     trading_pair: Optional[str] = None) -> bool:
         """
         Whether the amount is executed, apart from a remainder that cannot fill because it is
-        smaller than the smallest quantity step of the trading rules.
+        smaller than the smallest quantity step of the trading rules. The rules are those of the market
+        in the configuration, unless another one is named.
         """
         missing = amount - executed_amount
         if missing <= Decimal("0"):
@@ -532,7 +559,8 @@ class ExecutorBase(RunnableBase):
         if executed_amount <= Decimal("0"):
             return False
         try:
-            rule = self.get_trading_rules(self.config.connector_name, self.config.trading_pair)
+            rule = self.get_trading_rules(connector_name or self.config.connector_name,
+                                          trading_pair or self.config.trading_pair)
             return missing < Decimal(rule.min_base_amount_increment)
         except (AttributeError, KeyError, TypeError):
             # Gateway has no trading rules, and some rules leave the step out.
@@ -624,6 +652,11 @@ class ExecutorBase(RunnableBase):
             is_complete = is_complete and is_whole_fee
         return known, is_complete
 
+    def _known_fees_quote(self, orders: List[TrackedOrder]) -> Decimal:
+        """What is known of the fees of these orders. The report and a held position use the same numbers."""
+        return sum((self._known_fee(tracked.order, to_quote=True)[0] for tracked in orders if tracked.order),
+                   Decimal("0"))
+
     @staticmethod
     def _convert_fee(order: InFlightOrder, fill: TradeUpdate, to_quote: bool) -> Tuple[Decimal, bool]:
         """
@@ -664,14 +697,14 @@ class ExecutorBase(RunnableBase):
                 self._known_fee(tracked.order, to_quote=True)
                 self._known_fee(tracked.order, to_quote=False)
 
-    def _with_event_fills(self, tracked: TrackedOrder) -> TrackedOrder:
+    def _with_event_fills(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> TrackedOrder:
         """
         The order together with the fills that only an event reported.
 
         They are added to a copy, because the order itself belongs to the connector's tracker,
         which the executor never changes. A fill the tracker has taken as well counts once.
         """
-        event_fills = self._event_fills.get(tracked.order_id)
+        event_fills = self._event_fills.get((connector_name, tracked.order_id))
         if event_fills is None:
             return tracked
         order = tracked.order
@@ -693,8 +726,8 @@ class ExecutorBase(RunnableBase):
         complete.order = order
         return complete
 
-    def _executed_base(self, tracked: TrackedOrder) -> Decimal:
-        return self._with_event_fills(tracked).executed_amount_base
+    def _executed_base(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> Decimal:
+        return self._with_event_fills(tracked, connector_name).executed_amount_base
 
     def _order_from_completion(self,
                                event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent],
@@ -720,7 +753,7 @@ class ExecutorBase(RunnableBase):
         )
         order.executed_amount_base = base
         order.executed_amount_quote = quote
-        event_fills = self._event_fills.get(event.order_id)
+        event_fills = self._event_fills.get((None, event.order_id))
         if event_fills is not None:
             # They are part of the total. Listed here, they are not added to it again.
             order.order_fills.update(event_fills.order_fills)
@@ -731,7 +764,8 @@ class ExecutorBase(RunnableBase):
                          event: OrderFilledEvent,
                          tracked: Optional[TrackedOrder],
                          side: TradeType,
-                         position_action: PositionAction):
+                         position_action: PositionAction,
+                         connector_name: Optional[str] = None):
         """
         Keep a fill of one of our orders that the order itself does not have.
 
@@ -742,6 +776,7 @@ class ExecutorBase(RunnableBase):
         ID keeps the same fill from being added twice.
 
         :param tracked: the executor's order the fill belongs to, or None if it is not one of its orders.
+        :param connector_name: the connector of the order, if the configuration does not name a single one.
         """
         if tracked is None or not event.exchange_trade_id:
             return
@@ -749,21 +784,22 @@ class ExecutorBase(RunnableBase):
         if order is not None and event.exchange_trade_id in order.order_fills:
             return
         exchange_order_id = event.exchange_order_id or None if order is None else order.exchange_order_id
-        if tracked.order_id not in self._event_fills:
-            self._event_fills[tracked.order_id] = InFlightOrder(
+        key = (connector_name, tracked.order_id)
+        if key not in self._event_fills:
+            self._event_fills[key] = InFlightOrder(
                 client_order_id=tracked.order_id,
                 exchange_order_id=exchange_order_id,
-                trading_pair=self.config.trading_pair,
+                trading_pair=event.trading_pair if connector_name else self.config.trading_pair,
                 order_type=event.order_type,
                 trade_type=side,
                 price=event.price,
                 amount=getattr(self.config, "amount", event.amount),
                 creation_timestamp=event.timestamp,
                 initial_state=OrderState.PARTIALLY_FILLED,
-                leverage=self.config.leverage,
+                leverage=getattr(self.config, "leverage", 1),
                 position=position_action,
             )
-        self._event_fills[tracked.order_id].update_with_trade_update(TradeUpdate(
+        self._event_fills[key].update_with_trade_update(TradeUpdate(
             trade_id=event.exchange_trade_id,
             client_order_id=tracked.order_id,
             exchange_order_id=exchange_order_id,

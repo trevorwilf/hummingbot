@@ -42,6 +42,7 @@ class TWAPExecutor(ExecutorBase):
         self._order_plan: Dict[float, Optional[TrackedOrder]] = self.create_order_plan()
         self._failed_orders = []
         self._refreshed_orders = []
+        self._refresh_requests: Dict[str, float] = {}  # when the cancel of an order was asked for last, by order ID
         # order_amount_quote is in QUOTE units: compare against min_notional_size
         # directly, and against min_order_size (BASE units) through a price — mirroring
         # DCAExecutor.is_any_amount_lower_than_min_order_size.
@@ -132,6 +133,7 @@ class TWAPExecutor(ExecutorBase):
         self._settle_orders()
         self.evaluate_max_retries()  # before another order is placed
         if self.status == RunnableStatus.RUNNING:
+            self._free_refreshed_slots()
             self.evaluate_create_order()
             self.evaluate_refresh_orders()
             self.evaluate_all_orders_completed()
@@ -144,24 +146,37 @@ class TWAPExecutor(ExecutorBase):
                 self.create_order(timestamp)
 
     def evaluate_refresh_orders(self):
+        """
+        Cancel the orders that rest for too long. Such an order can still fill until the exchange confirms the cancel,
+        so it keeps its slot, and the next one is not placed before that (see _free_refreshed_slots).
+        """
         if self.config.is_maker:
-            for timestamp, tracked_order in self._order_plan.items():
+            for tracked_order in self._order_plan.values():
                 if self.refresh_order_condition(tracked_order):
                     self._strategy.cancel(self.config.connector_name, self.config.trading_pair, tracked_order.order_id)
-                    self._refreshed_orders.append(tracked_order)
-                    # Free the slot before re-placing so the replacement is not sized
-                    # against the order being cancelled, and so a skipped re-place is
-                    # retried by evaluate_create_order instead of pinning the old order.
-                    self._order_plan[timestamp] = None
-                    self.create_order(timestamp)
+                    self._refresh_requests[tracked_order.order_id] = self._strategy.current_timestamp
+
+    def _free_refreshed_slots(self):
+        """Nothing more of an order that was cancelled here can fill. Its slot is free for one for what is left."""
+        for timestamp, tracked_order in self._order_plan.items():
+            if tracked_order and tracked_order.order_id in self._refresh_requests \
+                    and self._is_finished(tracked_order) and not self._is_filled(tracked_order):
+                self._refreshed_orders.append(tracked_order)
+                self._order_plan[timestamp] = None
 
     def refresh_order_condition(self, tracked_order: TrackedOrder):
+        """A cancel that has got no answer is asked for again after the same time."""
         if self.config.order_resubmission_time:
             return tracked_order and tracked_order.order and tracked_order.order.is_open \
-                and tracked_order.order.creation_timestamp \
+                and not tracked_order.order.is_pending_cancel_confirmation \
+                and self._refresh_requests.get(tracked_order.order_id, tracked_order.order.creation_timestamp) \
                 < self._strategy.current_timestamp - self.config.order_resubmission_time
         else:
             return False
+
+    def _is_filled(self, tracked: TrackedOrder) -> bool:
+        """What is missing can be too little for another order."""
+        return tracked.is_filled or (tracked.order is not None and self._is_order_complete(tracked))
 
     def evaluate_max_retries(self):
         """
@@ -180,7 +195,13 @@ class TWAPExecutor(ExecutorBase):
             return
         total_executed_amount = self.get_total_executed_amount_quote()
         open_orders_open_amount = sum([order.order.amount * order.order.price for order in self._order_plan.values() if order and order.order and not self._is_finished(order)])
-        orders_amount_quote_left = self.config.total_amount_quote - total_executed_amount - open_orders_open_amount
+        # The exchange can call an order filled before all its fills are reported. No other order may buy that part.
+        unreported_amount = sum([
+            (self._filled_base(order) - self._executed_base(order)) * order.order.price
+            for order in self._current_orders + self._failed_orders
+            if self._filled_base(order) > self._executed_base(order)])
+        orders_amount_quote_left = (self.config.total_amount_quote - total_executed_amount - open_orders_open_amount
+                                    - unreported_amount)
         number_or_orders_left = self.config.number_of_orders - len([order for order in self._order_plan.values() if order])
         amount = (orders_amount_quote_left / number_or_orders_left) / price
         if not amount.is_finite() or amount <= 0:
@@ -277,7 +298,7 @@ class TWAPExecutor(ExecutorBase):
     def evaluate_all_orders_completed(self):
         if self.evaluate_all_orders_created():
             # An order that was just placed has no in-flight order yet, and is not filled.
-            if all([order.is_filled for order in self._order_plan.values()]):
+            if all([self._is_filled(order) for order in self._order_plan.values()]):
                 self._status = RunnableStatus.SHUTTING_DOWN
 
     def evaluate_all_orders_created(self):
@@ -346,7 +367,7 @@ class TWAPExecutor(ExecutorBase):
         """
         This method is responsible for calculating the cumulative fees in quote asset
         """
-        return sum([order.cum_fees_quote for order in self._orders_with_fills])
+        return self._known_fees_quote(self._orders_with_fills)
 
     def get_net_pnl_quote(self) -> Decimal:
         """

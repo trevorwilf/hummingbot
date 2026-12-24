@@ -121,7 +121,8 @@ class DCAExecutor(ExecutorBase):
 
     @property
     def close_filled_amount_quote(self) -> Decimal:
-        return self.close_filled_amount * self.close_price
+        # What was bought still counts while there is no price.
+        return self.close_filled_amount * self.close_price if self.close_filled_amount > Decimal("0") else Decimal("0")
 
     @property
     def filled_amount(self) -> Decimal:
@@ -179,14 +180,13 @@ class DCAExecutor(ExecutorBase):
     def close_price(self):
         """
         This method is responsible for getting the close price, if the executor is active, it will return the current
-        market price, otherwise it will return the average price of the closed orders
+        market price, otherwise it will return the average price of the closed orders. An order without a fill has no
+        part in it: a market order has no price of its own, and 0 times NaN is NaN.
         """
-        if self.status == RunnableStatus.TERMINATED and len(self._close_orders) > 0:
-            closed_amount = self.close_filled_amount
-            if closed_amount > Decimal("0"):
-                return sum(order.average_executed_price * order.executed_amount_base
-                           for order in self._with_all_fills(self._close_orders)) / closed_amount
-            return self._close_orders[0].average_executed_price
+        if self.status == RunnableStatus.TERMINATED and self.close_filled_amount > Decimal("0"):
+            return sum(order.average_executed_price * order.executed_amount_base
+                       for order in self._with_all_fills(self._close_orders)
+                       if order.executed_amount_base > Decimal("0")) / self.close_filled_amount
         else:
             return self.current_market_price
 
@@ -245,8 +245,7 @@ class DCAExecutor(ExecutorBase):
         """
         This method is responsible for calculating the cumulative fees in quote asset
         """
-        all_orders = self._with_all_fills(self._open_orders + self._close_orders)
-        return sum([order.cum_fees_quote for order in all_orders])
+        return self._known_fees_quote(self._with_all_fills(self._open_orders + self._close_orders))
 
     async def on_start(self):
         await super().on_start()

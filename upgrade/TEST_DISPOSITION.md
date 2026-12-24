@@ -97,8 +97,13 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - Grid, DCA and TWAP at the retry limit: an order that can still fill is cancelled, and the executor waits for the answer. What has filled ends as a held position, and FAILED means that nothing has filled. While an executor shuts down, the limit counts only when no order can fill any more.
   - XEMM and arbitrage trade on two markets, and a held position has one connector and one pair, so they cannot hand over what they hold. Past the limit they place no more orders. If something has filled or can still fill, they stay, with a warning every 30 seconds, until the hedge completes or the bot stops. Before, they ended as FAILED with one leg open.
   - A forced stop of grid, DCA and TWAP looks up every order whose messages were missed, as HB-3.1b did for the position executor.
-  - A held grid also has the orders of its completed rounds, because the orchestrator takes the volume, the fees and the profit of a held executor only from its position.
-  - What a failed or cancelled order had filled still counts. The next order of a TWAP slot, of an arbitrage leg, or to close a grid or a DCA is only for the rest. A DCA level or a grid level whose open order ended partly filled gets no second one.
+  - A held grid also has the orders of its completed rounds, because the orchestrator takes the volume, the fees and the profit of a held executor only from its position. The executor itself reports the same volume and fees as that position.
+  - What a completed round of a grid has left open, because it is too small for an order or because a fill was reported late, is a part of the position of the grid. It is closed or held with it, and is not a realized loss. The fill counts once, in the stored record of its order.
+  - What a failed or cancelled order had filled still counts. The next order of a TWAP slot, of an arbitrage leg, for a hedge of XEMM, or to close a grid or a DCA is only for the rest. A DCA level or a grid level whose open order ended partly filled gets no second one.
+  - A TWAP maker order that rests for too long keeps its slot until the exchange has confirmed its cancel. Only then is the next one placed, for what is left. If it fills first, there is no next one. What the exchange calls filled counts in full against the budget, also before every fill is reported.
+  - A lost maker order of XEMM is neither cancelled nor replaced. If it fills after all, it is hedged, although no event says that it is complete. A maker order is hedged once, whoever finds out first.
+  - XEMM and arbitrage name an order by its connector and its ID. Some connectors only count up from the time, so both exchanges can give the same ID. Both executors also count a fill that only an event reports, and a leg is complete only when nothing more of its order can fill.
+  - A fee of grid, DCA and TWAP is converted once, at the rate of its fill, as in the record of the fill. The part of it that cannot be converted is left out, and the held order says so. XEMM and arbitrage still convert at the time of the report (HB-3.2b, missing rates).
 - HB-3.3, a bot-level stop of XEMM and arbitrage: `force_stop_with_position_hold` cancels nothing for them, finds no order to hold, and ends them as FAILED, also with one leg filled. `PositionHold` and the orchestrator read `config.connector_name`, `config.trading_pair` and `config.side`, which these two configurations do not have, so a hold with orders would raise an error there. Recording their fills needs a position for each market, which belongs to `executor_orchestrator.py`. For the same reason `early_stop(keep_position=True)` must not be used on them yet.
 - HB-3.2b, the XEMM executor when a rate is missing: `get_tx_cost_in_asset` still answers zero for a network fee it cannot convert, so a trade can look cheaper than it is. HB-2.1 left it alone on the operator's instruction, because a correct answer also needs the executor to keep an order it is cancelling. HB-3.2b does both.
 
@@ -138,11 +143,13 @@ name them. The rest of the XEMM executor belongs to HB-3.2b.
 - `grid_executor.py`, `on_start`: if the balance check stops the grid, a barrier that is already reached sets it back to SHUTTING_DOWN. It then ends with the close type of the barrier instead of INSUFFICIENT_BALANCE.
 - `grid_executor.py` and `dca_executor.py`, a fee from the bought amount: the market order that closes the position is not reduced to the balance. If the exchange took its fee from the bought amount, it can reject that order. The retries run out then, and the position is held. The grid subtracts the fee if `deduct_base_fees` is set.
 - `controllers/generic/grid_strike.py` and `controllers/generic/multi_grid_strike.py`: their own checks take a limit price of zero for a BUY grid and reject it for a SELL grid. The executor accepts it for both sides.
-- `twap_executor.py`, a maker order that is refreshed: the next one is placed before the cancel is confirmed. If the old one fills in between, more is bought than was asked for. The fill is recorded.
-- `twap_executor.py`, a slot whose order the exchange cancels: it gets no other order, and the executor stays RUNNING until it is stopped.
+- `executor_base.py`, `_is_finished`, and with it `grid_executor.py`, `dca_executor.py` and `twap_executor.py`, two faults in one wait: the exchange calls an order filled before its trades have arrived, and the connector loses the order while its tracker still waits for them. `InFlightOrder.is_filled` can then say yes for an order of which only a part is known, or the order counts as failed although it has filled. A level or a slot can stay as it is until the trades arrive, or the missing amount is ordered once more. Trades that arrive late are counted.
+- `twap_executor.py`, a slot whose order the exchange cancels without being asked: it gets no other order, and the executor stays RUNNING until it is stopped.
 - `twap_executor.py`, slots that are due in the same tick: they do not count each other's amount. The amount of an order that is partly filled counts as executed and once more as open, so the next slot is smaller than it should be.
 - `twap_executor.py`, `early_stop`: an executor that is stopped early without keeping its position ends as COMPLETED. It sells nothing, and what it has bought is in no held position.
 - `xemm_executor.py` and `arbitrage_executor.py`, `early_stop`: it ends the executor at once. XEMM cancels only its open maker order and arbitrage cancels nothing, so an order can still fill afterwards.
+- `xemm_executor.py`, a hedge that the exchange cancels: `control_shutdown_process` counts it as done, so it is not placed again. The executor ends, and what the hedge has not traded stays open.
+- `xemm_executor.py`, `get_net_pnl_quote`: it takes the maker leg from the taker leg for both sides. If the maker order sells, the profit before fees has the wrong sign. `test_net_pnl_short` expects that.
 - `arbitrage_executor.py`, a leg that the exchange cancels: it is not placed again, so the executor stays SHUTTING_DOWN, with the other leg open, until the bot stops.
 - `arbitrage_executor.py`, `get_net_pnl_pct`: it divides the profit by the amount that the last buy order bought, in the base asset.
 
@@ -394,11 +401,13 @@ Tests that were not quarantined and changed as well. None of them asserts less t
 - The two arbitrage tests read the limit as `_max_retries`, because upstream moved it into `ExecutorBase`. Their
   assertions are the same.
 
-One test that was not quarantined changed as well: `test_force_stop_mid_drain_holds_filled_levels` in
+Two tests that were not quarantined changed as well. `test_control_refresh_order` in `test_twap_executor.py` expected the
+next maker order together with the request to cancel the old one, so both could fill. It now expects the next order once
+the cancel is confirmed. The other one is `test_force_stop_mid_drain_holds_filled_levels` in
 `test_grid_executor.py`. It replaced the levels of the grid by mocks and expected the filled open order of one level and
 the close order of another. For a level with a close order, the hold left out what the level had bought and took the
 close order even if it had not filled, so the position it handed over was wrong. The test now uses real levels and orders
-and expects every order that executed something. The name is kept, and the docstring gives the reason.
+and expects every order that executed something. Both names are kept, and the docstrings give the reasons.
 
 New tests: `test/hummingbot/strategy_v2/executors/test_retry_limit_and_fills.py` runs the five executors on a real order
 tracker, and proves that a grid limit price of zero means "no limit" for both sides.
