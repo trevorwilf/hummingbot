@@ -38,14 +38,15 @@ upstream v2.18.0, and the staged merge. A test that fails on the merge is:
 
 ## Quarantined tests by phase
 
+The list is empty since HB-3.3. Every collected test has to pass now.
+
 Batch HB-1 has cleared all of its entries. This file first labelled them one behind the task brief: the 46 tests listed
 as HB-1.1 were cleared by the brief's HB-1.2, the 34 listed as HB-1.2 by the brief's HB-1.3, and the one listed as
 HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 | Phase | Clears | Pre-existing at fork tip | Fails in upstream alone | New in the merge | Total |
 |---|---|---|---|---|---|
-| HB-3.3 | Orchestrator and strategy base | 0 | 0 | 3 | 3 |
-| **All** | | 0 | 0 | 3 | 3 |
+| **All** | | 0 | 0 | 0 | 0 |
 
 ## Not run by the gate at all
 
@@ -60,7 +61,15 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 ## Notes for the phases
 
 - 99 tests that passed at the fork tip are absent from the staged merge. All are accounted for: 50 were removed or renamed by upstream, 25 cover the AscendEx candle feed that upstream deleted, and 24 are the retired `pmm_mister` tests moved to `patches/unapplied/`.
-- HB-3.3, position profit and fees: the fork subtracts `cum_fees_quote` from a position's realized profit in the performance report, because `PositionHold` accumulates realized profit gross of fees. Upstream reports the same number without the deduction, under a comment that says it is already net. The staged merge keeps the fork's deduction, so upstream's `test_lp_volume_survives_position_hold_archival_and_reload` fails by exactly the fee. Establish which is right from `_process_order` and the stored amounts before changing either; do not drop the deduction just to make that test pass.
+- HB-3.3, position profit and fees (settled): the fork subtracts `cum_fees_quote` from a position's realized profit in the performance report. Upstream reports the same number without the deduction, under a comment that says it is already net. The fork is right. `PositionHold._process_order` calculates the profit from the quote and base amounts of the orders and never sees a fee; `add_orders_from_executor` adds the fee to `cum_fees_quote` only; the database row has the two in columns of their own, and both are reloaded as they were; and `PositionSummary.global_pnl_quote` subtracts the fees itself. So the summary stays gross, which the ladder relies on, and the report subtracts the fees once. Upstream's `test_lp_volume_survives_position_hold_archival_and_reload` expects the fee now.
+- What HB-3.3 settled for the orchestrator and the strategy base. The audit of both files is in `upgrade/RESOLUTION_RULES.md`:
+  - A position from the wallet has its net amount and enters at the current mid price. Its volume, fees and profit start at zero. A price that is missing, zero, not a number, or whose lookup raises an error is no price, and the seeding is tried again on the next tick. The same check now guards the initial positions of the configuration. Upstream created them once, with whatever the price was.
+  - One source for each controller. Configured initial positions replace the rows of the database, as upstream wants, and the wallet is not used then. The wallet is not used either if the controller already has a position in that market, also a flat one. The controllers wait at the start-up gate until every configured position exists. One in a market that the strategy does not have is skipped with a warning, because its price may never come.
+  - `store_executor` keeps an executor that cannot be written, whatever its type, and the next store action tries again. It logs the first failure of each executor and then at most one line every five minutes. A bot-level stop has no second try: the log names each executor and each position that was not stored, the position with its amounts.
+  - `generate_performance_report` updates the positions first, as `get_all_reports` does. An executor counts as added to a position only after it has been added. An error used to mark it first, and its fills were lost. An error of one executor no longer keeps the others from being added, and no longer keeps another one from being stored. The report still fails then, because it would be wrong.
+  - Every read of an executor during a bot-level stop can raise. The error is logged, and the others are stopped and stored. An executor that cannot be stopped in the regular way at least has its control loop ended. If it has ended as a held position but cannot calculate its report, its held orders still reach the position; its own record is missing, and the log says so.
+  - Two rows for one spot pair of one controller, a BUY and a SELL, are both loaded, with a warning that names the controller, the pair and both amounts.
+  - The fee of a held liquidity executor was in the fee total twice, once from the executor and once from its position. It counts once now. The profit was right before.
 - A zero barrier (decided in HB-3.1): upstream rejects a zero stop loss, take profit or trailing stop when the config is built, and that check stays. `controllers/directional_trading/ai_livestream.py` lifted a zero to its floor afterwards, so it raised instead. It now applies the floor to the volatility factor, before any barrier is computed from it. `None` still means that there is no such barrier. The only other controller that scales its barriers, `dman_v3`, already puts a floor under its multiplier first.
 - What HB-3.1 settled for the position executor (`hummingbot/strategy_v2/executors/position_executor/position_executor.py`):
   - The rules for a lost order below hold for its entry, close and take profit orders. The helpers they need moved from the order executor to `ExecutorBase` unchanged, so there is one version of them. The close order waits for a take profit order that is lost or that the exchange has not confirmed yet, also on a perpetual market, because it cannot be cancelled then. The 15 seconds a close order waits for a cancel start when the cancel is asked for, not before. An order whose creation event was missed is looked up in the tracker on every tick, also while the executor is running. A completion event that reports more than the order the executor still has counts, if the connector does not find the order, also for an order that had ended; the fee of the missing part is then unavailable. The order is still for the amount that was asked for, so a lost order is kept if the event leaves a part of it open. The executor remembers the amount and the price it asked for, so this also holds for an order it never got from the connector; one that is only among the lost orders is looked up there. A late answer "filled" does not complete a lost close or take profit order either: only its fills count, and another order closes the rest.
@@ -75,7 +84,7 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - HB-3.1b, a close or take profit order that is almost filled: the tracker reports it as completed when less than about a billionth of it is missing, whatever the exchange has said. It counts in full only if the exchange calls it filled. If it failed, what it executed counts: another order closes the rest, or the rest is held if it is too small to trade. If its state is unknown, it is kept like any other such order. A rest below the smallest quantity step still counts as complete. If the connector no longer finds the order, the completion does not come from the tracker; it counts in full then, as for an order that is missing more than that.
   - Not settled, because the file is outside this phase: `get_levels_to_execute` in `hummingbot/strategy_v2/controllers/market_making_controller_base.py` pauses a level for `executor_refresh_time` when its last executor ended as FAILED with a `terminal_failure_reason`. An executor with a filled entry now ends as POSITION_HOLD in that case, so its level is not paused and can buy again on the next tick. `pmm_simple`, `pmm_dynamic` and `dman_maker_v2` use this method. The live ladders do not. The filter would have to accept both close types.
   - No take profit limit order is placed in the tick in which the time limit closes the position, and a take profit order that is renewed is replaced only when its cancel is confirmed.
-- HB-3.3, a saved position goes back into its own row (HB-2.3): `ExecutorOrchestrator.store_all_positions` looked for the row by controller, connector, pair and side. A spot position that had changed sides since it was loaded was therefore saved as a second row, the old row stayed, and the next start loaded both: every fill up to the last restart then counted twice in volume, fees, profit and amount. `PositionHold.stored_id` now keeps the ID of the row, and `MarketsRecorder.update_or_store_position` looks for that ID first. Two things are left for HB-3.3. A database that already has a BUY and a SELL row for one spot pair keeps both, because the rows do not say which one is stale. And a new position without a row, such as one seeded from the wallet, is still saved over a loaded position of the same controller, pair and side.
+- HB-3.3, a saved position goes back into its own row (HB-2.3): `ExecutorOrchestrator.store_all_positions` looked for the row by controller, connector, pair and side. A spot position that had changed sides since it was loaded was therefore saved as a second row, the old row stayed, and the next start loaded both: every fill up to the last restart then counted twice in volume, fees, profit and amount. `PositionHold.stored_id` now keeps the ID of the row, and `MarketsRecorder.update_or_store_position` looks for that ID first. A database that already has a BUY and a SELL row for one spot pair keeps both, because the rows do not say which one is stale; HB-3.3 logs a warning. A new position without a row is still saved over a loaded one of the same controller, pair and side, but since HB-3.3 the wallet no longer adds one next to a loaded position.
 - HB-3.3, what else HB-2.3 changed in `hummingbot/strategy_v2/executors/executor_orchestrator.py`, because a fill was lost or counted twice there:
   - A flat position is saved under the side it is held under. It was always saved as a BUY, so the closed short of a hedge and a new long shared one row, and one of the two was lost at the next start.
   - Known weakness, left as it was before the merge: the amount columns of a saved position keep six decimals and cut off the rest, so a restart can change its entry price, and with it the profit, by what the seventh decimal is worth. For a large amount of a cheap token that is more than a rounding error. The fill records keep six decimals too; only the held orders in the record of the executor have the full amounts. No column is added for it, and the difference is neither booked as profit nor stored elsewhere.
@@ -86,7 +95,7 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - A position without a price (no order book, an empty one, or a price of zero) has an unrealized profit of zero in the reports and in its row. It was valued at a price of zero before, so an empty order book showed everything that was bought as lost. When the lookup raised an error, a report failed and a stop did not save the position at all; the executor it came from is not counted after a restart, so its fills were lost. A running order executor treats a missing price the same way.
   - The position that already has an order of an executor is looked for only in the market of that executor. Two markets can use the same client order ID, and the fills of the second one were then added to the position of the first, or left out.
   - An order can get another quote amount for a trade that was counted before, because an event tells only quantity and price and some exchanges round. The difference changes the entry price, or the realized profit if nothing of that side is open any more. It changed only the volume before.
-  - Left for HB-3.3: when the recorder cannot write an executor, `store_executor` logs the error and drops the executor from the reports all the same, as it did before the merge. The position of a held order executor has its fills by then, so volume, fees and profit stay right, but the record of the executor is missing. For the other executors, volume and profit leave the report too. Keeping the executor for another try has to be decided for all of them, together with how often to try and to log.
+  - When the recorder could not write an executor, `store_executor` dropped it from the reports all the same. HB-3.3 keeps it for another try, see above.
   - The held orders name their fee as a JSON number, as `InFlightOrder.to_json` does for every executor. It keeps about 16 digits.
   - However often a report is made, volume, fees and total profit are the same. How the total is divided into realized and unrealized profit can depend on the order in which the fills became known, for example when a late fill follows a sale.
   - Known weakness: a fill that is reported after the executor was stored, which is 300 seconds after its end at the earliest, or after the bot stopped, reaches no position. The recorder still stores the fill itself. HB-5 reduces this in the NonKYC connector, which will not finish an order while fills are missing. Also left as it is: `store_executor` still accepts an executor of another type that is shutting down.
@@ -104,7 +113,7 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - A lost maker order of XEMM is neither cancelled nor replaced. If it fills after all, it is hedged, although no event says that it is complete. A maker order is hedged once, whoever finds out first.
   - XEMM and arbitrage name an order by its connector and its ID. Some connectors only count up from the time, so both exchanges can give the same ID. Both executors also count a fill that only an event reports, and a leg is complete only when nothing more of its order can fill.
   - A fee of grid, DCA and TWAP is converted once, at the rate of its fill, as in the record of the fill. The part of it that cannot be converted is left out, and the held order says so. XEMM and arbitrage still convert at the time of the report (HB-3.2b, missing rates).
-- HB-3.3, a bot-level stop of XEMM and arbitrage: `force_stop_with_position_hold` cancels nothing for them, finds no order to hold, and ends them as FAILED, also with one leg filled. `PositionHold` and the orchestrator read `config.connector_name`, `config.trading_pair` and `config.side`, which these two configurations do not have, so a hold with orders would raise an error there. Recording their fills needs a position for each market, which belongs to `executor_orchestrator.py`. For the same reason `early_stop(keep_position=True)` must not be used on them yet.
+- HB-3.3, a bot-level stop of XEMM and arbitrage: it still records what they have traded in no position. The log now says so for each of them that is running, and an early stop that keeps the position no longer breaks the reports. The rest is under "HB-7" below.
 - HB-3.2b, the XEMM executor when a rate is missing: `get_tx_cost_in_asset` still answers zero for a network fee it cannot convert, so a trade can look cheaper than it is. HB-2.1 left it alone on the operator's instruction, because a correct answer also needs the executor to keep an order it is cancelling. HB-3.2b does both.
 
 - A lost order (HB-2.2): when the order tracker gives up looking for an order it reports a failure (or a completion, if the order is nearly complete) but keeps it among its lost orders. Later it drops the order without an event and without the reason: cancelled, filled, or once more not found. The connector decides and the order executor waits: while the order is among the lost orders, the executor keeps it, places no replacement and counts no failure. When the connector has dropped it from there, that is the final answer: the executor takes the amounts filled so far, counts one failed attempt and goes on. The executor only reads the tracker and never changes it.
@@ -152,6 +161,21 @@ name them. The rest of the XEMM executor belongs to HB-3.2b.
 - `xemm_executor.py`, `get_net_pnl_quote`: it takes the maker leg from the taker leg for both sides. If the maker order sells, the profit before fees has the wrong sign. `test_net_pnl_short` expects that.
 - `arbitrage_executor.py`, a leg that the exchange cancels: it is not placed again, so the executor stays SHUTTING_DOWN, with the other leg open, until the bot stops.
 - `arbitrage_executor.py`, `get_net_pnl_pct`: it divides the profit by the amount that the last buy order bought, in the base asset.
+
+### Known weaknesses of the orchestrator and the strategy base, left as they are
+
+The brief names the first three. HB-3.3 found the others. They were there before the merge, and the brief does not name them.
+
+- `executor_orchestrator.py`, a held fee: it is a JSON number, so it keeps about 16 digits.
+- `order_executor.py`, a completion event: if an order is rebuilt from one and gets further fills, the quote amounts that add up are partly estimated.
+- `executor_orchestrator.py`, a position without a price: its unrealized profit is shown as zero, so the total profit is provisional until the price is back.
+- `executor_orchestrator.py`, configured initial positions: they replace the saved position at every start, not only at the first one, so what was traded since is forgotten as long as they are in the configuration. If the configured side is the opposite of the saved one, the old row stays. Without the configuration, a later start loads both and logs the warning about two rows.
+- `executor_orchestrator.py`, `get_all_reports`: while the report of one executor raises an error, no controller gets a new report. The strategy logs the error on every tick and keeps the last reports.
+- `market_making_controller_base.py`, `compute_wallet_seed_amount`: it answers zero when the balance cannot be read. The strategy takes that for an empty wallet and does not try again, so the controller starts without its position.
+- `strategy_v2_base.py`, `_seed_wallet_balances`: as long as there is no price, it logs a warning and its summary on every tick.
+- `strategy_v2_base.py`, `update_controllers_configs`: a controller that is added while the bot runs gets no wallet seed and no initial positions, and it is not started.
+- `strategy_v2_base.py`, `_collect_initial_positions`: with a configuration that is not a `StrategyV2ConfigBase` it logs an error, which has no effect.
+- `strategy_v2_base.py`, `on_stop`: a second call raises an error at its very end if MQTT is on, because the publisher is gone. Everything is stored by then.
 
 ### Known weaknesses around a missing rate, left as they are
 
@@ -420,6 +444,35 @@ tracker, and proves that a grid limit price of zero means "no limit" for both si
 | `test/hummingbot/strategy_v2/executors/test_xemm_arb_hardening.py::TestArbitrageRetryCeiling::test_control_loop_still_terminates_failed_past_ceiling` | new in the merge | Grid, DCA, XEMM, arbitrage or simulator behaviour after the merge. | AttributeError: 'ArbitrageExecutor' object has no attribute 'max_retries'. Did you mean: '_max_retries'? |
 | `test/hummingbot/strategy_v2/executors/test_xemm_arb_hardening.py::TestArbitrageRetryCeiling::test_failure_events_stop_replacing_at_the_ceiling` | new in the merge | Grid, DCA, XEMM, arbitrage or simulator behaviour after the merge. | AttributeError: 'ArbitrageExecutor' object has no attribute 'max_retries'. Did you mean: '_max_retries'? |
 
+### Cleared by the brief's HB-3.3, orchestrator and strategy base (3)
+
+- `test_stop_with_raising_executor_info_still_stores`: its stand-in for an executor had no `status`. The code was wrong, not
+  the stand-in: whatever an executor is asked for during a stop can raise. The stand-in says so now, with a `status` that
+  raises. The assertions are the same.
+- `test_loaded_position_realized_pnl_survives_restart` read `realized_pnl_offset`, which upstream's `PositionHold` does not
+  need. It reads `realized_pnl_quote` now, and also proves that a second report does not count the saved profit again.
+- `test_lp_volume_survives_position_hold_archival_and_reload` expected a profit without the fee. It expects the fee now, once
+  in the profit and once in the fee total, before and after the reload. The docstring says why.
+
+Tests in `test_wallet_balance_seeding.py` that were not quarantined changed as well. All names are kept:
+
+- `test_creates_buy_position_hold` and `test_creates_sell_position_hold` expected a quote amount that is not a number. They
+  expect the amount at the entry price now, and also check the net amount and the entry price.
+- Every call of `add_wallet_position` passes the entry price, which is a new argument.
+- `test_does_not_retry_on_exception` let the price lookup raise. That is a missing price, which is tried again now, and
+  `test_retries_when_the_price_lookup_raises` proves it. The old test lets the calculation of the amount raise instead.
+
+New tests: `test/hummingbot/strategy_v2/executors/test_seeded_and_stored_positions.py` uses a real orchestrator and a
+database in memory. It covers a wallet seed that is sold in part, sold in full or reversed, a seed without a price, the
+second seed, saving and reloading, the two rows of one market, and what a stop saves when an executor raises. Others are next
+to the tests they extend.
+
+| Test | Class | Why | First line of the failure |
+|---|---|---|---|
+| `test/hummingbot/strategy_v2/executors/test_executor_lifecycle_safety.py::TestOrchestratorStopPersistence::test_stop_with_raising_executor_info_still_stores` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AttributeError: '_RaisingInfoExecutor' object has no attribute 'status' |
+| `test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_loaded_position_realized_pnl_survives_restart` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AttributeError: 'PositionHold' object has no attribute 'realized_pnl_offset'. Did you mean: 'realized_pnl_quot |
+| `test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_lp_volume_survives_position_hold_archival_and_reload` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AssertionError: Decimal('-0.01') != Decimal('0') |
+
 ## HB-7, after the switch: open findings in executors the ladders do not use
 
 The owner has not used the grid, DCA, TWAP, XEMM or arbitrage executors, but might in the future. These findings of the last
@@ -433,14 +486,9 @@ executors are not to be run with real money.** The order executor and the ladder
 - CDX-P2-V003 (HB-3.2, high). Arbitrage retry exhaustion discards an exchange-confirmed fill awaiting trade details. Arbitrage can still end as FAILED when the exchange has confirmed a buy as FILLED but its trade message is delayed. If the sell attempts exhaust the retry limit during that delay, the buy is considered finished and contributes zero executed base. The executor stops and unregisters its listeners despite the confirmed exposure. Preserve exchange-confirmed fills in the retry ownership decision until their executions are accounted for.
 - CDX-P2-V004 (HB-3.2, high). Grid subtracts quote-paid fees from later base inventory. With deduct_base_fees enabled, one entry charged in base permanently enables base-fee subtraction for every later grid entry. A subsequent purchase of 1 at 100 charged 0.04 in quote is treated as owning only 0.9996. After selling 0.9996 during shutdown, the grid declares itself flat and leaves four steps of 0.0001 unrecorded. Deduct only charges actually taken from the base amount of each applicable order.
 - CDX-P2-V005 (HB-3.2, high). Grid excludes nearly filled canceled exits from shutdown exposure. A canceled grid take-profit that is numerically close to its size can hide a real residual. For an entry of 1,000,000 and a canceled exit executing 999,999.9995 with a step of 0.0001, is_filled marks the level COMPLETE. The round cannot be archived because five steps remain, but position sizing excludes COMPLETE levels. Shutdown consequently sees zero opened and closed and stops without holding the difference.
+- Found in HB-3.3, a bot-level stop of XEMM and arbitrage: `force_stop_with_position_hold` cancels nothing for them, finds no order to hold, and ends them as FAILED, also with one leg filled. A held position has one connector and one pair, and these two configurations name two markets. Recording their fills needs the held orders of each market from the executor and a position for each market in the orchestrator. Until then the orchestrator logs an error at the stop for each one that is running, and `early_stop(keep_position=True)` leaves what they traded in no position.
 
 ## Full list
 
-### HB-3.3 Orchestrator and strategy base
-
-| Test | Class | Why | First line of the failure |
-|---|---|---|---|
-| `test/hummingbot/strategy_v2/executors/test_executor_lifecycle_safety.py::TestOrchestratorStopPersistence::test_stop_with_raising_executor_info_still_stores` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AttributeError: '_RaisingInfoExecutor' object has no attribute 'status' |
-| `test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_loaded_position_realized_pnl_survives_restart` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AttributeError: 'PositionHold' object has no attribute 'realized_pnl_offset'. Did you mean: 'realized_pnl_quot |
-| `test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_lp_volume_survives_position_hold_archival_and_reload` | new in the merge | Orchestrator or strategy base behaviour after the merge. | AssertionError: Decimal('-0.01') != Decimal('0') |
+Empty: no test is quarantined.
 

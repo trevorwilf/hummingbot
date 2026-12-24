@@ -31,6 +31,7 @@ from hummingbot.strategy_v2.executors.order_executor.order_executor import Order
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
 from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
 from hummingbot.strategy_v2.models.base import RunnableStatus
+from hummingbot.strategy_v2.models.executor_actions import StoreExecutorAction
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 from hummingbot.strategy_v2.models.executors_info import ExecutorInfo
 
@@ -348,7 +349,12 @@ class TestPositionExecutorShutdownRetries(IsolatedAsyncioWrapperTestCase, Logger
 
 
 class _RaisingInfoExecutor:
-    """An executor whose executor_info computation raises (e.g. a NaN path in PnL)."""
+    """
+    An executor whose executor_info computation raises (e.g. a NaN path in PnL).
+
+    Its status raises, too. It used to have none, which is the same for the stop: whatever an executor
+    is asked for can raise, and it has to be told to stop all the same.
+    """
 
     def __init__(self):
         self.is_closed = False
@@ -360,8 +366,31 @@ class _RaisingInfoExecutor:
         self.early_stop_calls += 1
 
     @property
+    def status(self):
+        raise RuntimeError("boom: there is no status")
+
+    @property
     def executor_info(self):
         raise RuntimeError("boom: executor_info computation failed")
+
+
+class _BrokenExecutor(_RaisingInfoExecutor):
+    """Nothing about it works, except that its control loop can be ended."""
+
+    def __init__(self):
+        self.config = MagicMock()
+        self.config.id = "broken"
+        self.stop = MagicMock()
+
+    @property
+    def is_closed(self):
+        raise RuntimeError("boom: closed or not")
+
+    def early_stop(self, keep_position: bool = False):
+        raise RuntimeError("boom: early_stop")
+
+    def force_stop_with_position_hold(self):
+        raise RuntimeError("boom: force_stop_with_position_hold")
 
 
 class TestOrchestratorStopPersistence(unittest.TestCase):
@@ -384,6 +413,23 @@ class TestOrchestratorStopPersistence(unittest.TestCase):
             store_executors.assert_called_once()
 
         asyncio.run(run())
+
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_a_broken_executor_keeps_no_other_one_from_being_stopped_and_stored(self, markets_recorder_mock):
+        recorder = markets_recorder_mock.return_value
+        broken = _BrokenExecutor()
+        healthy = MagicMock(spec=PositionExecutor, is_closed=False, status=RunnableStatus.RUNNING)
+        healthy.config = MagicMock(id="healthy")
+        healthy.executor_info.is_done = False
+        self.orchestrator.active_executors["ctrl"] = [broken, healthy]
+
+        asyncio.run(self.orchestrator.stop(max_executors_close_attempts=0))
+
+        broken.stop.assert_called_once()
+        healthy.early_stop.assert_called_once()
+        healthy.force_stop_with_position_hold.assert_called_once()
+        recorder.store_or_update_executor.assert_called_once_with(healthy)
+        self.assertEqual({}, self.orchestrator.active_executors)
 
     @patch.object(ExecutorOrchestrator, "store_all_positions", MagicMock(side_effect=RuntimeError("db down")))
     @patch.object(ExecutorOrchestrator, "store_all_executors")
@@ -457,6 +503,38 @@ class TestOrchestratorStopPersistence(unittest.TestCase):
         self.orchestrator.store_all_executors()
         self.assertEqual(2, recorder.store_or_update_executor.call_count)
         self.assertEqual({}, self.orchestrator.active_executors)
+
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_an_executor_of_any_type_that_cannot_be_written_is_tried_again(self, markets_recorder_mock):
+        """It was dropped from the reports then, and nothing counted it any more, not even after a restart."""
+        write = markets_recorder_mock.return_value.store_or_update_executor
+        write.side_effect = RuntimeError("db error")
+        executors = []
+        for executor_class in ExecutorOrchestrator._executor_mapping.values():
+            executor = MagicMock(spec=executor_class, is_active=False, awaits_late_fills=False)
+            executor.config = MagicMock(id=executor_class.__name__)
+            executors.append(executor)
+        self.orchestrator.active_executors["ctrl"] = list(executors)
+
+        def store_all():
+            for executor in executors:
+                self.orchestrator.execute_action(
+                    StoreExecutorAction(controller_id="ctrl", executor_id=executor.config.id))
+
+        with patch.object(ExecutorOrchestrator, "logger") as logger:
+            # Each executor is logged at once, and then no more often than every five minutes.
+            for seconds, times_logged in ((0, 1), (1, 1), (298, 1), (1, 2), (299, 2), (1, 3)):
+                self.strategy.current_timestamp += seconds
+                store_all()
+                self.assertEqual(executors, self.orchestrator.active_executors["ctrl"])
+                logged = [call.args[0] for call in logger.return_value.error.call_args_list]
+                for executor in executors:
+                    self.assertEqual(
+                        times_logged, sum(f"Executor ID {executor.config.id} " in message for message in logged))
+
+        write.side_effect = None
+        store_all()
+        self.assertEqual([], self.orchestrator.active_executors["ctrl"])
 
 
 if __name__ == "__main__":

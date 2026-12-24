@@ -1,8 +1,3 @@
 # Tests the upgrade gate deselects because they are known to fail on the staged merge.
 # This list may only shrink. Each entry is cleared by the phase named above it; see
 # upgrade/TEST_DISPOSITION.md for the reason. Lines starting with # are comments.
-
-# HB-3.3 Orchestrator and strategy base (3)
-test/hummingbot/strategy_v2/executors/test_executor_lifecycle_safety.py::TestOrchestratorStopPersistence::test_stop_with_raising_executor_info_still_stores
-test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_loaded_position_realized_pnl_survives_restart
-test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py::TestExecutorOrchestrator::test_lp_volume_survives_position_hold_archival_and_reload

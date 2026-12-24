@@ -167,7 +167,7 @@ The retry evaluation, for every executor of this phase and `twap_executor.py`:
 
 `_end_at_retry_limit` cancels every order that can still fill, and waits for it in SHUTTING_DOWN. After that, what has
 filled ends as POSITION_HOLD, and FAILED means that nothing has filled. XEMM and arbitrage cannot end as POSITION_HOLD,
-because a held position has one connector and one pair. `upgrade/TEST_DISPOSITION.md` lists what HB-3.3 has to do about that.
+because a held position has one connector and one pair. `upgrade/TEST_DISPOSITION.md` lists under "HB-7" what is left to do about that.
 
 The limits differ, as they did before: DCA stops at `>=`, the others at `>`.
 
@@ -191,7 +191,43 @@ Outside the hunks: a duplicated `RunnableStatus` import was removed.
 
 `hummingbot/strategy/strategy_v2_base.py`, 3 hunks (status display): the fork's "Fees" column and total kept;
 "Volume Traded" takes upstream's format without the dollar sign. The rest of the file merged without conflict
-and is audited as a whole in HB-3.3.
+and is audited as a whole below.
+
+### Audit of HB-3.3
+
+Like the audit of HB-3.2, this one had no access to the Git history. "Changed by" comes from the table above, from
+`upgrade/PRESERVATION_MANIFEST.md` and from the comments in the code.
+
+`hummingbot/strategy_v2/executors/executor_orchestrator.py`
+
+| Changed by | What | Staged file | Verdict |
+|---|---|---|---|
+| Fork (dd88b0d3e, 4408c0fde) | `add_wallet_position`: a position from the wallet. | Kept. It set only the buy and sell totals, with a quote amount that is not a number. | **Defect of the merge.** Upstream reports a position from its net amount and entry price, so a seeded one was reported as zero. Changed in HB-3.3. |
+| Upstream | `_create_initial_positions`: the initial positions of the configuration, once, at the mid price. | Upstream | **Defect.** The price was not checked, and there was no second try. Both kinds of seed use `_seed_position` now. Changed in HB-3.3. |
+| Upstream | `PositionHold` adds up its realized profit and restores it from its row. | Upstream | Right. The saved profit is the starting value, so it counts once. |
+| Fork (47c714a19) | The report subtracts the fees of a position from its profit. | Kept | Right. The profit of a position and of its row is gross. `upgrade/TEST_DISPOSITION.md` has the proof. |
+| Upstream | A held liquidity executor reports its own swap volume, because its position does not have it. | Upstream | Right for the volume. **The fee was counted twice**, because the position has it. Changed in HB-3.3. |
+| Upstream | `stop`: executors that are shutting down are left alone, the wait goes on while there is progress, 30 seconds at most, and what is unfinished is stopped with its fills held. | Upstream | Right, as D2 wants. **The reads were not guarded**, so one executor that raised kept all others from being stopped and stored. Changed in HB-3.3. |
+| Fork (6b4479da6) | `_all_executors_done`: an executor that raises counts as done. | Kept, the only definition | Right. The wait must not depend on it. What happens to it afterwards is decided apart from that: if it does not say that it is done, it is stopped. |
+| Fork (6b4479da6) | Two stores, each guarded on its own and for each row. | Kept | Right. The log now names what was not stored. |
+| Both, before the merge | `store_executor` dropped an executor that could not be written. | Unchanged | **Volume, fees and profit left the report.** Changed in HB-3.3. |
+| Both, before the merge | The first action for a controller that is added later emptied its lists of executors and positions. | Unchanged | A position that it had by then was lost. `_register_controller` keeps what is there. Changed in HB-3.3. |
+| Fork (b931ad8c3, ea34925e6, 7e6d37fc3, 5ed2d9557) | Budget check before an order is placed: a price that is missing has a reason of its own, a level is made smaller on a copy of its configuration, and the controller is told. | Kept | Right. No change. |
+| Fork (8209a5cd9, 5b3991279) | No new executor for a connector, pair and side while an older one shuts down, however long that takes. | Kept | Right. No change. |
+
+`hummingbot/strategy/strategy_v2_base.py`
+
+| Changed by | What | Staged file | Verdict |
+|---|---|---|---|
+| Fork | Budget checks | They are not in this file. `on_tick` hands all actions of a tick to `ExecutorOrchestrator.execute_actions` in one call, which is what the check needs. | Right. |
+| Fork | Deferral of new executors while others shut down | The same: `determine_executor_actions` gives stops, then stores, then new executors, and `execute_actions` defers. The actions of the controllers go through it as well. | Right. |
+| Fork (4408c0fde) | Start-up gate: the controllers wait until the wallet has been read, and see the new position before they act. | Kept | Right. It did not wait for the initial positions of upstream, which can now come later, so it does. Changed in HB-3.3. |
+| Fork (dd88b0d3e) | `_seed_wallet_balances`: once, for market making controllers on spot markets, and again if there is no price. | Kept | It did not pass the price on, and a lookup that raised ended the seeding for good. Changed in HB-3.3. |
+| Fork (3be11a1cc) | The MQTT publisher is armed at the start and on every tick, also for a new bridge. | Kept, called from `start` and `on_tick` | Right. No change. |
+| Fork (9cc64e872, 2bbcf3c23) | A broken controller file is skipped, and one controller without candles does not stop the others. | Kept | Right. No change. |
+| Upstream | `tick`: the initial positions are created when the connectors are ready, and nothing trades in that tick. | Upstream | Right for the first try. `tick` tries again now, before `on_tick`, for a market without a price. Changed in HB-3.3. |
+| Upstream | `on_stop`: controllers first, then the queue of actions, then the markets are registered again if the teardown was faster, then the executors, and only after them the prices. | Upstream | Right. The executors and positions are stored while prices and markets are still there. The second `store_all_executors` finds nothing to do. No change. |
+| Both | Status display and reports | Fees in a column of their own | Right. `update_executors_info` keeps the last reports if new ones cannot be made. No change. |
 
 ## Tests (audited in HB-3.1 and HB-3.2)
 

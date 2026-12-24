@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from hummingbot.core.data_type.common import MarketDict, PositionMode, PriceType, TradeType
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
+from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.controllers.market_making_controller_base import (
     MarketMakingControllerBase,
     MarketMakingControllerConfigBase,
@@ -206,6 +207,11 @@ class TestAddWalletPosition(IsolatedAsyncioWrapperTestCase):
         return orch
 
     def test_creates_buy_position_hold(self):
+        """
+        The quote amount used to be NaN here, to be calculated later. Nothing did that, and since the upgrade a
+        position is reported from its net amount and entry price, so a seeded one was reported as zero. It
+        enters at the current price now, which the caller has.
+        """
         orch = self._make_orchestrator()
         orch.add_wallet_position(
             controller_id="ctrl1",
@@ -213,6 +219,7 @@ class TestAddWalletPosition(IsolatedAsyncioWrapperTestCase):
             trading_pair="ARRR-USDT",
             side=TradeType.BUY,
             amount=Decimal("20.1573"),
+            entry_price=Decimal("5"),
         )
         positions = orch.positions_held.get("ctrl1", [])
         self.assertEqual(len(positions), 1)
@@ -221,13 +228,17 @@ class TestAddWalletPosition(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(pos.trading_pair, "ARRR-USDT")
         self.assertEqual(pos.side, TradeType.BUY)
         self.assertEqual(pos.buy_amount_base, Decimal("20.1573"))
-        self.assertTrue(pos.buy_amount_quote.is_nan())  # Lazy-calculated
+        self.assertEqual(pos.buy_amount_quote, Decimal("100.7865"))
+        self.assertEqual(pos.net_amount_base, Decimal("20.1573"))
+        self.assertEqual(pos.avg_entry_price, Decimal("5"))
         self.assertEqual(pos.sell_amount_base, Decimal("0"))
         self.assertEqual(pos.sell_amount_quote, Decimal("0"))
         self.assertEqual(pos.volume_traded_quote, Decimal("0"))
         self.assertEqual(pos.cum_fees_quote, Decimal("0"))
+        self.assertEqual(pos.realized_pnl_quote, Decimal("0"))
 
     def test_creates_sell_position_hold(self):
+        """The quote amount is known at once, and no longer NaN (see test_creates_buy_position_hold)."""
         orch = self._make_orchestrator()
         orch.add_wallet_position(
             controller_id="ctrl1",
@@ -235,13 +246,31 @@ class TestAddWalletPosition(IsolatedAsyncioWrapperTestCase):
             trading_pair="ARRR-USDT",
             side=TradeType.SELL,
             amount=Decimal("5.0"),
+            entry_price=Decimal("4"),
         )
         positions = orch.positions_held.get("ctrl1", [])
         self.assertEqual(len(positions), 1)
         pos = positions[0]
         self.assertEqual(pos.sell_amount_base, Decimal("5.0"))
-        self.assertTrue(pos.sell_amount_quote.is_nan())
+        self.assertEqual(pos.sell_amount_quote, Decimal("20"))
+        self.assertEqual(pos.net_amount_base, Decimal("-5"))
+        self.assertEqual(pos.avg_entry_price, Decimal("4"))
         self.assertEqual(pos.buy_amount_base, Decimal("0"))
+
+    def test_a_price_that_is_none_adds_nothing(self):
+        """The strategy checks the price first. An entry price of zero or NaN would spoil every later report."""
+        orch = self._make_orchestrator()
+        for price in (None, Decimal("NaN"), Decimal("Infinity"), Decimal("0"), Decimal("-1")):
+            with self.subTest(price=price), self.assertRaises(ValueError):
+                orch.add_wallet_position(
+                    controller_id="ctrl1",
+                    connector_name="nonkyc",
+                    trading_pair="ARRR-USDT",
+                    side=TradeType.BUY,
+                    amount=Decimal("5"),
+                    entry_price=price,
+                )
+        self.assertEqual(orch.positions_held.get("ctrl1", []), [])
 
     def test_zero_amount_is_no_op(self):
         orch = self._make_orchestrator()
@@ -251,6 +280,7 @@ class TestAddWalletPosition(IsolatedAsyncioWrapperTestCase):
             trading_pair="ARRR-USDT",
             side=TradeType.BUY,
             amount=Decimal("0"),
+            entry_price=Decimal("5"),
         )
         self.assertEqual(len(orch.positions_held.get("ctrl1", [])), 0)
 
@@ -262,6 +292,7 @@ class TestAddWalletPosition(IsolatedAsyncioWrapperTestCase):
             trading_pair="ARRR-USDT",
             side=TradeType.BUY,
             amount=Decimal("-5"),
+            entry_price=Decimal("5"),
         )
         self.assertEqual(len(orch.positions_held.get("ctrl1", [])), 0)
 
@@ -275,6 +306,7 @@ class TestAddWalletPosition(IsolatedAsyncioWrapperTestCase):
             trading_pair="ARRR-USDT",
             side=TradeType.BUY,
             amount=Decimal("10"),
+            entry_price=Decimal("5"),
         )
         self.assertIn("ctrl1", orch.positions_held)
         self.assertEqual(len(orch.positions_held["ctrl1"]), 1)
@@ -288,6 +320,7 @@ class TestAddWalletPosition(IsolatedAsyncioWrapperTestCase):
             trading_pair="ARRR-USDT",
             side=TradeType.BUY,
             amount=Decimal("5"),
+            entry_price=Decimal("5"),
         )
         orch.add_wallet_position(
             controller_id="ctrl1",
@@ -295,6 +328,7 @@ class TestAddWalletPosition(IsolatedAsyncioWrapperTestCase):
             trading_pair="BTC-USDT",
             side=TradeType.BUY,
             amount=Decimal("0.5"),
+            entry_price=Decimal("50000"),
         )
         self.assertEqual(len(orch.positions_held["ctrl1"]), 2)
 
@@ -375,12 +409,40 @@ class TestSeedWalletBalances(IsolatedAsyncioWrapperTestCase):
 
         self.assertFalse(strategy._wallet_balances_seeded)
 
-    def test_does_not_retry_on_exception(self):
+    def test_retries_when_the_price_lookup_raises(self):
+        """A connector raises while it has no order book. That is one more way to have no price yet."""
         ctrl = _make_controller(use_wallet_balance=True, connector_name="nonkyc", trading_pair="ARRR-USDT")
+        ctrl.market_data_provider.get_available_balance.return_value = Decimal("20")
         strategy = self._make_strategy({"ctrl1": ctrl})
-        strategy.market_data_provider.get_price_by_type.side_effect = Exception("boom")
+        strategy.market_data_provider.get_price_by_type.side_effect = ValueError("no order book")
 
         strategy._seed_wallet_balances()
+
+        self.assertFalse(strategy._wallet_balances_seeded)
+        self.assertFalse(ctrl._wallet_balance_seeded)
+        strategy.executor_orchestrator.add_wallet_position.assert_not_called()
+
+        strategy.market_data_provider.get_price_by_type.side_effect = None
+        strategy.market_data_provider.get_price_by_type.return_value = Decimal("5")
+        strategy._seed_wallet_balances()
+
+        self.assertTrue(strategy._wallet_balances_seeded)
+        self.assertTrue(ctrl._wallet_balance_seeded)
+        strategy.executor_orchestrator.add_wallet_position.assert_called_once()
+
+    def test_does_not_retry_on_exception(self):
+        """
+        The price lookup used to raise here. That is a missing price, which is tried again now (see the test
+        above). Any other error still ends the seeding of this controller.
+        """
+        ctrl = _make_controller(use_wallet_balance=True, connector_name="nonkyc", trading_pair="ARRR-USDT")
+        strategy = self._make_strategy({"ctrl1": ctrl})
+        strategy.market_data_provider.get_price_by_type.return_value = Decimal("5")
+        ctrl.compute_wallet_seed_amount = MagicMock(side_effect=Exception("boom"))
+
+        strategy._seed_wallet_balances()
+
+        self.assertTrue(strategy._wallet_balances_seeded)
 
         # Marked done even on exception (don't retry forever)
         self.assertTrue(ctrl._wallet_balance_seeded)
@@ -476,6 +538,7 @@ class TestSeedWalletBalances(IsolatedAsyncioWrapperTestCase):
         # Seed should be min(20.1573, required). Required = sell_side_quote / price
         expected_required = ctrl.config.get_required_base_amount(Decimal("5"))
         self.assertEqual(call_kwargs["amount"], expected_required)
+        self.assertEqual(call_kwargs["entry_price"], Decimal("5"))
 
 
 # ==========================================================================
@@ -623,3 +686,34 @@ class TestOnTickRefreshAfterSeed(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(update_count, 1, f"Expected 1 update, got {update_count}. Call log: {call_log}")
         # _seed_wallet_balances should NOT be called
         self.assertNotIn("_seed_wallet_balances", call_log)
+
+    def test_controllers_wait_for_the_configured_initial_positions(self):
+        """A controller that starts without its position would buy it again."""
+        strategy, _ = self._make_strategy_with_on_tick()
+        strategy._wallet_balances_seeded = True
+        strategy.executor_orchestrator.initial_positions_created = False
+
+        strategy.on_tick()
+        self.assertFalse(strategy._startup_gate.is_set())
+
+        strategy.executor_orchestrator.initial_positions_created = True
+        strategy.on_tick()
+        self.assertTrue(strategy._startup_gate.is_set())
+
+    def test_tick_tries_the_initial_positions_again(self):
+        """They used to be created on the first tick only, with whatever the price was."""
+        strategy, _ = self._make_strategy_with_on_tick()
+        strategy.connectors = {"nonkyc": MagicMock(ready=True)}
+        strategy.ready_to_trade = False
+        orchestrator = strategy.executor_orchestrator
+        orchestrator.initial_positions_created = False
+        strategy.on_tick = MagicMock()
+
+        for _ in range(3):
+            StrategyV2Base.tick(strategy, 1000.0)
+        self.assertEqual(orchestrator.initialize_initial_positions.call_count, 3)
+
+        orchestrator.initial_positions_created = True
+        StrategyV2Base.tick(strategy, 1000.0)
+        self.assertEqual(orchestrator.initialize_initial_positions.call_count, 3)
+        self.assertEqual(strategy.on_tick.call_count, 3)

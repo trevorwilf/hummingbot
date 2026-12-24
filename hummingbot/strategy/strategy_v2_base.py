@@ -361,6 +361,9 @@ class StrategyV2Base(StrategyPyBase):
                 return
             self.executor_orchestrator.initialize_initial_positions()
         else:
+            if not self.executor_orchestrator.initial_positions_created:
+                # At least one market had no price yet
+                self.executor_orchestrator.initialize_initial_positions()
             self.on_tick()
 
     def _ensure_performance_publisher(self):
@@ -411,8 +414,10 @@ class StrategyV2Base(StrategyPyBase):
                     # check_position_rebalance() would see empty positions_held and
                     # fire a spurious buy order on the first tick.
                     self.update_executors_info()
-                # Release startup gate once seeding is done (or was not needed)
-                if self._wallet_balances_seeded and not self._startup_gate.is_set():
+                # Release startup gate once seeding is done (or was not needed) and every configured initial
+                # position exists. A controller that starts without its position would buy it again.
+                if (self._wallet_balances_seeded and self.executor_orchestrator.initial_positions_created and
+                        not self._startup_gate.is_set()):
                     self.logger().info("Startup gate: wallet seeding complete, releasing controllers for trading")
                     self._startup_gate.set()
                 executor_actions: List[ExecutorAction] = self.determine_executor_actions()
@@ -792,6 +797,7 @@ class StrategyV2Base(StrategyPyBase):
         For each market-making controller with the flag enabled, queries the exchange
         for the available base asset balance, computes how much the sell side needs,
         and injects min(available, required) as a PositionHold in the orchestrator.
+        The position enters at the current price. Without one it is tried again on the next tick.
         """
         self._wallet_balances_seeded = True  # Set first to avoid re-entry
 
@@ -822,14 +828,19 @@ class StrategyV2Base(StrategyPyBase):
                 reference_price = self.market_data_provider.get_price_by_type(
                     config.connector_name, config.trading_pair, PriceType.MidPrice
                 )
-                if reference_price is None or reference_price.is_nan() or reference_price <= Decimal("0"):
-                    self.logger().warning(
-                        f"Wallet seed deferred for {controller_id}: "
-                        f"no valid price for {config.trading_pair}"
-                    )
-                    self._wallet_balances_seeded = False  # Retry next tick
-                    continue
+                has_price = (reference_price is not None and reference_price.is_finite() and
+                             reference_price > Decimal("0"))
+            except Exception:  # there is no order book yet, or it is empty
+                has_price = False
+            if not has_price:
+                self.logger().warning(
+                    f"Wallet seed deferred for {controller_id}: "
+                    f"no valid price for {config.trading_pair}"
+                )
+                self._wallet_balances_seeded = False  # Retry next tick
+                continue
 
+            try:
                 seed_amount = controller.compute_wallet_seed_amount(reference_price)
                 if seed_amount > Decimal("0"):
                     self.executor_orchestrator.add_wallet_position(
@@ -838,6 +849,7 @@ class StrategyV2Base(StrategyPyBase):
                         trading_pair=config.trading_pair,
                         side=TradeType.BUY,  # Held base asset = BUY position
                         amount=seed_amount,
+                        entry_price=reference_price,
                     )
                 controller._wallet_balance_seeded = True
             except Exception as e:

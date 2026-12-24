@@ -526,6 +526,29 @@ class TestExecutorOrchestrator(unittest.TestCase):
 
     @patch.object(ExecutorOrchestrator, "store_all_positions")
     @patch.object(ExecutorOrchestrator, "store_all_executors")
+    def test_stop_is_bounded_while_an_executor_makes_progress(self, store_all_executors, store_all_positions):
+        """Progress earns more time, but no more than 30 seconds altogether."""
+        async def test_async():
+            executor = self._make_unfinished_executor("endless", RunnableStatus.SHUTTING_DOWN)
+            polls = []
+
+            async def progress(delay):
+                polls.append(delay)
+                executor.executor_info.custom_info = {"state": len(polls)}
+
+            self.orchestrator.active_executors["test"] = [executor]
+            with patch("hummingbot.strategy_v2.executors.executor_orchestrator.asyncio.sleep", side_effect=progress):
+                await self.orchestrator.stop(max_executors_close_attempts=1)
+
+            self.assertEqual(30, sum(polls))
+            executor.force_stop_with_position_hold.assert_called_once()
+            store_all_positions.assert_called_once()
+            store_all_executors.assert_called_once()
+
+        asyncio.run(test_async())
+
+    @patch.object(ExecutorOrchestrator, "store_all_positions")
+    @patch.object(ExecutorOrchestrator, "store_all_executors")
     def test_stop_logs_and_continues_when_force_stop_raises(self, store_all_executors, store_all_positions):
         """One executor failing to force-stop must not prevent the others from being forced."""
         async def test_async():
@@ -603,9 +626,13 @@ class TestExecutorOrchestrator(unittest.TestCase):
 
         Regression for realized PnL resetting to ~0 after every restart: _load_position_from_db
         reconstructs only the remaining NET inventory (one side is zero), so the freshly-computed
-        matched realized is 0. The banked realized must be carried via realized_pnl_offset.
+        matched realized is 0. The banked realized must be carried over.
         Before the fix, report.realized_pnl_quote would be -10 (0 realized minus 10 fees) instead
         of 40 (50 banked gross minus 10 fees).
+
+        It was carried in realized_pnl_offset, next to a profit that was calculated from the totals of
+        both sides. Since the upgrade a position adds up its profit in realized_pnl_quote itself, and
+        the saved profit is where that starts. The offset is gone, so the profit cannot count twice.
         """
         mock_markets_recorder = MagicMock(spec=MarketsRecorder)
         mock_get_instance.return_value = mock_markets_recorder
@@ -622,16 +649,17 @@ class TestExecutorOrchestrator(unittest.TestCase):
         self.mock_strategy.market_data_provider.get_price_by_type = MagicMock(return_value=Decimal("1000"))
 
         orchestrator = ExecutorOrchestrator(strategy=self.mock_strategy)
-        # The banked realized is carried as an offset, not lost.
-        self.assertEqual(orchestrator.positions_held["test"][0].realized_pnl_offset, Decimal("50"))
+        # The banked realized is where the position goes on, not lost.
+        self.assertEqual(orchestrator.positions_held["test"][0].realized_pnl_quote, Decimal("50"))
 
-        report = orchestrator.generate_performance_report(controller_id="test")
+        for _ in range(2):  # a report adds nothing to it
+            report = orchestrator.generate_performance_report(controller_id="test")
 
-        # Banked gross realized (50) - fees (10) = 40; unrealized 0 at breakeven.
-        self.assertEqual(report.realized_pnl_quote, Decimal("40"))
-        self.assertEqual(report.unrealized_pnl_quote, Decimal("0"))
-        self.assertEqual(report.cum_fees_quote, Decimal("10"))
-        self.assertEqual(report.global_pnl_quote, Decimal("40"))
+            # Banked gross realized (50) - fees (10) = 40; unrealized 0 at breakeven.
+            self.assertEqual(report.realized_pnl_quote, Decimal("40"))
+            self.assertEqual(report.unrealized_pnl_quote, Decimal("0"))
+            self.assertEqual(report.cum_fees_quote, Decimal("10"))
+            self.assertEqual(report.global_pnl_quote, Decimal("40"))
 
     @patch("hummingbot.strategy_v2.executors.executor_orchestrator.MarketsRecorder.get_instance")
     def test_generate_performance_report_subtracts_held_position_fees(self, mock_get_instance):
@@ -969,6 +997,15 @@ class TestExecutorOrchestrator(unittest.TestCase):
 
     @patch.object(MarketsRecorder, "get_instance")
     def test_lp_volume_survives_position_hold_archival_and_reload(self, recorder_mock):
+        """
+        Upstream expected a realized profit of zero here, which leaves out the fee of 0.01. The fee is a
+        cost, so the profit is -0.01: a position realizes its profit from the prices of its orders alone,
+        and its summary and its database row keep the fees next to that profit. Only the report subtracts
+        them, once, in the same way as PositionSummary.global_pnl_quote. The profit of an executor that is
+        not held has its fees subtracted, too, so zero here would make a held position look better.
+
+        The fee is reported once as well. The LP executor and its position both say it.
+        """
         recorder = recorder_mock.return_value
         lp = self._build_lp_volume_executor()
         swap = self._build_position_hold_executor(
@@ -987,7 +1024,8 @@ class TestExecutorOrchestrator(unittest.TestCase):
         for _ in range(2):
             report = self.orchestrator.get_all_reports()["test"]["performance"]
             self.assertEqual(report.volume_traded, Decimal("67"))
-            self.assertEqual(report.realized_pnl_quote, Decimal("0"))
+            self.assertEqual(report.realized_pnl_quote, Decimal("-0.01"))
+            self.assertEqual(report.cum_fees_quote, Decimal("0.01"))
 
         held = self.orchestrator.positions_held["test"][0]
         self.assertEqual(held.net_amount_base, Decimal("0.03"))
@@ -1007,7 +1045,8 @@ class TestExecutorOrchestrator(unittest.TestCase):
         for _ in range(2):
             report = restored.get_all_reports()["test"]["performance"]
             self.assertEqual(report.volume_traded, Decimal("67"))
-            self.assertEqual(report.realized_pnl_quote, Decimal("0"))
+            self.assertEqual(report.realized_pnl_quote, Decimal("-0.01"))
+            self.assertEqual(report.cum_fees_quote, Decimal("0.01"))
         self.assertEqual(restored.positions_held["test"][0].net_amount_base, Decimal("0.03"))
 
     def test_lp_synthetic_net_trade_keeps_inventory_and_real_swap_volume(self):
