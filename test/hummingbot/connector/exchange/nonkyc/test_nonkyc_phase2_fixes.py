@@ -108,6 +108,10 @@ class TestFix1TradeQueryPagination(LocalTestEventLoopWrapperTestCase):
                 order.client_order_id = "HBOT-test"
                 order.trading_pair = "BTC-USDT"
                 order.trade_type = TradeType.BUY
+                order.order_type = OrderType.LIMIT
+                order.amount = Decimal("5")
+                order.executed_amount_base = Decimal("0")
+                order.order_fills = {}
                 order.creation_timestamp = creation_timestamp
 
                 self.exchange._api_get = AsyncMock(return_value=[
@@ -137,6 +141,10 @@ class TestFix1TradeQueryPagination(LocalTestEventLoopWrapperTestCase):
         order.client_order_id = "HBOT-test"
         order.trading_pair = "BTC-USDT"
         order.trade_type = MagicMock()
+        order.order_type = OrderType.LIMIT
+        order.amount = Decimal("5")
+        order.executed_amount_base = Decimal("0")
+        order.order_fills = {}
         order.creation_timestamp = 1700000000.0
 
         async def mock_api_get(path_url, params=None, is_auth_required=False, **kwargs):

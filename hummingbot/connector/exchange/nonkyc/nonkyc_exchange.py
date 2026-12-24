@@ -46,6 +46,16 @@ class _TradeHistoryWalk:
     is_complete: bool = False
 
 
+@dataclass
+class _TradePageBudget:
+    """Counts the pages of /account/trades that all walks of one polling cycle read together."""
+    pages_read: int = 0
+
+    @property
+    def is_spent(self) -> bool:
+        return self.pages_read >= CONSTANTS.ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE
+
+
 class NonkycExchange(ExchangePyBase):
     UPDATE_ORDER_STATUS_MIN_INTERVAL = 10.0
     # Cap of the persisted processed-trade-id dedupe set (FIFO eviction of the oldest ids).
@@ -93,6 +103,13 @@ class NonkycExchange(ExchangePyBase):
         # Walks that reached the page bound of a cycle and go on in the next one: of the bulk poll, and per order.
         self._fill_walk: Optional[_TradeHistoryWalk] = None
         self._order_fill_walks: Dict[str, _TradeHistoryWalk] = {}
+        # The bulk poll and all requests for single orders share the page bound of a cycle. The lost orders are asked
+        # for in a loop of their own, and each round of it has its own budget.
+        self._cycle_page_budget = _TradePageBudget()
+        self._lost_orders_page_budget = _TradePageBudget()
+        # The largest executed quantity the exchange has reported, by client order id. The answer that ends an order
+        # need not repeat it.
+        self._reported_executions: Dict[str, Decimal] = {}
         # Trade rows that could not be read and were logged. The overlap reads them again, one line is enough.
         self._trade_rows_set_aside: set = set()
         self._bulk_fills_fetched_this_cycle: bool = False
@@ -1465,49 +1482,20 @@ class NonkycExchange(ExchangePyBase):
 
                     if reportType == "trade":
                         tracked_order = self._order_tracker.all_fillable_orders.get(client_order_id)
-                        # Prefer deriving quote from tracked order's trading pair (reliable)
-                        # Fall back to parsing the exchange symbol
-                        if tracked_order is not None:
-                            quote_asset = tracked_order.trading_pair.split("-")[1]
-                        else:
-                            symbol = message_params.get('symbol', '')
-                            parts = symbol.split('/') if symbol else []
-                            if len(parts) >= 2:
-                                quote_asset = parts[1]
-                            else:
-                                self.logger().warning(
-                                    f"Could not parse quote asset from symbol '{symbol}' in trade report. Skipping.")
-                                continue
+                        trade_update = None
                         if tracked_order is not None:
                             # NKC-1(b): a WS report carries the real exchange id — repair the
                             # "UNKNOWN" placement sentinel so REST polling/cancel can use it.
                             self._repair_unknown_exchange_order_id(tracked_order, message_params.get("id"))
-                            fee_token, fee_amount = self._extract_fee_token_and_amount(message_params, quote_asset)
-                            fee = TradeFeeBase.new_spot_fee(
-                                fee_schema=self.trade_fee_schema(),
-                                trade_type=tracked_order.trade_type,
-                                percent_token=fee_token,
-                                flat_fees=[TokenAmount(amount=fee_amount, token=fee_token)]
-                            )
-                            # Derive maker/taker the same way as the REST poll path
-                            # (side vs triggeredBy; default taker when either is missing)
-                            _side = str(message_params.get("side", "")).lower()
-                            _triggered_by = str(message_params.get("triggeredBy", "")).lower()
-                            _is_taker = (_side == _triggered_by) if (_side and _triggered_by) else True
-                            trade_update = TradeUpdate(
-                                trade_id=str(message_params["tradeId"]),
-                                client_order_id=client_order_id,
-                                exchange_order_id=str(message_params["id"]),
-                                trading_pair=tracked_order.trading_pair,
-                                fee=fee,
-                                fill_base_amount=Decimal(message_params["tradeQuantity"]),
-                                fill_quote_amount=Decimal(message_params["tradeQuantity"]) * Decimal(message_params["tradePrice"]),
-                                fill_price=Decimal(message_params["tradePrice"]),
-                                fill_timestamp=message_params["updatedAt"] * 1e-3,
-                                is_taker=_is_taker,
-                                received_timestamp_ms=int(time.time() * 1e3),
-                                source_channel="ws",
-                            )
+                            trade_update = self._trade_update_from_report(message_params, tracked_order)
+                        else:
+                            symbol = message_params.get('symbol', '')
+                            parts = symbol.split('/') if symbol else []
+                            if len(parts) < 2:
+                                self.logger().warning(
+                                    f"Could not parse quote asset from symbol '{symbol}' in trade report. Skipping.")
+                                continue
+                        if trade_update is not None:
                             self._order_tracker.process_trade_update(trade_update)
                             # The fill poll after a restart reads days of trades. It must know this one, also when
                             # the order is no longer tracked then.
@@ -1531,7 +1519,7 @@ class NonkycExchange(ExchangePyBase):
                                     fill_price=str(message_params["tradePrice"]),
                                     fill_amount=str(message_params["tradeQuantity"]),
                                     exchange_timestamp_ms=message_params["updatedAt"],
-                                    is_taker=_is_taker,
+                                    is_taker=trade_update.is_taker,
                                     best_bid=_best_bid, best_ask=_best_ask,
                                     balance_settling=self._balance_settling)
                             except Exception:
@@ -1694,9 +1682,11 @@ class NonkycExchange(ExchangePyBase):
         The watermark moves only when every page of the wanted time was read. Until then the next cycle asks for that
         time again.
 
-        :return: False if trades of the wanted time are still unread, because a request failed or because the page
-            bound of the cycle was reached. The fills are then asked for order by order.
+        :return: False if trades of the wanted time are still unread. After a failed request the fills are asked for
+            order by order, with the pages that are left of this cycle. At the page bound none are left: the walk goes
+            on in the next cycle and gets to every trade.
         """
+        self._cycle_page_budget = budget = _TradePageBudget()  # this poll is the first step of a cycle
         if not self._is_fills_poll_due():
             return True
         poll_timestamp = self.current_timestamp
@@ -1711,6 +1701,8 @@ class NonkycExchange(ExchangePyBase):
         fillable_orders = self._order_tracker.all_fillable_orders
         self._order_fill_walks = {order_id: order_walk for order_id, order_walk in self._order_fill_walks.items()
                                   if order_id in fillable_orders}
+        self._reported_executions = {order_id: quantity for order_id, quantity in self._reported_executions.items()
+                                     if order_id in fillable_orders}
         for order in fillable_orders.values():
             if order.exchange_order_id is None:
                 unidentified_orders.append(order)
@@ -1742,9 +1734,9 @@ class NonkycExchange(ExchangePyBase):
         self.logger().debug(
             f"Polling for order fills (single global trades fetch covering "
             f"{len(self.trading_pairs or [])} trading pairs).")
-        for _ in range(CONSTANTS.ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE):
+        while not budget.is_spent:
             try:
-                trades = await self._read_account_trades_page(walk)
+                trades = await self._read_account_trades_page(walk, budget)
             except asyncio.CancelledError:
                 raise
             except Exception as request_error:
@@ -1804,8 +1796,9 @@ class NonkycExchange(ExchangePyBase):
                     if isinstance(created, (int, float)) and math.isfinite(created) and created > 0),
                    default=None)
 
-    async def _read_account_trades_page(self, walk: _TradeHistoryWalk) -> List[Any]:
+    async def _read_account_trades_page(self, walk: _TradeHistoryWalk, budget: _TradePageBudget) -> List[Any]:
         """Reads the next page of the walk. Raises if the request fails or if its answer is not a list."""
+        budget.pages_read += 1  # a request that fails counts too
         params = {**walk.params, "limit": CONSTANTS.ACCOUNT_TRADES_PAGE_LIMIT}
         if walk.skip > 0:
             params["skip"] = walk.skip
@@ -1829,8 +1822,8 @@ class NonkycExchange(ExchangePyBase):
         for trade in page:
             try:
                 times.append(float(trade["timestamp"]))
-            except (KeyError, TypeError, ValueError):
-                continue
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue  # the row itself is judged, and set aside, where the rows are applied
         # `since` already keeps older trades out. The newest time of the page decides and not the oldest, so that one
         # row with a wrong time cannot end the walk early.
         return bool(times) and max(times) < since_ms
@@ -1854,11 +1847,7 @@ class NonkycExchange(ExchangePyBase):
         if tracked_order is not None:
             # Fill for a currently-tracked order. The ORDER (not the poll pair) is
             # authoritative for the trading pair.
-            # Secondary guard: if the trade's market resolves and disagrees with the order's
-            # pair, set it aside -- never attribute a trade to the wrong market.
-            if resolved_pair is not None and resolved_pair != tracked_order.trading_pair:
-                raise ValueError(f"its market {resolved_pair} is not the {tracked_order.trading_pair} of its order")
-            self._order_tracker.process_trade_update(self._trade_update_from_row(trade, tracked_order))
+            self._order_tracker.process_trade_update(self._trade_update_from_row(trade, tracked_order, resolved_pair))
             # Tag fill source for provenance tracking
             tracked_order.fill_sources[trade_id] = "rest_poll"
             self._mark_trade_processed(trade_id)
@@ -1874,6 +1863,12 @@ class NonkycExchange(ExchangePyBase):
         if self.is_confirmed_new_order_filled_event(trade_id, exchange_order_id, resolved_pair):
             _, quote_asset = split_hb_trading_pair(trading_pair=resolved_pair)
             price, quantity, fee, timestamp = self._read_trade_row(trade, quote_asset)
+            if timestamp < self._last_trades_poll_nonkyc_timestamp - CONSTANTS.ACCOUNT_TRADES_OVERLAP:
+                # Only the first poll after a start asks for trades this old. The saved watermark says that an earlier
+                # poll has applied this one or set it aside; the list of processed trades has an end and may have
+                # dropped it. To apply it again would report the fill twice. It is not put on that list again either,
+                # because that would push a newer trade out.
+                return
             side = str(trade["side"]).lower()
             if side not in (CONSTANTS.SIDE_BUY, CONSTANTS.SIDE_SELL):
                 raise ValueError(f"its side is {side}")
@@ -1897,7 +1892,8 @@ class NonkycExchange(ExchangePyBase):
                         trade_type=trade_type,
                         flat_fees=[fee]
                     ),
-                    exchange_trade_id=trade_id
+                    exchange_trade_id=trade_id,
+                    exchange_order_id=exchange_order_id
                 ))
             self.logger().info(
                 f"Recreating missing trade in TradeFill (pair={resolved_pair}): {trade}")
@@ -1931,15 +1927,55 @@ class NonkycExchange(ExchangePyBase):
             raise ValueError(f"its time is {trade['timestamp']}")
         return price, quantity, TokenAmount(amount=fee_amount, token=fee_token), timestamp
 
-    def _trade_update_from_row(self, trade: Dict[str, Any], order: InFlightOrder) -> TradeUpdate:
-        """The fill of the order that the trade row describes. Raises if the row cannot be used."""
+    def _trade_update_from_report(self, report: Dict[str, Any], order: InFlightOrder) -> Optional[TradeUpdate]:
+        """The fill of the order that a trade report of the stream describes. None if the report cannot be used, for
+        example because it has no fee: it is set aside, and the fill poll takes the trade from the account trades."""
+        trade = {
+            **report,
+            "id": report.get("tradeId"),
+            "orderid": report.get("id"),
+            "price": report.get("tradePrice"),
+            "quantity": report.get("tradeQuantity"),
+            "timestamp": report.get("updatedAt"),
+        }
+        try:
+            return self._trade_update_from_row(trade, order, resolved_pair=None, source_channel="ws")
+        except Exception as row_error:
+            self._set_trade_row_aside(trade, row_error)
+            self._poll_notifier.set()
+            return None
+
+    def _trade_update_from_row(self,
+                               trade: Dict[str, Any],
+                               order: InFlightOrder,
+                               resolved_pair: Optional[str],
+                               unapplied_quantity: Decimal = Decimal("0"),
+                               source_channel: str = "rest_poll") -> TradeUpdate:
+        """
+        The fill of the order that the trade row describes. Raises if the row cannot be used.
+
+        :param resolved_pair: the market of the row, None if it cannot be resolved
+        :param unapplied_quantity: the quantity of the fills of this order that were read but not applied yet
+        """
+        # Never attribute a trade to the wrong market.
+        if resolved_pair is not None and resolved_pair != order.trading_pair:
+            raise ValueError(f"its market {resolved_pair} is not the {order.trading_pair} of its order")
         _, quote_asset = split_hb_trading_pair(trading_pair=order.trading_pair)
         price, quantity, fee, timestamp = self._read_trade_row(trade, quote_asset)
+        trade_id = self._trade_row_id(trade, "id")
+        # The tracker would keep a quantity that is too large for good. A trade it already has changes nothing. The
+        # unit of the amount of a market buy is not verified, so such an order gives no bound.
+        if trade_id not in order.order_fills:
+            executed = order.executed_amount_base + unapplied_quantity + quantity
+            is_market_buy = order.order_type is OrderType.MARKET and order.trade_type is TradeType.BUY
+            if self._is_more(executed, order.amount, order.trading_pair) and not is_market_buy:
+                raise ValueError(f"with its quantity {quantity} the fills add up to {executed}, "
+                                 f"but the amount of the order is {order.amount}")
         # Derive maker/taker from side vs triggeredBy
         side = str(trade.get("side", "")).lower()
         triggered_by = str(trade.get("triggeredBy", "")).lower()
         return TradeUpdate(
-            trade_id=self._trade_row_id(trade, "id"),
+            trade_id=trade_id,
             client_order_id=order.client_order_id,
             exchange_order_id=self._trade_row_id(trade, "orderid"),
             trading_pair=order.trading_pair,
@@ -1955,7 +1991,7 @@ class NonkycExchange(ExchangePyBase):
             fill_timestamp=timestamp,
             is_taker=(side == triggered_by) if (side and triggered_by) else True,
             received_timestamp_ms=int(time.time() * 1e3),
-            source_channel="rest_poll",
+            source_channel=source_channel,
         )
 
     def _set_trade_row_aside(self, trade: Any, reason: Exception):
@@ -1969,25 +2005,42 @@ class NonkycExchange(ExchangePyBase):
         self._trade_rows_set_aside.add(row_key)
         self.logger().warning(f"Account trade set aside, it cannot be recorded ({repr(reason)}): {trade}")
 
-    def _are_fills_missing(self, order: InFlightOrder, new_state: OrderState, order_data: Dict[str, Any]) -> bool:
-        """
-        True if the exchange calls the order finished and says that more of it was executed than its recorded fills add
-        up to. A difference below the smallest quantity step, or from about the 15th digit on, is none.
-        """
-        if new_state not in self._FINAL_ORDER_STATES:
-            return False
+    def _is_more(self, quantity: Decimal, other: Decimal, trading_pair: str) -> bool:
+        """True if the first quantity is larger. A difference below the smallest quantity step, or from about the 15th
+        digit on, is none."""
+        difference = quantity - other
+        trading_rule = self._trading_rules.get(trading_pair)
+        quantity_step = trading_rule.min_base_amount_increment if trading_rule is not None else Decimal("0")
+        return difference > quantity * Decimal("1e-14") and difference >= quantity_step
+
+    def _note_reported_execution(self, order: InFlightOrder, order_data: Dict[str, Any]) -> Optional[Decimal]:
+        """Returns the executed quantity that the answer or message names, None if it names none. The largest one of the
+        order is kept. One above the amount of the order cannot be right, and is not kept: it would hold the order open
+        for good."""
         try:
             executed = Decimal(str(order_data["executedQuantity"]))
         except (KeyError, TypeError, InvalidOperation):
-            executed = None
-        if executed is None or not executed.is_finite():
-            if new_state != OrderState.FILLED:
-                return False  # the answer does not say how much was executed
+            return None
+        if not executed.is_finite():
+            return None
+        largest = self._reported_executions.get(order.client_order_id)
+        if (largest is None or executed > largest) and not self._is_more(executed, order.amount, order.trading_pair):
+            self._reported_executions[order.client_order_id] = executed
+        return executed
+
+    def _are_fills_missing(self, order: InFlightOrder, new_state: OrderState, order_data: Dict[str, Any]) -> bool:
+        """True if the exchange calls the order finished and says, or has said before, that more of it was executed than
+        its recorded fills add up to."""
+        executed = self._note_reported_execution(order, order_data)
+        if new_state not in self._FINAL_ORDER_STATES:
+            return False
+        if executed is None and new_state == OrderState.FILLED:
             executed = order.amount
-        missing = executed - order.executed_amount_base
-        trading_rule = self._trading_rules.get(order.trading_pair)
-        quantity_step = trading_rule.min_base_amount_increment if trading_rule is not None else Decimal("0")
-        return missing > executed * Decimal("1e-14") and missing >= quantity_step
+        reported_before = self._reported_executions.get(order.client_order_id)
+        if reported_before is not None and (executed is None or reported_before > executed):
+            executed = reported_before
+        # None if the exchange has never said how much was executed.
+        return executed is not None and self._is_more(executed, order.executed_amount_base, order.trading_pair)
 
     async def _recover_missing_fills(self, order: InFlightOrder, new_state: OrderState, order_data: Dict[str, Any]):
         """Asks for the trades of an order that the exchange calls finished, if some of its fills are missing."""
@@ -2016,8 +2069,9 @@ class NonkycExchange(ExchangePyBase):
             self._unknown_status_last_warn[warn_key] = now
             self.logger().warning(
                 f"NonKYC reports order {order.client_order_id} as {new_state.name} with an executed quantity of "
-                f"{order_data.get('executedQuantity')}, but its recorded fills add up to {order.executed_amount_base}. "
-                f"The order stays open until the missing fills are recorded.")
+                f"{order_data.get('executedQuantity')} (largest one reported: "
+                f"{self._reported_executions.get(order.client_order_id)}), but its recorded fills add up to "
+                f"{order.executed_amount_base}. The order stays open until the missing fills are recorded.")
         return OrderState.PARTIALLY_FILLED
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
@@ -2029,8 +2083,18 @@ class NonkycExchange(ExchangePyBase):
             return []
         return await self._fetch_trade_updates_for_order(order)
 
+    async def _update_lost_orders_status(self):
+        self._lost_orders_page_budget = _TradePageBudget()
+        await super()._update_lost_orders_status()
+
     async def _fetch_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
+        """The fills of the order that the pages left of this cycle contain. What was not read is asked for in the next
+        cycle, and until then an order with missing fills does not finish."""
         trade_updates: Dict[str, TradeUpdate] = {}
+        is_lost = order.client_order_id in self._order_tracker.lost_orders
+        budget = self._lost_orders_page_budget if is_lost else self._cycle_page_budget
+        if budget.is_spent:
+            return []
 
         order_exchange_id = order.exchange_order_id
         if order_exchange_id is not None and str(order_exchange_id) == self.UNKNOWN_EXCHANGE_ORDER_ID:
@@ -2055,20 +2119,26 @@ class NonkycExchange(ExchangePyBase):
                     params["since"] = str(since_ms)
                 walk = _TradeHistoryWalk(params=params, since_ms=since_ms)
 
-            for _ in range(CONSTANTS.ACCOUNT_TRADES_MAX_PAGES_PER_CYCLE):
-                for trade in await self._read_account_trades_page(walk):
+            while not walk.is_complete:
+                if budget.is_spent:
+                    self._order_fill_walks[order.client_order_id] = walk
+                    break
+                for trade in await self._read_account_trades_page(walk, budget):
                     try:
                         # Filter the GLOBAL trade list to THIS order (orderid match). The tracker skips the
                         # trades that the order already has (dedupe by exchange trade id).
-                        if str(trade.get("orderid")) == exchange_order_id:
-                            trade_update = self._trade_update_from_row(trade, order)
-                            trade_updates[trade_update.trade_id] = trade_update
+                        if str(trade.get("orderid")) != exchange_order_id or str(trade.get("id")) in trade_updates:
+                            continue
+                        resolved_pair = await self._safe_resolve_trading_pair(trade)
+                        unapplied_quantity = sum(
+                            (update.fill_base_amount for trade_id, update in trade_updates.items()
+                             if trade_id not in order.order_fills), Decimal("0"))
+                        trade_update = self._trade_update_from_row(trade, order, resolved_pair, unapplied_quantity)
+                        trade_updates[trade_update.trade_id] = trade_update
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as row_error:
                         self._set_trade_row_aside(trade, row_error)
-                if walk.is_complete:
-                    break
-            else:
-                self._order_fill_walks[order.client_order_id] = walk
 
         return list(trade_updates.values())
 

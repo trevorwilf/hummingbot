@@ -100,6 +100,10 @@ class TestFix1TradeUpdatesSinceParam(LocalTestEventLoopWrapperTestCase):
         order.client_order_id = "HBOT-TEST-789"
         order.trading_pair = "BTC-USDT"
         order.trade_type = MagicMock()
+        order.order_type = OrderType.LIMIT
+        order.amount = Decimal("1")
+        order.executed_amount_base = Decimal("0")
+        order.order_fills = {}
         order.creation_timestamp = 1772395000.0
 
         mock_trades = [

@@ -131,19 +131,24 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 - What HB-5.1 settled for the fills in `hummingbot/connector/exchange/nonkyc/nonkyc_exchange.py`. The facts it relies on are in `upgrade/NONKYC_CONTRACT.md`:
   - The poll of the account trades reads every page. Its watermark moves only when all pages were read and each row was applied or set aside with a warning, and then to the time before the first request. After a failed page the next cycle starts again from the old watermark. After ten pages the next cycle goes on where this one stopped.
+  - The ten pages are for the whole polling cycle: the bulk poll and all requests for single orders share them. A failed bulk poll leaves the rest to the single orders. A bulk poll that reached the bound leaves none, because it goes on in the next cycle and gets to every trade. The status of every order is asked for in each cycle all the same. The loop of the lost orders has ten pages of its own for each round.
   - The watermark stays behind the creation of an order whose exchange ID is not known yet, because a trade of such an order looks like one of somebody else.
   - The watermark is saved as the entry `fills-watermark:<seconds>` in the saved list of processed trade IDs, not under a key of its own. The build that runs today takes every other key for an order and could not load the state. In the list it takes the entry for a trade ID.
-  - An order that the exchange calls filled, cancelled or rejected stays open as partly filled while its recorded fills are smaller than its `executedQuantity`, with a warning every 30 seconds at most. This holds for the answer to a status request, for a message of the stream and for the answer to a cancel. A difference below the smallest quantity step counts as none.
-  - A trade row without a fee is set aside. Before, it was recorded with a fee of zero.
+  - An order that the exchange calls filled, cancelled or rejected stays open as partly filled while its recorded fills are smaller than its `executedQuantity`, with a warning every 30 seconds at most. This holds for the answer to a status request, for a message of the stream and for the answer to a cancel. A difference below the smallest quantity step counts as none. The connector keeps the largest `executedQuantity` reported for an order, so an ending that does not repeat it cannot hide a missing fill.
+  - A trade row without a fee is set aside. Before, it was recorded with a fee of zero. The same holds for a trade report of the stream: the fill poll takes the trade from the account trades then.
+  - A trade row is also set aside if its market is not the one of its order, or if its quantity is more than what is left of the order. A market buy has no such bound, because the unit of its quantity is not verified.
+  - A start looks back six days, but a trade from before the saved watermark (less the overlap) is not recorded again for an order that is no longer tracked. An earlier poll has applied it or set it aside, and the list of the last 5000 trade IDs may have dropped it.
+  - A fill that is recorded for an order the tracker has forgotten names the exchange ID of that order.
 
 ### Known weaknesses of the NonKYC connector, left as they are
 
 - Two faults, a lost trade message and a trade row that stays unreadable: the order stays open, with the warning, and its trades are asked for in every polling cycle. It ends when the row can be read or when the operator steps in.
-- Two faults, an unreadable row and an order that is no longer tracked: the row is read again for ten minutes, and once more at each start within six days. After that the fill is missing.
+- Two faults, an unreadable row and an order that is no longer tracked: the row is read again for ten minutes. After that the fill is missing.
 - Two faults, missing fills and an exchange that no longer knows the order: the order counts as lost after four answers "Order not found" and is dropped after the next one, with the fills missing. HB-5.2 takes a second look at that answer.
-- A cancel answer or a stream message without `executedQuantity` cannot show that fills are missing, so a cancelled order finishes. The bulk poll still records such a fill while the order is in the tracker's cache, which is 30 seconds, or if the recorder has given its ID to the connector. HB-5.3 changes the cancel.
+- A cancel answer or a stream message without `executedQuantity` cannot show that fills are missing if no earlier report has shown it, so a cancelled order finishes. The bulk poll still records such a fill while the order is in the tracker's cache, which is 30 seconds, or if the recorder has given its ID to the connector. HB-5.3 changes the cancel.
 - A message that shows missing fills in the middle of a polling cycle can wait for the next one, up to two minutes.
-- The connector remembers the last 5000 trade IDs. A start that reads further back can report a fill of a finished order a second time. The database keeps one row for it.
+- The connector remembers the last 5000 trade IDs. The first start with a state that has no watermark yet, saved by the build that runs today, can report a fill of a finished order a second time if the account had more trades than that in six days. The database keeps one row for it. Every later start has the watermark.
+- After a failed bulk poll the orders are asked for one after the other until the ten pages of the cycle are used. With many orders or a long history the last ones wait for the next cycle, whose bulk poll covers them all.
 - At a start, `MarketsRecorder` gives the connector the exchange IDs of the 2000 oldest orders of the configuration and not of the newest (`get_orders_for_config_and_market` sorts by creation time, upwards). A fill of a newer order that is not in the saved tracking state either looks like one of somebody else and is not recovered. An unfinished order is in that state from its creation event on. The file belongs to HB-4 at the moment.
 
 ### Known weaknesses of the position executor, left as they are
@@ -512,6 +517,10 @@ changes:
 - `test_nonkyc_exchange.py::test_update_order_status_when_filled_correctly_processed_even_when_trade_fill_update_fails`: the
   inherited test wants an order without a single recorded fill to be completed. The connector has its own version, which wants
   the order to stay open until the fills are there, and then to be completed with the right amounts.
+- `test_nonkyc_phase2_fixes.py` (`test_fills_are_still_fetched_when_no_creation_timestamp`, `test_trades_filtered_by_order_id`)
+  and `test_nonkyc_phase3_optimization.py::TestFix1TradeUpdatesSinceParam::test_filters_by_exchange_order_id`: the imitated
+  order now has an amount, a type and fills, as every real one has, because a trade is compared with what is left of its
+  order. What the tests assert is unchanged.
 
 New tests: `test_nonkyc_fill_recovery.py` runs the real connector against an imitation of `/account/trades` that pages like the
 exchange.
