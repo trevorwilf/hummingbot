@@ -14,16 +14,22 @@ from unittest.mock import AsyncMock, Mock, patch
 from sqlalchemy import create_engine
 
 from hummingbot.client.command.exit_command import ExitCommand
+from hummingbot.client.command.start_command import StartCommand
 from hummingbot.client.command.stop_command import StopCommand
 from hummingbot.client.config.client_config_map import ClientConfigMap, MarketDataCollectionConfigMap
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
+from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.clock import Clock, ClockMode
 from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
+from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
+from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
+from hummingbot.core.data_type.user_stream_tracker import UserStreamTracker
+from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
 from hummingbot.core.network_iterator import NetworkIterator, NetworkStatus
 from hummingbot.core.pubsub import PubSub
 from hummingbot.core.trading_core import StrategyType, TradingCore
@@ -48,6 +54,7 @@ class StandInConnector(PubSub):
         self.trading_pairs = [TRADING_PAIR]
         self.tracking_states = {}
         self.current_timestamp = 1000.0
+        self.is_open = True
         self.closing_time = 0.01
         self.on_cancel = self.confirm
         self.on_removal = Mock()
@@ -88,8 +95,11 @@ class StandInConnector(PubSub):
         safe_ensure_future(self.stop_network())
 
     async def stop_network(self):
-        await asyncio.sleep(self.closing_time)
-        self._step(f"closed {self.name}")
+        """Like the one of every connector, it does nothing the second time."""
+        if self.is_open:
+            self.is_open = False
+            await asyncio.sleep(self.closing_time)
+            self._step(f"closed {self.name}")
 
     def update(self, order_id, new_state):
         """The exchange reports a new state of the order."""
@@ -144,30 +154,99 @@ class UnreadableConnector(StandInConnector):
         raise RuntimeError("no orders")
 
 
+class StandInWebsocket:
+    """Nobody says anything on it. ``on_closing`` can raise an error, and then it stays open."""
+
+    def __init__(self, name, step):
+        self.name = name
+        self.is_open = False
+        self.closing_time = 0.01
+        self.on_closing = Mock()
+        self._step = step
+
+    async def ping(self):
+        pass
+
+    async def iter_messages(self):
+        self.is_open = True
+        await asyncio.sleep(60)
+        yield
+
+    async def disconnect(self):
+        if self.is_open:
+            await asyncio.sleep(self.closing_time)
+            self.on_closing()
+            self.is_open = False
+            self._step(f"closed {self.name}")
+
+
+class StandInOrderBookSource(OrderBookTrackerDataSource):
+    get_last_traded_prices = subscribe_to_trading_pair = unsubscribe_from_trading_pair = None
+
+    def __init__(self, websocket):
+        super().__init__(trading_pairs=[])
+        self._websocket = websocket
+
+    async def _connected_websocket_assistant(self):
+        return self._websocket
+
+    async def _subscribe_channels(self, ws):
+        pass
+
+
+class StandInUserSource(UserStreamTrackerDataSource):
+    def __init__(self, websocket):
+        super().__init__()
+        self._websocket = websocket
+
+    async def _connected_websocket_assistant(self):
+        return self._websocket
+
+    async def _subscribe_channels(self, websocket_assistant):
+        pass
+
+
 class ConnectorWithRealNetwork(NetworkIterator):
-    """A connector without orders. How it is stopped is what every real connector inherits."""
+    """
+    A connector without orders. It starts and stops its network with the code of every exchange connector, and its two
+    trackers are the real ones.
+    """
     name = "nonkyc"
     in_flight_orders = {}
     limit_orders = []
+    is_trading_required = True
+    start_network = ExchangePyBase.start_network
+    stop_network = ExchangePyBase.stop_network
+    _create_user_stream_tracker_task = ExchangePyBase._create_user_stream_tracker_task
+
+    async def _poll(self):
+        await asyncio.sleep(60)
+
+    _trading_rules_polling_loop = _trading_fees_polling_loop = _status_polling_loop = _poll
+    _user_stream_event_listener = _lost_orders_update_polling_loop = _poll
 
     def __init__(self, step):
         super().__init__()
-        self._step = step
+        self.websockets = {name: StandInWebsocket(name, step) for name in ("user", "public")}
+        self.order_book_tracker = OrderBookTracker(StandInOrderBookSource(self.websockets["public"]), [])
+        self._user_stream_tracker = UserStreamTracker(StandInUserSource(self.websockets["user"]))
+        self._status_polling_task = self._trading_rules_polling_task = self._trading_fees_polling_task = None
+        self._user_stream_tracker_task = self._user_stream_event_listener_task = self._lost_orders_update_task = None
 
     async def check_network(self):
-        return NetworkStatus.NOT_CONNECTED
-
-    async def stop_network(self):
-        await asyncio.sleep(0.05)
-        self._step("closed nonkyc")
+        return NetworkStatus.CONNECTED
 
 
-class StandInApp(StopCommand, ExitCommand):
+class StandInApp(StartCommand, StopCommand, ExitCommand):
     def __init__(self, trading_core):
         self.trading_core = trading_core
+        self.client_config_map = trading_core.client_config_map
+        self.strategy_file_name = None
         self.notify = Mock()
         self.app = Mock()
         self.mqtt_stop = Mock()
+        self._mqtt = None
+        self._initialize_notifiers = Mock()
 
     @staticmethod
     def logger():
@@ -372,11 +451,13 @@ class TradingCoreStopTests(IsolatedAsyncioWrapperTestCase):
             served = asyncio.create_task(engine._serve(self.app, "a_bot"))
             await self.wait_until(lambda: self.snapshots)
             self.core.get_current_balances = slow_balances
-            handlers["USR1"]()
+            request_status = handlers["USR1"]
+            request_status()
             await self.wait_for_step("balance")
             handlers["TERM"]()
             await served
-            handlers["USR1"]()  # it must keep a handler, and write nothing any more
+            request_status()  # the loop can have queued it before the stop had ended
+            handlers["USR1"]()  # the signal must keep a handler, and nothing is written any more
             balance_is_known.set()
             await asyncio.sleep(0.05)
 
@@ -395,20 +476,72 @@ class TradingCoreStopTests(IsolatedAsyncioWrapperTestCase):
             self.assertEqual(fields(stop_complete=False), self.fields_at[step], step)
         self.assertEqual(fields(), self.core.stop_record.to_dict())
 
-    async def test_the_stop_waits_until_a_real_connector_has_closed_its_connections(self):
-        """A connector on a real clock closes them twice: when it is stopped, and when the clock lets go of it."""
+    async def run_a_real_connector(self):
+        """It is on a real clock, which stops it a second time when it lets go of it."""
         self.core.strategy, self.core._strategy_running = None, False
         connector = ConnectorWithRealNetwork(self.step)
         self.core.connector_manager.connectors["nonkyc"] = connector
         self.core.clock = Clock(ClockMode.REALTIME)
         self.core.clock.add_iterator(connector)
         self.core._clock_task = asyncio.create_task(self.core._run_clock())
-        await self.wait_until(lambda: connector.check_network_task is not None)
+        await self.wait_until(lambda: all(websocket.is_open for websocket in connector.websockets.values()))
+        return connector
 
-        self.assertTrue(await self.core.shutdown())
+    async def test_the_stop_waits_until_a_real_connector_has_closed_its_connections(self):
+        """
+        The connector itself waits only for the websocket of the user stream. A task that it had long before closes the
+        one of the order books.
+        """
+        for slow, order in (("public", ["closed user", "closed public"]), ("user", ["closed public", "closed user"])):
+            with self.subTest(slow=slow):
+                self.start_bot()
+                tasks_before = asyncio.all_tasks()
+                connector = await self.run_a_real_connector()
+                connector.websockets[slow].closing_time = 0.3
 
-        self.assertEqual(["closed nonkyc", "closed nonkyc", "clock", "recorder"], self.steps)
-        self.assertEqual(fields(stop_complete=False), self.fields_at["closed nonkyc"])
+                self.assertTrue(await self.core.shutdown())
+
+                self.assertEqual(order + ["clock", "recorder"], self.steps)
+                self.assertEqual(fields(stop_complete=False), self.fields_at[order[-1]])
+                self.assertEqual(fields(), self.core.stop_record.to_dict())
+                self.assertEqual(set(), asyncio.all_tasks() - tasks_before)
+
+    async def test_a_websocket_that_does_not_close_is_reported_and_the_next_stop_closes_it(self):
+        """The tasks of the connector only log the error, and end as if they had closed it."""
+        for name in ("user", "public"):
+            with self.subTest(websocket=name):
+                self.start_bot()
+                websocket = (await self.run_a_real_connector()).websockets[name]
+                websocket.on_closing.side_effect = OSError("not now")
+
+                self.assertFalse(await self.core.shutdown())
+
+                self.assertTrue(websocket.is_open)
+                self.assertEqual(
+                    fields(stop_complete=False, errors=["Removing the connector nonkyc: OSError('not now')"]),
+                    self.core.stop_record.to_dict())
+                with self.start_that() as initialized:
+                    self.assertFalse(await self.core.start_strategy("a_strategy"))
+                initialized.assert_not_awaited()
+
+                websocket.on_closing.side_effect = None
+                self.assertTrue(await self.core.shutdown())
+
+                self.assertFalse(websocket.is_open)
+                self.assertEqual(fields(), self.core.stop_record.to_dict())
+
+    async def test_a_websocket_that_closes_only_the_second_time_is_closed_by_the_same_stop(self):
+        for name in ("user", "public"):
+            with self.subTest(websocket=name):
+                self.start_bot()
+                connector = await self.run_a_real_connector()
+                connector.websockets[name].on_closing.side_effect = [OSError("not now"), None, None, None]
+
+                self.assertTrue(await self.core.shutdown())
+
+                self.assertFalse(connector.websockets[name].is_open)
+                self.assertIsNone(connector._lost_orders_update_task)
+                self.assertEqual(fields(), self.core.stop_record.to_dict())
 
     async def test_a_stop_is_not_complete_while_a_connector_still_closes_its_connections(self):
         self.core.CONNECTOR_STOP_TIMEOUT = 0.05
@@ -542,6 +675,28 @@ class TradingCoreStopTests(IsolatedAsyncioWrapperTestCase):
                 self.assertEqual([("OID1", "T-OID1", Decimal("0.5"), Decimal("0.05"), 1001000)], self.recorded_fills())
                 self.assertEqual(fields(), self.core.stop_record.to_dict())
 
+    async def test_an_order_that_fills_while_another_connector_is_closed_is_not_left(self):
+        """Its connector is still there, so the recorder gets the fill. What the record says has to follow."""
+        self.start_bot(order_ids=[])
+        self.connector.closing_time = 0.3
+        other = StandInConnector("kraken", self.step, ["OID1", "OID2"])
+        self.core.connector_manager.connectors["kraken"] = other
+
+        def fill():
+            other.update("OID1", OrderState.FILLED)
+            other.fill("OID1")
+
+        self.connector.on_removal.side_effect = lambda: asyncio.get_running_loop().call_later(0.05, fill)
+
+        await self.app.stop_loop(skip_order_cancellation=True)
+
+        self.assertEqual(
+            ["hook", "remove nonkyc", "OrderFilledEvent", "BuyOrderCompletedEvent", "closed nonkyc", "remove kraken",
+             "closed kraken", "clock", "recorder"],
+            self.steps)
+        self.assertEqual(
+            fields(in_flight_orders=[{"connector": "kraken", "order_id": "OID2"}]), self.core.stop_record.to_dict())
+
     async def test_a_lost_order_counts_as_still_tracked(self):
         self.start_bot(order_ids=[])
         self.connector.tracker._lost_orders["OID9"] = self.connector.order("OID9")
@@ -637,6 +792,37 @@ class TradingCoreStopTests(IsolatedAsyncioWrapperTestCase):
         self.assertIs(record, self.core.stop_record)
         self.assertEqual(self.ALL_STEPS, self.steps)
         self.assertEqual(fields(), record.to_dict())
+
+    async def test_a_start_right_after_a_stop_waits_for_another_stop_that_is_waiting(self):
+        """That stop was asked for before the start. It would take the start for its own and end it."""
+        self.core.KILL_TIMEOUT = 5
+        may_go_on = asyncio.Event()
+
+        async def confirm_when_told(order_ids):
+            await may_go_on.wait()
+            return await self.connector.confirm(order_ids)
+
+        async def stop_and_start():
+            await self.core.shutdown()
+            return await self.core.start_strategy("a_strategy")
+
+        self.connector.on_cancel = confirm_when_told
+        with self.start_that() as initialized:
+            first = asyncio.create_task(stop_and_start())
+            await self.wait_for_step("cancel nonkyc")
+            record = self.core.stop_record
+            second = asyncio.create_task(self.core.shutdown())
+            await asyncio.sleep(0.05)
+            may_go_on.set()
+
+            self.assertFalse(await first)
+            self.assertTrue(await second)
+            initialized.assert_not_awaited()
+            self.assertIs(record, self.core.stop_record)
+            self.assertEqual(self.ALL_STEPS, self.steps)
+            self.assertEqual(fields(), record.to_dict())
+
+            self.assertTrue(await self.core.start_strategy("a_strategy"))
 
     async def test_a_second_stop_completes_one_that_was_interrupted(self):
         """This is what happens to a synchronous stop over MQTT after 30 seconds."""
@@ -898,6 +1084,39 @@ class TradingCoreStopTests(IsolatedAsyncioWrapperTestCase):
         clock.remove_iterator.assert_any_call(self.strategy)
         self.assertEqual(["waiting"] + self.ALL_STEPS, self.steps)
         self.assertEqual(fields(), self.core.stop_record.to_dict())
+
+    async def test_a_start_that_is_still_checked_does_not_go_on_after_a_stop(self):
+        """It waits for Gateway, and the core does not know of it yet. Another start, after the stop, works."""
+        for way in ("stop", "exit"):
+            with self.subTest(way=way):
+                self.start_bot()
+                self.core.strategy, self.core._strategy_running = None, False
+                self.core.strategy_name, self.app.strategy_file_name = "a_strategy", "a_config.yml"
+                self.app._peek_config = Mock(return_value={"script_file_name": "a_strategy.py"})
+                gateway_answers = asyncio.Event()
+
+                async def ask_gateway():
+                    self.step("asking")
+                    await gateway_answers.wait()
+
+                self.core._gateway_monitor = Mock(ensure_gateway_connectors_registered=ask_gateway)
+                with self.start_that() as initialized, \
+                        patch("hummingbot.client.command.start_command.init_logging"):
+                    start = asyncio.create_task(self.app.start_check(v2_conf="a_config.yml", is_quickstart=True))
+                    await self.wait_for_step("asking")
+
+                    await self.stop(way)
+                    self.assertFalse(start.done())
+                    gateway_answers.set()
+                    await start
+
+                    initialized.assert_not_awaited()
+                    self.assertFalse(self.core._strategy_running)
+                    self.assertEqual(fields(), self.core.stop_record.to_dict())
+
+                    await self.app.start_check(v2_conf="a_config.yml")
+                    initialized.assert_awaited_once()
+                    self.assertTrue(self.core._strategy_running)
 
     async def test_a_start_that_its_caller_gives_up_is_cancelled_and_can_be_stopped(self):
         """This is what happens to a synchronous start over MQTT after 30 seconds."""

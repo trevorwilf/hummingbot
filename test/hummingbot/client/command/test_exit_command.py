@@ -19,7 +19,7 @@ class ExitCommandRecorderTests(IsolatedAsyncioWrapperTestCase):
         self.core.cancel_outstanding_orders = AsyncMock(return_value=True)
         self.core.stop_clock = AsyncMock(return_value=True)
         self.app = SimpleNamespace(
-            trading_core=self.core, notify=Mock(), app=Mock(), mqtt_stop=Mock()
+            trading_core=self.core, notify=Mock(), app=Mock(), mqtt_stop=Mock(), _in_start_check=False
         )
         sleep = patch("hummingbot.client.command.exit_command.asyncio.sleep", new_callable=AsyncMock)
         sleep.start()

@@ -69,6 +69,8 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
         self.mock_connector.trading_pairs = ["BTC-USDT", "ETH-USDT"]
         self.mock_connector.limit_orders = []
         self.mock_connector.cancel_all = AsyncMock(return_value=None)
+        self.mock_connector.stop_network = AsyncMock()
+        self.mock_connector.order_book_tracker = None
 
     def test_init(self):
         """Test initialization of TradingCore"""

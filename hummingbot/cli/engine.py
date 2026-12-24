@@ -91,8 +91,11 @@ async def _serve(hb: HummingbotApplication, name: str) -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop_event.set)
     requested_snapshots: Set[asyncio.Task] = set()
+    has_ended = False
 
     def write_requested_snapshot():
+        if has_ended:
+            return
         task = loop.create_task(_write_snapshot(hb, name, running=True))
         requested_snapshots.add(task)
         task.add_done_callback(requested_snapshots.discard)
@@ -114,9 +117,9 @@ async def _serve(hb: HummingbotApplication, name: str) -> None:
             await hb.trading_core.shutdown()
         except Exception:
             logging.getLogger().error("Error during shutdown.", exc_info=True)
-        # A requested snapshot that still waits for a balance would replace the last one. The signal keeps a handler,
-        # because without one it ends the process.
-        loop.add_signal_handler(signal.SIGUSR1, lambda: None)
+        # A requested snapshot must not replace the last one, whether it still waits for a balance or the loop has yet to
+        # call the handler for it. The signal keeps its handler, because without one it ends the process.
+        has_ended = True
         still_writing = list(requested_snapshots)
         for task in still_writing:
             task.cancel()

@@ -3,6 +3,7 @@
 import asyncio
 from typing import TYPE_CHECKING
 
+from hummingbot.client.command.stop_command import revoke_start
 from hummingbot.core.utils.async_utils import safe_ensure_future
 
 if TYPE_CHECKING:
@@ -16,6 +17,7 @@ class ExitCommand:
 
     async def exit_loop(self,  # type: HummingbotApplication
                         force: bool = False):
+        revoke_start(self)
         async with self.trading_core.stopping() as record:
             # Stop strategy FIRST to prevent new orders during shutdown
             success = await self.trading_core.stop_trading(skip_order_cancellation=force)
