@@ -171,6 +171,9 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 ### Known weaknesses of the NonKYC connector, left as they are
 
+- **HB-5.2c, closed by the operator after its fourth fix round** (last review: R4-001 and R4-002; all 24 earlier points are verified). Both are about the available balance within a moment: the first answer to the balance
+  subscription arrives after an order has been sent, filled and settled; or a balance row is skipped for one pending order while another is filled at a higher fee than was reserved. The available amount is then too high
+  until the next balance message or poll. The exchange refuses an order that the account cannot pay (20001).
 - **HB-5.1, closed by the operator after its third fix round** (last review: R2-001, R2-002, R2-006, R3-001, R3-002 and R3-003). What is left needs an answer
   of the exchange that is complete and well formed but false: a trade report with the trade ID, the exchange ID, the side or the quantity of another trade; a report that names a manual
   order's ID before the answer to the creation arrives; an answer to a creation that names another client order; a trade time below one millisecond. The
@@ -558,8 +561,8 @@ No entry was left in the quarantine. These tests under `test/hummingbot/connecto
 changes:
 
 - `test_nonkyc_phase9_hardening.py`: the first poll looks back six days and not three, and the second one starts at the
-  watermark minus the overlap of ten minutes. `test_first_poll_includes_since_three_days_back` is now called
-  `test_first_poll_includes_since_three_days_back` (it keeps its name and expects six days now).
+  watermark minus the overlap of ten minutes. `test_first_poll_includes_since_three_days_back` keeps its name
+  and expects six days now.
 - `test_nonkyc_phase2_fixes.py::TestFix1TradeQueryPagination::test_fills_are_still_fetched_when_no_creation_timestamp`: the
   request has a `limit` of 500.
 - `test_nonkyc_exchange.py`: `is_order_fill_http_update_included_in_status_update` is true now, so the inherited tests check
