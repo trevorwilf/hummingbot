@@ -231,6 +231,16 @@ The brief names the first three. HB-3.3 found the others. They were there before
 - `strategy_v2_base.py`, `_collect_initial_positions`: with a configuration that is not a `StrategyV2ConfigBase` it logs an error, which has no effect.
 - `strategy_v2_base.py`, `on_stop`: a second call raises an error at its very end if MQTT is on, because the publisher is gone. Everything is stored by then.
 
+### Known weaknesses of the ladder's final booking, left as they are
+
+HB-4.3 was closed by the operator after its third fix round. What its last review still names needs an order that a **previous** stop left open, which happens only when its cancellation
+failed, together with something else:
+
+- That order fills during the next stop, and the wallet was adjusted in between because of a withdrawal or a deposit (R3-001, R3-002 with more than 50 adjustments, R3-005): the ladder's owned amount can be off by
+  the amount of that fill. `compare_fills.py` (HB-6.3) shows it, and the resume preview names the open order.
+- The database refuses the position of that order until the stop is over (R3-004): the stored position stays behind, and the stop record does not say so. The database's own error is in the log.
+- A fee in a third asset without a conversion route, with a wallet adjustment on top (R3-003): a known part of the fee can be taken twice. NonKYC charges its fees in the quote asset.
+
 ### Known weaknesses of stopping a bot, left as they are
 
 HB-4.2 was closed by the operator after its fourth fix round. What its last review still names:
