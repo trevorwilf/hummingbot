@@ -80,6 +80,7 @@ class PositionOnAConnectorTestCase(ExecutorOnAConnectorTestCase):
             min_base_amount_increment=step)}
         self.hold_balance("1000")
         self.sell_order_types = {}  # order ID -> the type the executor asked for
+        self.sell_order_prices = {}
         self.connector.get_price_by_type.side_effect = lambda trading_pair, price_type: self.price
         self.connector.quantize_order_amount.side_effect = \
             lambda trading_pair, amount: amount.quantize(step, rounding=ROUND_DOWN)
@@ -100,6 +101,7 @@ class PositionOnAConnectorTestCase(ExecutorOnAConnectorTestCase):
         order_id = f"OID-SELL-{len(self.placed) + 1}"
         self.placed[order_id] = amount
         self.sell_order_types[order_id] = order_type
+        self.sell_order_prices[order_id] = price
         if self.on_placed is not None:
             self.on_placed(order_id)
         return order_id
@@ -110,7 +112,7 @@ class PositionOnAConnectorTestCase(ExecutorOnAConnectorTestCase):
             trading_pair="ETH-USDT",
             order_type=self.sell_order_types.get(order_id, OrderType.LIMIT),
             trade_type=TradeType.SELL if "SELL" in order_id else TradeType.BUY,
-            price=self.price,
+            price=self.sell_order_prices.get(order_id, self.price),
             amount=self.placed[order_id],
             creation_timestamp=1000.0,
         )
@@ -155,6 +157,19 @@ class PositionOnAConnectorTestCase(ExecutorOnAConnectorTestCase):
         self.connector.trigger_event(event_tag, event_class(
             timestamp=1000.0, order_id=order_id, base_asset="ETH", quote_asset="USDT",
             base_asset_amount=Decimal(base), quote_asset_amount=Decimal(quote), order_type=OrderType.LIMIT))
+
+    def report_cancelled(self, order_id):
+        """A cancel event of an order the tracker does not have."""
+        self.connector.trigger_event(
+            MarketEvent.OrderCancelled, OrderCancelledEvent(timestamp=1000.0, order_id=order_id))
+
+    def at_market_prices(self, read):
+        """What it answers while the price falls, rises and is missing."""
+        answers = []
+        for price in ("90", "120", "NaN"):
+            self.price = Decimal(price)
+            answers.append(read())
+        return answers
 
     async def reject(self, order_id):
         self.track(order_id)
@@ -513,7 +528,10 @@ class TestAClosingOrderForLessThanThePosition(PositionOnAConnectorTestCase):
                         executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "0.45"), ("OID-SELL-2", "0.4")])
 
     async def test_what_a_filled_order_closed_without_its_fills_is_not_closed_again(self):
-        """The exchange says that the order has filled. Its trades have not arrived, but it did sell 0.4."""
+        """The exchange says that the order has filled. Its trades have not arrived, but it did sell 0.4.
+
+        It asked for 90 and the order after it sells at 80, so together they closed the position at 84.
+        """
         self.tracker.TRADE_FILLS_WAIT_TIMEOUT = 0.01
         executor = await self.a_position(take_profit=None)
         self.price = Decimal("90")
@@ -522,6 +540,7 @@ class TestAClosingOrderForLessThanThePosition(PositionOnAConnectorTestCase):
         await self.open("OID-SELL-2")
         await self.update("OID-SELL-2", OrderState.FILLED)
         self.hold_balance("1000")
+        self.price = Decimal("80")
 
         await self.poll(executor)
 
@@ -531,6 +550,7 @@ class TestAClosingOrderForLessThanThePosition(PositionOnAConnectorTestCase):
         await self.poll(executor)
         self.assert_placed(OID_SELL_2="0.4", OID_SELL_3="0.6")
         self.assert_ended(executor, CloseType.STOP_LOSS)
+        self.assertEqual(Decimal("84"), executor.close_price)
 
 
 class TestRetriesExhausted(PositionOnAConnectorTestCase):
@@ -842,6 +862,37 @@ class TestLostOrders(PositionOnAConnectorTestCase):
         await self.poll(executor)
         self.assert_ended(executor, CloseType.TAKE_PROFIT)
 
+    async def test_a_lost_order_the_executor_never_had_is_kept_until_it_is_dropped(self):
+        """It has missed the creation and the loss, and knows only the ID and that the order was for 1.
+
+        In the second case an event tells of 0.4, more than the connector has. The rest can still fill all the same.
+        """
+        for completed, left in ((None, "0.7"), ("0.4", "0.6")):
+            with self.subTest(completed=completed):
+                self.connect(ExchangePyBase)
+                executor = await self.a_position()
+                await self.poll(executor)
+                executor.unregister_events()
+                await self.open("OID-SELL-2")
+                self.fill("OID-SELL-2", "0.3")
+                await self.lose("OID-SELL-2")
+                executor.register_events()
+                if completed is not None:
+                    self.report_completed("OID-SELL-2", base=completed, quote="40")
+
+                await self.poll(executor, MANY_POLLS)
+                self.assertEqual(RunnableStatus.RUNNING, executor.status)
+                self.assert_placed(OID_SELL_2="1")
+                self.assertEqual(Decimal(left), executor.amount_to_close)
+
+                await self.drop("OID-SELL-2")
+                await self.poll(executor, 3)
+                self.assert_placed(OID_SELL_2="1", OID_SELL_3=left)
+                self.assertEqual(1, executor._current_retries)
+                await self.complete("OID-SELL-3")
+                await self.poll(executor)
+                self.assert_ended(executor, CloseType.TAKE_PROFIT)
+
     async def test_a_filled_answer_does_not_complete_a_lost_order(self):
         """The tracker takes the answer "filled" after it has lost the order, without the missing fills.
 
@@ -1053,10 +1104,6 @@ class TestEveryFillIsRecordedOnce(PositionOnAConnectorTestCase):
 
     async def test_an_entry_only_events_tell_of_ends_with_its_cancel(self):
         """The executor never had the connector's order, only a fill of it and then the cancel."""
-        def cancel():
-            self.connector.trigger_event(
-                MarketEvent.OrderCancelled, OrderCancelledEvent(timestamp=1000.0, order_id="OID-BUY-1"))
-
         with self.subTest("the close order waits for the cancel"):
             executor = self.a_running_executor(take_profit=None)
             await self.poll(executor)
@@ -1065,7 +1112,7 @@ class TestEveryFillIsRecordedOnce(PositionOnAConnectorTestCase):
             await self.poll(executor)
             self.assert_placed()
 
-            cancel()
+            self.report_cancelled("OID-BUY-1")
             self.assert_placed(OID_SELL_2="0.4")
             await self.complete("OID-SELL-2")
             await self.poll(executor)
@@ -1080,7 +1127,7 @@ class TestEveryFillIsRecordedOnce(PositionOnAConnectorTestCase):
             await self.poll(executor, 3)
             self.assertEqual(RunnableStatus.SHUTTING_DOWN, executor.status)
 
-            cancel()
+            self.report_cancelled("OID-BUY-1")
             await self.poll(executor)
             self.assert_placed()
             self.assert_ended(executor, CloseType.POSITION_HOLD, held=[("OID-BUY-1", "0.4")])
@@ -1148,6 +1195,38 @@ class TestEveryFillIsRecordedOnce(PositionOnAConnectorTestCase):
             await self.poll(executor, 3)
             self.assert_placed(OID_BUY_2="1", OID_SELL_3="1")
             self.assertEqual(Decimal("99"), executor.entry_price)
+
+    async def test_a_fill_of_the_entry_after_the_end_does_not_tie_the_profit_to_the_market(self):
+        """The connector still finds the cancelled entry. The profit of an executor that has ended is a realized one."""
+        with self.subTest("nothing was closed"):
+            executor = self.a_running_executor()
+            await self.poll(executor)
+            await self.open("OID-BUY-1")
+            executor.early_stop()
+            await self.poll(executor)
+            await self.update("OID-BUY-1", OrderState.CANCELED)
+            await self.poll(executor)
+            self.assert_ended(executor, CloseType.EARLY_STOP)
+
+            self.fill("OID-BUY-1", "0.4")
+
+            self.assertEqual(Decimal("0.4"), executor.open_filled_amount)
+            self.assertEqual([Decimal("-0.04")] * 3, self.at_market_prices(lambda: executor.net_pnl_quote))  # the fee
+
+        with self.subTest("the position was closed"):
+            self.connect(ExchangePyBase)
+            executor = await self.a_position(filled="0.9", entry_state=OrderState.CANCELED)
+            await self.poll(executor)
+            await self.open("OID-SELL-2")
+            await self.update("OID-SELL-2", OrderState.CANCELED)
+            await self.update("OID-SELL-2", OrderState.FILLED)
+            await self.poll(executor)
+            self.assert_ended(executor, CloseType.TAKE_PROFIT)
+
+            self.fill("OID-BUY-1", "0.1", trade="LATE")
+
+            self.assertEqual(Decimal("1"), executor.open_filled_amount)
+            self.assertEqual([Decimal("110")] * 3, self.at_market_prices(lambda: executor.close_price))
 
     async def test_an_entry_whose_creation_event_was_missed_is_cancelled_by_a_stop(self):
         executor = self.a_running_executor()
@@ -1276,6 +1355,68 @@ class TestTakeProfitOrder(PositionOnAConnectorTestCase):
                 self.assert_placed(**placed)
                 self.assert_ended(executor, CloseType.TAKE_PROFIT)
                 self.assertEqual(Decimal("110"), executor.close_price)
+
+    async def test_the_profit_is_realized_before_any_trade_of_the_filled_one_has_arrived(self):
+        """It asked for 110 and has sold. What the market does afterwards does not change what that has earned."""
+        executor = await self.a_position()
+        await self.poll(executor)
+        await self.open("OID-SELL-2")
+        await self.update("OID-SELL-2", OrderState.CANCELED)
+        await self.update("OID-SELL-2", OrderState.FILLED)
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="1")
+        self.assert_ended(executor, CloseType.TAKE_PROFIT)
+
+        self.assertEqual([Decimal("110")] * 3, self.at_market_prices(lambda: executor.close_price))
+        self.assertEqual([Decimal("9.96")] * 3, self.at_market_prices(lambda: executor.net_pnl_quote))
+
+        # The connector still finds the order, so the trade that arrives now replaces the price it asked for.
+        self.fill("OID-SELL-2", "1", price=Decimal("111"))
+        self.assertEqual([Decimal("10.92")] * 3, self.at_market_prices(lambda: executor.net_pnl_quote))
+
+    async def test_it_is_not_placed_again_when_only_an_event_says_that_it_has_filled(self):
+        """The connector does not find the order, and trades of it are missing. It was for 1 at 110 all the same."""
+        async def never_had_and_cancelled(order_id):
+            self.fill_from_history(order_id, Decimal("0.3"), price=Decimal("110"))
+            self.report_cancelled(order_id)
+
+        async def never_had(order_id):
+            self.fill_from_history(order_id, Decimal("0.3"), price=Decimal("110"))
+
+        async def never_had_and_no_trade(order_id):
+            self.report_cancelled(order_id)
+
+        async def let_go_after_the_cancel(order_id):
+            await self.open(order_id)
+            self.fill(order_id, "0.3", price=Decimal("110"))
+            await self.update(order_id, OrderState.CANCELED)
+            self.tracker._cached_orders.clear()
+
+        async def let_go_while_open(order_id):
+            await self.open(order_id)
+            self.fill(order_id, "0.3", price=Decimal("110"))
+            self.tracker._in_flight_orders.clear()
+
+        cases = {
+            never_had_and_cancelled: ("0.3", "33"),
+            never_had: ("0.3", "33"),
+            never_had_and_no_trade: ("0", "0"),
+            let_go_after_the_cancel: ("0.3", "33"),
+            let_go_while_open: ("0.3", "33"),
+        }
+        for happens, (base, quote) in cases.items():
+            with self.subTest(happens.__name__):
+                self.connect(ExchangePyBase)
+                executor = await self.a_position()
+                await self.poll(executor)
+                await happens("OID-SELL-2")
+                self.report_completed("OID-SELL-2", base=base, quote=quote)
+
+                await self.poll(executor, 3)
+
+                self.assert_placed(OID_SELL_2="1")
+                self.assert_ended(executor, CloseType.TAKE_PROFIT)
+                self.assertEqual([Decimal("110")] * 3, self.at_market_prices(lambda: executor.close_price))
 
     async def test_only_the_rest_is_placed_while_trades_of_an_ended_one_are_missing(self):
         """The balance covered 0.4 of the position, and the last 0.1 of that has not arrived. That leaves 0.6."""

@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from decimal import Decimal
-from typing import Dict, List, Optional, Set, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PriceType, TradeType
@@ -87,7 +87,7 @@ class PositionExecutor(ExecutorBase):
         # Entries that ended without a fill, and close or take profit orders that ended, with or without.
         self._failed_orders: List[TrackedOrder] = []
         self._ended_close_orders: List[TrackedOrder] = []
-        # Orders that have ended (see _end_order). An entry stays the current one if a part of it has filled.
+        # Orders that have completed or ended (see _end_order). An entry stays the current one if a part has filled.
         self._ended_order_ids: Set[str] = set()
         # Close orders whose amount need not be the whole position (see _note_provisional_close and
         # open_and_close_volume_match).
@@ -95,6 +95,10 @@ class PositionExecutor(ExecutorBase):
         # Orders the connector reported while they were lost. It drops them without an event, so this
         # outlives their place among its lost orders.
         self._lost_order_ids: Set[str] = set()
+        # Orders with a completion event. An order that the connector no longer finds does not show it itself.
+        self._completed_order_ids: Set[str] = set()
+        # The amount and the price each order asked for, by order ID. The executor may never get the connector's order.
+        self._requested: Dict[str, Tuple[Decimal, Decimal]] = {}
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
 
         self._total_executed_amount_backup: Decimal = Decimal("0")
@@ -149,13 +153,26 @@ class PositionExecutor(ExecutorBase):
         return self._entry_orders + self._close_orders
 
     @staticmethod
-    def _average_executed_price(orders: List[TrackedOrder]) -> Optional[Decimal]:
+    def _average_price(parts: List[Tuple[Decimal, Decimal]]) -> Optional[Decimal]:
+        """The average price of these parts, each an amount and its price, or None if all the amounts are zero."""
+        parts = [(amount, price) for amount, price in parts if amount > Decimal("0")]
+        if len(parts) < 2:
+            return parts[0][1] if parts else None
+        return sum(amount * price for amount, price in parts) / sum(amount for amount, _ in parts)
+
+    def _average_executed_price(self, orders: List[TrackedOrder]) -> Optional[Decimal]:
         """The average price of all that the orders executed, or None if they executed nothing."""
-        filled = [order for order in orders if order.executed_amount_base > Decimal("0")]
-        if len(filled) < 2:
-            return filled[0].average_executed_price if filled else None
-        return (sum(order.executed_amount_base * order.average_executed_price for order in filled)
-                / sum(order.executed_amount_base for order in filled))
+        return self._average_price([(order.executed_amount_base, order.average_executed_price) for order in orders])
+
+    @property
+    def _average_closed_price(self) -> Optional[Decimal]:
+        """
+        The average price of all that has been closed, or None if nothing has. An order the exchange calls filled counts
+        in full. Until its first trade arrives, its price is the one it asked for (see TrackedOrder).
+        """
+        return self._average_price([
+            (self._closed_amount(order), order.average_executed_price or Decimal("NaN"))
+            for order in self._close_orders])
 
     @property
     def open_filled_amount(self) -> Decimal:
@@ -183,10 +200,13 @@ class PositionExecutor(ExecutorBase):
 
         :return: The amount to close the position.
         """
-        without_fills = sum((
-            max(order.order.amount - order.executed_amount_base, Decimal("0"))
-            for order in self._close_orders if self._is_reported_filled(order)), Decimal("0"))
-        return self.open_filled_amount - self.close_filled_amount - without_fills
+        return self.open_filled_amount - sum((self._closed_amount(order) for order in self._close_orders), Decimal("0"))
+
+    def _closed_amount(self, tracked: TrackedOrder) -> Decimal:
+        """What a close or take profit order has closed: its fills, or all of it if the exchange calls it filled."""
+        if self._is_reported_filled(tracked):
+            return max(tracked.order.amount, tracked.executed_amount_base)
+        return tracked.executed_amount_base
 
     def _is_reported_filled(self, tracked: TrackedOrder) -> bool:
         """
@@ -194,8 +214,9 @@ class PositionExecutor(ExecutorBase):
         the connector had lost (see _settle_dropped_orders).
         """
         return (tracked.order is not None
-                and tracked.order.current_state in (OrderState.FILLED, OrderState.COMPLETED)
-                and tracked.order_id not in self._lost_order_ids)
+                and tracked.order_id not in self._lost_order_ids
+                and (tracked.order.current_state in (OrderState.FILLED, OrderState.COMPLETED)
+                     or tracked.order_id in self._completed_order_ids))
 
     def _has_filled(self, tracked: TrackedOrder) -> bool:
         """Whether anything of the order has filled, also if only the exchange says so and the fills are missing."""
@@ -325,13 +346,14 @@ class PositionExecutor(ExecutorBase):
     def close_price(self) -> Decimal:
         """
         This method is responsible for getting the close price. If the close order is done, it returns the average
-        executed price of all that closed the position. Otherwise, it returns the current market price.
+        price of all that closed the position. Otherwise, it returns the current market price. Once the executor has
+        ended, what it closed does not follow the market any more, also if its entry gets another fill after that.
 
         :return: The close price.
         """
         is_close_order_done = bool(self._close_order and self._close_order.is_done)
-        if is_close_order_done or self._is_position_closed():
-            average_price = self._average_executed_price(self._close_orders)
+        if is_close_order_done or self.is_closed or self._is_position_closed():
+            average_price = self._average_closed_price
             if average_price is not None:
                 return average_price
             if is_close_order_done:
@@ -370,6 +392,9 @@ class PositionExecutor(ExecutorBase):
         :return: The trade pnl percentage.
         """
         if self.open_filled_amount != Decimal("0") and self.close_type not in [CloseType.FAILED, CloseType.POSITION_HOLD]:
+            if self.is_closed and self._average_closed_price is None:
+                # The entry was reported to have filled after the end. Nothing has closed it, so there is no profit.
+                return Decimal("0")
             entry = self.entry_price
             close = self.close_price
             if not (self._is_valid_price(entry) and close.is_finite()):
@@ -664,7 +689,8 @@ class PositionExecutor(ExecutorBase):
         else:
             return True
 
-    def _track_new_order(self, order_id: str) -> TrackedOrder:
+    def _track_new_order(self, order_id: str, amount: Decimal, price: Decimal) -> TrackedOrder:
+        self._requested[order_id] = (amount, price)
         # The connector needs a moment to confirm a new order: no warning about it until then.
         self._last_warning_timestamp = self._strategy.current_timestamp
         return TrackedOrder(order_id=order_id)
@@ -675,16 +701,17 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
+        price = self.entry_price
         order_id = self.place_order(
             connector_name=self.config.connector_name,
             trading_pair=self.config.trading_pair,
             order_type=self.config.triple_barrier_config.open_order_type,
             amount=self.config.amount,
-            price=self.entry_price,
+            price=price,
             side=self.config.side,
             position_action=PositionAction.OPEN,
         )
-        self._open_order = self._track_new_order(order_id)
+        self._open_order = self._track_new_order(order_id, self.config.amount, price)
         self.logger().debug(f"Executor ID: {self.config.id} - Placing open order {order_id}")
         try:
             get_structured_logger().emit("executor_open_order_submitted",
@@ -831,7 +858,7 @@ class PositionExecutor(ExecutorBase):
                 position_action=self.close_position_action,
             )
             self._note_provisional_close(order_id, close_amount, order_price)
-            self._close_order = self._track_new_order(order_id)
+            self._close_order = self._track_new_order(order_id, close_amount, order_price)
             self.logger().debug(f"Executor ID: {self.config.id} - Placing close order {order_id} --> Filled amount: {self.open_filled_amount}")
             try:
                 get_structured_logger().emit("executor_close_order_placed",
@@ -1078,7 +1105,7 @@ class PositionExecutor(ExecutorBase):
             side=self.close_order_side,
         )
         self._note_provisional_close(order_id, amount, self.take_profit_price)
-        self._take_profit_limit_order = self._track_new_order(order_id)
+        self._take_profit_limit_order = self._track_new_order(order_id, amount, self.take_profit_price)
         self.logger().debug(f"Executor ID: {self.config.id} - Placing take profit order {order_id}")
         try:
             get_structured_logger().emit("executor_tp_order_placed",
@@ -1176,11 +1203,15 @@ class PositionExecutor(ExecutorBase):
         Get the connector's order if the creation event was missed, so that its fills are seen and it can be cancelled.
         An order the connector does not find stays: that does not prove that it has ended. One the exchange has not
         confirmed is left for later, as its creation event would do. The connector may not be able to cancel it yet,
-        and counts an attempt that fails as an order that was not found.
+        and counts an attempt that fails as an order that was not found. A lost order is only among the lost orders.
         """
-        if tracked.order is not None or self._connector_order_tracker is None:
+        tracker = self._connector_order_tracker
+        if tracked.order is not None or tracker is None:
             return
         order = self.get_in_flight_order(self.config.connector_name, tracked.order_id)
+        if order is None and tracked.order_id in tracker.lost_orders:
+            order = tracker.lost_orders[tracked.order_id]
+            self._lost_order_ids.add(tracked.order_id)
         if order is not None and order.current_state != OrderState.PENDING_CREATE:
             tracked.order = order
 
@@ -1325,6 +1356,7 @@ class PositionExecutor(ExecutorBase):
         tracked = self._find_order(event.order_id)
         if tracked is None:
             return
+        self._attach_order(tracked)  # it can be a lost order, with the fills it had
         is_entry = tracked is self._open_order or tracked in self._failed_orders
         order = tracked.order
         tells_more = event.base_asset_amount > self._executed_base(tracked)
@@ -1335,11 +1367,14 @@ class PositionExecutor(ExecutorBase):
                 tracked.order = self._order_from_completion(event, self.config.side, PositionAction.OPEN)
             else:
                 tracked.order = self._order_from_completion(event, self.close_order_side, self.close_position_action)
+            # The amount stays the one that was asked for. The rest can still fill if the connector has only lost the
+            # order, and if the exchange calls the order filled, no other order may close the rest again.
             if order is not None:
-                # The fills known so far are a part of that total, and only they say what it cost in fees. The amount
-                # stays the one that was asked for: the rest can still fill if the connector has only lost the order.
+                # The fills known so far are a part of that total, and only they say what it cost in fees.
                 tracked.order.order_fills.update(order.order_fills)
                 tracked.order.amount = order.amount
+            elif event.order_id in self._requested:
+                tracked.order.amount, tracked.order.price = self._requested[event.order_id]
             if is_entry and tells_more:
                 self._note_entry_fill()
         if not self._is_order_complete(tracked) and (
@@ -1347,7 +1382,10 @@ class PositionExecutor(ExecutorBase):
             # The tracker also calls an order complete that it has lost, or has dropped since. What is missing
             # can still fill, or has to be closed by another order (see _settle_dropped_orders).
             self._lost_order_ids.add(event.order_id)
-        elif is_entry:
+            return
+        self._completed_order_ids.add(event.order_id)
+        self._ended_order_ids.add(event.order_id)
+        if is_entry:
             self._adopt_late_entry()
         elif tracked is self._take_profit_limit_order:
             self._complete_take_profit()
