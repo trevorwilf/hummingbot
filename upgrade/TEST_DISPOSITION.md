@@ -403,6 +403,8 @@ From the review of both programs together (2026-12-24). The rest of its points i
   file of its own for each bot, the file has to be there before the watch begins, so the first events can be missed; the owner's bots use PostgreSQL.
 - The Docker policy shows the API nothing of the image and the Compose project of the containers of the stack. So `GET /system/info` can name the VPN container instead of the API, or no version. Nothing decides by it, and the policy refuses an
   upgrade of the API by itself anyway.
+- HB-10.1, found by its last verification: if a fee is charged in a third asset without a known rate, the ladder has booked its estimate, and the process is killed before a stop, then neither the state nor the record of the next stop says
+  that this fee was only an estimate. The trade itself is booked once. NonKYC charges its fees in the quote asset.
 - Order events that a bot wants to send before it reaches the message broker for the first time are lost if that takes longer than 30 seconds. The books and the database do not depend on them.
 - `hummingbot-password-init` writes its file into its own container on a new, empty share, and would copy the verifier of the bot into the profile of the API if that one had none. The owner's share has both files.
 - An engine package whose commit begins with a zero and has only digits in its first nine places has another name than the API's script expects. Take the next commit then.
