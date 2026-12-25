@@ -635,6 +635,9 @@ class TestLoginBypassIsOff(unittest.TestCase):
                         self.assertNotEqual(required, entries_for(variable, [*entries, added]))
 
 
+REQUIRED_PASSWORDS = {"HBOT_API_PASSWORD", "CONFIG_PASSWORD", "MONGO_ROOT_PASSWORD", "JUPYTER_TOKEN"}
+
+
 class TestNoKnownPassword(unittest.TestCase):
     """A password that is missing in the settings stops the stack. It used to become "admin" or "hbot" without a word."""
 
@@ -645,7 +648,7 @@ class TestNoKnownPassword(unittest.TestCase):
 
     def test_the_stack_does_not_start_without_them(self):
         text = VPN_STACK.read_text(encoding="utf-8")
-        for name in ("HBOT_API_PASSWORD", "CONFIG_PASSWORD", "MONGO_ROOT_PASSWORD", "JUPYTER_TOKEN"):
+        for name in sorted(REQUIRED_PASSWORDS):
             with self.subTest(name):
                 self.assertIn(f"${{{name}:?{name} is not set}}", text)
 
@@ -744,8 +747,9 @@ class TestEnvironmentExample(unittest.TestCase):
     def test_it_names_every_required_variable_with_a_placeholder(self):
         example = self._example()
         required = required_variables(VPN_STACK) | required_variables(NO_VPN_STACK)
-        self.assertEqual(set(IMAGE_VARIABLES.values()), required)
-        for name in sorted(required):
+        self.assertEqual(set(IMAGE_VARIABLES.values()) | REQUIRED_PASSWORDS, required)
+        self.assertLessEqual(REQUIRED_PASSWORDS, set(example))  # without a value, see the next test
+        for name in sorted(IMAGE_VARIABLES.values()):
             with self.subTest(variable=name):
                 self.assertRegex(example.get(name, ""), r"^[\w./-]+(:0{12}|@sha256:0{64})$")
 
