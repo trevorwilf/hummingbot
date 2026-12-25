@@ -36,9 +36,9 @@ table inet hummingbot_lan_guard {
 		iifname "@UPLINK@" ct direction original ct status dnat meta l4proto tcp ct original proto-dst @stack_ports counter reject with tcp reset
 	}
 
-	# Into the bridge: answers to what the stack has begun, and the PC
+	# Into the bridge: answers to what the stack has begun, and the PC. A connection of another device that is open already ends here too.
 	chain ingress {
-		ct state established,related return
+		ct state established,related ct direction reply return
 		ether saddr @PC_MAC@ ip saddr @PC_IP@ meta l4proto tcp ct original proto-dst @stack_ports counter return comment "hummingbot-trusted-workstation"
 		counter drop
 	}
