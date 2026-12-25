@@ -14,6 +14,7 @@ from hummingbot.core.event.events import (
     SellOrderCreatedEvent,
 )
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
+from hummingbot.core.rate_oracle.utils import usable_rate
 from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
@@ -134,8 +135,19 @@ class ArbitrageExecutor(ExecutorBase):
             return Decimal("0")
 
     def get_cum_fees_quote(self) -> Decimal:
-        return sum(order.cum_fees_quote for orders, connector_name in self._legs
-                   for order in self._with_all_fills(orders, connector_name))
+        """It has to be a number, so a charge without a rate adds nothing. custom_info says that it is missing."""
+        return self._known_fees()[0]
+
+    def _known_fees(self) -> Tuple[Decimal, bool]:
+        """
+        What is known of the fees of both legs, and whether that is all of them. Each charge is converted on its own, so
+        one without a rate hides neither the others nor the fees of the next fills.
+        """
+        fees = [self._convert_fee(tracked.order, fill, to_quote=True)
+                for orders, connector_name in self._legs
+                for tracked in self._with_all_fills(orders, connector_name) if tracked.order is not None
+                for fill in tracked.order.order_fills.values()]
+        return sum((known for known, _ in fees), Decimal("0")), all(is_whole_fee for _, is_whole_fee in fees)
 
     @property
     def _legs(self) -> Tuple[Tuple[List[TrackedOrder], str], Tuple[List[TrackedOrder], str]]:
@@ -213,7 +225,21 @@ class ArbitrageExecutor(ExecutorBase):
             return True
         if isinstance(self.connectors[connector_name], GatewayBase):
             return self._executed_base(tracked, connector_name) > Decimal("0")
-        return self._is_order_complete(tracked, connector_name)
+        return self._is_order_complete(tracked, connector_name) or self._has_spent_its_budget(tracked, connector_name)
+
+    def _has_spent_its_budget(self, tracked: TrackedOrder, connector_name: str) -> bool:
+        """
+        Whether a purchase is all there, although it has bought less than was asked for. Some exchanges take a market
+        order that buys as an amount of the quote asset, so a higher price buys less. No connector says so. No trade is
+        missing if the connector does not follow the order any more, and the order has spent what it was to cost. Some
+        connectors work that out from a price of their own, which can be a little lower.
+        """
+        order = self._with_event_fills(tracked, connector_name).order
+        if order.order_type is not OrderType.MARKET or order.trade_type is not TradeType.BUY \
+                or self._find_in_tracker(tracked.order_id, connector_name) is not None:
+            return False
+        price = usable_rate(order.price)
+        return price is not None and order.executed_amount_quote >= Decimal("0.99") * price * order.amount
 
     def _end_past_retry_limit(self):
         """
@@ -422,7 +448,7 @@ class ArbitrageExecutor(ExecutorBase):
             self.place_sell_arbitrage_order()
 
     def get_custom_info(self) -> Dict:
-        return {
+        custom_info = {
             "buy_connector": self.buying_market.connector_name,
             "sell_connector": self.selling_market.connector_name,
             "buy_pair": self.buying_market.trading_pair,
@@ -440,6 +466,18 @@ class ArbitrageExecutor(ExecutorBase):
             "profit_pct": self._current_profitability,
             "failures": self._cumulative_failures,
         }
+        if self.is_closed:
+            # The final record: what each leg has traded, in the assets of its own market. The prices above are quotes.
+            for leg, (orders, connector_name) in zip(("buy", "sell"), self._legs):
+                custom_info[f"{leg}_filled_base"] = self._executed_amount(orders, connector_name)
+                custom_info[f"{leg}_filled_quote"] = sum(
+                    (order.executed_amount_quote for order in self._with_all_fills(orders, connector_name)),
+                    Decimal("0"))
+            custom_info["open_base"] = custom_info["buy_filled_base"] - custom_info["sell_filled_base"]
+            # None when a charge has no rate, as an order executor reports it: not known, and not zero
+            known_fees, are_all_known = self._known_fees()
+            custom_info["cum_fees_quote"] = known_fees if are_all_known else None
+        return custom_info
 
     def to_format_status(self):
         lines = []

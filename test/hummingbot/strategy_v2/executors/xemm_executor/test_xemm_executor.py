@@ -6,8 +6,9 @@ from unittest.mock import MagicMock, Mock, PropertyMock, patch
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.order_candidate import OrderCandidate
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
 from hummingbot.core.event.events import BuyOrderCompletedEvent, BuyOrderCreatedEvent, MarketOrderFailureEvent
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.data_types import ConnectorPair
@@ -81,30 +82,32 @@ class TestXEMMExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         self.assertFalse(self.executor.is_arbitrage_valid('ETH-USDT', 'BTC-USDT'))
         self.assertTrue(self.executor.is_arbitrage_valid('ETH-USDT', 'ETH-BTC'))
 
+    @staticmethod
+    def a_filled_order(order_id, price) -> TrackedOrder:
+        """1 ETH at this price, with a fee of 1 USDT."""
+        tracked = TrackedOrder(order_id=order_id)
+        tracked.order = InFlightOrder(
+            creation_timestamp=1234, trading_pair="ETH-USDT", client_order_id=order_id, order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY, amount=Decimal("1"), price=Decimal(price), initial_state=OrderState.FILLED)
+        tracked.order.update_with_trade_update(TradeUpdate(
+            trade_id=f"T-{order_id}", client_order_id=order_id, exchange_order_id=f"E-{order_id}",
+            trading_pair="ETH-USDT", fill_timestamp=1234, fill_price=Decimal(price), fill_base_amount=Decimal("1"),
+            fill_quote_amount=Decimal(price),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", Decimal("1"))])))
+        return tracked
+
     def test_net_pnl_long(self):
         self.executor._status = RunnableStatus.TERMINATED
-        self.executor.maker_order = Mock(spec=TrackedOrder)
-        self.executor.taker_order = Mock(spec=TrackedOrder)
-        self.executor.maker_order.executed_amount_base = Decimal('1')
-        self.executor.taker_order.executed_amount_base = Decimal('1')
-        self.executor.maker_order.average_executed_price = Decimal('100')
-        self.executor.taker_order.average_executed_price = Decimal('200')
-        self.executor.maker_order.cum_fees_quote = Decimal('1')
-        self.executor.taker_order.cum_fees_quote = Decimal('1')
+        self.executor.maker_order = self.a_filled_order("OID-BUY-1", "100")
+        self.executor.taker_order = self.a_filled_order("OID-SELL-1", "200")
         self.assertEqual(self.executor.net_pnl_quote, Decimal('98'))
         self.assertEqual(self.executor.net_pnl_pct, Decimal('0.98'))
 
     def test_net_pnl_short(self):
         executor = XEMMExecutor(self.strategy, self.base_config_short, self.update_interval)
         executor._status = RunnableStatus.TERMINATED
-        executor.maker_order = Mock(spec=TrackedOrder)
-        executor.taker_order = Mock(spec=TrackedOrder)
-        executor.maker_order.executed_amount_base = Decimal('1')
-        executor.taker_order.executed_amount_base = Decimal('1')
-        executor.maker_order.average_executed_price = Decimal('100')
-        executor.taker_order.average_executed_price = Decimal('200')
-        executor.maker_order.cum_fees_quote = Decimal('1')
-        executor.taker_order.cum_fees_quote = Decimal('1')
+        executor.maker_order = self.a_filled_order("OID-SELL-1", "100")
+        executor.taker_order = self.a_filled_order("OID-BUY-1", "200")
         self.assertEqual(executor.net_pnl_quote, Decimal('98'))
         self.assertEqual(executor.net_pnl_pct, Decimal('0.98'))
 
@@ -318,21 +321,22 @@ class TestXEMMExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         self.assertEqual(self.executor.taker_order.order_id, "OID-SELL-1")
 
     def test_get_custom_info(self):
+        """No price has been read yet, so nothing that depends on one is known. It was 1, and a loss of 100 %."""
         self.assertEqual(self.executor.get_custom_info(), {'maker_connector': 'binance',
-                                                           'maker_target_price': Decimal('1'),
+                                                           'maker_target_price': None,
                                                            'maker_trading_pair': 'ETH-USDT',
                                                            'max_profitability': Decimal('0.02'),
                                                            'min_profitability': Decimal('0.01'),
-                                                           'net_profitability': Decimal('-1'),
+                                                           'net_profitability': None,
                                                            'order_amount': Decimal('100'),
                                                            'side': TradeType.BUY,
                                                            'taker_connector': 'kucoin',
-                                                           'taker_price': Decimal('1'),
+                                                           'taker_price': None,
                                                            'taker_trading_pair': 'ETH-USDT',
                                                            'target_profitability_pct': Decimal('0.015'),
-                                                           'trade_profitability': Decimal('0'),
-                                                           'tx_cost': Decimal('1'),
-                                                           'tx_cost_pct': Decimal('1')})
+                                                           'trade_profitability': None,
+                                                           'tx_cost': None,
+                                                           'tx_cost_pct': None})
 
     def test_to_format_status(self):
         self.assertIn("Maker Side: TradeType.BUY", self.executor.to_format_status())
@@ -347,16 +351,19 @@ class TestXEMMExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
     def test_get_cum_fees_quote_not_executed(self):
         self.assertEqual(self.executor.get_cum_fees_quote(), Decimal('0'))
 
-    @patch.object(XEMMExecutor, 'rate_oracle', create=True)
-    async def test_get_quote_asset_conversion_rate_none(self, mock_rate_oracle):
-        mock_rate_oracle.get_pair_rate.return_value = None
+    async def assert_conversion_rate_raises(self, error_class, message, **answer):
+        """The executor has an oracle of its own, so a patch of its class never reached it."""
+        self.executor.rate_oracle = MagicMock()
+        self.executor.rate_oracle.get_pair_rate = MagicMock(**answer)
         self.executor.quote_conversion_pair = "USDC-USDT"
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(error_class, message):
             await self.executor.get_quote_asset_conversion_rate()
+        self.executor.rate_oracle.get_pair_rate.assert_called_once_with("USDC-USDT")
 
-    @patch.object(XEMMExecutor, 'rate_oracle', create=True)
-    async def test_get_quote_asset_conversion_rate_exception(self, mock_rate_oracle):
-        mock_rate_oracle.get_pair_rate.side_effect = Exception("Test exception")
-        self.executor.quote_conversion_pair = "USDC-USDT"
-        with self.assertRaises(Exception):
-            await self.executor.get_quote_asset_conversion_rate()
+    async def test_get_quote_asset_conversion_rate_none(self):
+        await self.assert_conversion_rate_raises(
+            ValueError, "Could not fetch conversion rate for USDC-USDT", return_value=None)
+
+    async def test_get_quote_asset_conversion_rate_exception(self):
+        await self.assert_conversion_rate_raises(
+            RuntimeError, "Test exception", side_effect=RuntimeError("Test exception"))

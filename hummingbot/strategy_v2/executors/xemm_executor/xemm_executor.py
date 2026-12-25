@@ -77,12 +77,12 @@ class XEMMExecutor(ExecutorBase):
             if OrderType.MARKET not in taker_connector.supported_order_types():
                 raise ValueError(f"{self.taker_connector} does not support market orders.")
         # Each of these is None while it is not known. It is never estimated, and never zero instead.
-        self._taker_result_price: Optional[Decimal] = Decimal("1")
-        self._maker_target_price: Optional[Decimal] = Decimal("1")
-        self._tx_cost: Optional[Decimal] = Decimal("1")
-        self._tx_cost_pct: Optional[Decimal] = Decimal("1")
+        self._taker_result_price: Optional[Decimal] = None
+        self._maker_target_price: Optional[Decimal] = None
+        self._tx_cost: Optional[Decimal] = None
+        self._tx_cost_pct: Optional[Decimal] = None
         self._quote_rate: Optional[Decimal] = None  # of the quote asset of the taker, in that of the maker
-        self._current_trade_profitability: Optional[Decimal] = Decimal("0")
+        self._current_trade_profitability: Optional[Decimal] = None
         self.maker_order = None
         self.taker_order = None
         self._maker_cancel_timestamp: Optional[float] = None  # when the cancel of the maker order was asked for first
@@ -148,6 +148,11 @@ class XEMMExecutor(ExecutorBase):
     def _ended_maker_orders(self) -> List[TrackedOrder]:
         """The maker orders before the current one, which have failed or were cancelled. Nothing hedges their fills."""
         return [order for order in self.failed_orders if order not in self._failed_taker_orders]
+
+    @property
+    def _has_earlier_maker_fill(self) -> bool:
+        return any(self._executed_base(order, self.maker_connector) > Decimal("0")
+                   for order in self._ended_maker_orders)
 
     @property
     def _taker_orders(self) -> List[TrackedOrder]:
@@ -252,15 +257,15 @@ class XEMMExecutor(ExecutorBase):
         not known (see _are_prices_known). No number from before stands in for it.
         """
         self._taker_result_price = await self._get_taker_price()
-        if self._taker_result_price is None:
-            self._tx_cost = self._tx_cost_pct = None
-        else:
-            await self.update_tx_costs()
         try:
             self._quote_rate = await self.get_quote_asset_conversion_rate()
         except Exception as e:
             self._quote_rate = None
             self._repeat_warning(f"Executor {self.config.id}: no maker order without a rate between the quotes: {e}")
+        if self._taker_result_price is None or self._quote_rate is None:
+            self._tx_cost = self._tx_cost_pct = None  # the cost of an order depends on its price
+        else:
+            await self.update_tx_costs()
         if not self._are_prices_known:
             self._maker_target_price = self._current_trade_profitability = None
             return False
@@ -304,6 +309,7 @@ class XEMMExecutor(ExecutorBase):
         return price
 
     async def update_tx_costs(self):
+        """Only called while the price of the hedge and the rate between the quotes are known."""
         base, quote = split_hb_trading_pair(trading_pair=self.config.buying_market.trading_pair)
         # Not every token with a W is a wrapped one. The cost in a token that does not exist would never be known.
         is_wrapped = base.startswith("W") and self._are_tokens_interchangeable(base, base[1:])
@@ -314,7 +320,8 @@ class XEMMExecutor(ExecutorBase):
             order_type=OrderType.MARKET,
             is_buy=self.taker_order_side == TradeType.BUY,
             order_amount=self.config.order_amount,
-            asset=base_without_wrapped
+            asset=base_without_wrapped,
+            price=self._taker_result_price
         ))
         maker_fee_task = asyncio.create_task(self.get_tx_cost_in_asset(
             exchange=self.maker_connector,
@@ -322,7 +329,8 @@ class XEMMExecutor(ExecutorBase):
             order_type=OrderType.LIMIT,
             is_buy=self.maker_order_side == TradeType.BUY,
             order_amount=self.config.order_amount,
-            asset=base_without_wrapped
+            asset=base_without_wrapped,
+            price=self._taker_result_price * self._quote_rate  # in the quote asset of the maker
         ))
 
         taker_fee, maker_fee = await asyncio.gather(taker_fee_task, maker_fee_task)
@@ -331,10 +339,11 @@ class XEMMExecutor(ExecutorBase):
         self._tx_cost_pct = self._tx_cost / self.config.order_amount if is_known else None
 
     async def get_tx_cost_in_asset(self, exchange: str, trading_pair: str, is_buy: bool, order_amount: Decimal,
-                                   asset: str, order_type: OrderType = OrderType.MARKET) -> Optional[Decimal]:
+                                   asset: str, price: Decimal,
+                                   order_type: OrderType = OrderType.MARKET) -> Optional[Decimal]:
         """
         The cost of one leg, or None if it is not known: the network fee is not there yet, or one of the charges has
-        no rate. The part that could be converted is not the cost.
+        no rate. The part that could be converted is not the cost. The price is in the quote asset of this market.
         """
         connector = self.connectors[exchange]
         try:
@@ -353,12 +362,12 @@ class XEMMExecutor(ExecutorBase):
                     order_type=order_type,
                     order_side=TradeType.BUY if is_buy else TradeType.SELL,
                     amount=order_amount,
-                    price=self._taker_result_price,
+                    price=price,
                     is_maker=order_type.is_limit_type(),
                 )
                 cost = fee.fee_amount_in_token(
                     trading_pair=trading_pair,
-                    price=self._taker_result_price,
+                    price=price,
                     order_amount=order_amount,
                     token=asset,
                 )
@@ -412,8 +421,7 @@ class XEMMExecutor(ExecutorBase):
         maker_done = self.maker_order is None or self._is_done(self.maker_order, self.maker_connector)
         taker_done = self.taker_order is None or self._is_done(self.taker_order, self.taker_connector)
         if maker_done and taker_done:
-            if any(self._executed_base(order, self.maker_connector) > Decimal("0")
-                   for order in self._ended_maker_orders):
+            if self._has_earlier_maker_fill:
                 # The hedge is only for the last maker order. As a held position, what the others have filled is in
                 # the position of the maker market, and all orders of the hedge are in the one of the taker market.
                 self.close_type = CloseType.POSITION_HOLD
@@ -445,7 +453,21 @@ class XEMMExecutor(ExecutorBase):
             return True
         if isinstance(self.connectors[connector_name], GatewayBase):
             return self._executed_base(tracked, connector_name) > Decimal("0")
-        return self._is_order_complete(tracked, connector_name)
+        return self._is_order_complete(tracked, connector_name) or self._has_spent_its_budget(tracked, connector_name)
+
+    def _has_spent_its_budget(self, tracked: TrackedOrder, connector_name: str) -> bool:
+        """
+        Whether a market order that buys the hedge is all there, although it has bought less than was asked for. Some
+        exchanges take such an order as an amount of the quote asset, so a higher price buys less. No connector says
+        so. No trade is missing if the connector does not follow the order any more, and the order has spent what it
+        was to cost. Some connectors work that out from a price of their own, which can be a little lower.
+        """
+        order = self._with_event_fills(tracked, connector_name).order
+        if order.order_type is not OrderType.MARKET or order.trade_type is not TradeType.BUY \
+                or self._find_in_tracker(tracked.order_id, connector_name) is not None:
+            return False
+        price = usable_rate(self._taker_result_price)  # the order itself has none
+        return price is not None and order.executed_amount_quote >= Decimal("0.99") * price * order.amount
 
     @property
     def _net_profitability(self) -> Optional[Decimal]:
@@ -503,7 +525,16 @@ class XEMMExecutor(ExecutorBase):
                                       event_tag: int,
                                       market: ConnectorBase,
                                       event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
+        """
+        The tracker also reports an order as completed when it loses it, or when it has failed, if it is only nearly
+        complete. Some quantity steps can be missing then, so such an order is left to _settle_order.
+        """
         if self._is_about(event, market, self.maker_order, self.maker_connector):
+            tracked = self.maker_order
+            self._attach_order(tracked, is_last_chance=True, connector_name=self.maker_connector)
+            if tracked.order is not None and not self._is_order_complete(tracked, self.maker_connector) \
+                    and (tracked.order.is_failure or self._is_lost(tracked.order_id, self.maker_connector)):
+                return
             self._hedge_maker_order()
 
     def place_taker_order(self):
@@ -559,8 +590,11 @@ class XEMMExecutor(ExecutorBase):
         if self.is_closed:
             # The final record: what every order of each side has traded, and what of it the other side has not.
             (maker_base, _), (taker_base, _) = (self._traded(orders) for orders in self._orders_with_all_fills())
+            known_fees, are_all_known = self._known_fees()
             custom_info.update(
-                maker_filled_base=maker_base, taker_filled_base=taker_base, open_base=maker_base - taker_base)
+                maker_filled_base=maker_base, taker_filled_base=taker_base, open_base=maker_base - taker_base,
+                # None when a charge has no rate, as an order executor reports it: not known, and not zero
+                cum_fees_quote=known_fees if are_all_known else None)
         return custom_info
 
     def early_stop(self, keep_position: bool = False):
@@ -571,16 +605,25 @@ class XEMMExecutor(ExecutorBase):
         self.stop()
 
     def get_cum_fees_quote(self) -> Decimal:
-        if self.is_closed:
-            maker_orders, taker_orders = self._orders_with_all_fills()
-            return sum((order.cum_fees_quote for order in maker_orders + taker_orders), Decimal("0"))
-        else:
-            return Decimal("0")
+        """It has to be a number, so a charge without a rate adds nothing. custom_info says that it is missing."""
+        return self._known_fees()[0] if self.is_closed else Decimal("0")
+
+    def _known_fees(self) -> Tuple[Decimal, bool]:
+        """
+        What is known of the fees of every maker order and every hedge, and whether that is all of them. Each charge is
+        converted on its own, so one without a rate hides neither the others nor the fees of the next fills.
+        """
+        maker_orders, taker_orders = self._orders_with_all_fills()
+        fees = [self._convert_fee(tracked.order, fill, to_quote=True)
+                for tracked in maker_orders + taker_orders if tracked.order is not None
+                for fill in tracked.order.order_fills.values()]
+        return sum((known for known, _ in fees), Decimal("0")), all(is_whole_fee for _, is_whole_fee in fees)
 
     def get_net_pnl_quote(self) -> Decimal:
         """
-        The profit of the amount that both sides have traded, less every fee. What only one side has traded is still
-        open: it has cost money, but that is not a loss.
+        What the hedge has brought in, less what the maker order has cost and every fee. If an earlier maker order has
+        filled something, nothing hedges that, and it is held: it has cost money, but that is not a loss. Then only the
+        amount that both sides have traded counts, each at its average price. Without a hedge, only the fees do.
         """
         if not self.is_closed:
             return Decimal("0")
@@ -589,7 +632,9 @@ class XEMMExecutor(ExecutorBase):
         traded_by_both = min(maker_base, taker_base)
         profit = Decimal("0")
         if traded_by_both > Decimal("0"):
-            profit = traded_by_both * taker_quote / taker_base - traded_by_both * maker_quote / maker_base
+            profit = taker_quote - maker_quote
+            if self._has_earlier_maker_fill:
+                profit = traded_by_both * taker_quote / taker_base - traded_by_both * maker_quote / maker_base
         return profit - self.get_cum_fees_quote()
 
     @staticmethod
