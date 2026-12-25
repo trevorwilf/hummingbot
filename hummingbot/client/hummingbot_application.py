@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import signal
 import time
 from collections import deque
 from typing import Deque, Dict, List, Optional, Union
@@ -240,9 +241,14 @@ class HummingbotApplication(*commands):
             self.logger().info("MQTT enabled - waiting for MQTT commands...")
             self.logger().info("Bot is ready to receive commands via MQTT")
 
-            # Keep running until shutdown
-            while True:
-                await asyncio.sleep(1)
+            # Keep running until shutdown. Docker asks a container to stop with SIGTERM and kills it some seconds later.
+            stop_requested = asyncio.Event()
+            try:
+                asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop_requested.set)
+            except (NotImplementedError, RuntimeError, ValueError):  # Windows, or not the main thread
+                self.logger().warning("This bot cannot be stopped with a signal.")
+            await stop_requested.wait()
+            self.logger().info("Shutdown requested by a signal...")
 
         except KeyboardInterrupt:
             self.logger().info("Shutdown requested...")

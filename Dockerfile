@@ -86,4 +86,5 @@ SHELL [ "/bin/bash", "-lc" ]
 
 # Set the default command to run when starting the container
 
-CMD conda activate hummingbot && ./bin/hummingbot_quickstart.py 2>> ./logs/errors.log
+# With exec the bot takes the place of the shell. A shell would not pass on the signal with which Docker asks it to stop.
+CMD conda activate hummingbot && exec ./bin/hummingbot_quickstart.py 2>> ./logs/errors.log
