@@ -228,5 +228,7 @@ class TestItReachesTheReport(IsolatedAsyncioWrapperTestCase):
         orchestrator.cached_performance = {"main": PerformanceReport()}
         orchestrator.active_executors = {"main": [executor]}
         orchestrator.positions_held = {"main": []}
+        orchestrator._total_assets, orchestrator._cached_in_other_assets = {}, {}
+        orchestrator._controllers_with_unknown_profit = set()
         orchestrator.strategy = MagicMock()
         return orchestrator.generate_performance_report("main")

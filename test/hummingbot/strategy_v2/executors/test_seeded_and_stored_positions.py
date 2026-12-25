@@ -10,13 +10,16 @@ from test.hummingbot.strategy_v2.executors.test_retry_limit_and_fills import Two
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from hummingbot.connector.markets_recorder import MarketsRecorder
-from hummingbot.core.data_type.common import PositionMode, TradeType
-from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.data_type.common import OrderType, PositionMode, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
+from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.model.position import Position
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.controllers.market_making_controller_base import MarketMakingControllerConfigBase
 from hummingbot.strategy_v2.executors.arbitrage_executor.arbitrage_executor import ArbitrageExecutor
 from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
+from hummingbot.strategy_v2.executors.data_types import ConnectorPair
 from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
 from hummingbot.strategy_v2.executors.order_executor.order_executor import OrderExecutor
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
@@ -349,10 +352,10 @@ class OtherExecutorsAccountingTestCase(TwoMarketsTestCase, FillAccountingTestCas
             await self.open(order.order_id)
         return executor
 
-    async def an_xemm(self) -> XEMMExecutor:
-        """Its maker order, which buys 1 ETH on Binance, is open."""
+    async def an_xemm(self, maker_side=TradeType.BUY) -> XEMMExecutor:
+        """Its maker order, which buys 1 ETH on Binance, is open. If it is to sell, the test has other pairs for it."""
         executor = self.orchestrated(self.running(XEMMExecutor(self.strategy, XEMMExecutorConfig(
-            id="xemm", timestamp=1000.0, maker_side=TradeType.BUY, order_amount=Decimal("1"),
+            id="xemm", timestamp=1000.0, maker_side=maker_side, order_amount=Decimal("1"),
             min_profitability=Decimal("0.01"), target_profitability=Decimal("0.015"),
             max_profitability=Decimal("0.02"), **self.pairs), update_interval=0, max_retries=2)))
         executor._tx_cost_pct = Decimal("0.001")
@@ -721,3 +724,370 @@ class TestABotLevelStopOfOtherExecutors(OtherExecutorsAccountingTestCase):
         self.assertEqual([RunnableStatus.SHUTTING_DOWN] * 11 + [RunnableStatus.TERMINATED], polls)
         self.assertEqual(Decimal("0.5"), self.position().amount)
         self.assert_counted(volume="50", fees="0.4", profit="-0.4")
+
+    def trade_at(self, exchange, order_id, amount, price="100", fee="0.04", fee_token="USDT", trading_pair="ETH-USDT",
+                 trade_id="T", quote_amount=None):
+        self.at(exchange)
+        self.tracker.process_trade_update(TradeUpdate(
+            trade_id=trade_id, client_order_id=order_id, exchange_order_id=f"E-{order_id}", trading_pair=trading_pair,
+            fill_timestamp=1000.0, fill_price=Decimal(price), fill_base_amount=Decimal(amount),
+            fill_quote_amount=Decimal(amount) * Decimal(price) if quote_amount is None else Decimal(quote_amount),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount(fee_token, Decimal(fee))])))
+
+    async def an_arbitrage_with_one_order_id(self, sell_pair="ETH-USDT") -> ArbitrageExecutor:
+        """Both exchanges call their order 1000, and both orders are open."""
+        self.strategy.markets["kucoin"] = {sell_pair}
+        self.pairs["selling_market"] = ConnectorPair(connector_name="kucoin", trading_pair=sell_pair)
+        self.strategy.buy.side_effect, self.strategy.sell.side_effect = ["1000"], ["1000"]
+        executor = await self.a_placed_arbitrage()
+        # Here an event comes from the listeners of a connector, and not from the connector itself
+        listeners = {name: events for name, (_, _, events) in self.markets.items()}
+        executor._is_event_of = lambda market, connector_name: market is listeners[connector_name]
+        for exchange, side, pair in (("binance", TradeType.BUY, "ETH-USDT"), ("kucoin", TradeType.SELL, sell_pair)):
+            self.at(exchange)
+            self.tracker.start_tracking_order(InFlightOrder(
+                client_order_id="1000", trading_pair=pair, order_type=OrderType.MARKET, trade_type=side,
+                price=Decimal("100"), amount=Decimal("1"), creation_timestamp=1000.0))
+            await self.update("1000", OrderState.OPEN)
+        return executor
+
+    def assert_stored(self, executor_id, volume, fees):
+        """The row of a held executor by itself. After a restart the reports take these amounts from the positions."""
+        row, = [info for info in self.recorder.get_all_executors() if info.id == executor_id]
+        self.assertEqual(CloseType.POSITION_HOLD, row.close_type)
+        self.assertEqual((float(volume), float(fees)), (float(row.filled_amount_quote), float(row.cum_fees_quote)))
+        self.assertEqual(
+            (Decimal(volume), Decimal(fees)),
+            tuple(Decimal(str(row.custom_info[name])) for name in ("filled_amount_quote", "cum_fees_quote")))
+
+    def positions_by_exchange(self):
+        """The volume and the fees of each position, in its own quote asset."""
+        return {position.connector_name: (position.volume_traded_quote, position.cum_fees_quote)
+                for position in self.orchestrator.get_all_reports()["main"]["positions"]}
+
+    async def test_stores_what_an_executor_on_two_markets_has_traded(self):
+        """Its position had the volume and the fees, and its own record said that both are zero."""
+        await self.an_xemm()
+        self.fill("OID-BUY-1", "0.4", trade="T1")
+        self.fill("OID-BUY-1", "0.1", trade="T2")
+
+        await self.stop_and_start()
+
+        self.assert_stored("xemm", volume="50", fees="0.08")
+        self.assert_counted(volume="50", fees="0.08", profit="-0.08")  # and nothing counts twice
+
+    async def test_stores_the_same_when_the_controller_has_stopped_the_executor(self):
+        executor = await self.an_arbitrage()
+        self.trade_at("binance", "OID-BUY-1", "1")
+        self.trade_at("kucoin", "OID-SELL-2", "0.4")
+        executor.early_stop(keep_position=True)
+
+        info, = self.orchestrator.get_all_reports()["main"]["executors"]
+        self.assertEqual((Decimal("140"), Decimal("0.08")), (info.filled_amount_quote, info.cum_fees_quote))
+        self.ask_to_store(executor)
+
+        self.assert_stored("arbitrage", volume="140", fees="0.08")
+        for _ in range(2):
+            self.assert_counted(volume="140", fees="0.08", profit="-0.08")
+            await self.restart()
+
+    async def test_keeps_the_fees_of_two_orders_with_one_id_apart(self):
+        """The exchanges also use the same ID for their trades. The second leg got the fee of the first."""
+        await self.an_arbitrage_with_one_order_id()
+        self.trade_at("binance", "1000", "0.3", fee="0.04")
+        self.trade_at("kucoin", "1000", "0.4", fee="0.10")
+
+        await self.stop_and_start()
+
+        self.assertEqual(
+            {"binance": (Decimal("30"), Decimal("0.04")), "kucoin": (Decimal("40"), Decimal("0.10"))},
+            self.positions_by_exchange())
+        self.assert_stored("arbitrage", volume="70", fees="0.14")
+        self.assert_counted(volume="70", fees="0.14", profit="-0.14")
+
+    async def stop_after_fees_in_sol(self, rate):
+        """The purchase of an XEMM on Binance and the sale of an arbitrage on KuCoin cost 0.04 SOL each. The rate of the
+        fills is this one, and later it is 5."""
+        await self.an_arbitrage()
+        await self.an_xemm()
+        with FillAccountingTestCase.a_rate(rate):
+            self.trade_at("kucoin", "OID-SELL-2", "0.4", fee_token="SOL")
+            self.trade_at("binance", "OID-BUY-3", "0.5", fee_token="SOL")
+        with FillAccountingTestCase.a_rate("5"):
+            await self.stop_and_start()
+
+    async def test_keeps_the_fee_at_the_rate_of_its_fill(self):
+        await self.stop_after_fees_in_sol(rate="2")
+
+        self.assertEqual(
+            {"binance": (Decimal("50"), Decimal("0.08")), "kucoin": (Decimal("40"), Decimal("0.08"))},
+            self.positions_by_exchange())
+        self.assert_stored("xemm", volume="50", fees="0.08")
+        self.assert_stored("arbitrage", volume="40", fees="0.08")
+        self.assert_counted(volume="90", fees="0.16", profit="-0.16")
+
+    async def test_a_fee_without_a_rate_at_its_fill_stays_unavailable(self):
+        await self.stop_after_fees_in_sol(rate=None)
+
+        self.assertEqual(
+            {"binance": (Decimal("50"), Decimal("0")), "kucoin": (Decimal("40"), Decimal("0"))},
+            self.positions_by_exchange())
+        rows = self.recorder.get_all_executors()
+        self.assertEqual({"xemm": None, "arbitrage": None}, {row.id: row.custom_info["cum_fees_quote"] for row in rows})
+        self.assertEqual({50.0, 40.0}, {float(row.filled_amount_quote) for row in rows})
+
+    def set_rates(self, **rates):
+        """The rates that there are, for example BTC_USDT. Every other one is missing."""
+        RateOracle.get_instance().get_pair_rate.side_effect = {
+            pair.replace("_", "-"): Decimal(rate) for pair, rate in rates.items()}.get
+
+    async def buy_for_usdt_and_sell_for_btc(self, sold="0.5") -> ArbitrageExecutor:
+        """Buys 1 ETH for 2000 USDT and sells ETH for 0.042 BTC each. Then the price is 2100 USDT and 0.04 BTC."""
+        executor = await self.an_arbitrage_with_one_order_id(sell_pair="ETH-BTC")
+        self.trade_at("binance", "1000", "1", price="2000", fee="2")
+        self.trade_at("kucoin", "1000", sold, price="0.042", fee="0.00002", fee_token="BTC", trading_pair="ETH-BTC")
+        prices = {"ETH-USDT": Decimal("2100"), "ETH-BTC": Decimal("0.04")}
+        self.strategy.market_data_provider.get_price_by_type.side_effect = (
+            lambda connector_name, trading_pair, price_type: prices[trading_pair])
+        return executor
+
+    async def test_adds_two_quote_assets_only_in_one_unit(self):
+        """The volume was 2000 USDT and 0.021 BTC, so 2000.021. The positions keep their own quote assets."""
+        self.set_rates(BTC_USDT="50000")
+        await self.buy_for_usdt_and_sell_for_btc()
+
+        await self.stop_and_start()
+
+        self.assert_stored("arbitrage", volume="3050", fees="3")
+        for _ in range(2):
+            self.assertEqual(
+                {"binance": (Decimal("2000"), Decimal("2")), "kucoin": (Decimal("0.021"), Decimal("0.00002"))},
+                self.positions_by_exchange())
+            self.assert_counted(volume="3050", fees="3", profit="147")  # 100 USDT and 0.001 BTC, less the fees
+            await self.restart()
+
+    async def test_the_totals_are_in_the_quote_asset_of_the_first_market_of_the_controller(self):
+        self.set_rates(USDT_BTC="0.00002", BTC_USDT="50000")
+        self.strategy.controllers["main"].config.update_markets = (
+            lambda markets: markets.add_or_update("kucoin", "ETH-BTC").add_or_update("binance", "ETH-USDT"))
+        await self.buy_for_usdt_and_sell_for_btc()
+
+        await self.stop_and_start()
+
+        self.assert_counted(volume="0.061", fees="0.00006", profit="0.00294")
+
+    async def test_says_that_the_totals_are_incomplete_without_a_rate(self):
+        """Only what is known counts, as for a fee without a rate, and a warning says so."""
+        self.set_rates()
+        await self.buy_for_usdt_and_sell_for_btc()
+        await self.stop_and_start()
+
+        row, = self.recorder.get_all_executors()
+        self.assertEqual((2000.0, 2.0), (float(row.filled_amount_quote), float(row.cum_fees_quote)))
+        self.assertEqual([None, None], [row.custom_info[name] for name in ("filled_amount_quote", "cum_fees_quote")])
+        with patch.object(ExecutorOrchestrator, "logger") as logger:
+            self.assert_counted(volume="2000", fees="2", profit="98")
+        warning, = [call.args[0] for call in logger.return_value.warning.call_args_list]  # not in every report
+        for part in ("main", "BTC-USDT", "incomplete"):
+            self.assertIn(part, warning)
+
+        self.set_rates(BTC_USDT="50000")
+        self.assert_counted(volume="3050", fees="3", profit="147")
+
+    async def test_the_profit_of_a_finished_trade_is_in_one_unit(self):
+        """It was 0.042 BTC less 2000 USDT, so a loss of 1999.958 before fees."""
+        self.set_rates(BTC_USDT="50000")
+        executor = await self.buy_for_usdt_and_sell_for_btc(sold="1")
+        for exchange in ("binance", "kucoin"):
+            self.at(exchange)
+            await self.update("1000", OrderState.FILLED)
+        await self.poll(executor)
+        self.assertEqual(CloseType.COMPLETED, executor.close_type)
+
+        for _ in range(3):
+            self.assert_counted(volume="0", fees="3", profit="97")
+            await self.restart()
+
+    async def test_a_finished_trade_without_a_rate_has_no_profit(self):
+        self.set_rates()
+        executor = await self.buy_for_usdt_and_sell_for_btc(sold="1")
+        for exchange in ("binance", "kucoin"):
+            self.at(exchange)
+            await self.update("1000", OrderState.FILLED)
+        await self.poll(executor)
+
+        for _ in range(2):
+            self.assert_counted(volume="0", fees="2", profit="0")
+            await self.restart()
+
+        row, = self.recorder.get_all_executors()
+        self.assertEqual([None, None], [row.custom_info[name] for name in ("net_pnl_quote", "cum_fees_quote")])
+
+    async def test_looks_up_no_rate_if_both_markets_have_one_quote_asset(self):
+        self.set_rates()
+        await self.an_arbitrage()
+        self.trade_at("binance", "OID-BUY-1", "1")
+        self.trade_at("kucoin", "OID-SELL-2", "0.4")
+
+        for _ in range(2):
+            self.assert_counted(volume="0", fees="0.08", profit="0")
+        await self.stop_and_start()
+        self.assert_counted(volume="140", fees="0.08", profit="-0.08")
+
+        RateOracle.get_instance().get_pair_rate.assert_not_called()
+
+    async def finish(self, executor):
+        """Both exchanges call their order 1000 filled."""
+        for exchange in ("binance", "kucoin"):
+            self.at(exchange)
+            await self.update("1000", OrderState.FILLED)
+        await self.poll(executor)
+        self.assertEqual(CloseType.COMPLETED, executor.close_type)
+
+    async def buy_for_usdt_and_sell_for_eur(self, sale_fee="0.25", **purchase_fee) -> ArbitrageExecutor:
+        """Buys 1 ETH for 100 USDT and sells it for 100.5 EUR, which are 125.625 USDT."""
+        self.set_rates(EUR_USDT="1.25")
+        executor = await self.an_arbitrage_with_one_order_id(sell_pair="ETH-EUR")
+        self.trade_at("binance", "1000", "1", fee="0.25", **purchase_fee)
+        self.trade_at("kucoin", "1000", "1", price="100.5", fee=sale_fee, fee_token="EUR", trading_pair="ETH-EUR")
+        return executor
+
+    async def test_a_trade_whose_amounts_add_up_to_zero_has_a_profit(self):
+        """100.5 EUR less 100 USDT, less 0.5 in fees: the executor itself says zero, as if it had not finished."""
+        executor = await self.buy_for_usdt_and_sell_for_eur()
+        await self.finish(executor)
+        self.assertEqual(Decimal("0"), executor.net_pnl_quote)
+
+        for _ in range(3):
+            self.assert_counted(volume="0", fees="0.5625", profit="25.0625")
+            await self.restart()
+
+    async def test_the_profit_is_made_of_the_amounts_that_the_exchange_reports(self):
+        """An exchange can round, so the quote amount of a trade is not always its price times its amount."""
+        self.set_rates(EUR_USDT="1.25")
+        executor = await self.an_arbitrage_with_one_order_id(sell_pair="ETH-EUR")
+        self.trade_at("binance", "1000", "1", fee="0.25")
+        self.trade_at("kucoin", "1000", "1", price="100.5", fee="0.25", fee_token="EUR", trading_pair="ETH-EUR",
+                      quote_amount="100.75")
+        await self.finish(executor)
+
+        for _ in range(2):
+            self.assert_counted(volume="0", fees="0.5625", profit="25.375")
+            await self.restart()
+
+    async def test_a_finished_trade_keeps_its_fee_when_the_rate_is_gone(self):
+        """0.25 SOL were 0.5 USDT at the fill. The executor asks for the rate again, and without one it says zero."""
+        with FillAccountingTestCase.a_rate("2"):
+            executor = await self.buy_for_usdt_and_sell_for_eur(sale_fee="0", fee_token="SOL")
+        with FillAccountingTestCase.a_rate(None):
+            await self.finish(executor)
+            self.assertEqual(Decimal("0"), executor.cum_fees_quote)
+
+            for _ in range(2):
+                self.assert_counted(volume="0", fees="0.5", profit="25.125")
+                await self.restart()
+
+    async def test_the_profit_of_an_xemm_whose_maker_order_sells(self):
+        """It sells 1 ETH for 102 USDT, and its hedge buys it for 80 EUR, which are 100 USDT."""
+        self.set_rates(EUR_USDT="1.25")
+        self.strategy.markets["kucoin"] = {"ETH-EUR"}
+        self.pairs = dict(
+            buying_market=ConnectorPair(connector_name="kucoin", trading_pair="ETH-EUR"),
+            selling_market=ConnectorPair(connector_name="binance", trading_pair="ETH-USDT"))
+        executor = await self.an_xemm(maker_side=TradeType.SELL)
+        self.trade_at("binance", "OID-SELL-1", "1", price="102", fee="0.5")
+        await self.update("OID-SELL-1", OrderState.FILLED)
+
+        self.at("kucoin")
+        self.tracker.start_tracking_order(InFlightOrder(
+            client_order_id="OID-BUY-2", trading_pair="ETH-EUR", order_type=OrderType.MARKET, trade_type=TradeType.BUY,
+            price=Decimal("80"), amount=Decimal("1"), creation_timestamp=1000.0))
+        await self.update("OID-BUY-2", OrderState.OPEN)
+        self.trade_at("kucoin", "OID-BUY-2", "1", price="80", fee="0", fee_token="EUR", trading_pair="ETH-EUR")
+        await self.update("OID-BUY-2", OrderState.FILLED)
+        await self.poll(executor)
+        self.assertEqual(RunnableStatus.TERMINATED, executor.status)
+
+        for _ in range(3):
+            self.assert_counted(volume="0", fees="0.5", profit="1.5")
+            await self.restart()
+
+    async def test_a_finished_trade_is_converted_to_the_quote_asset_of_its_controller(self):
+        """Its own report is in USDT, and the totals are in BTC. That holds while it is active, stored and reloaded."""
+        self.set_rates(USDT_BTC="0.00002", BTC_USDT="50000")
+        self.strategy.controllers["main"].config.update_markets = (
+            lambda markets: markets.add_or_update("kucoin", "ETH-BTC").add_or_update("binance", "ETH-USDT"))
+        executor = await self.buy_for_usdt_and_sell_for_btc(sold="1")
+        await self.finish(executor)
+        self.assert_counted(volume="0", fees="0.00006", profit="0.00194")
+
+        self.ask_to_store(executor)
+        self.assertEqual([], self.orchestrator.active_executors["main"])
+        for _ in range(3):
+            self.assert_counted(volume="0", fees="0.00006", profit="0.00194")
+            await self.restart()
+
+    async def test_says_that_the_profit_of_a_stored_trade_is_not_known(self):
+        """There is a rate later, but the row of the trade has no profit. The warning ended with the trade."""
+        self.set_rates()
+        executor = await self.buy_for_usdt_and_sell_for_btc(sold="1")
+        await self.finish(executor)
+        self.ask_to_store(executor)
+        self.assertEqual([], self.orchestrator.active_executors["main"])
+        self.set_rates(BTC_USDT="50000")
+
+        for _ in range(2):
+            for _ in range(2):
+                with patch.object(ExecutorOrchestrator, "logger") as logger:
+                    self.assert_counted(volume="0", fees="2", profit="0")
+                warning, = [call.args[0] for call in logger.return_value.warning.call_args_list]
+                for part in ("main", "incomplete"):
+                    self.assertIn(part, warning)
+                self.strategy.current_timestamp += 30
+            await self.restart()
+
+    async def test_says_that_the_fees_of_a_trade_that_was_stopped_halfway_are_not_known(self):
+        """It has no profit in any case, but its fees count, and those of the sale are missing without a rate."""
+        self.set_rates()
+        executor = await self.buy_for_usdt_and_sell_for_btc()
+        executor.early_stop()
+        self.ask_to_store(executor)
+        self.assertEqual({"arbitrage": CloseType.EARLY_STOP}, self.close_types())
+        self.set_rates(BTC_USDT="50000")
+
+        for _ in range(2):
+            with patch.object(ExecutorOrchestrator, "logger") as logger:
+                self.assert_counted(volume="0", fees="2", profit="0")
+            warning, = [call.args[0] for call in logger.return_value.warning.call_args_list]
+            for part in ("main", "incomplete"):
+                self.assertIn(part, warning)
+            await self.restart()
+
+    async def test_converts_nothing_for_a_controller_whose_executors_have_one_market(self):
+        """The first market in its configuration can be one that it only looks at, as when it hedges an asset."""
+        self.set_rates(USDT_USDC="0.99")
+        self.strategy.controllers["main"].config.update_markets = (
+            lambda markets: markets.add_or_update("kucoin", "ETH-USDC").add_or_update("binance", "ETH-USDT"))
+        await self.trade(TradeType.BUY, "1", "100")
+
+        for _ in range(2):
+            self.assert_counted(volume="100", fees="0.04", profit="-0.04")
+            await self.restart()
+
+        RateOracle.get_instance().get_pair_rate.assert_not_called()
+
+    async def test_the_controller_gets_the_same_report_as_the_database(self):
+        """The last report to the controller said that a held executor had traded nothing."""
+        executor = await self.an_xemm()
+        self.fill("OID-BUY-1", "0.4", trade="T1")
+        self.fill("OID-BUY-1", "0.1", trade="T2")
+        self.strategy.executor_orchestrator = self.orchestrator
+        self.strategy._stopped_executors = {"main": [executor]}
+
+        await self.stop_and_start()
+        reports, _, errors, _ = StrategyV2Base._read_what_to_book(self.strategy, "main", MagicMock())
+
+        self.assertEqual([], errors)
+        report, = reports
+        self.assertEqual((Decimal("50"), Decimal("0.08")), (report.filled_amount_quote, report.cum_fees_quote))
+        self.assert_stored("xemm", volume="50", fees="0.08")

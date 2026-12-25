@@ -365,6 +365,7 @@ class ArbitrageExecutor(ExecutorBase):
             if self._is_event_of(market, connector_name):
                 tracked = next((order for order in orders if order.order_id == event.order_id), None)
                 self._keep_event_fill(event, tracked, side, PositionAction.NIL, connector_name)
+                self._convert_new_fees_at(connector_name, tracked)
 
     def process_order_failed_event(self, _, market, event: MarketOrderFailureEvent):
         for orders, connector_name in self._legs:

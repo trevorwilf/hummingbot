@@ -90,9 +90,9 @@ class ExecutorBase(RunnableBase):
         # Fills that only an event reported, by connector and order ID (see _keep_event_fill). The connector is None
         # for an executor whose configuration names a single one.
         self._event_fills: Dict[Tuple[Optional[str], str], InFlightOrder] = {}
-        # The known fee of each fill and whether that is all of it, by order ID, trade ID and whether
-        # it is in the quote asset (see _known_fee).
-        self._fees: Dict[Tuple[str, str, bool], Tuple[Decimal, bool]] = {}
+        # The known fee of each fill and whether that is all of it, by connector (as in _event_fills), order ID,
+        # trade ID and whether it is in the quote asset (see _known_fee).
+        self._fees: Dict[Tuple[Optional[str], str, str, bool], Tuple[Decimal, bool]] = {}
         self._last_warning_timestamp: Optional[float] = None
         # The stop of the bot sets this. A running executor then places no order any more, and waits to be stopped.
         self.is_paused: bool = False
@@ -591,12 +591,12 @@ class ExecutorBase(RunnableBase):
         """The price in the configuration, which not every executor calls by the same name."""
         return getattr(self.config, "price", getattr(self.config, "entry_price", None))
 
-    def _order_json_safe(self, tracked: TrackedOrder) -> Dict:
+    def _order_json_safe(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> Dict:
         """
         A TrackedOrder whose InFlightOrder was evicted by the connector has order=None;
         fall back to a minimal record instead of raising inside event handlers / shutdown.
         """
-        tracked = self._with_event_fills(tracked)
+        tracked = self._with_event_fills(tracked, connector_name)
         order = tracked.order
         record = None
         try:
@@ -624,7 +624,7 @@ class ExecutorBase(RunnableBase):
             # zero for a single fee without a rate. A total that is not known is left out instead,
             # and the part that is known has a name of its own.
             for asset, to_quote in (("base", False), ("quote", True)):
-                known, is_complete = self._known_fee(order, to_quote)
+                known, is_complete = self._known_fee(order, to_quote, connector_name)
                 record.pop(f"cumulative_fee_paid_{asset}", None)
                 if is_complete:
                     record[f"cumulative_fee_paid_{asset}"] = float(known)
@@ -635,7 +635,8 @@ class ExecutorBase(RunnableBase):
                         f"The known part of it is {known}.")
         return record
 
-    def _known_fee(self, order: InFlightOrder, to_quote: bool) -> Tuple[Decimal, bool]:
+    def _known_fee(self, order: InFlightOrder, to_quote: bool,
+                   connector_name: Optional[str] = None) -> Tuple[Decimal, bool]:
         """
         What is known of the fee of the order, in its quote or its base asset, and whether that is
         all of it. A fee without a rate is not available, and not zero.
@@ -643,11 +644,14 @@ class ExecutorBase(RunnableBase):
         A fee is converted once, when its fill is reported (see _convert_new_fees). Neither a later
         rate nor the time of a report changes what a fill has cost, and a fee that had no rate then
         stays unavailable, as it does in the record of the fill.
+
+        :param connector_name: the connector of the order, if the configuration does not name a single one. Two
+            exchanges can use the same order ID and the same trade ID.
         """
         known = Decimal("0")
         is_complete = not (isinstance(order, _OrderFromCompletion) and order.is_missing_fills)
         for trade_id, fill in order.order_fills.items():
-            key = (order.client_order_id, trade_id, to_quote)
+            key = (connector_name, order.client_order_id, trade_id, to_quote)
             if key not in self._fees:
                 self._fees[key] = self._convert_fee(order, fill, to_quote)
             fee, is_whole_fee = self._fees[key]
@@ -699,6 +703,17 @@ class ExecutorBase(RunnableBase):
             if tracked.order_id == order_id and tracked.order is not None:
                 self._known_fee(tracked.order, to_quote=True)
                 self._known_fee(tracked.order, to_quote=False)
+
+    def _convert_new_fees_at(self, connector_name: str, tracked: Optional[TrackedOrder]):
+        """
+        The same for a fill on one of the two markets of an executor. The order ID does not name the market.
+
+        :param tracked: the executor's order the fill belongs to, or None if it is not one of its orders.
+        """
+        order = self._with_event_fills(tracked, connector_name).order if tracked is not None else None
+        if order is not None:
+            self._known_fee(order, to_quote=True, connector_name=connector_name)
+            self._known_fee(order, to_quote=False, connector_name=connector_name)
 
     def _with_event_fills(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> TrackedOrder:
         """
