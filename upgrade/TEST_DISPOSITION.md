@@ -805,6 +805,24 @@ New tests: `test/stack_files/test_owner_scripts.py` runs the three scripts whole
 
 What no test here can prove: that a real Docker builds the image. The stand-in only shows what the scripts ask for.
 
+### Added by the brief's HB-6.3, the tools for the maintenance window
+
+No existing test was changed. `test/hummingbot/connector/exchange/nonkyc/conftest.py` now marks all four legacy modules
+that reach the exchange as `live_api`. Before, only `test_nonkyc_live_api.py` was marked there. The three smoke modules
+already have the marker in their own code, so the gate counts the same tests as before.
+
+New tests: `test/stack_files/test_owner_tools.py` runs the Python tools of `scripts/owner` against the stand-in for the
+exchange in `stand_in_exchange.py` and against files. What `check_ladder_state.py` says about the wallet, and how
+`watch_first_cycles.py` reads a report, is also compared with a real ladder. The events of failed and of created orders
+and the message that the bot is connected, which `watch_first_cycles.py` reads, are made by the bot's own code. Five new
+tests in `TestBuild` and `TestEnginePackage` in `test_owner_scripts.py` belong to the three points that HB-6.2 had left
+open.
+
+What no test here can prove: that the real exchange, the real message broker and the PostgreSQL of the NAS answer like the
+stand-ins. `watch_first_cycles.py` only passes for a run of the bot that began after its line "listening, the bot can be
+started now", so in the window it is started before the bot. It also needs at least one event of an order of that run, so
+it is a "fail" as long as no ladder has a reason to place one.
+
 ### Changed by the brief's HB-6.4, tests that stand alone and the new package versions
 
 None of these tests was quarantined. Some failed when only a few files were run, because they relied on what an earlier

@@ -389,14 +389,19 @@ ok "Image: $IMAGE"
 
 if [ -n "$SAVE_FILE" ]; then
   log "Writing the image to $SAVE_FILE"
-  # With -T, a folder that has the name by now is an error. Without it the file would land inside that folder.
-  if ! { docker save "$IMAGE" > "$SAVE_FILE.part" \
-           && saved_sha256="$(sha256_of "$SAVE_FILE.part")" \
-           && printf '%s  %s\n' "$saved_sha256" "$(basename "$SAVE_FILE")" > "$SAVE_FILE.sha256" \
-           && mv -T "$SAVE_FILE.part" "$SAVE_FILE"; }; then
-    rm -f "$SAVE_FILE.part" "$SAVE_FILE.sha256"
+  # Both files are finished in a new folder beside their place. Only that folder is removed after a failure.
+  save_name="${SAVE_FILE##*/}"
+  new_dir=""
+  if ! { save_dir="$(dirname "$SAVE_FILE")" \
+           && new_dir="$(mktemp -d "$save_dir/.hummingbot-nonkyc-save.XXXXXX")" \
+           && docker save "$IMAGE" > "$new_dir/$save_name" \
+           && saved_sha256="$(sha256_of "$new_dir/$save_name")" \
+           && printf '%s  %s\n' "$saved_sha256" "$save_name" > "$new_dir/$save_name.sha256" \
+           && put_in_place "$new_dir" "$save_dir" "$save_name.sha256" "$save_name"; }; then
+    [ -z "$new_dir" ] || rm -rf "$new_dir" || true
     die "The image $IMAGE is built and checked, but it could not be written to $SAVE_FILE. Do not build again. Write it with 'docker save' and take the file's SHA-256."
   fi
+  rmdir "$new_dir" || warn "This empty folder is left over: $new_dir"
   ok "File: $SAVE_FILE, sha256 $saved_sha256"
 fi
 

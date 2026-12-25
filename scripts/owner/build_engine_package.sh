@@ -90,6 +90,7 @@ fi
 WHEEL_START="hummingbot-$SETUP_VERSION+nonkyc.$LOCAL_PART-cp312-cp312-linux_"
 
 mkdir -p "$OUT_DIR" || die "Cannot create the folder $OUT_DIR."
+# Only to say it before the long build. In a folder that cannot be listed this finds nothing; put_in_place asks again.
 for file in "$OUT_DIR/$WHEEL_START"*.whl; do
   [ ! -e "$file" ] || die "This package exists already and is not overwritten: $file"
 done
@@ -138,14 +139,16 @@ WHEEL="$(cd "$WORK_DIR/wheel" && ls)"
 
 # -- The result ---------------------------------------------------------------
 
-# The wheel gets its name last, so a wheel that is there always has the other two files.
+# The three files are finished in a new folder beside their place. The wheel gets its place last, so a wheel that
+# is there always has the other two files.
 WHEEL_SHA256="$(sha256_of "$WORK_DIR/wheel/$WHEEL")"
-if ! { cp "$WORK_DIR/wheel/$WHEEL" "$OUT_DIR/$WHEEL.part" \
-         && [ "$(sha256_of "$OUT_DIR/$WHEEL.part")" = "$WHEEL_SHA256" ] \
-         && printf '%s  %s\n' "$WHEEL_SHA256" "$WHEEL" > "$OUT_DIR/$WHEEL.sha256" \
-         && printf '%s\n' "$COMMIT" > "$OUT_DIR/$WHEEL.commit" \
-         && mv "$OUT_DIR/$WHEEL.part" "$OUT_DIR/$WHEEL"; }; then
-  rm -f "$OUT_DIR/$WHEEL.part" "$OUT_DIR/$WHEEL.sha256" "$OUT_DIR/$WHEEL.commit"
+NEW_DIR="$(mktemp -d "$OUT_DIR/.hbx-wheel.XXXXXX")" || die "The package could not be written to $OUT_DIR."
+trap 'rm -rf "$WORK_DIR" "$NEW_DIR"' EXIT
+if ! { cp "$WORK_DIR/wheel/$WHEEL" "$NEW_DIR/$WHEEL" \
+         && [ "$(sha256_of "$NEW_DIR/$WHEEL")" = "$WHEEL_SHA256" ] \
+         && printf '%s  %s\n' "$WHEEL_SHA256" "$WHEEL" > "$NEW_DIR/$WHEEL.sha256" \
+         && printf '%s\n' "$COMMIT" > "$NEW_DIR/$WHEEL.commit" \
+         && put_in_place "$NEW_DIR" "$OUT_DIR" "$WHEEL.sha256" "$WHEEL.commit" "$WHEEL"; }; then
   die "The package could not be written to $OUT_DIR."
 fi
 
