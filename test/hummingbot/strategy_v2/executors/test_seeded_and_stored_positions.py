@@ -985,12 +985,12 @@ class TestABotLevelStopOfOtherExecutors(OtherExecutorsAccountingTestCase):
             await self.restart()
 
     async def test_a_finished_trade_keeps_its_fee_when_the_rate_is_gone(self):
-        """0.25 SOL were 0.5 USDT at the fill. The executor asks for the rate again, and without one it says zero."""
+        """0.25 SOL were 0.5 USDT at the fill. The executor asked for the rate again, and without one it said zero."""
         with FillAccountingTestCase.a_rate("2"):
             executor = await self.buy_for_usdt_and_sell_for_eur(sale_fee="0", fee_token="SOL")
         with FillAccountingTestCase.a_rate(None):
             await self.finish(executor)
-            self.assertEqual(Decimal("0"), executor.cum_fees_quote)
+            self.assertEqual(Decimal("0.5"), executor.cum_fees_quote)
 
             for _ in range(2):
                 self.assert_counted(volume="0", fees="0.5", profit="25.125")

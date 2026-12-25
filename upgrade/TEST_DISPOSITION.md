@@ -116,7 +116,7 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - A TWAP maker order that rests for too long keeps its slot until the exchange has confirmed its cancel. Only then is the next one placed, for what is left. If it fills first, there is no next one. What the exchange calls filled counts in full against the budget, also before every fill is reported.
   - A lost maker order of XEMM is neither cancelled nor replaced. If it fills after all, it is hedged, although no event says that it is complete. A maker order is hedged once, whoever finds out first.
   - XEMM and arbitrage name an order by its connector and its ID. Some connectors only count up from the time, so both exchanges can give the same ID. Both executors also count a fill that only an event reports, and a leg is complete only when nothing more of its order can fill.
-  - A fee of grid, DCA and TWAP is converted once, at the rate of its fill, as in the record of the fill. The part of it that cannot be converted is left out, and the held order says so. Since HB-7.3 so is a fee of XEMM and arbitrage for what the executor hands over as a held position. Their own `cum_fees_quote` still converts at the time of the report (HB-3.2b, missing rates).
+  - A fee of grid, DCA and TWAP is converted once, at the rate of its fill, as in the record of the fill. The part of it that cannot be converted is left out, and the held order says so. Since HB-7 the same holds for XEMM and arbitrage, in their own reports and for what they hand over as held positions.
 - What HB-4.1 settled for the message format and the stored data. The audit is in `upgrade/RESOLUTION_RULES.md`:
   - A stored executor that cannot be read is set aside by `MarketsRecorder.get_all_executors` and `get_executors_by_controller`. The log line has its ID, the reason, its type, controller and close type, and its profit, fees and volume, because the reports leave these out. The record stays in the database unchanged, and the line comes again at every start. If the executor held its position, the position has the amounts, so nothing is missing from the totals then.
   - At the start a connector gets the exchange IDs of the 2,000 orders that changed last and of up to 2,000 that have not ended (`MarketsRecorder._exchange_order_ids_that_can_fill`). It got the 2,000 oldest before, so in a larger database a missed fill of a recent order was not recorded after a restart. A fill that is already in the database is still recorded once, because its key is unique.
@@ -166,8 +166,16 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - `bookings` in the record of the stop has one entry for each controller: `result` (`booked`, `nothing_to_book` or `failed`), `reason` and `unresolved_orders`. A state or a purse journal that could not be written is a failure, after a second try, because no next cycle would repair it. It is also in `errors`, but the stop is complete all the same: another stop could not repair it either. An error in one controller does not keep the others from booking.
   - A stop that is interrupted while the executors stop has booked nothing. The next stop goes on with the same executors and books then. One that is interrupted while it waits for late fills books at once.
   - The format of the purse journal is unchanged. A test shows that a new running total changes the SHA-256 of the file although the sequence number stays the same.
-- For HB-3.2b: `ExecutorOrchestrator._orders_by_market` names every order of the XEMM executor for a bot-level stop. If HB-3.2b keeps orders in another list, for example a maker order that is being cancelled, that list has to be added there. Until then a maker order that XEMM itself has cancelled to place it at another price is in no list, so what it had filled is in no position.
-- HB-3.2b, the XEMM executor when a rate is missing: `get_tx_cost_in_asset` still answers zero for a network fee it cannot convert, so a trade can look cheaper than it is. HB-2.1 left it alone on the operator's instruction, because a correct answer also needs the executor to keep an order it is cancelling. HB-3.2b does both.
+- What HB-7.2 settled for XEMM and arbitrage, with the six rules of HB-3.2b:
+  - XEMM knows the price of the hedge, the cost of each leg and the rate between the two quote assets, or it does not: they are None then, also in `custom_info` and before the first price is read, and never zero, an estimate or the number from before. While one of them is missing, it places no maker order and cancels the open one. A hedge does not wait for any of them.
+  - A maker order that XEMM cancels stays `maker_order` until the connector says that it has ended. Then it goes to `failed_orders`, without counting as a retry, and only then the next one is placed. `ExecutorOrchestrator._orders_by_market` reads both, so what it had filled is in the position at a bot-level stop. If it fills before its cancel, it is hedged once.
+  - The final record of XEMM has every maker order and every hedge: the fees of all of them, and in `custom_info` `maker_filled_base`, `taker_filled_base` and `open_base`, the difference. If a maker order before the last one had filled something, the executor ends as POSITION_HOLD, and the orchestrator has a position for each of the two markets. Its profit is then that of the amount both sides have traded, less all fees. With a single maker order the profit is as before: what the hedge has brought in less what the maker order has cost, and the fees. How a partial fill is hedged did not change: only a maker order that has filled completely is hedged.
+  - The final record of arbitrage has in `custom_info` what each leg has traded, in the assets of its own market (`buy_filled_base`, `buy_filled_quote`, `sell_filled_base`, `sell_filled_quote`), and the difference `open_base`.
+  - Both executors convert each charge of a fee on its own, so one without a rate hides no other. `cum_fees_quote` has to be a number and has the part that is known. If something is missing, `cum_fees_quote` in `custom_info` is None, as in the record of an order executor.
+  - The record of both executors and their held positions read a fee with `_known_fee`, so they have the same number. It is converted when the fill is reported, and a later rate changes neither. A fee that had no rate then stays unavailable. The key of a fee names its connector, because two exchanges can give the same order ID and the same trade ID.
+  - Both executors keep an order that the exchange calls filled until its trades are known (`ExecutorBase._has_all_fills`). They can come as long as the connector follows the order, which is 30 seconds. After that, what is known counts, with one exception: an order without a single known trade is waited for until the bot stops. If less than was asked for is known then (`_fell_short`), a trade was not reported, or the exchange has ended a market order early and calls it filled all the same, as Gate.io does. Nobody can tell the two apart, so the trade does not count as complete: the executor ends as a held position with what is known, and a warning says so. A swap through Gateway is one trade, which can be for a little less, so there the first trade is enough. Gate.io, Bitget, BitMart and Coinbase take a market order that buys as an amount of the quote asset, so it can buy less or more than was asked for. Such an order is waited for until the connector lets go of it, and it never falls short. `CONNECTORS_THAT_BUY_FOR_A_QUOTE_AMOUNT` names them, from what each connector sends in `_place_order`; a new connector of that kind has to be added there.
+  - A completion event of a maker order that was lost, or that has failed, starts the hedge only if the order is complete by the quantity step. The tracker sends one for an order that is only nearly complete. `_settle_order` decides about such an order later.
+  - The price of a maker order is in the quote asset of its own market. It was that of the hedge, not converted, and was then judged by the converted one. The cost of the maker order is worked out at that price too.
 
 - A lost order (HB-2.2): when the order tracker gives up looking for an order it reports a failure (or a completion, if the order is nearly complete) but keeps it among its lost orders. Later it drops the order without an event and without the reason: cancelled, filled, or once more not found. The connector decides and the order executor waits: while the order is among the lost orders, the executor keeps it, places no replacement and counts no failure. When the connector has dropped it from there, that is the final answer: the executor takes the amounts filled so far, counts one failed attempt and goes on. The executor only reads the tracker and never changes it.
   - The state of a lost order does not release it. The tracker can set it to filled while the order is lost, when the exchange's answer "filled" was still waiting for the fills as the tracker gave up. Only a complete amount, or the connector dropping the order, ends the wait. That answer can also go on after the connector has dropped the order; the tracker then reports the order as completed. It still counts as one failed attempt, unless the amount is complete.
@@ -350,7 +358,7 @@ merge, and the brief does not name them.
 ### Known weaknesses of grid, DCA, TWAP, XEMM and arbitrage, left as they are
 
 HB-3.2 found these under `hummingbot/strategy_v2/executors/`. They were there before the merge, and the brief does not
-name them. The rest of the XEMM executor belongs to HB-3.2b.
+name them. HB-7.2 added the last five about XEMM and arbitrage.
 
 - All five: a fill that is reported after the executor has ended reaches no position. An order that the exchange calls filled, but whose trades were never reported, is not ordered again, and the held position has only the amounts that are known of it.
 - `grid_executor.py`, a rejected order: while the grid is running, a rejected order is placed again on the next tick and not counted as a retry. An exchange that refuses every order gets one per tick.
@@ -367,6 +375,11 @@ name them. The rest of the XEMM executor belongs to HB-3.2b.
 - `xemm_executor.py`, `get_net_pnl_quote`: it takes the maker leg from the taker leg for both sides. If the maker order sells, the profit before fees has the wrong sign. `test_net_pnl_short` expects that.
 - `arbitrage_executor.py`, a leg that the exchange cancels: it is not placed again, so the executor stays SHUTTING_DOWN, with the other leg open, until the bot stops.
 - `arbitrage_executor.py`, `get_net_pnl_pct`: it divides the profit by the amount that the last buy order bought, in the base asset.
+- `xemm_executor.py`, a maker order whose creation the exchange has not confirmed by the next turn: it counts as an order without a profit, so it is cancelled and replaced. On a slow exchange this can go on and on. No second order is placed before the first one has ended.
+- `xemm_executor.py`, `get_net_pnl_quote` and `get_cum_fees_quote`: if the two markets have different quote assets, they add and subtract the amounts without converting them. `arbitrage_executor.py` does the same.
+- `xemm_executor.py` and `arbitrage_executor.py`, an order that the exchange calls filled and of which not a single trade arrives: the executor waits, and warns, until the bot stops. The position then has what is known.
+- `xemm_executor.py` and `arbitrage_executor.py`, a trade that is reported more than 30 seconds after its order was called filled: the executor has ended by then, so the trade is only in the table `TradeFill`. If the order was for a fixed amount, what the executor knew is a held position by then, and its warning names the order. For a purchase with an amount of the quote asset (Gate.io, Bitget, BitMart, Coinbase) nothing says so.
+- `xemm_executor.py` and `arbitrage_executor.py`, `filled_amount_quote`: it is zero in every record, as before, so the volume of a completed trade is in no performance report. `arbitrage_controller.py` and `xemm_multiple_levels.py` count only executors with a volume, so their limits for the imbalance, and the pause of the arbitrage controller after a trade, never act. With a volume they would: at its default limit of 1 the arbitrage controller would stop after one trade. That needs a decision of its own, and one about markets with different quote assets (CDX-P1-R2-004). The amounts are in `custom_info`.
 
 ### Known weaknesses of the orchestrator and the strategy base, left as they are
 
@@ -469,7 +482,6 @@ HB-2.1 found these while it checked every caller of the rate lookup. It did not 
 - `hummingbot/strategy_v2/executors/lp_executor/lp_executor.py`: `_get_quote_to_global_rate` and `_get_native_to_quote_rate` answer 1 when there is no rate. The second converts the network fee, so without a rate that fee is counted in the native token as if it were the quote token. Nothing calls the first. This is upstream code that the owner does not run.
 - `hummingbot/strategy/amm_arb/data_types.py`: `profit_pct` answers zero when a rate is missing, and an upstream test expects it. With a `min_profitability` of zero or less, the strategy could trade on a profit it does not know.
 - `hummingbot/strategy/cross_exchange_market_making/cross_exchange_market_making.py`: `tick` checks once that both conversion rates exist before it starts to trade. A rate that becomes unavailable later raises a `TypeError` in the methods that run afterwards: an open maker order stays in place unchecked, and a maker fill is not hedged until another fill or a failed taker order starts a hedge. With a Gateway taker, `check_if_still_profitable` and `get_gateway_quotes` also use a rate without a check. A repair has to cancel the maker order and to schedule the hedge again, which changes how the strategy trades, so it needs a phase of its own.
-- `hummingbot/strategy_v2/executors/xemm_executor/xemm_executor.py`: when the rate between the two quote assets is missing, `update_current_trade_profitability` logs the error and keeps the last profitability it calculated. An open maker order between markets with different quote assets is then not checked against a new taker price until the rate is back. The brief keeps this rate caller as it is; HB-3.2 audits the executor.
 - `RateOracle.get_value` shows a token without a rate as zero. Only the status display of the liquidity mining strategy uses it.
 - `RateOracle.get_rate`, `rate_async` and, until the first prices are stored, `stored_or_live_rate` ask only the rate source and never a connector's order book. When the source has no real USD price, they value USD as USDT even if a connected exchange shows a different price. The balance, rate, history and performance displays and the metrics collector use them. The arbitrage executor uses `get_pair_rate`, which asks the order books first.
 
@@ -1034,22 +1046,32 @@ right: it looks at what was really opened and closed, and holds a difference.
   position shows zero although a little too much was closed.
 - While the market order closes the rest of a stored round, the reported volume can be lower than before for a moment.
 
-## HB-7, after the switch: open findings in executors the ladders do not use
+### Changed by the brief's HB-7.2, XEMM and arbitrage (0 cleared)
 
-The owner has not used the grid, DCA, TWAP, XEMM or arbitrage executors, but might in the future. These findings of the last
-review of HB-3.2 are fixed in a batch of their own after the switch, so that the ladders do not wait for them. **Until then these
-executors are not to be run with real money.** The order executor and the ladders do not use the code named here.
+- `strategy_v2/executors/xemm_executor/test_xemm_executor.py`:
+  `test_control_task_running_order_placed_refresh_condition_min_profitability` and
+  `test_control_task_running_order_placed_refresh_condition_max_profitability` expected that XEMM forgets a maker order as
+  soon as it asks to cancel it, which was the fault. They expect now that the order is kept, that its cancel was asked for
+  once, and that no other order was placed. Their names and what they set up are as before.
+- The same file: `test_get_custom_info` expected a price and a cost of 1 and a loss of 100 % before any price was read. It
+  expects None for each of them now. `test_get_quote_asset_conversion_rate_none` and
+  `test_get_quote_asset_conversion_rate_exception` patched an attribute of the class that the executor never reads. They
+  give the executor its own oracle now, and check that it was asked and which error comes back.
+- `test_net_pnl_long` and `test_net_pnl_short` of the same file, and `test_net_pnl_quote` in
+  `strategy_v2/executors/arbitrage_executor/test_arbitrage_executor.py`: the orders were mocks with a fee of 1. They are
+  real orders with a fill that has cost 1 USDT now, because the fee is read from the fills. The expected numbers are as
+  before, but for `test_net_pnl_short`: it sells for 100, buys for 200, and expected a profit of 98. That is a loss of 102.
+  XEMM had the wrong sign in every report of a trade whose maker order sells.
 
-- HB-7.1, found while CDX-P2-005 and CDX-P2-006 were fixed in the helpers of `executor_base.py`, and left for HB-7.2. XEMM and arbitrage replace an order that has ended only if its state is FAILED. A late answer can set FILLED on an order that the connector has dropped. It no longer counts as filled, but it is not replaced either: arbitrage stays SHUTTING_DOWN with the amounts it knows, and says nothing about it, until the bot stops. Before, it ended as COMPLETED with an unmatched amount. Grid, DCA and TWAP ask whether the order has finished, is not filled and was not cancelled. XEMM also hedges the full amount when the completion event of a maker order arrives, although that order was dropped, or has failed some quantity steps before it was complete. In the second case the failed maker order then leaves the final record, as in CDX-P2-V001.
-- CDX-P2-V001 (HB-3.2, high). XEMM loses a failed maker's partial execution after a successful retry. A maker purchase of 0.4 that fails is retained for retry-limit decisions, but disappears from the final accounting when the replacement maker buys 1 and its hedge sells 1. The executor terminates with 0.4 of unreported exposure and omits the first maker's fee. Include failed maker executions in the final record and preserve the residual exposure.
-- CDX-P2-V003 (HB-3.2, high). Arbitrage retry exhaustion discards an exchange-confirmed fill awaiting trade details. Arbitrage can still end as FAILED when the exchange has confirmed a buy as FILLED but its trade message is delayed. If the sell attempts exhaust the retry limit during that delay, the buy is considered finished and contributes zero executed base. The executor stops and unregisters its listeners despite the confirmed exposure. Preserve exchange-confirmed fills in the retry ownership decision until their executions are accounted for.
-- HB-3.2b, the six rules for XEMM when a price is missing and for the orders it cancels, moved here as a whole. Its text is in the
-  operator's batch folder `hb3d`.
-- Found in HB-7.3. An XEMM executor whose maker order sells reports its profit with the wrong sign if both markets have the same
-  quote asset. `XEMMExecutor.get_net_pnl_quote` takes the maker amount from the taker amount for either side, so a sale for 102
-  and a purchase for 100 are a loss of 2 before fees, in the report, the row and the totals of the controller.
-  `test_net_pnl_short` in `test_xemm_executor.py` expects exactly that. HB-7.3 has to leave the reports of trades with one quote
-  asset as they are, and has the right sign for two different ones only.
+New tests are in `strategy_v2/executors/xemm_executor/test_xemm_costs_and_cancels.py` and
+`strategy_v2/executors/arbitrage_executor/test_arbitrage_confirmed_fills.py`, below `test/hummingbot/` too.
+
+
+## HB-7, after the switch: closed
+
+The findings of the last reviews of HB-3 in the grid, DCA, TWAP, XEMM and arbitrage executors are fixed (HB-7.1 to HB-7.4,
+2026-12-25). What is left is under the known weaknesses. The owner has never run these executors, so the first use of each is a
+test: one executor, a small amount, on a pair with a narrow spread, and a look at the exchange after it.
 
 ## Full list
 

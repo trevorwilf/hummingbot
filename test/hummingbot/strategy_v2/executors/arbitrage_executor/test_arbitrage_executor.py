@@ -4,7 +4,9 @@ from test.logger_mixin_for_test import LoggerMixinForTest
 from unittest.mock import MagicMock, Mock, PropertyMock, patch
 
 from hummingbot.connector.connector_base import ConnectorBase
-from hummingbot.core.data_type.common import OrderType
+from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
 from hummingbot.core.event.events import MarketOrderFailureEvent
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.arbitrage_executor.arbitrage_executor import ArbitrageExecutor
@@ -51,16 +53,24 @@ class TestArbitrageExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         self.assertTrue(self.executor.is_arbitrage_valid('ETH-USDT', 'WETH-USDT'))
         self.assertFalse(self.executor.is_arbitrage_valid('ETH-USDT', 'BTC-USDT'))
 
+    @staticmethod
+    def a_filled_order(order_id, trading_pair, trade_type, price) -> TrackedOrder:
+        """1 POL at this price, with a fee of 1 USDT."""
+        tracked = TrackedOrder(order_id=order_id)
+        tracked.order = InFlightOrder(
+            creation_timestamp=1234, trading_pair=trading_pair, client_order_id=order_id, order_type=OrderType.MARKET,
+            trade_type=trade_type, amount=Decimal("1"), price=Decimal(price), initial_state=OrderState.FILLED)
+        tracked.order.update_with_trade_update(TradeUpdate(
+            trade_id=f"T-{order_id}", client_order_id=order_id, exchange_order_id=f"E-{order_id}",
+            trading_pair=trading_pair, fill_timestamp=1234, fill_price=Decimal(price), fill_base_amount=Decimal("1"),
+            fill_quote_amount=Decimal(price),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", Decimal("1"))])))
+        return tracked
+
     def test_net_pnl_quote(self):
         self.executor.close_type = CloseType.COMPLETED
-        self.executor._buy_order = Mock(spec=TrackedOrder)
-        self.executor._sell_order = Mock(spec=TrackedOrder)
-        self.executor._buy_order.order.executed_amount_base = Decimal('1')
-        self.executor._sell_order.order.executed_amount_base = Decimal('1')
-        self.executor._buy_order.average_executed_price = Decimal('100')
-        self.executor._sell_order.average_executed_price = Decimal('200')
-        self.executor._buy_order.cum_fees_quote = Decimal('1')
-        self.executor._sell_order.cum_fees_quote = Decimal('1')
+        self.executor._buy_order = self.a_filled_order("OID-BUY-1", "POL-USDT", TradeType.BUY, "100")
+        self.executor._sell_order = self.a_filled_order("OID-SELL-1", "WPOL-USDT", TradeType.SELL, "200")
         self.executor._status = RunnableStatus.TERMINATED
         self.assertEqual(self.executor.get_net_pnl_quote(), Decimal('98'))
         self.assertEqual(self.executor.get_net_pnl_pct(), Decimal('98'))

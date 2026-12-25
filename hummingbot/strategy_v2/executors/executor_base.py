@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Set, Tuple, Union
 from hummingbot.client.settings import AllConnectorSettings
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.connector_base import ConnectorBase
+from hummingbot.connector.gateway.gateway_base import GatewayBase
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
@@ -30,6 +31,11 @@ from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 from hummingbot.strategy_v2.models.executors_info import ExecutorInfo
 from hummingbot.strategy_v2.runnable_base import RunnableBase
+
+
+# These connectors send a market order that buys as an amount of the quote asset (see their _place_order), so it can buy
+# less or more than was asked for. Every other one sends the amount to buy, and all of that has to be reported.
+CONNECTORS_THAT_BUY_FOR_A_QUOTE_AMOUNT = frozenset({"bitget", "bitmart", "coinbase_advanced_trade", "gate_io"})
 
 
 class _OrderFromCompletion(InFlightOrder):
@@ -581,6 +587,45 @@ class ExecutorBase(RunnableBase):
             self._is_called_filled(tracked, connector_name)
             or (self._executed_base(tracked, connector_name) > Decimal("0")
                 and self._is_order_complete(tracked, connector_name)))
+
+    def _buys_for_a_quote_amount(self, tracked: TrackedOrder, connector_name: str) -> bool:
+        order = tracked.order
+        return (connector_name in CONNECTORS_THAT_BUY_FOR_A_QUOTE_AMOUNT and order.order_type is OrderType.MARKET
+                and order.trade_type is TradeType.BUY)
+
+    def _has_all_fills(self, tracked: TrackedOrder, connector_name: str) -> bool:
+        """
+        Whether no more trades of a finished order will be reported. An exchange can call an order filled before it
+        reports the trades. They can come as long as the connector follows the order, which it does for 30 seconds more.
+        After that, what is known is what has filled (see _fell_short). Only an order that was called filled without a
+        single known trade is waited for until the bot stops: it has filled, and nobody knows what.
+        """
+        if self._order_tracker_of(connector_name) is None or tracked.order is None:
+            return True
+        if not self._executed_base(tracked, connector_name) > Decimal("0"):
+            return not self._is_called_filled(tracked, connector_name)
+        if self._find_in_tracker(tracked.order_id, connector_name) is None:
+            return True
+        if self._buys_for_a_quote_amount(tracked, connector_name):  # it can buy more than was asked for
+            return ((tracked.order.is_failure or tracked.order.is_cancelled)
+                    and not self._is_lost(tracked.order_id, connector_name))
+        return (not self._is_called_filled(tracked, connector_name)
+                or isinstance(self.connectors[connector_name], GatewayBase)
+                or self._is_order_complete(tracked, connector_name))
+
+    def _fell_short(self, tracked: Optional[TrackedOrder], connector_name: str) -> bool:
+        """
+        Whether the exchange has called the order filled, and less than was asked for is known to have filled. A trade
+        was not reported, or the exchange has ended a market order early and calls that filled as well. Nobody can tell
+        the two apart, so the trade that the order belongs to is not complete. A swap can move a little less, and a
+        purchase for an amount of the quote asset buys what that amount pays for, so neither of them falls short.
+        """
+        return (tracked is not None and tracked.order is not None
+                and self._order_tracker_of(connector_name) is not None
+                and self._is_called_filled(tracked, connector_name)
+                and not self._buys_for_a_quote_amount(tracked, connector_name)
+                and not isinstance(self.connectors[connector_name], GatewayBase)
+                and not self._is_order_complete(tracked, connector_name))
 
     def _filled_base(self, tracked: TrackedOrder) -> Decimal:
         """

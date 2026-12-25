@@ -132,8 +132,19 @@ class ArbitrageExecutor(ExecutorBase):
             return Decimal("0")
 
     def get_cum_fees_quote(self) -> Decimal:
-        return sum(order.cum_fees_quote for orders, connector_name in self._legs
-                   for order in self._with_all_fills(orders, connector_name))
+        """It has to be a number, so a charge without a rate adds nothing. custom_info says that it is missing."""
+        return self._known_fees()[0]
+
+    def _known_fees(self) -> Tuple[Decimal, bool]:
+        """
+        What is known of the fees of both legs, and whether that is all of them. Each charge is converted on its own, so
+        one without a rate hides neither the others nor the fees of the next fills. A held position has the same
+        numbers, and a later rate does not change them (see _known_fee).
+        """
+        fees = [self._known_fee(tracked.order, to_quote=True, connector_name=connector_name)
+                for orders, connector_name in self._legs
+                for tracked in self._with_all_fills(orders, connector_name) if tracked.order is not None]
+        return sum((known for known, _ in fees), Decimal("0")), all(is_whole_fee for _, is_whole_fee in fees)
 
     @property
     def _legs(self) -> Tuple[Tuple[List[TrackedOrder], str], Tuple[List[TrackedOrder], str]]:
@@ -189,8 +200,14 @@ class ArbitrageExecutor(ExecutorBase):
                 continue
             self._attach_order(leg, connector_name=connector_name)
             if self._is_leg_filled(orders, self.order_amount, connector_name):
+                if not self._has_all_fills(leg, connector_name):
+                    self._repeat_warning(
+                        f"Executor {self.config.id}: it is not certain that all trades of order {leg.order_id} on "
+                        f"{connector_name} are known. Waiting for them.")
                 continue
-            if self._is_finished(leg, connector_name) and leg.order.is_failure:
+            if self._is_finished(leg, connector_name) and (
+                    leg.order.is_failure or (self._was_lost(leg.order_id, connector_name) and not leg.order.is_cancelled)):
+                # Also a dropped order that an answer, which was under way then, calls filled: its known trades count
                 self._replace_failed_order(leg, connector_name)
             elif self._is_lost(leg.order_id, connector_name):
                 self._repeat_warning(
@@ -200,18 +217,21 @@ class ArbitrageExecutor(ExecutorBase):
     def _end_past_retry_limit(self):
         """
         FAILED means that nothing has filled and nothing can fill any more. Otherwise the executor places no more
-        orders, and stays until the bot stops: a position on two markets cannot be handed over as a held one.
+        orders, and stays until the bot stops: a position on two markets cannot be handed over as a held one. An order
+        that the exchange calls filled has filled, also while none of its trades is known.
         """
         can_fill = any(orders[-1].order_id is not None
                        and (connector_name, orders[-1].order_id) not in self._failed_order_ids
-                       and not self._is_finished(orders[-1], connector_name) for orders, connector_name in self._legs)
+                       and not (self._is_finished(orders[-1], connector_name)
+                                and self._has_all_fills(orders[-1], connector_name))
+                       for orders, connector_name in self._legs)
         bought, sold = (self._executed_amount(orders, connector_name) for orders, connector_name in self._legs)
         if can_fill or bought > Decimal("0") or sold > Decimal("0"):
             self._repeat_warning(
                 f"Executor {self.config.id}: max retries ({self._max_retries}) exceeded, but it has bought {bought} on "
                 f"{self.buying_market.connector_name} and sold {sold} on {self.selling_market.connector_name}"
-                f"{', and an order can still fill' if can_fill else ''}. It places no more orders. Check the position "
-                f"on both exchanges.")
+                f"{', and an order can still fill or report a fill' if can_fill else ''}. It places no more orders. "
+                f"Check the position on both exchanges.")
         else:
             self.close_type = CloseType.FAILED
             self.stop()
@@ -224,8 +244,18 @@ class ArbitrageExecutor(ExecutorBase):
         self.stop()
 
     def check_order_status(self):
-        if all(self._is_leg_filled(orders, self.order_amount, connector_name) for orders, connector_name in self._legs):
+        # The final record is made at the stop, so it has to wait for the trades of both legs.
+        if all(self._is_leg_filled(orders, self.order_amount, connector_name)
+               and self._has_all_fills(orders[-1], connector_name) for orders, connector_name in self._legs):
             self.close_type = CloseType.COMPLETED
+            for orders, connector_name in self._legs:
+                if self._fell_short(orders[-1], connector_name):
+                    # As a held position, what each market is known to have traded is in the position of that market.
+                    self.close_type = CloseType.POSITION_HOLD
+                    self.logger().warning(
+                        f"Executor {self.config.id}: {connector_name} calls order {orders[-1].order_id} filled, but only "
+                        f"{self._executed_base(orders[-1], connector_name)} of {orders[-1].order.amount} are known to "
+                        f"have filled. What was traded is held. Check the position on both exchanges.")
             self.stop()
 
     async def execute_arbitrage(self):
@@ -400,7 +430,7 @@ class ArbitrageExecutor(ExecutorBase):
             self.place_sell_arbitrage_order()
 
     def get_custom_info(self) -> Dict:
-        return {
+        custom_info = {
             "buy_connector": self.buying_market.connector_name,
             "sell_connector": self.selling_market.connector_name,
             "buy_pair": self.buying_market.trading_pair,
@@ -418,6 +448,18 @@ class ArbitrageExecutor(ExecutorBase):
             "profit_pct": self._current_profitability,
             "failures": self._cumulative_failures,
         }
+        if self.is_closed:
+            # The final record: what each leg has traded, in the assets of its own market. The prices above are quotes.
+            for leg, (orders, connector_name) in zip(("buy", "sell"), self._legs):
+                custom_info[f"{leg}_filled_base"] = self._executed_amount(orders, connector_name)
+                custom_info[f"{leg}_filled_quote"] = sum(
+                    (order.executed_amount_quote for order in self._with_all_fills(orders, connector_name)),
+                    Decimal("0"))
+            custom_info["open_base"] = custom_info["buy_filled_base"] - custom_info["sell_filled_base"]
+            # None when a charge has no rate, as an order executor reports it: not known, and not zero
+            known_fees, are_all_known = self._known_fees()
+            custom_info["cum_fees_quote"] = known_fees if are_all_known else None
+        return custom_info
 
     def to_format_status(self):
         lines = []
