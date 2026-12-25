@@ -175,6 +175,8 @@ class Policy:
         )
 
     def image(self, prefix, reference):
+        if isinstance(reference, str) and FULL_ID.fullmatch(reference):
+            reference = "sha256:" + reference  # the docker package asks for the image of a container without the prefix
         require(isinstance(reference, str) and (
             IMAGE_REF.fullmatch(reference) or BUILT_IMAGE.fullmatch(reference) or reference in self.local_images))
         response = daemon("GET", prefix + "/images/" + quote(reference, safe="/:@") + "/json")

@@ -98,7 +98,7 @@ class DockerPolicyTest(unittest.TestCase):
         if method == "POST":
             return 201, {}, json.dumps({"Id": BOT}).encode()
         if path.startswith("/images/"):
-            image_id = IMAGE_ID if path == f"/images/{IMAGE}/json" else "sha256:" + "f" * 64
+            image_id = IMAGE_ID if path in (f"/images/{IMAGE}/json", f"/images/{IMAGE_ID}/json") else "sha256:" + "f" * 64
             return 200, {}, json.dumps({"Id": image_id, "RepoDigests": []}).encode()
         wanted = path.split("/")[2]
         for container in CONTAINERS.values():
@@ -156,6 +156,14 @@ class DockerPolicyTest(unittest.TestCase):
                 with self.assertRaises(policy_module.Refused):
                     self.ask("POST", "/containers/create", request, name=NAME)
                 self.assertFalse([path for method, path, _ in self.sent if method == "POST"])
+
+    def test_an_image_can_be_asked_for_by_its_id_if_it_is_named(self):
+        for reference in (IMAGE, IMAGE_ID, IMAGE_ID.partition(":")[2]):
+            with self.subTest(reference):
+                self.assertEqual(IMAGE_ID, json.loads(self.ask("GET", f"/images/{reference}/json")[2])["Id"])
+        for reference in ("f" * 64, "sha256:" + "f" * 64, "alpine", "hummingbot-nonkyc:latest"):
+            with self.subTest(reference), self.assertRaises(policy_module.Refused):
+                self.ask("GET", f"/images/{reference}/json")
 
     def test_the_api_sees_the_state_of_the_vpn_and_not_its_settings(self):
         for name in ("vpn", VPN):
