@@ -71,6 +71,8 @@ services:
   gluetun:
     image: qmcgaw/gluetun:v3.41.1   # already version-pinned (immutable tag)
     container_name: hummingbot-gluetun
+    security_opt:
+      - no-new-privileges:true
     cap_add:
       - NET_ADMIN
     devices:
@@ -139,6 +141,8 @@ services:
   wait-for-vpn:
     image: alpine@sha256:25109184c71bdad752c8312a8623239686a9a2071e8825f20acb8f2198c3f659
     container_name: hummingbot-wait-for-vpn
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       - gluetun
@@ -147,13 +151,48 @@ services:
   autoheal:
     image: willfarrell/autoheal@sha256:8dbe9c99adf2d353f0fff59a0cf605e1e2f996a9766426367eb7f8de41c37ca5
     container_name: hummingbot-autoheal
+    security_opt:
+      - no-new-privileges:true
     network_mode: none
+    depends_on:
+      autoheal-docker-proxy:
+        condition: service_healthy
     environment:
+      - DOCKER_SOCK=/run/filtered/docker.sock
       - TZ=Europe/Tirane
       - AUTOHEAL_CONTAINER_LABEL=autoheal
       - AUTOHEAL_INTERVAL=10
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - /mnt/sharedrive/.hummingbot-hardening/socket-policy/autoheal:/run/filtered:ro
+    restart: unless-stopped
+    logging: *default-logging
+
+  # It restarts containers that are not healthy. It sees Docker only through this program, which lets it read what it needs and nothing else.
+  autoheal-docker-proxy:
+    image: python@sha256:c8271b1f627d0068857dce5b53e14a9558603b527e46f1f901722f935b786a39
+    container_name: hummingbot-autoheal-docker-proxy
+    security_opt:
+      - no-new-privileges:true
+    network_mode: none
+    environment:
+      - HB_PROXY_ROLE=autoheal
+    entrypoint: ["python", "-I", "-B", "/opt/proxy.py"]
+    command: []
+    read_only: true
+    cap_drop:
+      - ALL
+    mem_limit: 192m
+    pids_limit: 180
+    volumes:
+      - /var/run/docker.sock:/run/engine.sock:ro
+      - /mnt/sharedrive/.hummingbot-hardening/socket-policy/proxy.py:/opt/proxy.py:ro
+      - /mnt/sharedrive/.hummingbot-hardening/socket-policy/autoheal:/run/filtered:rw
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; c=socket.socket(socket.AF_UNIX); c.settimeout(2); c.connect(\"/run/filtered/docker.sock\"); c.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 3s
     restart: unless-stopped
     logging: *default-logging
 
@@ -167,6 +206,8 @@ services:
   hummingbot-seed:
     image: emqx@sha256:2829687a7e7d14df0ad2a2d17d83c2002e9aacae5e663b8bda586fdaaa01e949
     container_name: hummingbot-seed
+    security_opt:
+      - no-new-privileges:true
     user: "0:0"
     network_mode: none
     entrypoint: ["/bin/sh", "-c"]
@@ -188,6 +229,8 @@ services:
     image: ${HUMMINGBOT_API_IMAGE:?HUMMINGBOT_API_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-api-init
+    security_opt:
+      - no-new-privileges:true
     network_mode: none
     user: "0:0"
     depends_on:
@@ -327,6 +370,8 @@ services:
     image: ${HUMMINGBOT_API_IMAGE:?HUMMINGBOT_API_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-api-migrate
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -360,6 +405,8 @@ services:
     image: ${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-password-init
+    security_opt:
+      - no-new-privileges:true
     network_mode: none
     user: "0:0"
     depends_on:
@@ -415,6 +462,8 @@ services:
     image: ${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}   # LOCAL BUILD (custom nonkyc image)
     pull_policy: never
     container_name: hummingbot
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -442,6 +491,8 @@ services:
   postgres:
     image: postgres@sha256:004f63c1e58096cd86ba6d4ccc80e89897776553f654e935b33e920b6e141ba9
     container_name: hummingbot-postgres
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -471,6 +522,8 @@ services:
   emqx:
     image: emqx@sha256:2829687a7e7d14df0ad2a2d17d83c2002e9aacae5e663b8bda586fdaaa01e949
     container_name: hummingbot-broker
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -504,6 +557,8 @@ services:
     image: ${HUMMINGBOT_API_IMAGE:?HUMMINGBOT_API_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-api
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -522,8 +577,11 @@ services:
         condition: service_completed_successfully
     volumes:
       - /mnt/sharedrive/apps/hummingbot/api/data/bots:/hummingbot-api/bots
-      - /var/run/docker.sock:/var/run/docker.sock
+      # Not Docker itself: scripts/owner/docker_policy/hummingbot-docker-proxy.py listens there. It runs on the NAS as
+      # root, outside the stack, and only lets the API handle its own bots, from the images named in its settings.
+      - /mnt/sharedrive/.hummingbot-hardening/api-socket-policy/run:/run/hummingbot-docker:ro
     environment:
+      - DOCKER_HOST=unix:///run/hummingbot-docker/docker.sock
       # This service shares gluetun's network+UTS namespace (network_mode above),
       # so Docker auto-assigns it gluetun's container id as HOSTNAME. The CLA-M02
       # bots-path guard (services/docker_service.py:_self_container_id) identifies
@@ -580,6 +638,8 @@ services:
   hummingbot-mcp:
     image: ${HUMMINGBOT_MCP_IMAGE:?HUMMINGBOT_MCP_IMAGE is not set}
     container_name: hummingbot-mcp
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -620,6 +680,8 @@ services:
   dashboard:
     image: ${HUMMINGBOT_DASHBOARD_IMAGE:?HUMMINGBOT_DASHBOARD_IMAGE is not set}
     container_name: hummingbot-dashboard
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -668,6 +730,8 @@ services:
   purse-panel:
     image: ${HUMMINGBOT_DASHBOARD_IMAGE:?HUMMINGBOT_DASHBOARD_IMAGE is not set}   # the dashboard image, see above
     container_name: hummingbot-purse-panel
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -720,6 +784,8 @@ services:
   caddy-mcp:
       image: ${HUMMINGBOT_CADDY_IMAGE:?HUMMINGBOT_CADDY_IMAGE is not set}   # was caddy:2, a tag that moves
       container_name: hummingbot-caddy-mcp
+      security_opt:
+        - no-new-privileges:true
       network_mode: "service:gluetun"
       depends_on:
         gluetun:
@@ -737,6 +803,8 @@ services:
   condor:
     image: ${HUMMINGBOT_CONDOR_IMAGE:?HUMMINGBOT_CONDOR_IMAGE is not set}
     container_name: hummingbot-condor-bot
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -770,6 +838,8 @@ services:
   dozzle:
     image: amir20/dozzle@sha256:4815df572d135ce24c14ec3c150e482c98693bc5cc20291693b582baab8eb0bf
     container_name: hummingbot-dozzle
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -778,10 +848,13 @@ services:
         condition: service_healthy
       hummingbot-seed:
         condition: service_completed_successfully
+      dozzle-docker-proxy:
+        condition: service_healthy
     environment:
       - TZ=Europe/Tirane
+      - DOCKER_HOST=unix:///run/filtered/docker.sock
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /mnt/sharedrive/.hummingbot-hardening/socket-policy/dozzle:/run/filtered:ro
     healthcheck:
       test: ["CMD", "/dozzle", "healthcheck"]
       interval: 10s
@@ -793,12 +866,43 @@ services:
       autoheal: "true"
     logging: *default-logging
 
+  # It shows the logs. It sees Docker only through this program, which lets it read what it needs and nothing else.
+  dozzle-docker-proxy:
+    image: python@sha256:c8271b1f627d0068857dce5b53e14a9558603b527e46f1f901722f935b786a39
+    container_name: hummingbot-dozzle-docker-proxy
+    security_opt:
+      - no-new-privileges:true
+    network_mode: none
+    environment:
+      - HB_PROXY_ROLE=dozzle
+    entrypoint: ["python", "-I", "-B", "/opt/proxy.py"]
+    command: []
+    read_only: true
+    cap_drop:
+      - ALL
+    mem_limit: 192m
+    pids_limit: 180
+    volumes:
+      - /var/run/docker.sock:/run/engine.sock:ro
+      - /mnt/sharedrive/.hummingbot-hardening/socket-policy/proxy.py:/opt/proxy.py:ro
+      - /mnt/sharedrive/.hummingbot-hardening/socket-policy/dozzle:/run/filtered:rw
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; c=socket.socket(socket.AF_UNIX); c.settimeout(2); c.connect(\"/run/filtered/docker.sock\"); c.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 3s
+    restart: unless-stopped
+    logging: *default-logging
+
   # ---------------------------------------------------------------------------
   # Jupyter Lab — lightweight dev/debug notebook inside the VPN
   # ---------------------------------------------------------------------------
   jupyter:
     image: python@sha256:c8271b1f627d0068857dce5b53e14a9558603b527e46f1f901722f935b786a39
     container_name: hummingbot-jupyter
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -860,6 +964,8 @@ services:
   mongodb:
     image: mongo@sha256:81ed620b45935fb49704010b75d3fa73df547f71323cfdba49323a64412253a4
     container_name: hummingbot-mongodb
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -892,6 +998,8 @@ services:
   candle-ingest:
     image: python@sha256:c8271b1f627d0068857dce5b53e14a9558603b527e46f1f901722f935b786a39
     container_name: hummingbot-candle-ingest
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       mongodb:
@@ -992,6 +1100,8 @@ services:
     image: tax-collector:latest   # LOCAL BUILD
     pull_policy: never
     container_name: hummingbot-tax-collector
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -1038,9 +1148,11 @@ services:
 
   # ── Salvium Wallet RPC (view-only, for Tax Collector) ───────────────────
   salvium-wallet-rpc:
-    image: salvium-wallet-rpc:latest   # LOCAL BUILD
+    image: salvium-wallet-rpc:v1.2.0   # LOCAL BUILD. The service on the NAS stays as it is there, see the runbook.
     pull_policy: never
     container_name: hummingbot-salvium-wallet-rpc
+    security_opt:
+      - no-new-privileges:true
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:

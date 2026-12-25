@@ -492,7 +492,9 @@ class TestProvenanceBlockBehaviour(unittest.TestCase):
 # ── HB-6.2: the rules of the owner for the stack files ───────────────────────
 
 # Services that work only on files or on the Docker socket.
-NO_NETWORK = {"autoheal", "hummingbot-seed", "hummingbot-api-init", "hummingbot-password-init"}
+NO_NETWORK = {
+    "autoheal", "autoheal-docker-proxy", "dozzle-docker-proxy", "hummingbot-seed", "hummingbot-api-init",
+    "hummingbot-password-init"}
 
 # Services that talk to anything, also to each other. In the VPN stack all of them share the network of gluetun.
 BEHIND_VPN = {
@@ -515,15 +517,14 @@ IMAGE_VARIABLES = {
     "caddy-mcp": "HUMMINGBOT_CADDY_IMAGE",
 }
 
-# The only images with a moving tag. Both are built on the NAS by projects of their own, which give them no other name,
-# and neither project is part of this upgrade. `pull_policy: never` keeps a pull from replacing them.
+# The only image with a moving tag. It is built on the NAS by a project of its own, which gives it no other name and is
+# not part of this upgrade. `pull_policy: never` keeps a pull from replacing it.
 MOVING_TAGS = {
     "tax-collector": "tax-collector:latest",
-    "salvium-wallet-rpc": "salvium-wallet-rpc:latest",
 }
 
 # An exact release instead of a digest.
-EXACT_RELEASES = {"gluetun": "qmcgaw/gluetun:v3.41.1"}
+EXACT_RELEASES = {"gluetun": "qmcgaw/gluetun:v3.41.1", "salvium-wallet-rpc": "salvium-wallet-rpc:v1.2.0"}
 
 RETIRED_SERVICES = {GATEWAY_SERVICE, "gateway-init", "mongo-express"}
 
@@ -651,6 +652,44 @@ class TestNoKnownPassword(unittest.TestCase):
         for name in sorted(REQUIRED_PASSWORDS):
             with self.subTest(name):
                 self.assertIn(f"${{{name}:?{name} is not set}}", text)
+
+
+class TestDockerIsOutOfReach(unittest.TestCase):
+    """Whoever can write to Docker's socket is root on the NAS. There, only two small programs without a network have it,
+    and the API gets the socket of the policy in scripts/owner/docker_policy."""
+
+    PROXIES = {"autoheal-docker-proxy", "dozzle-docker-proxy"}
+
+    def setUp(self):
+        self.services = load_stack(VPN_STACK)["services"]
+
+    def test_only_the_two_proxies_have_the_socket_of_docker(self):
+        with_docker = {
+            name for name, service in self.services.items()
+            if any("docker.sock" in str(volume).split(":")[0] for volume in service.get("volumes") or [])}
+        self.assertEqual(self.PROXIES, with_docker)
+        for name in self.PROXIES:
+            with self.subTest(name):
+                service = self.services[name]
+                self.assertEqual(("none", True, ["ALL"]), (
+                    service["network_mode"], service["read_only"], service["cap_drop"]))
+
+    def test_the_others_use_the_filtered_sockets(self):
+        for name, setting, folder in (
+            ("autoheal", "DOCKER_SOCK=/run/filtered/docker.sock", "/socket-policy/autoheal:/run/filtered:ro"),
+            ("dozzle", "DOCKER_HOST=unix:///run/filtered/docker.sock", "/socket-policy/dozzle:/run/filtered:ro"),
+            (API_SERVICE, "DOCKER_HOST=unix:///run/hummingbot-docker/docker.sock",
+             "/api-socket-policy/run:/run/hummingbot-docker:ro"),
+        ):
+            with self.subTest(name):
+                service = self.services[name]
+                self.assertIn(setting, service["environment"])
+                self.assertIn("/mnt/sharedrive/.hummingbot-hardening" + folder, service["volumes"])
+
+    def test_no_service_can_get_new_privileges(self):
+        for name, service in self.services.items():
+            with self.subTest(name):
+                self.assertEqual(["no-new-privileges:true"], service.get("security_opt"))
 
 
 class TestImages(unittest.TestCase):

@@ -1,4 +1,13 @@
 
+"""The only way from the Hummingbot API to Docker on the NAS. It runs there as root, outside every container.
+
+    python3 -I -B hummingbot-docker-proxy.py settings.json
+
+It lets the API see, create, start, stop and remove its own bots, and nothing else. A new bot gets only what is written
+here, whatever the API asks for: an image named in `local_images`, the network of the VPN container, its own folders, no
+new privileges, and a log with a limit. Everything else is refused.
+"""
+
 import contextlib
 import ctypes
 import http.client
@@ -21,6 +30,8 @@ MANAGED_LABEL = "io.hummingbot.socket-policy.lease"
 FULL_ID = re.compile(r"[0-9a-f]{64}")
 BOT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
 IMAGE_REF = re.compile(r"(?:docker\.io/)?hummingbot/hummingbot(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})?")
+# The name that build_hummingbot_nonkyc.sh gives an image. As with every other name, its id has to be in `local_images`.
+BUILT_IMAGE = re.compile(r"hummingbot-nonkyc:[0-9a-f]{12}")
 IMAGE_DIGEST = re.compile(r"(?:docker\.io/)?hummingbot/hummingbot@sha256:[0-9a-f]{64}")
 TARGETS = {
     "/home/hummingbot/conf": ("instances", "{name}", "conf"),
@@ -39,8 +50,11 @@ CREATE_FIELDS = {
     "NetworkDisabled", "Entrypoint", "WorkingDir", "HostConfig", "NetworkingConfig",
     "MacAddress", "Labels", "StopSignal", "Healthcheck", "StopTimeout", "Runtime",
 }
-CONTROL_FIELDS = {"Image", "Env", "Labels", "Volumes", "HostConfig", "Tty", "OpenStdin"}
-ALLOWED_ENV = {"CONFIG_PASSWORD", "HEADLESS_MODE", "SCRIPT_CONFIG"}
+CONTROL_FIELDS = {"Image", "Env", "Labels", "Volumes", "HostConfig", "Tty", "OpenStdin", "StopTimeout"}
+ALLOWED_ENV = {"CONFIG_PASSWORD", "HEADLESS_MODE", "SCRIPT_CONFIG", "RESUMED_FROM_SCRIPT_CONFIG"}
+CONFIG_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,200}\.yml")
+NO_NEW_PRIVILEGES = (["no-new-privileges"], ["no-new-privileges:true"])
+LONGEST_STOP = 60  # seconds; Engine waits 75 for an answer
 LOCK = threading.RLock()
 KERNEL = ctypes.CDLL(None, use_errno=True)
 KERNEL.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
@@ -161,7 +175,8 @@ class Policy:
         )
 
     def image(self, prefix, reference):
-        require(isinstance(reference, str) and (IMAGE_REF.fullmatch(reference) or reference in self.local_images))
+        require(isinstance(reference, str) and (
+            IMAGE_REF.fullmatch(reference) or BUILT_IMAGE.fullmatch(reference) or reference in self.local_images))
         response = daemon("GET", prefix + "/images/" + quote(reference, safe="/:@") + "/json")
         require(response[0] == 200)
         image = obj(response)
@@ -237,14 +252,19 @@ class Policy:
         require(user_labels.get(PROJECT_LABEL,self.project) == self.project)
         require(user_labels.get(SERVICE_LABEL,"hummingbot-bot-"+name) == "hummingbot-bot-"+name)
         host = spec["HostConfig"]
-        require(type(host) is dict and set(host) <= {"NetworkMode", "Binds", "LogConfig"})
-        require(host["NetworkMode"] == "container:" + self.vpn_name)
+        require(type(host) is dict and set(host) <= {"NetworkMode", "Binds", "LogConfig", "SecurityOpt"})
+        require(host.get("SecurityOpt") is None or host["SecurityOpt"] in NO_NEW_PRIVILEGES)
         vpn = self.vpn(prefix)
+        require(host["NetworkMode"] in ("container:" + self.vpn_name, "container:" + vpn))
+        stop_timeout = spec.get("StopTimeout")
+        require(stop_timeout is None or (type(stop_timeout) is int and 1 <= stop_timeout <= LONGEST_STOP))
         image = self.image(prefix,spec["Image"])
         env = spec.get("Env",[])
         require(type(env) is list and all(type(v) is str and len(v)<=4096 and "=" in v for v in env))
         keys = [v.partition("=")[0] for v in env]
         require(len(set(keys))==len(keys) and set(keys)<=ALLOWED_ENV)
+        predecessor = dict(v.split("=",1) for v in env).get("RESUMED_FROM_SCRIPT_CONFIG")
+        require(predecessor is None or CONFIG_FILE.fullmatch(predecessor))
         bindings = []
         parsed = host.get("Binds")
         require(type(parsed) is list and 0 < len(parsed) <= len(TARGETS))
@@ -266,10 +286,10 @@ class Policy:
         volumes=spec.get("Volumes") or {}
         require(type(volumes) is dict and set(volumes)=={b[1] for b in bindings})
         require(all(v in ({},None) for v in volumes.values()))
-        return name, image["Id"], vpn, env, bindings
+        return name, image["Id"], vpn, env, bindings, stop_timeout
 
     def create(self,prefix,parameters,spec):
-        name,img,vpn,env,bindings=self.validate(prefix,parameters,spec)
+        name,img,vpn,env,bindings,stop_timeout=self.validate(prefix,parameters,spec)
         lease=uuid.uuid4().hex
         record=self.state/(lease+".json")
         atomic_json(record,{"name":name,"binds":bindings})
@@ -288,6 +308,8 @@ class Policy:
                     "RestartPolicy":{"Name":"no"},
                 },
             }
+            if stop_timeout is not None:
+                controlled["StopTimeout"]=stop_timeout
             outcome=daemon("POST",prefix+"/containers/create",{"name":name},controlled)
         except (OSError,http.client.HTTPException):
             # A lost response can occur after Docker accepted the request.
@@ -337,7 +359,18 @@ class Policy:
             require(not parameters and c["Name"]=="/"+self.api_name)
             require((c["Config"].get("Labels") or {}).get(PROJECT_LABEL)==self.project)
             binds=[m for m in c["Mounts"] if m["Destination"]=="/hummingbot-api/bots" and m["Source"]==str(self.bots)]
-            return json_response(200,{"Id":container_id,"Name":c["Name"],"Mounts":binds})
+            return json_response(200,{"Id":container_id,"Name":c["Name"],"Mounts":binds,
+                                      "HostConfig":{"NetworkMode":c["HostConfig"]["NetworkMode"]}})
+        if method=="GET" and action=="json" and c["Name"]=="/"+self.vpn_name:
+            # The API looks whether the VPN runs and is healthy. It must not see the settings, which have the VPN's key.
+            require(not parameters)
+            state=c["State"]
+            health=state.get("Health")
+            return json_response(200,{
+                "Id":container_id,"Name":c["Name"],
+                "State":{"Status":state["Status"],"Running":state["Running"],
+                         "Health":None if health is None else {"Status":health["Status"]}},
+                "Config":{"Healthcheck":{"Test":((c["Config"].get("Healthcheck") or {}).get("Test") or ["NONE"])[:1]}}})
         require(self.scoped(c))
         if method=="GET" and action=="json":
             require(not parameters or set(parameters)=={"size"})
