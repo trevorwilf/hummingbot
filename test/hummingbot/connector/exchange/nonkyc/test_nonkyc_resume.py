@@ -260,20 +260,28 @@ class _LadderTestCase(_ResumeTestCase):
         ladder._emit_structured = MagicMock()  # it would write into the data folder
         return ladder
 
-    async def place_the_order(self, ladder_id="ladder", executor_id="rung", exchange_id="EX-1"):
-        """An order executor of the ladder places it. Returns the id that the bot has given it."""
-        self.exchange.creation_answers.append({"id": exchange_id, "createdAt": int(self.now * 1e3)})
-        orchestrator = self.strategy.executor_orchestrator
-        orchestrator.execute_action(CreateExecutorAction(controller_id=ladder_id, executor_config=a_config(
-            id=executor_id, connector_name="nonkyc", trading_pair=PAIR, amount=Decimal("10"), price=Decimal("10"),
-            execution_strategy=ExecutionStrategy.LIMIT, level_id="buy_0")))
-        executor, = orchestrator.active_executors[ladder_id]
-
+    async def wait_until(self, condition):
         async def poll():
-            while executor._order is None or not executor._order.is_open:
+            while not condition():
                 await self.sleep(0.01)
 
         await asyncio.wait_for(poll(), 5)
+
+    def start_an_executor(self, ladder_id="ladder", executor_id="rung", **changes):
+        """An order executor of the ladder. It places its order in its control loop."""
+        config = dict(
+            id=executor_id, connector_name="nonkyc", trading_pair=PAIR, amount=Decimal("10"), price=Decimal("10"),
+            execution_strategy=ExecutionStrategy.LIMIT, level_id="buy_0")
+        orchestrator = self.strategy.executor_orchestrator
+        orchestrator.execute_action(CreateExecutorAction(
+            controller_id=ladder_id, executor_config=a_config(**{**config, **changes})))
+        return orchestrator.active_executors[ladder_id][-1]
+
+    async def place_the_order(self, ladder_id="ladder", executor_id="rung", exchange_id="EX-1", **changes):
+        """An order executor of the ladder places it. Returns the id that the bot has given it."""
+        self.exchange.creation_answers.append({"id": exchange_id, "createdAt": int(self.now * 1e3)})
+        executor = self.start_an_executor(ladder_id, executor_id, **changes)
+        await self.wait_until(lambda: executor._order is not None and executor._order.is_open)
         return executor._order.order_id
 
     async def stop_ladder(self):

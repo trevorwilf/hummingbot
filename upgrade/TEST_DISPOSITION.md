@@ -270,10 +270,13 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 - What HB-10.1 settled for the books of the ladder after a crash:
   - A run that is killed leaves orders that no stop has named. When the ladder of the next run reads its state, it makes an entry in `unresolved_orders` for each order on its pair that the connector has taken over, whose row in `Order` names this ladder and an executor that does not exist in this run. The entry has the form of those that a stop writes. It is written together with the first booking pass, which lets go of the progress of the old executors, so a second crash loses nothing. The next stop books what the order has filled and the ledger does not have, on the way of HB-4.3. When and how the ladder places orders is as before.
-  - The ledger has the first trades of the order that add up to the progress of its executor. If the sum does not come out even, nobody can tell what is booked. The same holds without a progress if a later run has written the state, or if the executor was archived after a trade, and for a second order of the same executor. The entry has `"trade_ids": null` then. The log names the order, the stop has the result `failed` with the order in its reason, and nothing of it is booked.
-  - An entry whose order the connector does not know, because it has ended in a run that was killed, gets its trades from the database. The columns have six decimals. So this is done only if the price step and the amount step of the market have no more, and if the trades that the entry names add up to its `filled_base`. Otherwise the stop has the result `failed` as well.
+  - An order whose creation the exchange had not answered when the run was killed has no row yet. It gets its entry at once all the same, from the names that the order itself has in the saved state of the connector. The row that it gets later has the same ones.
+  - The ledger has the first trades of the order that add up to the progress of its executor. If the sum does not come out even, nobody can tell what is booked. The same holds without a progress if a later run has written the state, or if the executor was archived after a trade, and for a second order of the same executor that the connector has taken over. The entry has no `trade_ids` then, and `"is_booking_unknown": true`. The build before reads such an entry, and books nothing of it. The log names the order, the stop has the result `failed` with the order in its reason, and nothing of it is booked.
+  - If the executor had placed other orders before this one, its progress need not be a sum of trades: while the bot runs, the ladder has the largest amount that one of the orders had, in base, in quote and in fees, each for itself. So all three have to come out even then, together with the trades that the database has of those orders. That also takes a market whose price step and amount step have no more than six decimals, and a known fee of each of these trades.
+  - An entry whose order the connector does not know, because it has ended in a run that was killed, gets its trades from the database. The columns have six decimals. So this is done only if the price step and the amount step of the market have no more, and if the trades that the entry names add up to its `filled_base`. Otherwise the stop has the result `failed` as well. It also has that result if the trades cannot be read, with an error in the log. The entry stays in the state then, and the next stop tries it again.
+  - A fee in a third asset costs what the recorder has converted it to when the trade was reported. If there was no rate then, the fee stays unavailable: the ledger gets the estimate of the ladder, and `unavailable_fees` names the executor, as with any other executor.
   - An order whose row names no controller is named in the log when the ladder reads its state, and it is not booked. Each ladder on the pair names it, because it could be of any of them.
-  - `MarketsRecorder.get_origin_of_order` and `get_recorded_order` only read. No table has changed.
+  - `MarketsRecorder.get_origin_of_order`, `get_recorded_order` and `get_recorded_fees` only read. No table has changed.
 
 ### Known weaknesses of the NonKYC connector, left as they are
 
@@ -401,7 +404,7 @@ From the review of both programs together (2026-12-24). The rest of its points i
 - `RESUMED_FROM_SCRIPT_CONFIG` finds the bot before only in the same database. With a file of its own for each script config, the recorder warns that nothing is saved under that name.
 - The variable has to stay set when the bot is started again. Without it the bot still has the orders that it has taken over, but a late fill of an order that had ended before is not recognised any more.
 - Two faults: a bot goes on from one that has itself gone on from another. If an order of the first one ended while the second one ran, and a trade of it was missed until then, the third one does not know the order, and the trade is not recorded.
-- An entry of `unresolved_orders` whose order neither the connector nor the database can say the end of is named at every stop, for good. It does not keep the ladder from placing orders.
+- An entry of `unresolved_orders` whose order neither the connector nor the database can say the end of is named at every stop, for good. It does not keep the ladder from placing orders. One way to get there: a run is killed before the exchange has answered the creation of an order, the order has never arrived there, and the next run is killed as well after it has found that out.
 
 ### Known weaknesses of stopping a bot, left as they are
 
@@ -436,6 +439,7 @@ HB-4.3 leaves these for the books of the ladder:
 - The row of an executor whose run was killed does not exist, and its position is not stored either. The stop books the fills of its orders in the ledger, and the log says at each of its steps that they are missing from the row and the position.
 - Two faults: the database does not answer when the ladder reads its state after a crash. The orders are only named in the log then, and what they fill is not booked, in the runs after that neither.
 - Two faults: the first run after a crash is one of the build before HB-10.1, and it writes the state. It lets go of the progress and names no order, so nobody can tell what is booked. The next run of this build only names the order, and its stop has the result `failed`.
+- A run is killed after an executor had replaced an order of which a part had filled. What the ladder books of such an executor while the bot runs can be less than what its orders have filled together, and only a stop makes up for that. If the sums of the trades do not come out even after the crash, the open order is only named, the stop has the result `failed`, and what the ledger lacks of the orders before it stays missing as well.
 - A lost order whose executor was archived after a trade, because the connector had given the order up, gets an entry at the next start as well. Its trades up to then are booked as a rule, but the state does not say so any more. Every stop has the result `failed` and names the order until the exchange says how it has ended.
 - If the fund is seeded again (`reseed_fund_from_wallet_once`) while an order of an earlier run is open, the new fund has neither the money in that order nor what it buys. The state goes on naming the order, without `trade_ids`, and its fills are not booked.
 - If an executor cannot be read at the stop, the result is `failed`, and what its ladder's orders fill after that is not booked, because nobody knows how much of it is in the books already.
@@ -937,7 +941,8 @@ New tests are in both files, in `connector/exchange/nonkyc/test_nonkyc_resume.py
 ### Changed by the brief's HB-10.1, the books of the ladder after a crash (0 cleared)
 
 - `connector/exchange/nonkyc/test_nonkyc_resume.py`: the helpers of `TestAnOrderOfTheLadder` are in the base class
-  `_LadderTestCase` now, and can start more than one ladder. Its test keeps its name and what it checks.
+  `_LadderTestCase` now. They can start more than one ladder, and place orders of another side, price and size. Its test
+  keeps its name and what it checks.
 
 New tests are in `connector/exchange/nonkyc/test_nonkyc_ladder_after_a_crash.py`, below `test/hummingbot/` too.
 
