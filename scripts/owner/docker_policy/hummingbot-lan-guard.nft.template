@@ -1,0 +1,54 @@
+# The firewall of the NAS for the hummingbot stack. Loaded before the containers start and again at the end of every start of the NAS:
+#   /usr/sbin/nft -f /mnt/sharedrive/.hummingbot-hardening/hummingbot-lan-guard.nft
+# In:  only the owner's PC reaches the ports of the stack. It goes by the port that was asked for on the NAS and by the name that
+#      the stack file gives to its bridge. Containers on the NAS are not concerned: their packets do not come in through the network card.
+# Out: from that bridge, only the tunnel of the VPN container leaves the house. The VPN container has a firewall of its own; this one also
+#      holds while that is not up yet, and for packets that pass by it. Answers to the PC and packets inside the house are not concerned.
+# It replaces the table of 2026-12, which had three of the ports and the changing name of the bridge. Docker never touches this table.
+table inet hummingbot_lan_guard
+delete table inet hummingbot_lan_guard
+table inet hummingbot_lan_guard {
+	# The last three are of services that the new stack file does not have any more. Take them out when the old stack is not needed again.
+	set stack_ports {
+		type inet_service
+		elements = { 5432, 8080, 8100, 8501, 8503, 8888, 9443, 27017, 15888, 18083, 28081 }
+	}
+
+	set at_home {
+		type ipv4_addr
+		flags interval
+		elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }
+	}
+
+	# To Docker's own proxy on the NAS, IPv4 and IPv6
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+		iifname "@UPLINK@" ether saddr @PC_MAC@ ip saddr @PC_IP@ tcp dport @stack_ports counter return comment "hummingbot-trusted-workstation"
+		iifname "@UPLINK@" fib daddr type local tcp dport @stack_ports counter reject with tcp reset
+	}
+
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		iifname "br-hummingbot" oifname "@UPLINK@" goto egress
+		iifname "@UPLINK@" oifname "br-hummingbot" goto ingress
+		# The stack of before has a bridge with another name. There the port tells it.
+		iifname "@UPLINK@" ct direction original ct status dnat meta l4proto tcp ct original proto-dst @stack_ports ether saddr @PC_MAC@ ip saddr @PC_IP@ counter return comment "hummingbot-trusted-workstation"
+		iifname "@UPLINK@" ct direction original ct status dnat meta l4proto tcp ct original proto-dst @stack_ports counter reject with tcp reset
+	}
+
+	# Into the bridge: answers to what the stack has begun, and the PC
+	chain ingress {
+		ct state established,related return
+		ether saddr @PC_MAC@ ip saddr @PC_IP@ meta l4proto tcp ct original proto-dst @stack_ports counter return comment "hummingbot-trusted-workstation"
+		counter drop
+	}
+
+	# Out of the bridge
+	chain egress {
+		ct state established,related ct direction reply return
+		meta l4proto { tcp, udp } th dport { 53, 853 } counter drop comment "the router would ask outside; the VPN container has its own DNS"
+		ip daddr @at_home return
+		meta nfproto ipv4 udp dport 51820 counter return comment "the tunnel (WireGuard)"
+		counter drop comment "would have passed by the VPN"
+	}
+}

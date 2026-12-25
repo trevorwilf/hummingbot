@@ -44,6 +44,7 @@ TARGETS = {
     "/home/hummingbot/controllers": ("controllers",),
     "/home/hummingbot/certs": ("gateway-files", "certs"),
 }
+OWN_FOLDERS = {"/home/hummingbot/conf", "/home/hummingbot/data", "/home/hummingbot/logs"}  # no bot without these
 CREATE_FIELDS = {
     "Hostname", "Domainname", "ExposedPorts", "User", "Tty", "OpenStdin", "StdinOnce",
     "AttachStdin", "AttachStdout", "AttachStderr", "Env", "Cmd", "Image", "Volumes",
@@ -52,7 +53,11 @@ CREATE_FIELDS = {
 }
 CONTROL_FIELDS = {"Image", "Env", "Labels", "Volumes", "HostConfig", "Tty", "OpenStdin", "StopTimeout"}
 ALLOWED_ENV = {"CONFIG_PASSWORD", "HEADLESS_MODE", "SCRIPT_CONFIG", "RESUMED_FROM_SCRIPT_CONFIG"}
-CONFIG_FILE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,250}\.yml")  # a single name, and all that the API allows
+# A single name, and all that the API allows. A script can be named without its ending.
+CONFIG_FILE = {
+    "SCRIPT_CONFIG": re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,250}"),
+    "RESUMED_FROM_SCRIPT_CONFIG": re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,250}\.yml"),
+}
 NO_NEW_PRIVILEGES = (["no-new-privileges"], ["no-new-privileges:true"])
 LONGEST_STOP = 60  # seconds; Engine waits 75 for an answer
 LOCK = threading.RLock()
@@ -225,8 +230,9 @@ class Policy:
 
     def with_own_folders(self, c):
         """Docker names the mounts of this policy as the folders of a bot. The API knows the folders themselves, and only
-        stops and archives a bot that runs on its own. Where that cannot be shown, because the record is gone or the
-        folder was replaced, the answer stays as Docker gave it, and the API refuses."""
+        stops and archives a bot that runs on its own. Where that cannot be shown for all of them, because the record is
+        gone or one folder was replaced, the answer stays as Docker gave it, and the API refuses. It would archive the
+        folder that is there now, and not the one with the books of the bot."""
         lease = (c["Config"].get("Labels") or {}).get(MANAGED_LABEL)
         if not lease:
             return c
@@ -234,12 +240,14 @@ class Policy:
             entry = json.loads((self.state/(lease+".json")).read_bytes())
             if entry["name"] != c["Name"].removeprefix("/"):
                 return c
-            for idx, (source, destination, _) in enumerate(entry["binds"]):
-                pinned = str(self.mount_dir(lease, idx))
-                for mount in c.get("Mounts") or []:
-                    if (mount.get("Source") == pinned and mount.get("Destination") == destination
-                            and self.is_same_folder(source, pinned)):
-                        mount["Source"] = source
+            own = {str(self.mount_dir(lease, idx)): bind for idx, bind in enumerate(entry["binds"])}
+            mounts = [mount for mount in c.get("Mounts") or [] if mount.get("Source") in own]
+            if {mount["Source"] for mount in mounts} != set(own) or any(
+                    mount.get("Destination") != own[mount["Source"]][1]
+                    or not self.is_same_folder(own[mount["Source"]][0], mount["Source"]) for mount in mounts):
+                return c
+            for mount in mounts:
+                mount["Source"] = own[mount["Source"]][0]
         except (OSError, ValueError, KeyError, TypeError, Refused):
             pass
         return c
@@ -266,7 +274,11 @@ class Policy:
             if not c or (c["Config"].get("Labels") or {}).get(MANAGED_LABEL) != lease:
                 self.discard(lease, entry["binds"])
                 continue
-            self.mounts(lease, entry["binds"])
+            try:
+                self.mounts(lease, entry["binds"])
+            except (OSError, Refused):
+                # Its folder is gone. That must not take Docker away from all other bots. A start tries it again.
+                print("The folders of a stopped bot could not be mounted:", entry["name"], file=sys.stderr, flush=True)
 
     def validate(self, prefix, parameters, spec):
         require(type(spec) is dict and not set(spec) - CREATE_FIELDS)
@@ -292,8 +304,8 @@ class Policy:
         require(type(env) is list and all(type(v) is str and len(v)<=4096 and "=" in v for v in env))
         keys = [v.partition("=")[0] for v in env]
         require(len(set(keys))==len(keys) and set(keys)<=ALLOWED_ENV)
-        predecessor = dict(v.split("=",1) for v in env).get("RESUMED_FROM_SCRIPT_CONFIG")
-        require(predecessor is None or CONFIG_FILE.fullmatch(predecessor))
+        for key, value in (v.split("=",1) for v in env):
+            require(key not in CONFIG_FILE or CONFIG_FILE[key].fullmatch(value))
         bindings = []
         parsed = host.get("Binds")
         require(type(parsed) is list and 0 < len(parsed) <= len(TARGETS))
@@ -311,7 +323,7 @@ class Policy:
             with directory_fd(calculated):
                 pass
             bindings.append((source,destination,mode))
-        require("/home/hummingbot/conf" in [b[1] for b in bindings])
+        require(OWN_FOLDERS <= {b[1] for b in bindings})
         volumes=spec.get("Volumes") or {}
         require(type(volumes) is dict and set(volumes)=={b[1] for b in bindings})
         require(all(v in ({},None) for v in volumes.values()))
@@ -333,6 +345,7 @@ class Policy:
                     "NetworkMode":"container:"+vpn,
                     "Binds":[str(self.mount_dir(lease,i))+":"+b[1]+":"+b[2] for i,b in enumerate(bindings)],
                     "SecurityOpt":["no-new-privileges:true"],
+                    "CapDrop":["NET_RAW"],  # raw packets would pass by the firewall of the VPN container
                     "LogConfig":{"Type":"json-file","Config":{"max-size":"10m","max-file":"5"}},
                     "RestartPolicy":{"Name":"no"},
                 },
@@ -411,6 +424,7 @@ class Policy:
                     require(not parameters)
                     # Legacy bots must be recreated with a pinned mount before being started again.
                     require(c["Id"]!=self.legacy_container)
+                    require(c.get("Image") in self.local_images)  # also an image that was allowed when it was created
                     vpn=self.vpn(prefix)
                     require(c["HostConfig"]["NetworkMode"]=="container:"+vpn)
                     require("no-new-privileges:true" in (c["HostConfig"].get("SecurityOpt") or []))

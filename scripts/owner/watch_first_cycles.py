@@ -410,7 +410,7 @@ async def _watch(rules, bot, seconds, database, began_ms):
 
 
 def _bot_name(text):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", text):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", text):
         raise ValueError
     return text
 

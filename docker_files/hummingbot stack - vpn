@@ -12,6 +12,10 @@ version: "4.2"
 #   - tax-collector and salvium-wallet-rpc belong to other projects and keep their
 #     own local tags.
 #
+# NETWORK: only gluetun has one, the default network of this file with the fixed name br-hummingbot. All others share
+# the one of gluetun or have none. The firewall of the NAS (scripts/owner/docker_policy/hummingbot-lan-guard.nft.template)
+# lets nothing but the tunnel out of that bridge, and only the owner's PC in.
+#
 # RETIRED (owner decision): gateway, gateway-init and mongo-express. Their data
 # folders are not touched and stay on the share:
 #   /mnt/sharedrive/apps/hummingbot/gateway/conf
@@ -62,6 +66,14 @@ x-logging: &default-logging
 # at all -- broker and exchange calls all fail. The live value is set in .env and
 # is the operator's to verify before deploy.
 # =============================================================================
+
+# The bridge has a name of its own, because the firewall of the NAS goes by it: from here, only the tunnel of the VPN gets out of
+# the house, whatever happens in the containers (hummingbot-lan-guard.nft, chain "egress"). No IPv6.
+networks:
+  default:
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-hummingbot
 
 services:
 
@@ -143,6 +155,8 @@ services:
     container_name: hummingbot-wait-for-vpn
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       - gluetun
@@ -153,6 +167,8 @@ services:
     container_name: hummingbot-autoheal
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: none
     depends_on:
       autoheal-docker-proxy:
@@ -208,6 +224,8 @@ services:
     container_name: hummingbot-seed
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     user: "0:0"
     network_mode: none
     entrypoint: ["/bin/sh", "-c"]
@@ -231,6 +249,8 @@ services:
     container_name: hummingbot-api-init
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: none
     user: "0:0"
     depends_on:
@@ -372,6 +392,8 @@ services:
     container_name: hummingbot-api-migrate
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -407,6 +429,8 @@ services:
     container_name: hummingbot-password-init
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: none
     user: "0:0"
     depends_on:
@@ -461,9 +485,14 @@ services:
   hummingbot:
     image: ${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}   # LOCAL BUILD (custom nonkyc image)
     pull_policy: never
+    # A bot to work with by hand. The API makes its own. It only starts when it is asked for: --profile manual
+    profiles:
+      - manual
     container_name: hummingbot
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -493,6 +522,8 @@ services:
     container_name: hummingbot-postgres
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -524,6 +555,8 @@ services:
     container_name: hummingbot-broker
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -559,6 +592,8 @@ services:
     container_name: hummingbot-api
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -640,6 +675,8 @@ services:
     container_name: hummingbot-mcp
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -682,6 +719,8 @@ services:
     container_name: hummingbot-dashboard
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -732,6 +771,8 @@ services:
     container_name: hummingbot-purse-panel
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -786,6 +827,8 @@ services:
       container_name: hummingbot-caddy-mcp
       security_opt:
         - no-new-privileges:true
+      cap_drop:
+        - NET_RAW
       network_mode: "service:gluetun"
       depends_on:
         gluetun:
@@ -805,6 +848,8 @@ services:
     container_name: hummingbot-condor-bot
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -840,6 +885,8 @@ services:
     container_name: hummingbot-dozzle
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -903,6 +950,8 @@ services:
     container_name: hummingbot-jupyter
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -966,6 +1015,8 @@ services:
     container_name: hummingbot-mongodb
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:
@@ -1000,6 +1051,8 @@ services:
     container_name: hummingbot-candle-ingest
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       mongodb:
@@ -1102,6 +1155,8 @@ services:
     container_name: hummingbot-tax-collector
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: "service:gluetun"
     depends_on:
       wait-for-vpn:

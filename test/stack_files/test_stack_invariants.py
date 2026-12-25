@@ -561,15 +561,50 @@ def comments_of(stack):
     return " ".join(" ".join(line.lstrip("#") for line in lines if line.startswith("#")).split())
 
 
+# The one network of the VPN stack. The firewall of the NAS lets only the tunnel out of the bridge of this name, and Docker
+# would give it another name each time it is made.
+ONLY_NETWORK = {"default": {"enable_ipv6": False, "driver_opts": {"com.docker.network.bridge.name": "br-hummingbot"}}}
+
+
 class TestVpnNetworkRule(unittest.TestCase):
     """All traffic that leaves through the router goes through the VPN, without exception."""
 
     def test_every_service_is_behind_the_vpn_or_has_no_network(self):
         parsed = load_stack(VPN_STACK)
         self.assertEqual([], network_faults(parsed["services"]))
-        self.assertNotIn("networks", parsed)
+        self.assertEqual(ONLY_NETWORK, parsed["networks"])
         # A name that is no longer in the file would let a new service of that name in unseen.
         self.assertEqual(NO_NETWORK | BEHIND_VPN | {"gluetun"}, set(parsed["services"]))
+
+    def test_no_service_can_send_raw_packets(self):
+        """They would pass by the firewall of the VPN container, whose network all of them share."""
+        services = load_stack(VPN_STACK)["services"]
+        for name, service in services.items():
+            # The VPN container needs them for its own checks. The wallet service has a user of its own and no rights.
+            if name not in ("gluetun", "salvium-wallet-rpc"):
+                with self.subTest(name):
+                    self.assertIn(service.get("cap_drop"), (["NET_RAW"], ["ALL"]))
+                    self.assertNotIn("cap_add", service)
+                    self.assertNotIn("privileged", service)
+        self.assertEqual(["NET_ADMIN"], services["gluetun"]["cap_add"])
+
+    def test_the_firewall_of_the_nas_goes_with_the_stack_file(self):
+        """It knows the stack only by the name of the bridge, the ports and the port of the tunnel."""
+        guard = (REPO_ROOT / "scripts" / "owner" / "docker_policy" / "hummingbot-lan-guard.nft.template").read_text(
+            encoding="utf-8")
+        parsed = load_stack(VPN_STACK)
+        guarded = {int(port) for port in re.search(r"elements = \{([\d, ]+)\}", guard).group(1).split(",")}
+        published = {int(str(port).split(":")[0]) for port in parsed["services"]["gluetun"]["ports"]}
+        self.assertLessEqual(published, guarded)
+        bridge = parsed["networks"]["default"]["driver_opts"]["com.docker.network.bridge.name"]
+        self.assertIn(f'iifname "{bridge}" oifname "@UPLINK@" goto egress', guard)
+        self.assertIn(f'iifname "@UPLINK@" oifname "{bridge}" goto ingress', guard)
+        self.assertIn("udp dport 51820", guard)
+
+    def test_the_bot_to_work_with_by_hand_does_not_start_with_the_stack(self):
+        services = load_stack(VPN_STACK)["services"]
+        self.assertEqual({"hummingbot": ["manual"]}, {
+            name: service["profiles"] for name, service in services.items() if "profiles" in service})
 
     def test_the_check_finds_every_way_around_the_vpn(self):
         services = load_stack(VPN_STACK)["services"]
@@ -882,18 +917,18 @@ class TestGatewayNetworkContract(unittest.TestCase):
     def test_vpn_gateway_shares_the_vpn_namespace_and_joins_no_network(self):
         """HB-6.2 retired the gateway, so no service of that name is left to check.
 
-        What it protected stays: the VPN stack declares no network, and the API, which called the gateway, shares the
-        network of gluetun. TestVpnNetworkRule checks every service.
+        What it protected stays: the VPN stack declares no network but the one of gluetun, and the API, which called the
+        gateway, shares the network of gluetun. TestVpnNetworkRule checks every service.
         """
         parsed = load_stack(VPN_STACK)
         self.assertNotIn(GATEWAY_SERVICE, parsed["services"])
         self.assertEqual("service:gluetun", parsed["services"][API_SERVICE].get("network_mode"))
         self.assertNotIn("networks", parsed["services"][API_SERVICE])
-        self.assertNotIn(
-            "networks",
-            parsed,
-            "the vpn stack declares no top-level networks by contract (every service uses "
-            "network_mode). If you are adding one, update the network contract comment "
+        self.assertEqual(
+            ONLY_NETWORK,
+            parsed["networks"],
+            "the vpn stack declares only its default network by contract, which only gluetun joins (every "
+            "other service uses network_mode). If you are adding one, update the network contract comment "
             "at the head of the stack file and say which service joins it and why.",
         )
 

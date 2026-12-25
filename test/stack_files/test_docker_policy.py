@@ -122,7 +122,8 @@ class DockerPolicyTest(unittest.TestCase):
         self.assertEqual({"Image", "Env", "Labels", "Tty", "OpenStdin", "HostConfig", "StopTimeout"}, set(sent))
         self.assertEqual((IMAGE_ID, 60), (sent["Image"], sent["StopTimeout"]))
         host = sent["HostConfig"]
-        self.assertEqual({"NetworkMode", "Binds", "SecurityOpt", "LogConfig", "RestartPolicy"}, set(host))
+        self.assertEqual({"NetworkMode", "Binds", "SecurityOpt", "CapDrop", "LogConfig", "RestartPolicy"}, set(host))
+        self.assertEqual(["NET_RAW"], host["CapDrop"])
         self.assertEqual("container:" + VPN, host["NetworkMode"])
         self.assertEqual(["no-new-privileges:true"], host["SecurityOpt"])
 
@@ -151,6 +152,8 @@ class DockerPolicyTest(unittest.TestCase):
             "a predecessor with a path": create_request(Env=[*env, "RESUMED_FROM_SCRIPT_CONFIG=../x.yml"]),
             "a predecessor that is no file": create_request(Env=[*env, "RESUMED_FROM_SCRIPT_CONFIG="]),
             "a predecessor in the folder above": create_request(Env=[*env, "RESUMED_FROM_SCRIPT_CONFIG=..yml"]),
+            "a script with a path": create_request(Env=["CONFIG_PASSWORD=x", "SCRIPT_CONFIG=../../x.yml"]),
+            "a script that is no file": create_request(Env=["CONFIG_PASSWORD=x", "SCRIPT_CONFIG="]),
             "no time to stop": create_request(StopTimeout=0),
             "too much time to stop": create_request(StopTimeout=61),
             "a time that is no number": create_request(StopTimeout="60"),
@@ -162,6 +165,51 @@ class DockerPolicyTest(unittest.TestCase):
                 with self.assertRaises(policy_module.Refused):
                     self.ask("POST", "/containers/create", request, name=NAME)
                 self.assertFalse([path for method, path, _ in self.sent if method == "POST"])
+
+    def test_a_bot_whose_books_would_stay_in_the_container_is_refused(self):
+        for folder in ("conf", "data", "logs"):
+            request = create_request()
+            target = "/home/hummingbot/" + folder
+            request["HostConfig"]["Binds"] = [b for b in request["HostConfig"]["Binds"] if b.split(":")[1] != target]
+            del request["Volumes"][target]
+            with self.subTest(folder), self.assertRaises(policy_module.Refused):
+                self.ask("POST", "/containers/create", request, name=NAME)
+
+    def test_only_an_image_that_is_allowed_now_can_be_started(self):
+        """The id can have been taken from the list since the container was made. It can still be stopped and removed."""
+        self._bot_with_pinned_folders()
+        bot = self.bots[0]
+        bot["HostConfig"]["SecurityOpt"] = ["no-new-privileges:true"]
+        for image, code in ((IMAGE_ID, 201), ("sha256:" + "f" * 64, None)):
+            bot["Image"] = image
+            with self.subTest(image=image):
+                if code is None:
+                    with self.assertRaises(policy_module.Refused):
+                        self.ask("POST", f"/containers/{NAME}/start")
+                else:
+                    self.assertEqual(code, self.ask("POST", f"/containers/{NAME}/start")[0])
+        self.assertEqual(201, self.ask("POST", f"/containers/{NAME}/stop")[0])
+
+    def test_a_folder_that_is_gone_does_not_keep_the_policy_from_starting(self):
+        records = []
+        for name in ("first", "second"):
+            record = MagicMock(stem=LEASE)
+            record.name = LEASE + ".json"
+            record.read_bytes.return_value = json.dumps({"name": NAME, "binds": [name]}).encode()
+            records.append(record)
+        self._bot_with_pinned_folders()
+        self.policy.state.glob.return_value = records
+        mounted = []
+
+        def mounts(lease, binds):
+            if binds == ["first"]:
+                raise FileNotFoundError
+            mounted.append(binds)
+
+        self.policy.mounts = mounts
+        with patch("sys.stderr"):
+            self.policy.restore()
+        self.assertEqual([["second"]], mounted)
 
     def test_every_name_of_a_file_that_the_api_allows_is_allowed(self):
         for predecessor in ("_ladder.yml", "-ladder.yml", "a.yml", NAME + ".yml", "a" * 200 + ".yml"):
@@ -217,9 +265,12 @@ class DockerPolicyTest(unittest.TestCase):
         self.assertIn(f"{BOTS}/instances/{NAME}/conf", folders)
 
     def test_a_folder_that_was_replaced_is_not_shown_as_the_one_of_the_bot(self):
-        folders = self._bot_with_pinned_folders()
-        self.policy.is_same_folder = lambda source, mounted: not source.endswith("/conf")
-        self.assertEqual([f"/nas/aliases/{LEASE}/0", *folders[1:]], self._folders_that_the_api_sees())
+        """One is enough: the API would archive the folder that is there now, and not the one with the books."""
+        self._bot_with_pinned_folders()
+        for replaced in ("/conf", "/data", "/scripts"):
+            self.policy.is_same_folder = lambda source, mounted: not source.endswith(replaced)
+            with self.subTest(replaced):
+                self.assertTrue(all(folder.startswith("/nas/aliases/") for folder in self._folders_that_the_api_sees()))
 
     def test_a_record_that_is_gone_or_of_another_bot_changes_nothing(self):
         self._bot_with_pinned_folders(record_name="ANOTHER")
