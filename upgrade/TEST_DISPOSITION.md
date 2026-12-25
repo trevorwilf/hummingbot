@@ -260,11 +260,13 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - SIGTERM shuts the bot down with and without the user interface, and the process ends with code 0. Before, a bot with the user interface did not listen for it, and Docker killed it without a stop. `HummingbotApplication.listen_for_stop_signal` sets the handler. `run` calls it, and the quickstart does so before it starts the strategy. The signal shuts the trading core down once and then ends the user interface, which gives the terminal back. It waits for a stop that is under way. A second signal changes nothing, and no strategy starts any more after the first one. `exit` is as before.
   - The code is also 0 if the stop is not complete. What is missing is in the record of the stop and in the log, as before without the user interface. A strategy that cannot be loaded ends the process with code 1, unless a signal has ended its start.
   - `hummingbot_quickstart.py` ends the process three seconds after its event loop, also if a thread still runs. Python would wait for each thread that is not a daemon and for the thread pools: the thread of an MQTT command waits for an answer of the loop that never comes then, and a name lookup waits for the network. `bin/hummingbot.py` has the handler, but not this.
-  - A signal before the application exists ends the process with code 0, because there is nothing to shut down. Windows has no such handler for the event loop; the log says that the bot cannot be stopped with a signal.
+  - A signal before the application exists ends the process with code 0, because there is nothing to shut down. That holds from the first lines of `hummingbot_quickstart.py` on, also while it imports its modules or asks for the password. Windows has no such handler for the event loop; the log says that the bot cannot be stopped with a signal.
+  - If the user interface fails while the signal shuts the bot down, for example because its terminal is gone, the shutdown goes on to its end, and the code is 0. Without a signal such an error ends the process with code 1, as before. A gateway that does not get ready at the moment of the signal does not matter either.
+  - A strategy gets onto the clock only after the connectors have their saved orders. If these cannot be read or taken over, the start fails, and the clock that it has made is stopped before it runs. Before, the strategy went on trading after such a start had been reported as failed, without the orders that were open.
   - `RESUMED_FROM_SCRIPT_CONFIG` names the script config of the bot that this one goes on from. If nothing is saved under the own name for a connector, it gets what that bot has saved, and this is saved under the own name at once. The own state always comes first. The recorder hands the connector the trades and the exchange order IDs of both bots, and those of the orders that were taken over, whatever name their rows have. So a late fill is recorded once and with its order. If nothing is saved under the other name either, the log has a warning. Without the variable, or with the own name in it, everything is as before.
   - The row in `MarketState` of the bot before and its fills stay as they are. New fills have the name of the new bot. The row in `Order` of an order that was taken over keeps the name of the bot that has placed it, and its status goes on as it does after a restart.
   - An entry of `unresolved_orders` that the connector does not know stays at the next stop, and the record of the stop names it, until the database says how the order has ended (cancelled, completed or expired). The log says then that the entry goes, and that a fill after the last stop is in the database only. A recorded failure is not enough: the connector also gives an order up as failed that the exchange did not find for a while.
-  - The owner file of the ladder's state counts as checked only when it was written. It is written with a temporary file and a rename, like the state. A failure is logged once, and every write of the state tries it again. The warning about another owner comes once.
+  - The owner file of the ladder's state counts as checked only when it was written. It is written with a temporary file and a rename, like the state. A failure is logged once, and every write of the state tries it again. A file that is there and cannot be read is not replaced, because it may name another owner. The warning about another owner comes once.
 
 ### Known weaknesses of the NonKYC connector, left as they are
 
@@ -395,6 +397,11 @@ From the review of both programs together (2026-12-24). The rest of its points i
 - An entry of `unresolved_orders` whose order neither the connector nor the database can say the end of is named at every stop, for good. It does not keep the ladder from placing orders.
 
 ### Known weaknesses of stopping a bot, left as they are
+
+- HB-9.1 (CDX-P1-002): a stop can take longer than the 10 seconds after which `docker stop` kills a container by default. If an order was cancelled a moment ago and has not filled completely, the strategy waits 5 seconds for a late fill (HB-4.3) and the core
+  5 seconds more (HB-4.2), and the control loops, the executors and the connections need their time too. If a cancellation is not confirmed, it can take well over a minute. Both waits are there so that no late fill is missed, and the tests of HB-4.3 rely on the second
+  one, so HB-9.1 did not shorten them. Whoever stops the container has to give it more time, for example `docker stop -t 120`. That goes for the API too. If the container is killed all the same, the fills until then are in the database, but the code is 137, the run has no
+  end in the database, and the last booking of the ladder can be missing.
 
 - HB-8.1, left open after its review (all medium, they concern only the reason or the id in a record, never the orders themselves): a cancellation that the exchange acknowledged can still get the reason "failed" if its answer named an
   exchange id that was not known yet and the status request right after it failed, or if the answer came after the six seconds of confirmation. In the explicit orphan mode an unreadable answer to the cancellation of a whole pair counts
@@ -912,8 +919,9 @@ more field. New tests are in the same file, in `test_nonkyc_limits.py`, `test_no
 - `client/test_headless_stop.py`: its three tests keep their names and what they check. They use the real application and
   the real core now, and the one for a bot without signals runs with the user interface too.
 
-New tests are in both files, in `connector/exchange/nonkyc/test_nonkyc_resume.py` and in
-`strategy_v2/controllers/test_range_inventory_ladder_phase9.py`, all below `test/hummingbot/`.
+New tests are in both files, in `connector/exchange/nonkyc/test_nonkyc_resume.py`, in
+`strategy_v2/controllers/test_range_inventory_ladder_phase9.py` and in `core/test_trading_core.py`, all below
+`test/hummingbot/`.
 
 
 ## HB-7, after the switch: open findings in executors the ladders do not use

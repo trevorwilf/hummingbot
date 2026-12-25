@@ -3006,15 +3006,23 @@ class RangeInventoryLadderController(ControllerBase):
         pointed at ONE state file and are corrupting each other's ledger -- warn loudly and
         emit range_ladder_state_file_contention, but do NOT block (warn-only by design).
         Exception-safe: marker problems never block a state save. A marker that could not be
-        written is tried again with the next write of the state."""
+        read or written is tried again with the next write of the state."""
         if self._state_owner_checked:
             return
         try:
             marker = Path(f"{self.state_path}.owner")
-            if marker.exists():
+            try:
+                content = marker.read_bytes()
+            except FileNotFoundError:
+                content = None
+            # Any other error of the disk ends this try. The marker may name another owner, so it must
+            # not be replaced unread. One that can be read but makes no sense names nobody.
+            if content is not None:
                 try:
-                    existing = json.loads(marker.read_text(encoding="utf-8"))
-                except Exception:
+                    existing = json.loads(content.decode("utf-8"))
+                except ValueError:
+                    existing = {}
+                if not isinstance(existing, dict):
                     existing = {}
                 existing_id = existing.get("controller_id")
                 if existing_id and existing_id != self.config.id and not self._state_contention_reported:
@@ -3043,9 +3051,9 @@ class RangeInventoryLadderController(ControllerBase):
             if not self._state_owner_failure_logged:
                 self._state_owner_failure_logged = True
                 self.logger().warning(
-                    f"{self.config.id}: the owner file of the state {self.state_path_abs} could not be "
-                    f"written ({e!r}). Until it is, another controller with the same state file is not warned. "
-                    f"Every write of the state tries it again."
+                    f"{self.config.id}: the owner file of the state {self.state_path_abs} could not be read "
+                    f"or written ({e!r}). Until it is, nobody notices if another controller uses the same state "
+                    f"file. Every write of the state tries it again."
                 )
 
     def _write_state_to_disk(self, state: Dict) -> None:

@@ -260,13 +260,21 @@ class HummingbotApplication(*commands):
                 self._mqtt.start_market_events_fw()
             await self.run_headless()
         else:
-            if not self.stop_requested.is_set():
-                await self.app.run()
-            if self._signal_shutdown is not None:
-                await self._signal_shutdown
+            try:
+                if not self.stop_requested.is_set():
+                    await self.app.run()
+            except Exception as e:
+                if self._signal_shutdown is None:
+                    raise
+                # For example because the terminal is gone. The bot is ending anyway, and it has to end cleanly.
+                self.logger().error(f"The user interface has failed during the shutdown: {e!r}", exc_info=True)
+            finally:
+                if self._signal_shutdown is not None:
+                    await self._signal_shutdown
 
     async def run_headless(self):
         """Run in headless mode - just keep alive for MQTT/strategy execution."""
+        self.listen_for_stop_signal()  # if it was not called through run
         try:
             self.logger().info("Starting Hummingbot in headless mode...")
 

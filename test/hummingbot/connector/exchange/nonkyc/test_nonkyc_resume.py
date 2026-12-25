@@ -139,18 +139,24 @@ class TestTheOrdersOfTheBotBefore(_ResumeTestCase):
         self.assertIsNone(self.saved("second.yml"))
 
     async def test_a_late_fill_of_an_order_that_has_ended(self):
-        """It was cancelled before the bot stopped, so no saved state has it. The exchange lists one more trade."""
+        """It was cancelled before the bot stopped, and the state was saved again after that. So no saved state has it,
+        and only its row and that of its trade say whose it was. The exchange lists one more trade."""
         self.start_bot("first.yml")
         await self.create_an_order()
         self.exchange.trades.append(self.row("t-1", quantity="4"))
         self.set_order_status("Cancelled", "4")
         await self.look()
         self.assert_cancelled_once("c-1")
+        with self.sql.get_new_session() as session, session.begin():  # as with the next event of any order
+            self.recorder.save_market_states("first.yml", self.ex, session=session)
+        self.assertNotIn("c-1", self.saved("first.yml")[1])
         self.recorder.stop()
         self.advance(60)
         self.exchange.trades.append(self.row("t-2", quantity="1"))
 
         self.start_bot("second.yml", resumed_from="first.yml")
+        self.assertNotIn("c-1", self.saved("second.yml")[1])
+        self.assertEqual({"EX-1": "c-1"}, self.ex._exchange_order_ids)
         self.assertIn(TradeFillOrderDetails("nonkyc", "t-1", PAIR), self.ex._current_trade_fills)
         await self.look(after=120, times=2)
 

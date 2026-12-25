@@ -428,8 +428,8 @@ class TradingCore:
 
             self.logger().debug(f"Metrics collector stopped for {connector_name}")
 
-        # Remove from clock if exists
-        connector.stop(self.clock)
+        # Remove from clock if exists. A start that has failed can leave none, but a connector asks for one.
+        connector.stop(self.clock or Clock(ClockMode.REALTIME))
         if self.clock:
             self.clock.remove_iterator(connector)
 
@@ -692,17 +692,26 @@ class TradingCore:
                 self.initialize_markets_recorder()
 
             # Ensure clock exists
-            if self.clock is None:
+            is_new_clock = self.clock is None
+            if is_new_clock:
                 await self.start_clock()
 
             # Add strategy to clock
             if self.strategy and self.clock:
-                self.clock.add_iterator(self.strategy)
-
-                # Restore market states if markets recorder exists
+                # Restore market states if markets recorder exists. The strategy gets onto the clock only after that:
+                # without the orders that are open it would place them a second time.
                 if self.markets_recorder:
-                    for market in self.markets.values():
-                        self.markets_recorder.restore_market_states(self._strategy_file_name, market)
+                    try:
+                        for market in self.markets.values():
+                            self.markets_recorder.restore_market_states(self._strategy_file_name, market)
+                    except Exception:
+                        # The clock has not run yet, and must not. The next fill that a connector reports would save that
+                        # it has no orders, and then the next start would not find them.
+                        if is_new_clock:
+                            await self.stop_clock()
+                        raise
+
+                self.clock.add_iterator(self.strategy)
 
                 for connector_name, connector in self.connector_manager.connectors.items():
                     if connector_name not in self._metrics_collectors and "_paper_trade" not in connector_name:

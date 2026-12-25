@@ -10,6 +10,11 @@ import threading
 import time
 from typing import Coroutine, List
 
+if __name__ == "__main__":
+    # As the first process of a container, the bot would ignore SIGTERM without a handler, and start to trade after it.
+    # The imports below take some seconds. Until the application listens for the signal there is nothing to shut down.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
 import path_util  # noqa: F401
 
 from bin.hummingbot import UIStartListener, detect_available_port
@@ -112,10 +117,12 @@ async def wait_for_gateway_or_signal(hb: HummingbotApplication):
     signal_received = asyncio.ensure_future(hb.stop_requested.wait())
     await asyncio.wait({gateway, signal_received}, return_when=asyncio.FIRST_COMPLETED)
     signal_received.cancel()
-    if gateway.done():
-        gateway.result()  # raises the error of a gateway that does not get ready
-    else:
+    if hb.stop_requested.is_set():
+        # The application waits for the shutdown. An error of the gateway at the same moment must not keep it from that.
         gateway.cancel()
+        await asyncio.gather(gateway, return_exceptions=True)
+    else:
+        gateway.result()  # raises the error of a gateway that does not get ready
 
 
 async def run_application(hb: HummingbotApplication, args: argparse.Namespace, client_config_map):
@@ -160,6 +167,9 @@ def end_process_soon(exit_code: int):
 
 
 def main():
+    # The same as above, for whoever imports this. It has to come before the login, which can wait for a password.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
     args = CmdlineParser().parse_args()
 
     # Parse environment variables from Dockerfile.
@@ -192,10 +202,6 @@ def main():
     except RuntimeError:
         ev_loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
         asyncio.set_event_loop(ev_loop)
-
-    # Until the application listens for the signal there is nothing to shut down. Without a handler, a container would
-    # ignore SIGTERM, because the bot is its first process.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
     exit_code = 1
     try:
