@@ -355,12 +355,12 @@ name them. The rest of the XEMM executor belongs to HB-3.2b.
 - All five: a fill that is reported after the executor has ended reaches no position. An order that the exchange calls filled, but whose trades were never reported, is not ordered again, and the held position has only the amounts that are known of it.
 - `grid_executor.py`, a rejected order: while the grid is running, a rejected order is placed again on the next tick and not counted as a retry. An exchange that refuses every order gets one per tick.
 - `grid_executor.py`, a small rest: a level whose rest is too small for an order of its own is not used again until the grid closes.
+- `grid_executor.py`, a take profit order that has sold a part of its level: that part has left the position, but its profit and its volume are in the reports of the running grid only once the round is complete or the grid has ended. Since HB-7.1 this is so while the order is live, and not only after it was cancelled.
 - `grid_executor.py`, `on_start`: if the balance check stops the grid, a barrier that is already reached sets it back to SHUTTING_DOWN. It then ends with the close type of the barrier instead of INSUFFICIENT_BALANCE.
 - `grid_executor.py` and `dca_executor.py`, a fee from the bought amount: the market order that closes the position is not reduced to the balance. If the exchange took its fee from the bought amount, it can reject that order. The retries run out then, and the position is held. The grid subtracts the fee if `deduct_base_fees` is set.
 - `controllers/generic/grid_strike.py` and `controllers/generic/multi_grid_strike.py`: their own checks take a limit price of zero for a BUY grid and reject it for a SELL grid. The executor accepts it for both sides.
-- `executor_base.py`, `_is_finished`, and with it `grid_executor.py`, `dca_executor.py` and `twap_executor.py`, two faults in one wait: the exchange calls an order filled before its trades have arrived, and the connector loses the order while its tracker still waits for them. `InFlightOrder.is_filled` can then say yes for an order of which only a part is known, or the order counts as failed although it has filled. A level or a slot can stay as it is until the trades arrive, or the missing amount is ordered once more. Trades that arrive late are counted.
-- `twap_executor.py`, a slot whose order the exchange cancels without being asked: it gets no other order, and the executor stays RUNNING until it is stopped.
-- `twap_executor.py`, slots that are due in the same tick: they do not count each other's amount. The amount of an order that is partly filled counts as executed and once more as open, so the next slot is smaller than it should be.
+- `executor_base.py`, `_is_finished`, and with it `grid_executor.py`, `dca_executor.py` and `twap_executor.py`, two faults in one wait: the exchange calls an order filled before its trades have arrived, and the connector loses the order while its tracker still waits for them. Once the connector has dropped it, the order is settled at what is known to have filled (HB-7.1), so the missing amount is ordered once more although the exchange has filled it. Trades that arrive late are counted.
+- `twap_executor.py`, a slot whose order the exchange cancels without being asked: it gets no other order, and the executor stays RUNNING until it is stopped. Since HB-7.1 that includes a large order that is cancelled some quantity steps before it is complete.
 - `twap_executor.py`, `early_stop`: an executor that is stopped early without keeping its position ends as COMPLETED. It sells nothing, and what it has bought is in no held position.
 - `xemm_executor.py` and `arbitrage_executor.py`, `early_stop`: it ends the executor at once. XEMM cancels only its open maker order and arbitrage cancels nothing, so an order can still fill afterwards. At a bot-level stop the orchestrator cancels the rest and holds what has filled. If a controller stops one of them while the bot runs, it does not: without `keep_position` what was traded is in no position, and with it what fills later is missing.
 - `xemm_executor.py`, a hedge that the exchange cancels: `control_shutdown_process` counts it as done, so it is not placed again. The executor ends, and what the hedge has not traded stays open.
@@ -999,6 +999,33 @@ Known weaknesses, left as they are:
 - The line GLOBAL TOTAL of the status adds the totals of all controllers as they are, also if their quote assets differ.
 - The last report that a controller gets at a stop is made anew, at the rate of that moment. If the rate between two quote assets has changed since the row was written, the two differ by that. The row and the positions are what counts.
 
+### Changed by the brief's HB-7.1, the shared rules, grid and TWAP (0 cleared)
+
+No existing test changed. New tests are in `test/hummingbot/strategy_v2/executors/test_retry_limit_and_fills.py`, for all five
+executors apart from XEMM: an order that the connector has dropped while an answer that calls it filled was under way, an
+order that ended some quantity steps before it was complete, the rest of a grid level whose round is not stored yet, fees in
+the base asset order by order, and what TWAP reserves for the orders it has submitted. One more is for a new finding: the
+fees of a whole grid level were compared with the little that was left of it, which could reach the stop loss alone.
+
+The review of the phase has added these: a nearly filled order that the connector loses, which its tracker reports as
+completed; an order of TWAP or DCA that fails with a rest below the quantity step; what a live order of the grid has filled,
+which is in its position now; a grid entry that was rounded down to nothing; and the fee in the base asset that
+`deduct_base_fees` subtracts. That one is subtracted only if the option is set, and only for a grid that buys on a spot
+market: a perpetual market takes its fee from the collateral, also one in the base asset, so every contract is closed. It also
+counts as a percentage without an asset that a spot purchase has deducted from its returns. It can show that a round has closed
+too much, and it does not make the reported volume smaller, neither at the end nor while the grid runs.
+
+The position of a grid, and with it the stop loss and the trailing stop, now has the price at which its open orders have
+filled. Before, it had the price of the order, which differs if the exchange has filled it at a better one. A part whose fill has
+not been reported yet still has the price of the order. Only what is left of each level counts in that price and in the fees that
+the barriers see, and what the exchange has kept of a fill is a fee at the price of that fill. A round that has closed too much is
+in the profit and in the volume at the price of its own open order. The barriers leave it out: they judge what is still to be
+closed.
+
+A take profit order can turn out to be for more than its level has: a fee that was taken from the bought amount, or a fill of
+an earlier take profit order, is reported after it was placed. The grid cancels it then, and places one for what is left once it
+has ended. If nothing is left, the round is complete and the level is used again. What was closed too much never makes the
+reported volume smaller, also before the round is complete and while the market order closes the grid.
 
 ## HB-7, after the switch: open findings in executors the ladders do not use
 
@@ -1006,13 +1033,9 @@ The owner has not used the grid, DCA, TWAP, XEMM or arbitrage executors, but mig
 review of HB-3.2 are fixed in a batch of their own after the switch, so that the ladders do not wait for them. **Until then these
 executors are not to be run with real money.** The order executor and the ladders do not use the code named here.
 
-- CDX-P2-005 (HB-3.2, still open). The implementation still forgets prior loss. The documented two-fault scenario is excluded, but loss alone can remove the order before a normally timed trade update reaches the tracker. The outstanding status task can then apply FILLED to the retained object. The shared helper promotes 0.3 to 1 despite the rule that a dropped order settles at its known executions.
-- CDX-P2-006 (HB-3.2, still open). The original live-order example is fixed. A genuinely FAILED leg with the same five-step remainder still passes is_filled after the finished-state check. Settlement skips its replacement and the executor can report COMPLETED with an unmatched amount. The quantity-step rule remains bypassed for this terminal case.
+- HB-7.1, found while CDX-P2-005 and CDX-P2-006 were fixed in the helpers of `executor_base.py`, and left for HB-7.2. XEMM and arbitrage replace an order that has ended only if its state is FAILED. A late answer can set FILLED on an order that the connector has dropped. It no longer counts as filled, but it is not replaced either: arbitrage stays SHUTTING_DOWN with the amounts it knows, and says nothing about it, until the bot stops. Before, it ended as COMPLETED with an unmatched amount. Grid, DCA and TWAP ask whether the order has finished, is not filled and was not cancelled. XEMM also hedges the full amount when the completion event of a maker order arrives, although that order was dropped, or has failed some quantity steps before it was complete. In the second case the failed maker order then leaves the final record, as in CDX-P2-V001.
 - CDX-P2-V001 (HB-3.2, high). XEMM loses a failed maker's partial execution after a successful retry. A maker purchase of 0.4 that fails is retained for retry-limit decisions, but disappears from the final accounting when the replacement maker buys 1 and its hedge sells 1. The executor terminates with 0.4 of unreported exposure and omits the first maker's fee. Include failed maker executions in the final record and preserve the residual exposure.
-- CDX-P2-V002 (HB-3.2, high). TWAP omits pending replacements from its spending reservations. TWAP can spend a replacement's budget again while its creation is pending. For two 100-quote slices at price 100, let the first maker be canceled without fills and its replacement for 1 be submitted just before the second slice is due. If the replacement is still PENDING_CREATE on the next tick, the second order is sized at 2. Both orders can execute, spending 300 against a target of 200. Reserve submitted amounts until the connector establishes their final disposition.
 - CDX-P2-V003 (HB-3.2, high). Arbitrage retry exhaustion discards an exchange-confirmed fill awaiting trade details. Arbitrage can still end as FAILED when the exchange has confirmed a buy as FILLED but its trade message is delayed. If the sell attempts exhaust the retry limit during that delay, the buy is considered finished and contributes zero executed base. The executor stops and unregisters its listeners despite the confirmed exposure. Preserve exchange-confirmed fills in the retry ownership decision until their executions are accounted for.
-- CDX-P2-V004 (HB-3.2, high). Grid subtracts quote-paid fees from later base inventory. With deduct_base_fees enabled, one entry charged in base permanently enables base-fee subtraction for every later grid entry. A subsequent purchase of 1 at 100 charged 0.04 in quote is treated as owning only 0.9996. After selling 0.9996 during shutdown, the grid declares itself flat and leaves four steps of 0.0001 unrecorded. Deduct only charges actually taken from the base amount of each applicable order.
-- CDX-P2-V005 (HB-3.2, high). Grid excludes nearly filled canceled exits from shutdown exposure. A canceled grid take-profit that is numerically close to its size can hide a real residual. For an entry of 1,000,000 and a canceled exit executing 999,999.9995 with a step of 0.0001, is_filled marks the level COMPLETE. The round cannot be archived because five steps remain, but position sizing excludes COMPLETE levels. Shutdown consequently sees zero opened and closed and stops without holding the difference.
 - HB-3.2b, the six rules for XEMM when a price is missing and for the orders it cancels, moved here as a whole. Its text is in the
   operator's batch folder `hb3d`.
 - Found in HB-7.3. An XEMM executor whose maker order sells reports its profit with the wrong sign if both markets have the same
