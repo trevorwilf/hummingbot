@@ -28,25 +28,29 @@ def add_argument(parser):
                         help="a SQLite file; without it the database of DATABASE_URL in the environment is read")
 
 
-def _engine(file):
+def _engine(file, seconds):
     if file is not None:
         if not file.is_file():
             raise ToolError("the file of the database does not exist")
         address = f"{file.resolve().as_uri()}?mode=ro"
+        # A file that is locked is an error after 5 seconds, which is the default.
         return create_engine("sqlite://", creator=lambda: sqlite3.connect(address, uri=True), poolclass=NullPool)
     url = os.environ.get("DATABASE_URL")
     if not url:
         raise ToolError("name a file with --database, or set DATABASE_URL in the environment")
     return create_engine(
         url.replace("postgresql+asyncpg://", "postgresql+psycopg2://"), poolclass=NullPool,
-        connect_args={"options": "-c default_transaction_read_only=on"})
+        connect_args={
+            "connect_timeout": seconds,
+            "options": f"-c default_transaction_read_only=on -c statement_timeout={seconds * 1000}"})
 
 
 @contextmanager
-def reading(file):
-    """A connection that cannot write. Whatever goes wrong, only a fixed text is left of it."""
+def reading(file, seconds=60):
+    """A connection that cannot write. Whatever goes wrong, only a fixed text is left of it. PostgreSQL may take that
+    many seconds for the connection, and for each query with the time that it waits for a lock."""
     try:
-        with _engine(file).connect() as connection:
+        with _engine(file, seconds).connect() as connection:
             yield connection
     except (SQLAlchemyError, ImportError, sqlite3.Error):
         raise ToolError("the database cannot be read") from None

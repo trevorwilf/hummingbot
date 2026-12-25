@@ -21,7 +21,7 @@ from aiohttp.http import SERVER_SOFTWARE
 
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS
 from hummingbot.connector.exchange.nonkyc.nonkyc_auth import NonkycAuth
-from hummingbot.connector.exchange.nonkyc.nonkyc_web_utils import read_error_code
+from hummingbot.connector.exchange.nonkyc.nonkyc_web_utils import read_error_code, read_retry_after
 
 BASE_URL = CONSTANTS.REST_URL + CONSTANTS.API_VERSION
 TIMEOUT = 30  # seconds
@@ -52,7 +52,10 @@ class RefusedError(ToolError):
 
     @property
     def says_order_was_not_created(self):
-        return self.status == 401 or self.code in CONSTANTS.CREATION_REFUSAL_ERROR_CODES
+        """The same rule as in the connector, see _is_creation_outcome_unknown and _is_rejection there. An answer with
+        HTTP 5xx is no refusal, whatever its code says: it has placed orders all the same."""
+        return self.status == 401 or (
+            self.status // 100 in (2, 4) and self.code in CONSTANTS.CREATION_REFUSAL_ERROR_CODES)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -78,6 +81,13 @@ class NonkycAccount:
         self._clock_is_set = False
         self._auth = NonkycAuth(api_key=key, secret_key=secret, time_provider=self._clock)
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        self._paused_until = 0.0
+
+    @property
+    def seconds_paused(self):
+        """How long the exchange still wants no request, after HTTP 429 with `Retry-After`. Most tools end with such an
+        error anyway. One that goes on has to wait."""
+        return max(self._paused_until - time.monotonic(), 0.0)
 
     # -- Reading ------------------------------------------------------------------
 
@@ -140,7 +150,8 @@ class NonkycAccount:
         self._signed("POST", CONSTANTS.CREATE_ORDER_PATH_URL, body=body)
 
     def cancel_order(self, exchange_order_id):
-        """Cancels this one order. The tools never cancel by symbol."""
+        """Asks for the end of this one order. Only another look at it tells whether it was cancelled or has filled. The
+        tools never cancel by symbol."""
         self._signed("POST", CONSTANTS.CANCEL_ORDER_PATH_URL, body={"id": exchange_order_id})
 
     # -- Transport ----------------------------------------------------------------
@@ -172,6 +183,8 @@ class NonkycAccount:
                     status, received = answer.status, answer.read()
             except urllib.error.HTTPError as error:
                 with error:
+                    if error.code == 429:
+                        self._paused_until = time.monotonic() + read_retry_after(error.headers)
                     status, received = error.code, error.read()
         except (OSError, http.client.HTTPException):
             raise NoAnswerError() from None
@@ -209,6 +222,12 @@ def number_of(row, name):
     if not value.is_finite() or value < 0:
         raise NoAnswerError()
     return value
+
+
+def alternate_fee_asset_of(trade):
+    """The asset that the fee of a trade was paid in, if it is not the quote asset. None if it is. If there is such an
+    asset, `alternateFee` is the amount and `fee` does not count."""
+    return None if trade.get("alternateFeeAsset") in (None, "") else text_of(trade, "alternateFeeAsset")
 
 
 def pair_of(row):

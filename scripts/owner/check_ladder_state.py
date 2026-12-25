@@ -13,9 +13,15 @@ refuses a state file that the ladder itself could be using.
 books and the reserve together. All ladders of an account share the wallet, so what other ladders own hides a shortage.
 A difference in the base asset also needs --price. Nothing happens at once: a state that loads does not look at the
 wallet, and the seconds below start with the first cycle and only count while no balance is being updated.
+
+There is one exception. If the configuration asks for new start amounts (reseed_fund_from_wallet_once) that the state
+does not have yet, the ladder replaces its books with amounts from the wallet, as soon as it has no open order and the
+balances are settled. The tool says so, and gives no answer about a difference then, because the books it would be a
+difference from are gone.
 """
 
 import os
+import re
 import sys
 import tempfile
 import time
@@ -42,10 +48,11 @@ JOURNAL_LOADS, JOURNAL_NEW, JOURNAL_MISSING, JOURNAL_BAD = fixed_texts(
 
 
 def _refuse_a_file_in_place(file):
-    """The ladder keeps its files in a folder with the name data, and it writes a file with the ending .owner next to a
-    state file that it uses."""
+    """The ladder keeps its files in a folder with the name data, or in folders below it. It writes a file with the
+    ending .owner next to a state file that it uses. The journal of that state file has none of its own."""
     real = file.resolve()
-    if real.parent.name == "data" or Path(f"{real}.owner").exists():
+    state = real.with_name(re.sub(r"\.purse\.json$", ".json", real.name))
+    if "data" in real.parent.parts or Path(f"{state}.owner").exists():
         raise ToolError("this can be the file that the ladder uses, copy it to another folder and name the copy")
 
 
@@ -112,6 +119,17 @@ def _load(config_data, state_data, journal_data):
     return controller, reasons[0] if reasons else None, journal
 
 
+def _waits_for_new_start_amounts(controller):
+    """The same question as at the beginning of _maybe_reseed_fund, which the ladder asks before it looks at a
+    difference."""
+    config = controller.config
+    target = config.reseed_fund_target_quote
+    if target is None:
+        target = config.total_amount_quote
+    token = f"{int(config.reseed_generation)}:{Decimal(target)}"
+    return config.reseed_fund_from_wallet_once and controller._state.get("last_reseed_token") != token
+
+
 def _report_wallet(controller, quote, base, price):
     """What update_processed_data does with the difference, see "self-heal a persistently over-claimed ledger"."""
     config, state = controller.config, controller._state
@@ -163,7 +181,9 @@ def main(given=None):
         say("reason", reason)
         say("the ladder would take its start amounts from the wallet", True)
     say("journal", journal)
-    if (quote or base) and not reason:
+    if not reason and _waits_for_new_start_amounts(controller):
+        say("wallet: the ladder replaces its books with new start amounts from it", True)
+    elif not reason and (quote or base):
         _report_wallet(controller, quote, base, price or Decimal(0))
     unchanged = [_read(file) for file in copies] == before
     say("the copies are unchanged", unchanged)

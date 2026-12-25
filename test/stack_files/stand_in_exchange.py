@@ -36,7 +36,9 @@ class StandInExchange:
         self.arrivals = []  # trades that come while the pages are read, one after each page
         self.prices = {"asks": Decimal("400"), "bids": Decimal("399")}
         self.fills_at_once = Decimal(1)  # the part of a new order that fills
+        self.other_fee = None  # an asset and an amount: each trade pays its fee with it, and not in the quote asset
         self.requests = []  # method, path, query and body
+        self.moments = []  # when each of them came
         self.on_request = lambda: None
         self._faults = []
 
@@ -63,10 +65,11 @@ class StandInExchange:
 
     # -- What a test sets up ------------------------------------------------------
 
-    def add_order(self, client_id="", symbol="XMR/USDT", side="buy", quantity="1", price="400", is_active=True):
+    def add_order(self, client_id="", symbol="XMR/USDT", side="buy", quantity="1", price="400", is_active=True,
+                  order_type="limit"):
         order = {
             "id": secrets.token_hex(12), "userProvidedId": client_id, "symbol": symbol,
-            "market": {"id": secrets.token_hex(12), "symbol": symbol}, "side": side, "type": "limit",
+            "market": {"id": secrets.token_hex(12), "symbol": symbol}, "side": side, "type": order_type,
             "price": str(price), "quantity": str(quantity), "isActive": is_active,
             "status": "Active" if is_active else "Filled", "createdAt": 1, "updatedAt": 1, "trades": [],
         }
@@ -80,19 +83,26 @@ class StandInExchange:
             "price": order["price"], "quantity": str(quantity), "alternateFeeAsset": None, "alternateFee": None,
             "fee": str(Decimal(str(quantity)) * Decimal(order["price"]) * Decimal("0.002")),
         }
+        if self.other_fee:
+            trade.update(alternateFeeAsset=self.other_fee[0], alternateFee=self.other_fee[1], fee="0")
         order["trades"].append({**trade, "createdAt": timestamp, "updatedAt": timestamp})
         return {**trade, "orderid": order["id"], "market": order["market"], "timestamp": timestamp}
 
     def add_trade(self, order, quantity, timestamp):
         self.trades.insert(0, self.new_trade(order, quantity, timestamp))
 
-    def refuse_next(self, path, status, code):
+    def refuse_next(self, path, status, code, retry_after=None, is_carried_out=False):
         """The next request for this path gets an error. Its text has everything that no tool may print."""
-        self._faults.append((path, status, code))
+        self._faults.append({
+            "path": path, "error": (status, code), "retry_after": retry_after, "is_carried_out": is_carried_out})
 
     def lose_next_answer(self, path):
         """The next request for this path is carried out, and then the connection ends without an answer."""
-        self._faults.append((path, None, None))
+        self._faults.append({"path": path, "is_lost": True})
+
+    def change_next_answer(self, path, **changes):
+        """The next request for this path is carried out, and then these fields of the answer are wrong."""
+        self._faults.append({"path": path, "changes": changes})
 
     # -- What a test looks at -----------------------------------------------------
 
@@ -111,21 +121,27 @@ class StandInExchange:
         path = path[len("/api/v2"):]
         self.on_request()
         self.requests.append((method, path, query, body))
-        fault = next((fault for fault in self._faults if path.startswith(fault[0])), None)
+        self.moments.append(time.monotonic())
+        fault = next((fault for fault in self._faults if path.startswith(fault["path"])), {})
         if fault:
             self._faults.remove(fault)
         if path not in PUBLIC_PATHS and not self._is_signed(handler, body):
             status, answer = 401, self._error(1002)
-        elif fault and fault[1]:
-            status, answer = fault[1], self._error(fault[2])
         else:
-            parameters = dict(part.split("=") for part in query.split("&") if part)
-            status, answer = self._carry_out(path, parameters, json.loads(body or "null"))
-            if fault:
+            if "error" not in fault or fault["is_carried_out"]:
+                parameters = dict(part.split("=") for part in query.split("&") if part)
+                status, answer = self._carry_out(path, parameters, json.loads(body or "null"))
+            if "error" in fault:
+                status, answer = fault["error"][0], self._error(fault["error"][1])
+            if "changes" in fault:
+                answer = {**answer, **fault["changes"]}
+            if "is_lost" in fault:
                 handler.close_connection = True
                 return
         data = json.dumps(answer).encode("utf-8")
         handler.send_response(status)
+        if fault.get("retry_after"):
+            handler.send_header("Retry-After", fault["retry_after"])
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", str(len(data)))
         handler.end_headers()
@@ -177,7 +193,8 @@ class StandInExchange:
             return (200, self._with_amounts(order)) if order else (400, self._error(20002))
         if path == "/createorder":
             order = self.add_order(
-                body["userProvidedId"], body["symbol"], body["side"], body["quantity"], body["price"])
+                body["userProvidedId"], body["symbol"], body["side"], body["quantity"], body["price"],
+                order_type=body["type"])
             if self.fills_at_once:
                 self.add_trade(order, Decimal(order["quantity"]) * self.fills_at_once, self._now_ms())
             if self.fills_at_once == 1:
