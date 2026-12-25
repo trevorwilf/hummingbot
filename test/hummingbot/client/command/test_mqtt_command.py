@@ -2,13 +2,15 @@ import asyncio
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from test.mock.mock_mqtt_server import FakeMQTTBroker
 from typing import Awaitable
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from async_timeout import timeout
 
 from hummingbot.client.config.client_config_map import ClientConfigMap
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from hummingbot.client.hummingbot_application import HummingbotApplication
+from hummingbot.core.event.events import MarketEvent, MarketOrderFailureEvent, OrderType
+from hummingbot.core.pubsub import PubSub
 
 
 class RemoteIfaceMQTTTests(IsolatedAsyncioWrapperTestCase):
@@ -143,6 +145,53 @@ class RemoteIfaceMQTTTests(IsolatedAsyncioWrapperTestCase):
         )
         mqtt_health_mock.side_effect = lambda: True
         await self.wait_for_logged("INFO", "MQTT Bridge connected with success.")
+
+    async def test_a_headless_bot_forwards_order_events_after_a_first_connection_that_failed(self):
+        """run() starts the forwarding once. The broker may only be there later, for example after a restart of the host."""
+        bridge_config = self.client_config_map.mqtt_bridge
+        self.addCleanup(setattr, bridge_config, "mqtt_autostart", bridge_config.mqtt_autostart)
+        bridge_config.mqtt_autostart = True
+        market = PubSub()
+        failure = MarketOrderFailureEvent(timestamp=1, order_id="OID", order_type=OrderType.LIMIT)
+        patches = (
+            patch.multiple(HummingbotApplication, _mqtt_sleep_rate_autostart_retry=0.05,
+                           _mqtt_sleep_rate_connection_check=0.01),
+            patch.object(HummingbotApplication, "markets", new=PropertyMock(return_value={"nonkyc": market})),
+            patch.object(self.hbapp, "headless_mode", True),
+            patch.object(self.hbapp, "run_headless", new=AsyncMock()),
+            patch.object(self.hbapp, "_forward_market_events", False),
+        )
+        for each in patches:
+            each.start()
+            self.addCleanup(each.stop)
+
+        for bot_runs in ("while the first gateway connects", "while it waits to retry"):
+            with self.subTest(bot_runs):
+                self.hbapp._forward_market_events = False
+                try:
+                    async with timeout(5):
+                        await self.a_bot_that_runs_before_the_broker_answers(bot_runs)
+                        self.fake_mqtt_broker._received_msgs.clear()
+                        market.trigger_event(MarketEvent.OrderFailure, failure)
+                        await asyncio.sleep(0.1)
+                finally:
+                    await self.hbapp.stop_mqtt_async()
+                forwarded = [message for topic, messages in self.fake_mqtt_broker._received_msgs.items()
+                             if topic.endswith("/events") for message in messages]
+                self.assertEqual([("OrderFailure", "OID")], [(m["type"], m["data"]["order_id"]) for m in forwarded])
+
+    async def a_bot_that_runs_before_the_broker_answers(self, bot_runs: str):
+        with patch('hummingbot.remote_iface.mqtt.MQTTGateway.health', new=False):
+            connecting = asyncio.ensure_future(self.hbapp.start_mqtt_async(timeout=0.1))
+            await asyncio.sleep(0)
+            first = self.hbapp._mqtt
+            self.assertIsNotNone(first)
+            while bot_runs == "while it waits to retry" and self.hbapp._mqtt is not None:
+                await asyncio.sleep(0.005)
+            await self.hbapp.run()
+            while self.hbapp._mqtt in (first, None):
+                await asyncio.sleep(0.005)
+        await connecting
 
     async def a_start_that_waits_to_retry(self) -> asyncio.Task:
         with patch('hummingbot.remote_iface.mqtt.MQTTGateway.start', side_effect=RuntimeError(self.fake_err_msg)):

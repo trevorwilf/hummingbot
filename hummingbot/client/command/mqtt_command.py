@@ -56,6 +56,9 @@ class MQTTCommand:
                     self.logger().info('Connecting MQTT Bridge...')
                     self._mqtt = MQTTGateway(self)
                     self._mqtt.start()
+                    if self._forward_market_events:
+                        # The gateway that had the forwarder was stopped, or there was none when the strategy started.
+                        self._mqtt.start_market_events_fw()
                     while self._mqtt_current_start is this_start:
                         if time.time() - start_t > timeout:
                             raise Exception(

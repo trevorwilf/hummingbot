@@ -75,6 +75,8 @@ class HummingbotApplication(*commands):
 
         # MQTT management
         self._mqtt: Optional[MQTTGateway] = None
+        # Set once there are markets whose events have to be forwarded. A gateway that replaces another one reads it.
+        self._forward_market_events = False
 
         # Script configuration support
         self.script_config: Optional[str] = None
@@ -211,7 +213,8 @@ class HummingbotApplication(*commands):
     async def run(self):
         """Run the application - either UI mode or headless mode."""
         if self.headless_mode:
-            # Start MQTT market events forwarding if MQTT is available
+            # Start MQTT market events forwarding if MQTT is available. If it is not yet, start_mqtt_async does it.
+            self._forward_market_events = True
             if self._mqtt is not None:
                 self._mqtt.start_market_events_fw()
             await self.run_headless()

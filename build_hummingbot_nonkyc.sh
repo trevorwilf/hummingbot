@@ -246,7 +246,8 @@ done
 [ -n "$BASE_DIGEST" ] || die "--base-digest DIGEST is required (see --help)."
 check_commit_id "$COMMIT"
 check_base_digest "$BASE_DIGEST"
-[[ "$PYTHON_VERSION" =~ ^3\.[0-9]+$ ]] || die "--python needs a version such as 3.12, not '$PYTHON_VERSION'."
+[[ "$PYTHON_VERSION" =~ ^3\.(11|12)$ ]] \
+  || die "--python can be 3.11 or 3.12, not '$PYTHON_VERSION'. For 3.13 see setup/environment.yml."
 [ -z "$PACKAGE_LIST" ] || [ -s "$PACKAGE_LIST" ] || die "The package list is missing or empty: $PACKAGE_LIST"
 if [ -n "$SAVE_FILE" ]; then
   [ -d "$(dirname "$SAVE_FILE")" ] || die "The folder for --save does not exist: $(dirname "$SAVE_FILE")"

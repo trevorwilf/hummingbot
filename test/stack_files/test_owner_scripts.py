@@ -175,6 +175,7 @@ class TestBuildArguments(unittest.TestCase):
             ("--archive-sha256", "abc"),
             ("--base-digest", "latest"),
             ("--python", "3"),
+            ("--python", "3.13"),  # bip-utils and injective-py exclude each other there
             ("--package-list", "no such file"),
             ("--save", "no such folder/bot.tar"),
         ):
