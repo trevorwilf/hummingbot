@@ -1,7 +1,7 @@
 # The firewall of the NAS for the hummingbot stack. Loaded before the containers start and again at the end of every start of the NAS:
 #   /usr/sbin/nft -f /mnt/sharedrive/.hummingbot-hardening/hummingbot-lan-guard.nft
 # In:  only the owner's PC reaches the ports of the stack. It goes by the port that was asked for on the NAS and by the name that
-#      the stack file gives to its bridge. Containers on the NAS are not concerned: their packets do not come in through the network card.
+#      the stack file gives to its bridge (br-hummingbot). @OLD_BRIDGE@ is the bridge of the stack before it, which Docker has named. Containers on the NAS are not concerned: their packets do not come in through the network card.
 # Out: from that bridge, only the tunnel of the VPN container leaves the house. The VPN container has a firewall of its own; this one also
 #      holds while that is not up yet, and for packets that pass by it. Answers to the PC and packets inside the house are not concerned.
 # It replaces the table of 2026-12, which had three of the ports and the changing name of the bridge. Docker never touches this table.
@@ -29,9 +29,9 @@ table inet hummingbot_lan_guard {
 
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
-		iifname "br-hummingbot" oifname "@UPLINK@" goto egress
-		iifname "@UPLINK@" oifname "br-hummingbot" goto ingress
-		# The stack of before has a bridge with another name. There the port tells it.
+		iifname { "br-hummingbot", "@OLD_BRIDGE@" } oifname "@UPLINK@" goto egress
+		iifname "@UPLINK@" oifname { "br-hummingbot", "@OLD_BRIDGE@" } goto ingress
+		# Whatever bridge Docker makes for these ports, the port tells it too.
 		iifname "@UPLINK@" ct direction original ct status dnat meta l4proto tcp ct original proto-dst @stack_ports ether saddr @PC_MAC@ ip saddr @PC_IP@ counter return comment "hummingbot-trusted-workstation"
 		iifname "@UPLINK@" ct direction original ct status dnat meta l4proto tcp ct original proto-dst @stack_ports counter reject with tcp reset
 	}

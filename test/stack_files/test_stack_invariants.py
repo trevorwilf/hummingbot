@@ -597,8 +597,9 @@ class TestVpnNetworkRule(unittest.TestCase):
         published = {int(str(port).split(":")[0]) for port in parsed["services"]["gluetun"]["ports"]}
         self.assertLessEqual(published, guarded)
         bridge = parsed["networks"]["default"]["driver_opts"]["com.docker.network.bridge.name"]
-        self.assertIn(f'iifname "{bridge}" oifname "@UPLINK@" goto egress', guard)
-        self.assertIn(f'iifname "@UPLINK@" oifname "{bridge}" goto ingress', guard)
+        bridges = f'{{ "{bridge}", "@OLD_BRIDGE@" }}'
+        self.assertIn(f'iifname {bridges} oifname "@UPLINK@" goto egress', guard)
+        self.assertIn(f'iifname "@UPLINK@" oifname {bridges} goto ingress', guard)
         self.assertIn("udp dport 51820", guard)
 
     def test_the_bot_to_work_with_by_hand_does_not_start_with_the_stack(self):

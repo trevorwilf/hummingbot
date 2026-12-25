@@ -1,6 +1,6 @@
 """Tries hummingbot-lan-guard.nft.template in a small house made of network namespaces, inside one container without a network.
 
-    docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN -v <this folder>:/t:ro <image with python, nft and ip> python /t/try_lan_guard.py
+    docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN -v <this folder>:/t:ro <image with python, nft and ip> python /t/try_lan_guard.py [br-old]
 
 nas = the NAS (bridge br-hummingbot, network card up0), vpn = the VPN container, pc = the owner's PC, dev = another device at home,
 router = the router of the house, out = an address outside, other = another project on the NAS. The last line says "RESULT all right".
@@ -8,6 +8,7 @@ router = the router of the house, out = an address outside, other = another proj
 # flake8: noqa
 import re, subprocess, sys, textwrap, time
 T = open('/t/hummingbot-lan-guard.nft.template', encoding='utf-8').read()
+BR = sys.argv[1] if len(sys.argv) > 1 else 'br-hummingbot'  # the bridge of the stack, or br-old for the one before
 def sh(c, inp=None, ok=True):
     r = subprocess.run(c, shell=True, input=inp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if ok and r.returncode: sys.exit('%s\n%s' % (c, r.stdout))
@@ -22,7 +23,7 @@ sh('ip link add eth1 netns router type veth peer name eth0 netns out'); N('route
 def bridge(name, net, guest):
     N('nas', 'ip link add %s type bridge' % name); N('nas', 'ip addr add %s.1/16 dev %s' % (net, name)); N('nas', 'ip link set %s up' % name)
     sh('ip link add v-%s netns nas type veth peer name eth0 netns %s' % (guest, guest)); N('nas', 'ip link set v-%s master %s up' % (guest, name)); N(guest, 'ip addr add %s.10/16 dev eth0' % net); N(guest, 'ip link set eth0 up'); N(guest, 'ip route add default via %s.1' % net)
-bridge('br-hummingbot', '172.31.0', 'vpn'); bridge('br-other', '172.30.0', 'other')
+bridge(BR, '172.31.0', 'vpn'); bridge('br-other', '172.30.0', 'other')
 for n in ('pc', 'dev', 'nas'): N(n, 'ip route add default via 192.168.77.1')
 for n in ('nas', 'router'):
     if N(n, 'cat /proc/sys/net/ipv4/ip_forward').strip() != '1': sys.exit('no forwarding in ' + n)
@@ -56,11 +57,11 @@ def check(guard):
         r = reach(*a); bad += r != want; print('%-4s %s: %s%s' % ('ok' if r == want else 'BAD', text, r, '' if r == want else ', expected ' + want))
     return bad
 print('== without the guard'); bad = check(False)
-mac = N('pc', 'cat /sys/class/net/eth0/address').strip(); full = T.replace('@UPLINK@', 'up0').replace('@PC_MAC@', mac).replace('@PC_IP@', '192.168.77.20')
+mac = N('pc', 'cat /sys/class/net/eth0/address').strip(); full = T.replace('@UPLINK@', 'up0').replace('@PC_MAC@', mac).replace('@PC_IP@', '192.168.77.20').replace('@OLD_BRIDGE@', 'br-old')
 N('nas', 'nft -f -', inp=full); print('== with the guard'); bad += check(True)
 raw = 'import socket\ns=socket.socket(socket.AF_PACKET, socket.SOCK_RAW); s.bind(("eth0",0))\nimport struct\ng=open("/sys/class/net/eth0/address").read()\n'
 # A raw packet: written by hand onto the network card, past every firewall inside the container
-gw = N('nas', 'cat /sys/class/net/br-hummingbot/address').strip(); own = N('vpn', 'cat /sys/class/net/eth0/address').strip()
+gw = N('nas', 'cat /sys/class/net/%s/address' % BR).strip(); own = N('vpn', 'cat /sys/class/net/eth0/address').strip()
 code = '''import socket,struct
 def ck(b):
     b+=b"\\0"*(len(b)%2); s=sum(struct.unpack("!"+"H"*(len(b)//2),b)); s=(s>>16)+(s&65535); s+=s>>16; return ~s&65535
