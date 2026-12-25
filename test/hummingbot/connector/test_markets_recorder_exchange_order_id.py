@@ -36,6 +36,9 @@ class MarketsRecorderExchangeOrderIdTests(IsolatedAsyncioWrapperTestCase):
         shared = patch.object(MarketsRecorder, "_shared_instance", None)
         shared.start()
         self.addCleanup(shared.stop)
+        self._start_recorder()
+
+    def _start_recorder(self):
         self.recorder = MarketsRecorder(
             sql=self.manager, markets=[self.market], config_file_path="identity-test.yml",
             strategy_name="test", market_data_collection=MarketDataCollectionConfigMap(
@@ -63,6 +66,16 @@ class MarketsRecorderExchangeOrderIdTests(IsolatedAsyncioWrapperTestCase):
                                  trade_fee=AddedToCostTradeFee(), exchange_trade_id="TRADE-1",
                                  exchange_order_id=exchange_id)
         self.recorder._did_fill_order(MarketEvent.OrderFilled.value, self.market, event)
+
+    def _cancel(self, exchange_id="EX-1"):
+        event = OrderCancelledEvent(timestamp=2, order_id="OID1", exchange_order_id=exchange_id)
+        self.recorder._update_order_status(MarketEvent.OrderCancelled.value, self.market, event)
+
+    def _store_id(self, client_id, exchange_id):
+        """Puts this into the row of the order, as an older build has done."""
+        with self.manager.get_new_session() as session:
+            session.get(Order, client_id).exchange_order_id = exchange_id
+            session.commit()
 
     def test_creation_resolves_id_from_exact_tracked_order(self):
         self._tracked()
@@ -130,3 +143,75 @@ class MarketsRecorderExchangeOrderIdTests(IsolatedAsyncioWrapperTestCase):
         self.assertNotIn(None, {
             key for call in self.market.add_exchange_order_ids_from_market_recorder.call_args_list
             for key in call.args[0]})
+
+    # HB-8.1: "UNKNOWN" is what NonKYC and other connectors give as the id when the answer to a creation did not say it.
+
+    def test_the_placeholder_is_not_written_as_an_id(self):
+        self._tracked(exchange_id="UNKNOWN")
+        self._create(exchange_id="UNKNOWN")
+        self._fill(exchange_id="UNKNOWN")
+        self._cancel(exchange_id="UNKNOWN")
+        with self.manager.get_new_session() as session:
+            self.assertIsNone(session.get(Order, "OID1").exchange_order_id)
+            self.assertEqual([None] * 3, [status.exchange_order_id for status in session.query(OrderStatus)])
+            self.assertIsNone(session.query(TradeFill).one().exchange_order_id)
+        self.assertEqual([None] * 3, [
+            call.args[0].exchange_order_id for call in self.recorder._lifecycle_writer.write.call_args_list])
+        self.market.add_exchange_order_ids_from_market_recorder.assert_called_once_with({})  # when the recorder started
+
+    def test_the_real_id_replaces_the_placeholder(self):
+        for report in (self._fill, self._cancel, lambda: self._create(exchange_id="EX-1")):
+            for stored in (None, "UNKNOWN"):
+                with self.subTest(report=report, stored=stored):
+                    HummingbotBase.metadata.drop_all(self.engine)
+                    HummingbotBase.metadata.create_all(self.engine)
+                    self._create(exchange_id="UNKNOWN")
+                    self._store_id("OID1", stored)
+                    self.market.add_exchange_order_ids_from_market_recorder.reset_mock()
+
+                    report()
+
+                    with self.manager.get_new_session() as session:
+                        self.assertEqual("EX-1", session.query(Order).one().exchange_order_id)
+                    self.market.add_exchange_order_ids_from_market_recorder.assert_called_once_with({"EX-1": "OID1"})
+
+    def test_a_fill_that_is_recorded_already_still_brings_the_real_id(self):
+        for stored in (None, "UNKNOWN"):
+            with self.subTest(stored=stored):
+                HummingbotBase.metadata.drop_all(self.engine)
+                HummingbotBase.metadata.create_all(self.engine)
+                self._create(exchange_id="UNKNOWN")
+                self._fill(exchange_id="UNKNOWN")
+                self._store_id("OID1", stored)
+
+                self._fill()
+
+                with self.manager.get_new_session() as session:
+                    self.assertEqual("EX-1", session.query(Order).one().exchange_order_id)
+                    self.assertEqual(1, session.query(TradeFill).count())
+                    self.assertEqual(2, session.query(OrderStatus).count())  # the creation and the first report
+
+    def test_an_event_with_the_placeholder_takes_the_id_of_the_tracked_order(self):
+        self._create(exchange_id="UNKNOWN")
+        self._tracked()
+        self._fill(exchange_id="UNKNOWN")
+        with self.manager.get_new_session() as session:
+            self.assertEqual("EX-1", session.get(Order, "OID1").exchange_order_id)
+            self.assertEqual("EX-1", session.query(TradeFill).one().exchange_order_id)
+
+    def test_no_order_is_found_by_the_placeholder_of_an_old_row(self):
+        for client_id, exchange_id in (("OID1", "UNKNOWN"), ("OID2", "EX-2"), ("OID3", None)):
+            self._create(client_id)
+            self._store_id(client_id, exchange_id)
+        self.market.add_exchange_order_ids_from_market_recorder.reset_mock()
+
+        self._start_recorder()
+
+        self.market.add_exchange_order_ids_from_market_recorder.assert_called_once_with({"EX-2": "OID2"})
+        orders = self.recorder.get_orders_for_config_and_market(
+            "identity-test.yml", self.market, with_exchange_order_id_present=True)
+        self.assertEqual(["OID2"], [order.id for order in orders])
+
+        # The event that ends such an order does not report it as an id either.
+        self._cancel(exchange_id=None)
+        self.assertIsNone(self.recorder._lifecycle_writer.write.call_args.args[0].exchange_order_id)

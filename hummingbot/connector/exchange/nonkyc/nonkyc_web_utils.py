@@ -66,12 +66,20 @@ class RequestGate(RESTPreProcessorBase, RESTPostProcessorBase):
 
     Three requests never wait, they fail as not sent. The price of a creation would be old after the wait. The offset of
     the clock is measured by how long the request for the time takes. The network check must have an answer soon.
+
+    A creation has waited for the rate limit when it comes here. If the connector has stopped the creation of orders in
+    that time, it fails as not sent, too.
     """
 
     _NEVER_SENT_LATE = (CONSTANTS.CREATE_ORDER_PATH_URL, CONSTANTS.SERVER_TIME_PATH_URL, CONSTANTS.PING_PATH_URL)
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, clock: Callable[[], float] = time.monotonic,
+                 is_creation_stopped: Callable[[], bool] = lambda: False):
+        """
+        :param is_creation_stopped: says whether the connector allows no new order at this moment
+        """
         self._clock = clock
+        self._is_creation_stopped = is_creation_stopped
         self._paused_until = 0.0
         self._key_blocked_until = 0.0
         self._next_status_request = 0.0
@@ -118,6 +126,10 @@ class RequestGate(RESTPreProcessorBase, RESTPostProcessorBase):
             raise RequestNotSentError(
                 f"{request.throttler_limit_id} was not requested: the exchange has blocked the API key for a while "
                 f"(code {CONSTANTS.KEY_BLOCKED_ERROR_CODE}).")
+        if request.throttler_limit_id == CONSTANTS.CREATE_ORDER_PATH_URL and self._is_creation_stopped():
+            raise RequestNotSentError(
+                f"{request.throttler_limit_id} was not requested: the creation of orders was stopped while it waited, "
+                f"until the balances and the orders of the account are known again.")
         return request
 
     def _seconds_to_wait(self, request: RESTRequest) -> float:

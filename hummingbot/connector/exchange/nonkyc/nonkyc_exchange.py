@@ -232,8 +232,12 @@ class NonkycExchange(ExchangePyBase):
         self._outdated_balance_requests: Dict[str, int] = {}
         # Orders that the exchange does not find, by client order id.
         self._misses: Dict[str, _Misses] = {}
-        # Holds requests back while the exchange asks for a pause.
-        self._request_gate = web_utils.RequestGate()
+        # The client order ids of the orders whose cancellation the exchange has accepted. It says nothing about their
+        # end, see _place_cancel. It is remembered, because the answer to a second cancellation can be a refusal.
+        self._accepted_cancellations: set = set()
+        # Holds requests back while the exchange asks for a pause. It also refuses a creation that has waited for the rate
+        # limit if new orders are not allowed any more by then.
+        self._request_gate = web_utils.RequestGate(is_creation_stopped=lambda: self._balance_settling)
         self._status_turn: int = 0  # whose turn it is to be asked for while the API key is blocked
         # Trade rows that could not be read and were logged. The overlap reads them again, one line is enough.
         self._trade_rows_set_aside: set = set()
@@ -629,9 +633,25 @@ class NonkycExchange(ExchangePyBase):
                     if o.exchange_order_id:
                         tracked_exchange_ids.add(o.exchange_order_id)
 
-                orphans = exchange_order_ids - tracked_exchange_ids
+                orphans = self._ids_of_others_among(exchange_orders)
                 missing = self._sent_orders_not_among(exchange_orders)
 
+                if missing:
+                    missing_ids = {order.client_order_id: order.exchange_order_id for order in missing}
+                    self.logger().warning(
+                        f"Post-reconnect reconciliation: {len(missing)} tracked orders "
+                        f"not found on exchange (may have filled/cancelled during disconnect): {missing_ids}"
+                    )
+                    for order in missing:
+                        # An order can end while another one is asked for.
+                        if order.client_order_id in self._order_tracker.active_orders:
+                            problem = await self._reconcile_missing_order(order)
+                            if problem is not None:
+                                problems.append(problem)
+
+                # Looked at again: an entry without a client order id can be an order of this bot, and only the answers
+                # above tell its exchange id. An order can also have been confirmed or have ended meanwhile.
+                orphans &= self._ids_of_others_among(exchange_orders)
                 if orphans:
                     new_orphans = orphans - self._warned_orphan_ids
                     if new_orphans:
@@ -647,18 +667,6 @@ class NonkycExchange(ExchangePyBase):
                         )
                 # Replace (not update) so an orphan that resolves and later reappears warns again.
                 self._warned_orphan_ids = set(orphans)
-                if missing:
-                    missing_ids = {order.client_order_id: order.exchange_order_id for order in missing}
-                    self.logger().warning(
-                        f"Post-reconnect reconciliation: {len(missing)} tracked orders "
-                        f"not found on exchange (may have filled/cancelled during disconnect): {missing_ids}"
-                    )
-                    for order in missing:
-                        # An order can end while another one is asked for.
-                        if order.client_order_id in self._order_tracker.active_orders:
-                            problem = await self._reconcile_missing_order(order)
-                            if problem is not None:
-                                problems.append(problem)
                 if reconnect == self._reconnect_number:
                     # Refresh the read-only external-holds accounting from this reconciliation snapshot. After the
                     # questions about single orders: an entry without a client order id can be one of them, and only the
@@ -725,6 +733,26 @@ class NonkycExchange(ExchangePyBase):
         return [order for client_id, order in self._order_tracker.active_orders.items()
                 if client_id not in listed_client_ids and order.exchange_order_id not in listed_ids
                 and (order.exchange_order_id is not None or client_id in self._all_creation_holds)]
+
+    def _ids_of_others_among(self, open_orders: List[Any]) -> set:
+        """The exchange ids of the entries of a list of open orders that are not orders of this bot. An order whose
+        creation is not answered yet has only its client order id here. One that has ended a moment ago is an order of
+        this bot, too: the list can be older than its end."""
+        orders = self._order_tracker.all_fillable_orders
+        own_ids = {order.exchange_order_id for order in orders.values()}.difference(self._NO_EXCHANGE_ORDER_ID)
+        ids_of_others = set()
+        for entry in open_orders:
+            try:
+                exchange_order_id = self._read_id(entry, "id")
+            except (KeyError, TypeError, ValueError):
+                continue  # _use_open_orders reports it
+            try:
+                is_own = self._read_id(entry, "userProvidedId") in orders
+            except (KeyError, TypeError, ValueError):
+                is_own = False  # somebody who places an order by hand need not give it one
+            if not is_own and exchange_order_id not in own_ids:
+                ids_of_others.add(exchange_order_id)
+        return ids_of_others
 
     async def process_subscription_snapshot(self, open_orders: Any):
         """
@@ -1186,7 +1214,7 @@ class NonkycExchange(ExchangePyBase):
                 order_type=order_type.name,
                 price=str(price),
                 amount=str(amount),
-                exchange_order_id=o_id,
+                exchange_order_id=None if o_id == self.UNKNOWN_EXCHANGE_ORDER_ID else o_id,
             )
         except Exception:
             pass
@@ -1576,11 +1604,16 @@ class NonkycExchange(ExchangePyBase):
             )
         if self._names_cancelled_order(cancel_result, tracked_order):
             self._misses.pop(order_id, None)  # the exchange has the order
+            self._accepted_cancellations.add(order_id)
         else:
             self.logger().warning(
                 f"The answer to the cancellation of order {order_id} refuses it or does not name it: "
                 f"{str(cancel_result)[:200]}. Its status is asked for.")
-        return await self._is_cancelled_on_exchange(tracked_order)
+        is_cancelled = await self._is_cancelled_on_exchange(tracked_order)
+        if self._names_cancelled_order(cancel_result, tracked_order):
+            # The answer to a cancellation by the client order id can name an exchange id that is known only now.
+            self._accepted_cancellations.add(order_id)
+        return is_cancelled
 
     @classmethod
     def _names_cancelled_order(cls, answer: Any, order: InFlightOrder) -> bool:
@@ -1590,9 +1623,20 @@ class NonkycExchange(ExchangePyBase):
             is_named = cls._read_id(answer, "id") in (order.exchange_order_id, order.client_order_id)
         except (KeyError, TypeError, ValueError):
             return False
-        is_refusal = (answer.get("success", True) is not True or bool(answer.get("error"))
-                      or web_utils.read_error_code(answer) is not None)
-        return is_named and not is_refusal
+        return is_named and not cls._is_refusal(answer)
+
+    @staticmethod
+    def _is_refusal(answer: Any) -> bool:
+        """True if the answer to a cancellation, of one order or of a whole market, says that it was not accepted."""
+        return isinstance(answer, dict) and (
+            answer.get("success", True) is not True or bool(answer.get("error"))
+            or web_utils.read_error_code(answer) is not None)
+
+    @property
+    def accepted_cancellations(self) -> frozenset:
+        """The client order ids of the orders whose cancellation the exchange has accepted by now. TradingCore reads it
+        while a stop waits for their end, because an answer can still come after cancel_all has returned."""
+        return frozenset(self._accepted_cancellations)
 
     async def _is_cancelled_on_exchange(self, order: InFlightOrder) -> bool:
         """
@@ -1639,7 +1683,8 @@ class NonkycExchange(ExchangePyBase):
 
         :param timeout_seconds: maximum time to wait for cancel operations
         :return: list of CancellationResult for each tracked order. It is a success only if the exchange calls the order
-            cancelled and its fills are recorded.
+            cancelled and its fills are recorded. Until then ``accepted`` says whether the exchange has accepted a
+            cancellation of it.
         """
         # Collect locally tracked incomplete orders for result reporting. Their state decides and not is_done: that is true
         # as soon as less than a billionth is left, which of a large order can be a quantity that still trades.
@@ -1670,6 +1715,7 @@ class NonkycExchange(ExchangePyBase):
 
                 # Step 2: Detect orphans — orders on exchange but not in local tracker — and the symbols with orders
                 symbols_with_orders = set()
+                listed_order_ids = set()  # the client order ids of the tracked ones among them
                 for ex_order in exchange_orders:
                     if not isinstance(ex_order, dict):
                         self.logger().warning(f"An entry of the active orders cannot be read: {ex_order!r}")
@@ -1680,7 +1726,10 @@ class NonkycExchange(ExchangePyBase):
                     has_symbol = isinstance(symbol, str) and symbol != ""
                     if has_symbol:
                         symbols_with_orders.add(symbol)
-                    if self._order_shown_by(ex_order) is None:
+                    listed_order = self._order_shown_by(ex_order)
+                    if listed_order is not None:
+                        listed_order_ids.add(listed_order.client_order_id)
+                    else:
                         self.logger().warning(
                             f"Orphaned order detected on exchange: id={ex_order.get('id')}, "
                             f"symbol={symbol}, side={ex_order.get('side', '?')}, "
@@ -1708,11 +1757,20 @@ class NonkycExchange(ExchangePyBase):
                 symbols_list = sorted(symbols_with_orders)
 
                 # Step 4: Batch cancel per symbol
-                cancel_tasks = []
-                for symbol in symbols_list:
-                    cancel_tasks.append(self._cancel_all_for_symbol(symbol))
+                async def cancel_symbol(symbol: str) -> dict:
+                    # Only those that the exchange certainly had before. Another one can arrive after the cancellation.
+                    covered_ids = [
+                        order_id for order_id, order_symbol in symbol_by_order_id.items() if order_symbol == symbol
+                        and (order_id in listed_order_ids
+                             or tracked_orders[order_id].exchange_order_id not in self._NO_EXCHANGE_ORDER_ID)]
+                    answer = await self._cancel_all_for_symbol(symbol)
+                    # Noted at once: the time can run out while another symbol is not answered yet.
+                    if not self._is_refusal(answer):
+                        self._accepted_cancellations.update(covered_ids)
+                    return answer
 
-                cancel_results = await safe_gather(*cancel_tasks, return_exceptions=True)
+                cancel_results = await safe_gather(
+                    *(cancel_symbol(symbol) for symbol in symbols_list), return_exceptions=True)
 
                 # Log results per symbol
                 for symbol, cr in zip(symbols_list, cancel_results):
@@ -1751,12 +1809,14 @@ class NonkycExchange(ExchangePyBase):
         self.logger().warning(f"cancel_all timed out after {timeout_seconds}s")
         self._poll_notifier.set()  # the exchange can have cancelled orders whose requests were given up
 
-    @staticmethod
     def _cancellation_results(
-            tracked_orders: Dict[str, InFlightOrder], confirmed_ids: set) -> List[CancellationResult]:
+            self, tracked_orders: Dict[str, InFlightOrder], confirmed_ids: set) -> List[CancellationResult]:
         """One result for each order. The stream or a status poll can have confirmed a cancellation meanwhile, too."""
-        return [CancellationResult(order_id, order_id in confirmed_ids or order.is_cancelled)
-                for order_id, order in tracked_orders.items()]
+        cancelled_ids = {order_id for order_id, order in tracked_orders.items()
+                         if order_id in confirmed_ids or order.is_cancelled}
+        unconfirmed_ids = self._accepted_cancellations - cancelled_ids
+        return [CancellationResult(order_id, order_id in cancelled_ids, accepted=order_id in unconfirmed_ids)
+                for order_id in tracked_orders]
 
     async def _post_cancel_for_whole_symbol(self, symbol: str) -> Any:
         """
@@ -2272,6 +2332,7 @@ class NonkycExchange(ExchangePyBase):
         self._reported_executions = {order_id: quantity for order_id, quantity in self._reported_executions.items()
                                      if order_id in fillable_orders}
         self._misses = {order_id: misses for order_id, misses in self._misses.items() if order_id in fillable_orders}
+        self._accepted_cancellations.intersection_update(fillable_orders)
         for order in fillable_orders.values():
             # NKC-1(c): never key the fill map under the "UNKNOWN" placement sentinel — a real trade's orderid can never
             # match it. The status poll asks for such an order by its client order id, and gets its trades with it.

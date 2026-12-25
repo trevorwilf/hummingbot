@@ -24,6 +24,7 @@ from hummingbot.client.config.client_config_map import ClientConfigMap
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS
 from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
 from hummingbot.core.clock import Clock, ClockMode
+from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.event.event_forwarder import EventForwarder
@@ -106,7 +107,7 @@ class _CancellingTestCase(_UnknownOrdersTestCase):
     async def cancel_all(self, timeout_seconds=10):
         """The results in the order in which they come."""
         self.ex._poll_notifier.clear()
-        results = [tuple(result) for result in await self.ex.cancel_all(timeout_seconds)]
+        results = [(result.order_id, result.success) for result in await self.ex.cancel_all(timeout_seconds)]
         await self.let_the_tracker_finish()
         return results
 
@@ -357,6 +358,57 @@ class TestCancelAll(_CancellingTestCase):
         self.assertEqual(["c-3"], [event.order_id for event in self.completed.event_log])
         self.assertEqual({"c-2", "c-4", "c-6"}, set(self.ex.in_flight_orders))
 
+    async def test_it_says_which_cancellations_were_accepted(self):
+        # HB-8.1: it says so of an order that is not confirmed as cancelled. The first two are cancelled twice, as when
+        # the bot stops: the strategy has done it before. The first request can be why the second one is refused.
+        self.track_with_status(1, "Active")
+        self.track_with_status(2, "Active")
+        self.track_with_status(3, "Cancelled")
+        self.exchange.cancel_answers["EX-2"] = REFUSES_IT[0]
+        for client_id in ("c-1", "c-2"):
+            self.assertIsNone(await self.cancel(client_id))
+        self.exchange.cancel_answers["EX-1"] = NOT_FOUND
+
+        self.assertEqual(
+            [CancellationResult("c-1", False, accepted=True), CancellationResult("c-2", False),
+             CancellationResult("c-3", True)],
+            await self.ex.cancel_all(10))
+        await self.let_the_tracker_finish()
+        self.assertEqual({"c-1", "c-3"}, self.ex._accepted_cancellations)
+
+        # It is forgotten with the order.
+        self.set_order_status("Cancelled", "0")
+        await self.look()
+        self.assert_cancelled_once("c-1", "c-3")
+        self.ex._order_tracker._cached_orders.clear()
+        await self.look(after=120)
+        self.assertEqual(set(), self.ex._accepted_cancellations)
+
+    async def test_the_answer_names_an_exchange_id_that_only_the_status_connects_with_the_order(self):
+        # HB-8.1: the order is cancelled by its client order ID, and is still active when it is asked for.
+        for answer, is_accepted in (
+                (NAMES_THE_ORDER[0], True), (DOES_NOT_NAME_IT[0], False), (REFUSES_IT[0], False)):
+            with self.subTest(answer=answer):
+                self.start_over()
+                order = self.track(exchange_id=UNKNOWN, amount="10")
+                self.set_order_status("Active", "0")
+                self.exchange.cancel_answers["c-1"] = answer
+
+                self.assertEqual(
+                    [CancellationResult("c-1", False, accepted=is_accepted)], await self.ex.cancel_all(10))
+
+                await self.let_the_tracker_finish()
+                self.assertEqual(("EX-1", ["c-1"]), (order.exchange_order_id, self.exchange.cancels))
+                self.assert_waits()
+
+    async def test_the_time_runs_out_after_a_cancellation_was_accepted(self):
+        # HB-8.1: the exchange has accepted it, and does not answer the question what became of the order.
+        self.track_with_status(1, "Active")
+        self.exchange.before_order_answer = lambda: asyncio.sleep(30)
+        self.assertEqual([CancellationResult("c-1", False, accepted=True)], await self.ex.cancel_all(0.1))
+        self.assertEqual((["EX-1"], ["EX-1"]), (self.exchange.cancels, self.exchange.order_requests))
+        self.assert_waits()
+
     async def test_an_order_that_is_nearly_or_completely_filled_is_not_left_out(self):
         # InFlightOrder.is_done is true for both. Of the first one a whole quantity step is left, which still trades. Of
         # the second one nothing is left, but the exchange has not said yet that it has ended.
@@ -489,6 +541,24 @@ class TestTheOrphanMode(_CancellingTestCase):
                 self.assert_cancelled_once("c-1")
                 self.assertEqual(["OrderFilledEvent", "OrderCancelledEvent"], self.event_order)
                 self.assert_waits("c-2")
+
+    async def test_the_answer_for_a_market_is_no_acceptance_for_an_order_that_can_arrive_later(self):
+        # HB-8.1: nobody knows whether the exchange had the second order when it cancelled the market. It had the third
+        # one, whose exchange ID the bot does not know either, because the list of the active orders has it.
+        self.track_with_status(1, "Active")
+        self.track("c-2", None, amount="10")
+        self.track("c-3", UNKNOWN, amount="10")
+        for number in (2, 3):
+            self.set_order_status("Active", "0", client_id=f"c-{number}", exchange_id=f"EX-{number}")
+        self.exchange.active_orders = [self.entry("c-3", "EX-3")]
+
+        results = await self.ex.cancel_all(10)
+
+        await self.let_the_tracker_finish()
+        self.assertEqual(
+            [CancellationResult("c-1", False, accepted=True), CancellationResult("c-2", False),
+             CancellationResult("c-3", False, accepted=True)], results)
+        self.assertEqual(([SYMBOL], []), (self.exchange.symbol_cancels, self.exchange.cancels))
 
     async def test_a_market_that_is_not_cancelled(self):
         for answer in (http_error(500, path=CONSTANTS.CANCEL_ALL_ORDERS_PATH_URL), error_answer(500)):
@@ -651,6 +721,9 @@ class TestTheStopOfTheBot(_CancellingTestCase):
             patcher = patch(target)
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.create_core()
+
+    def create_core(self):
         with patch("hummingbot.core.gateway.gateway_http_client.GatewayHttpClient.start_monitor"):
             self.core = TradingCore(ClientConfigMap(), Path("no_scripts"))
         self.core._gateway_monitor = None
@@ -707,9 +780,77 @@ class TestTheStopOfTheBot(_CancellingTestCase):
         record = await self.stop_the_bot()
 
         self.assertEqual(
-            [{"connector": "nonkyc", "order_id": "c-2", "reason": "failed"}], record.cancel_failures)
+            [{"connector": "nonkyc", "order_id": "c-2", "reason": "not confirmed"}], record.cancel_failures)
         self.assertEqual([{"connector": "nonkyc", "order_id": "c-2"}], record.in_flight_orders)
         self.assert_cancelled_once("c-1")
+
+    async def test_the_reason_why_an_order_stays_open(self):
+        for is_orphan_mode, answer, reason in (
+                (False, NAMES_THE_ORDER[0], "not confirmed"), (False, REFUSES_IT[0], "failed"),
+                (False, NOT_FOUND, "failed"), (False, asyncio.TimeoutError(), "failed"),
+                (True, [], "not confirmed"), (True, {"success": True}, "not confirmed"),
+                (True, error_answer(500), "failed"), (True, {"success": False}, "failed"),
+                (True, {"code": 500, "message": "Some text"}, "failed")):
+            with self.subTest(is_orphan_mode=is_orphan_mode, answer=answer):
+                self.start_over()
+                self.create_core()
+                self.core.CANCEL_CONFIRMATION_TIMEOUT = 0.1
+                self.ex._cancel_exchange_orphans = is_orphan_mode
+                self.track_with_status(1, "Active")
+                if is_orphan_mode:
+                    self.exchange.symbol_answers[SYMBOL] = answer
+                    self.exchange.cancel_answers["EX-1"] = NOT_FOUND  # what comes after a failure for the whole market
+                else:
+                    self.exchange.cancel_answers["EX-1"] = answer
+
+                record = await self.stop_the_bot()
+
+                self.assertEqual(
+                    [{"connector": "nonkyc", "order_id": "c-1", "reason": reason}], record.cancel_failures)
+                self.assertEqual([{"connector": "nonkyc", "order_id": "c-1"}], record.in_flight_orders)
+
+    async def test_the_reason_if_the_time_runs_out_after_a_cancellation_was_accepted(self):
+        self.core.KILL_TIMEOUT = 0.1
+        self.core.CANCEL_CONFIRMATION_TIMEOUT = 0.5
+        self.track_with_status(1, "Active")
+        self.exchange.before_order_answer = lambda: asyncio.sleep(30)
+
+        record = await self.stop_the_bot()
+
+        self.assertEqual(
+            [{"connector": "nonkyc", "order_id": "c-1", "reason": "not confirmed"}], record.cancel_failures)
+
+    async def test_the_cancellation_of_the_strategy_is_answered_after_the_one_of_the_stop(self):
+        # HB-8.1: the exchange refuses the second one. When it accepts the first one, cancel_all has returned already.
+        self.core.CANCEL_CONFIRMATION_TIMEOUT = 0.5
+        self.track_with_status(1, "Active")
+        is_sweep_answered = asyncio.Event()
+
+        async def answer(order_id):
+            if len(self.exchange.cancels) == 1:
+                await is_sweep_answered.wait()
+                self.exchange.cancel_answers[order_id] = NAMES_THE_ORDER[0]
+            else:
+                self.exchange.cancel_answers[order_id] = NOT_FOUND
+
+        self.exchange.on_cancel = answer
+        self.ex.cancel(PAIR, "c-1")
+        await self.let_the_tracker_finish()
+        self.assertEqual(["EX-1"], self.exchange.cancels)
+        cancel_all, results = self.ex.cancel_all, []
+
+        async def noted_cancel_all(timeout_seconds):
+            results.extend(await cancel_all(timeout_seconds))
+            is_sweep_answered.set()
+            return results
+
+        with patch.object(self.ex, "cancel_all", noted_cancel_all):
+            record = await self.stop_the_bot()
+
+        self.assertEqual([CancellationResult("c-1", False)], results)
+        self.assertEqual(["EX-1", "EX-1"], self.exchange.cancels)
+        self.assertEqual(
+            [{"connector": "nonkyc", "order_id": "c-1", "reason": "not confirmed"}], record.cancel_failures)
 
     async def test_a_stop_while_it_is_not_known_what_an_interruption_has_missed(self):
         # HB-5.4: the connector goes on asking until it knows, but not after it was stopped. The orders are cancelled.

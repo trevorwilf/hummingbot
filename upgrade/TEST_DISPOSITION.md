@@ -240,6 +240,12 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - A part that fails is asked for again after 2, 4, 8, 16 and then every 30 seconds; the other one is not. One attempt takes 30 seconds at most. The log has a warning for each failure, and after a minute an error with what is missing. Without a connection the stream reports an interruption every few seconds. That sends no additional requests and does not shorten the pauses. If the stream is interrupted during an attempt, the next one follows at once, but only the first time. After that it counts as a failure, with the pauses and the error.
   - While the network of the connector is stopped nothing is asked for. A start goes on with what is not settled.
 
+- What HB-8.1 settled where the connector, the recorder and the stop meet:
+  - A creation can wait for the rate limit after the connector has let it through. If the user stream is interrupted during that wait, or a balance answer turns out to be incomplete, it is not sent any more. It fails as one that was never sent, and what it held is given back. Cancellations and requests that read something are sent as before.
+  - The record of a stop says "not confirmed" of an order whose cancellation the exchange has accepted and that is still open, and "failed" only if no cancellation of it was accepted. `cancel_all` says so in the optional field `accepted` of `CancellationResult`. A cancellation that was accepted earlier, for example the one of the strategy, counts too, also if its answer comes only while the stop waits for the end of the orders. The stop reads `accepted_cancellations` of the connector for that; a connector without it loses nothing. In the orphan mode an answer for the market that is no refusal counts for the orders of the bot in it that the exchange certainly had before: those with a known exchange ID and those in the list of active orders. An order that arrives after the market was cancelled was not cancelled with it. As before, it gets no cancellation of its own, and neither does an order whose market was refused without an `error` in the answer.
+  - The recorder no longer writes the placeholder `UNKNOWN` as an exchange order ID, and gives no connector an order by it. The ID stays empty until the next event of that order (a fill, or its end), which brings the real one or takes it from the order that the connector tracks. While an order is only active there is no such event, so its row stays without the ID until then. A row of an older build with the placeholder is completed in the same way, also by a fill that is recorded already. The event `order_submit_requested` of the NonKYC connector has no ID either then. The recorder is the same for all connectors, so this holds for those that use the same placeholder, too.
+  - After a reconnect the warning about orders that nobody tracks compares by both IDs, and leaves out orders that have ended a moment ago. It looks again after the questions about single orders. If an attempt fails with an error or runs out of time before that, the warning comes with the next one.
+
 ### Known weaknesses of the NonKYC connector, left as they are
 
 - HB-6.3, closed by the operator after its sixth fix round (45 of 46 points verified). What is left in the tools for the switch:
@@ -289,7 +295,7 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 - The connector sends at most 50 creations and cancels in 10 seconds. With more than about 100 open orders, not every cancel can be sent in the 20 seconds that a stop has. The rest is reported as failed and stays in the record of the stop.
 - Two faults, a cancel request without an answer and an exchange that still lists the order as active a moment later although it has got the request: the order stays open, and the next cancel or poll finds the end.
 - A row with a wrong trade ID that no order has yet cannot be noticed. The fill is recorded under that ID, and if the ID belongs to a later trade of another order, that trade is set aside or skipped as already recorded. The other order then stays open, with the warning. A wrong ID of a trade from before the last 5000 is noticed only while its order is tracked, or if the row is for an order that is not.
-- Two faults, a wrong exchange ID in a message that comes before the answer to the creation, and a restart: the recorder has stored the wrong ID, or `UNKNOWN`, with the order (`Order.exchange_order_id` is written once) and hands it back at the start. For an order that has finished by then, a late trade is not recovered, and a trade of the order that really has that ID would be recorded for it. The file belongs to HB-4 at the moment.
+- Two faults, a wrong exchange ID in a message that comes before the answer to the creation, and a restart: the recorder has stored the wrong ID with the order (`Order.exchange_order_id` is written once, only the placeholder `UNKNOWN` is replaced since HB-8.1) and hands it back at the start. For an order that has finished by then, a late trade is not recovered, and a trade of the order that really has that ID would be recorded for it. The file belongs to HB-4 at the moment.
 - At a start, `MarketsRecorder` gives the connector the exchange IDs of the 2000 oldest orders of the configuration and not of the newest (`get_orders_for_config_and_market` sorts by creation time, upwards). A fill of a newer order that is not in the saved tracking state either looks like one of somebody else and is not recovered. An unfinished order is in that state from its creation event on. The file belongs to HB-4 at the moment.
 
 ### Known weaknesses of the position executor, left as they are
@@ -849,6 +855,16 @@ New tests: `client/test_lighter_is_optional.py`, `model/test_sql_connection_mana
 `test_a_long_answer_is_read_whole` in `core/web_assistant/connections/test_rest_connection.py`, all below
 `test/hummingbot/`; the version limits in `test/stack_files/test_dependency_limits.py`, because the gate runs that folder
 and only collects `test/upgrade`; one of the Dockerfile in `test/stack_files/test_owner_scripts.py`.
+
+### Changed by the brief's HB-8.1, where the connector, the recorder and the stop meet (0 cleared)
+
+- `test_nonkyc_cancelling.py::TestTheStopOfTheBot::test_an_order_that_stays_open`, a test of HB-5.3, expects the reason
+  "not confirmed" for a cancellation that the exchange has accepted. It had the reason "failed", which was the fault.
+
+The helper `cancel_all` of that file compares the order and the success of each result by name, because a result has one
+more field. New tests are in the same file, in `test_nonkyc_limits.py`, `test_nonkyc_reconnect.py` and
+`test_nonkyc_unknown_orders.py`, in `test/hummingbot/connector/test_markets_recorder_exchange_order_id.py`, and one case in
+`test/hummingbot/core/test_trading_core_stop.py`.
 
 
 ## HB-7, after the switch: open findings in executors the ladders do not use

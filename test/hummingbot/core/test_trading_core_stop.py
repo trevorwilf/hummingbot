@@ -133,6 +133,11 @@ class StandInConnector(PubSub):
         return [CancellationResult(order_id, True) for order_id in order_ids]
 
     @staticmethod
+    async def accept_without_a_confirmation(order_ids):
+        """A connector that calls only a confirmed cancellation a success, like NonKYC."""
+        return [CancellationResult(order_id, False, accepted=True) for order_id in order_ids]
+
+    @staticmethod
     async def refuse(order_ids):
         return [CancellationResult(order_id, False) for order_id in order_ids]
 
@@ -783,6 +788,7 @@ class TradingCoreStopTests(IsolatedAsyncioWrapperTestCase):
         for on_cancel, reason, errors in (
                 (StandInConnector.refuse, "failed", []),
                 (StandInConnector.accept, "not confirmed", []),
+                (StandInConnector.accept_without_a_confirmation, "not confirmed", []),
                 (StandInConnector.hang, "failed", ["Cancelling the orders on nonkyc: TimeoutError()"]),
                 (StandInConnector.fail, "failed", ["Cancelling the orders on nonkyc: OSError('no connection')"]),
         ):
