@@ -82,9 +82,9 @@ class OrderOrigin(NamedTuple):
     controller_id: Optional[str]
     executor_id: Optional[str]
     # The trades that the other orders of this executor had in the run that has placed them, each with its amount in base
-    # and in quote, and with its fee in quote, or None if that is not available. The columns cut an amount, a price and a
-    # fee to six decimals.
-    other_fills: Tuple[Tuple[Decimal, Decimal, Optional[Decimal]], ...]
+    # and in quote, and with its fee, or None if that cannot be read. The columns cut an amount and a price to six
+    # decimals. The fee has all of them.
+    other_fills: Tuple[Tuple[Decimal, Decimal, Optional[TradeFeeBase]], ...]
     # The trades of this order that were recorded in a later run than that
     later_trade_ids: Set[str]
     # An executor is stored when it is archived, and when the bot stops. One whose run was killed is not.
@@ -563,13 +563,13 @@ class MarketsRecorder:
             other_fills, later_trade_ids = [], set()
             trades = session.query(
                 TradeFill.order_id, TradeFill.exchange_trade_id, TradeFill.amount, TradeFill.price,
-                TradeFill.trade_fee_in_quote, TradeFill.bot_run_id
+                TradeFill.trade_fee, TradeFill.bot_run_id
             ).join(Order, TradeFill.order_id == Order.id).filter(Order.executor_id == executor_id)
             for trade_order_id, trade_id, amount, price, fee, bot_run_id in trades:
                 # A trade without a run counts as one of the run that has placed the order
                 is_later = bot_run_id is not None and bot_run_id != run_id
                 if trade_order_id != order_id and not is_later:
-                    other_fills.append((amount, amount * price, fee))
+                    other_fills.append((amount, amount * price, self._read_fee(fee)))
                 elif trade_order_id == order_id and is_later:
                     later_trade_ids.add(trade_id)
             executor = session.query(Executors.id).filter(Executors.id == executor_id).first()
@@ -582,6 +582,14 @@ class MarketsRecorder:
                 next_run_started = None if started_ts_ms is None else started_ts_ms / 1e3
             return OrderOrigin(controller_id, executor_id, tuple(other_fills), later_trade_ids,
                                executor is not None, next_run_started)
+
+    @staticmethod
+    def _read_fee(fee: Any) -> Optional[TradeFeeBase]:
+        """The fee in the row of a trade, or None if it cannot be read. The other trades can be used all the same."""
+        try:
+            return TradeFeeBase.from_json(fee)
+        except Exception:
+            return None
 
     def get_recorded_fees(self, order_id: str) -> Dict[str, Optional[Decimal]]:
         """Returns the fee in quote of each trade of an order, by trade ID, as it was converted when the trade was

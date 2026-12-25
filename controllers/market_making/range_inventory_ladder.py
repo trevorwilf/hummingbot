@@ -2942,7 +2942,8 @@ class RangeInventoryLadderController(ControllerBase):
     def _entry_of_order(self, order: InFlightOrder, origin) -> Dict[str, Any]:
         """What a stop would have written of an order of a run that was killed (see OrderOrigin). If it cannot be
         told which of its trades the ledger has, there are no trade_ids, as in an entry of an earlier fund, and
-        is_booking_unknown says why. A build that does not know that name reads the entry all the same."""
+        is_booking_unknown says why. can_lack_trades is about the whole executor (see _can_lack_trades). A build that
+        does not know these names reads the entry all the same."""
         booked = (self._state.get("booked_fill_progress") or {}).get(origin.executor_id)
         trade_ids = self._trades_in_the_ledger(order, origin, booked)
         fills = [fill for trade_id, fill in order.order_fills.items() if trade_ids is None or trade_id in trade_ids]
@@ -2953,8 +2954,21 @@ class RangeInventoryLadderController(ControllerBase):
             "filled_base": str(sum((fill.fill_base_amount for fill in fills), Decimal("0"))),
             "filled_quote": str(sum((fill.fill_quote_amount for fill in fills), Decimal("0"))),
             **({"is_booking_unknown": True} if trade_ids is None else {"trade_ids": trade_ids}),
+            **({"can_lack_trades": True} if self._can_lack_trades(origin, booked, trade_ids) else {}),
             **{f"booked_{key}": str((booked or {}).get(key, "0")) for key in ("base", "quote", "fees")},
         }
+
+    def _has_another_entry(self, executor_id: str) -> bool:
+        return any(entry["executor_id"] == executor_id for entry in self._earlier_orders.values())
+
+    def _can_lack_trades(self, origin, booked: Optional[Dict[str, str]], trade_ids: Optional[List[str]]) -> bool:
+        """Whether the ledger can lack trades of the orders that the executor had before this one. The stop has to say
+        so even if this order itself never fills. That is so if its progress does not add up. It is also so if nothing
+        was booked of the executor, but the database has trades of those orders. An executor that was archived had all
+        of its trades booked before that, so nothing is wrong if only its progress is gone."""
+        if booked is None:
+            return trade_ids is not None and bool(origin.other_fills)
+        return trade_ids is None and not self._has_another_entry(origin.executor_id)
 
     def _trades_in_the_ledger(self, order: InFlightOrder, origin,
                               booked: Optional[Dict[str, str]]) -> Optional[List[str]]:
@@ -2964,8 +2978,11 @@ class RangeInventoryLadderController(ControllerBase):
 
         If the executor had other orders before, the progress need not be a sum of trades: while the bot runs, it is
         the largest amount that any of the orders had, in base, in quote and in fees, each for itself. Then all three
-        have to come out even together with the trades of those orders, which only the database has."""
-        if any(entry["executor_id"] == origin.executor_id for entry in self._earlier_orders.values()):
+        have to come out even together with the trades of those orders, which only the database has.
+
+        All of these numbers are exact, so even means equal. A difference that is small beside the whole can be a
+        trade."""
+        if self._has_another_entry(origin.executor_id):
             return None  # the final booking adds the fills of one order to the progress of an executor
         if booked is None:
             # Either nothing was booked, or the progress was dropped: that of an executor that was archived, and that
@@ -2980,26 +2997,38 @@ class RangeInventoryLadderController(ControllerBase):
         booked_base, booked_quote, booked_fees = (self._d(booked.get(key)) for key in ("base", "quote", "fees"))
         base = sum((amount for amount, _, _ in origin.other_fills), Decimal("0"))
         quote = sum((amount for _, amount, _ in origin.other_fills), Decimal("0"))
-        tolerance = booked_base * Decimal("1e-12")
         trade_ids = []
         for trade_id, fill in order.order_fills.items():
-            if booked_base - base <= tolerance:
+            if base >= booked_base:
                 break
             if trade_id in origin.later_trade_ids:
                 return None
             trade_ids.append(trade_id)
             base += fill.fill_base_amount
             quote += fill.fill_quote_amount
-        if abs(base - booked_base) > tolerance or abs(quote - booked_quote) > booked_quote * Decimal("1e-9"):
+        if base != booked_base or quote != booked_quote:
             return None
         if origin.other_fills:
-            recorded_fees = self._recorded_fees(order.client_order_id) if trade_ids else {}
             fees = [fee for _, _, fee in origin.other_fills]
-            fees.extend(recorded_fees.get(trade_id) for trade_id in trade_ids)
-            # The column cuts every fee to a millionth
-            if None in fees or abs(sum(fees) - booked_fees) > len(fees) * Decimal("1e-6"):
+            fees.extend(order.order_fills[trade_id].fee for trade_id in trade_ids)
+            if self._sum_of_charges(fees, order.quote_asset) != booked_fees:
                 return None
         return trade_ids
+
+    @staticmethod
+    def _sum_of_charges(fees, asset: str) -> Optional[Decimal]:
+        """What the exchange has charged in this asset, or None if a fee cannot be read or is not a plain amount of it.
+        Such a fee was converted when the ladder booked it, and nobody can tell afterwards at which rate."""
+        total = Decimal("0")
+        for fee in fees:
+            if fee is None or fee.percent != 0:
+                return None
+            for charge in fee.flat_fees:
+                if charge.token == asset:
+                    total += charge.amount
+                elif charge.amount != 0:
+                    return None
+        return total
 
     def _is_state_older_than(self, run_started: Optional[float]) -> bool:
         """Whether the run that has written the state last began before the given one. Its owner file says so."""
@@ -5553,6 +5582,12 @@ class RangeInventoryLadderController(ControllerBase):
                     failures.append(f"it cannot be told how much of these orders is in the ledger, so what they have "
                                     f"filled is not booked: {', '.join(not_booked)}")
                     self.logger().error(f"{self.config.id}: {failures[-1]}")
+                uneven = [order_id for order_id, entry in self._earlier_orders.items()
+                          if entry.get("can_lack_trades") and order_id not in not_booked] if is_final else []
+                if uneven:
+                    failures.append(f"the ledger can lack trades of the orders that the executors of these orders had "
+                                    f"before, because the sums do not come out even: {', '.join(uneven)}")
+                    self.logger().error(f"{self.config.id}: {failures[-1]}")
         except Exception as e:
             self.logger().error(
                 f"{self.config.id}: stop-path final booking pass failed", exc_info=True
@@ -5771,7 +5806,8 @@ class RangeInventoryLadderController(ControllerBase):
         if not self._earlier_orders:
             return {}
         return {"unresolved_orders": [
-            {key: value for key, value in entry.items() if key not in ("trade_ids", "is_booking_unknown")}
+            {key: value for key, value in entry.items()
+             if key not in ("trade_ids", "is_booking_unknown", "can_lack_trades")}
             for entry in self._earlier_orders.values()]}
 
     def _maybe_reseed_fund(self, reference_price: Decimal):

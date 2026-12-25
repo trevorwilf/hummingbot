@@ -21,7 +21,7 @@ from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS
 from hummingbot.connector.markets_recorder import OrderOrigin
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
-from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TradeFeeBase
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount, TradeFeeBase
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
@@ -406,6 +406,61 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         self.assert_in_the_database(["t-1", "t-2", "t-3"])
         await self.assert_that_another_run_changes_nothing("first.yml", "2", "279.96")
 
+    async def test_an_order_was_replaced_before_the_ladder_had_all_of_it(self):
+        """Of the 2 XMR of the first order, the ladder has booked one when the run is killed. The second order never
+        fills. The stop has to say all the same that the ledger lacks something."""
+        await self.start_ladder("first.yml", usdt="1000", xmr="0")
+        first = await self.place_the_order()
+        self.fill(first, "t-1", "1", status="Active", executed="1")
+        await self.status_cycle()
+        await self.a_cycle()
+        self.fill(first, "t-2", "1", status="Active", executed="2")
+        await self.status_cycle()
+        second = await self.replace_the_order(first, "2")
+        self.assert_ledger("1", "289.98")
+        await self.kill()
+        self.advance(HOUR)
+        self.set_order_status("Cancelled", "0", client_id=second, exchange_id="EX-2", amount="8")
+
+        await self.start_ladder("first.yml", usdt="979.96", xmr="2")
+        entry, = self.state()["unresolved_orders"]
+        self.assertEqual((second, True, True, False), (
+            entry["order_id"], entry["is_booking_unknown"], entry["can_lack_trades"], "trade_ids" in entry))
+        await self.status_cycle()
+        booking = await self.stop_without_booking(second)
+
+        self.assertEqual([], booking["unresolved_orders"])
+        self.assert_ledger("1", "289.98")
+        self.assert_in_the_database(["t-1", "t-2"])
+        await self.assert_that_another_run_changes_nothing("first.yml", "1", "289.98")
+
+    async def test_an_order_was_replaced_before_the_ladder_had_anything_of_it(self):
+        """The ladder has booked nothing of the executor. So what the second order fills is new and gets booked, but the
+        trade of the first one is in the database only, and the stop says so."""
+        await self.start_ladder("first.yml", usdt="1000", xmr="0")
+        first = await self.place_the_order()
+        self.fill(first, "t-1", "1", status="Active", executed="1")
+        await self.status_cycle()
+        second = await self.replace_the_order(first, "1")
+        await self.kill()
+        self.assert_ledger("0", "300")
+        self.advance(HOUR)
+        self.fill(second, "t-2", "9", executed="9", exchange_id="EX-2", amount="9")
+
+        await self.start_ladder("first.yml", usdt="899.96", xmr="10")
+        entry, = self.state()["unresolved_orders"]
+        self.assertEqual((second, [], True), (entry["order_id"], entry["trade_ids"], entry["can_lack_trades"]))
+        await self.status_cycle()
+        self.assert_recorded_once(["t-2"])
+        booking = (await self.stop_ladder())["bookings"]["ladder"]
+
+        self.assertEqual(("failed", []), (booking["result"], booking["unresolved_orders"]))
+        self.assertIn(f"can lack trades of the orders that the executors of these orders had before, because the sums "
+                      f"do not come out even: {second}", booking["reason"])
+        self.assert_ledger("9", "209.98")
+        self.assert_in_the_database(["t-1"], ["t-2"])
+        await self.assert_that_another_run_changes_nothing("first.yml", "9", "209.98")
+
     async def book_a_fee_in_another_asset(self, usdt, **rate_at_the_fill):
         """The fee of the trade is 0.01 SOL. The run is killed before the ladder has booked it, and when the next one
         does, the rate is 5 USDT. Returns the booking."""
@@ -588,27 +643,33 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         self.assert_ledger("4", "259.98")
 
 
+def a_fee(amount, token="USDT", percent="0"):
+    return AddedToCostTradeFee(percent=Decimal(percent), flat_fees=[TokenAmount(token, Decimal(amount))])
+
+
 class TestWhichTradesTheLedgerHas(TestCase):
     """An order with trades of 2, 3 and 5 XMR at a price of 10, and what was booked of its executor."""
 
     def trades_in_the_ledger(self, booked, others=(), later=(), is_stored=False, next_run_started=None, entries=(),
-                             fee="0.02", is_exact=True):
-        """`booked` has the base, the quote and the fees. `others` are the trades of the other orders of the executor,
-        each with its amount and its price. `fee` is what the database has as the fee of every trade."""
-        fee = None if fee is None else Decimal(fee)
+                             trades=(("2", "10"), ("3", "10"), ("5", "10")), fee=a_fee("0.02"),
+                             other_fee=a_fee("0.02"), is_exact=True):
+        """`booked` has the base, the quote and the fees. `trades` are those of the order, and `others` those of the
+        other orders of the executor, each with its amount and its price. `fee` is that of each trade of the order, and
+        `other_fee` what the database has as the fee of each of the others."""
         order = InFlightOrder(
             client_order_id="c-1", exchange_order_id="EX-1", trading_pair=PAIR, order_type=OrderType.LIMIT,
-            trade_type=TradeType.BUY, amount=Decimal("20"), price=Decimal("10"), creation_timestamp=1)
-        for number, amount in enumerate(("2", "3", "5"), start=1):
+            trade_type=TradeType.BUY, amount=Decimal("3000000"), price=Decimal("10"), creation_timestamp=1)
+        for number, (amount, price) in enumerate(trades, start=1):
             order.update_with_trade_update(TradeUpdate(
                 trade_id=f"t-{number}", client_order_id="c-1", exchange_order_id="EX-1", trading_pair=PAIR,
-                fill_timestamp=number, fill_price=Decimal("10"), fill_base_amount=Decimal(amount),
-                fill_quote_amount=Decimal(amount) * 10, fee=AddedToCostTradeFee()))
+                fill_timestamp=number, fill_price=Decimal(price), fill_base_amount=Decimal(amount),
+                fill_quote_amount=Decimal(amount) * Decimal(price), fee=fee))
         ladder = SimpleNamespace(
-            _earlier_orders={entry: {"executor_id": entry} for entry in entries}, _d=RangeInventoryLadderController._d,
-            _is_state_older_than=lambda run_started: run_started is None, _has_exact_records=lambda: is_exact,
-            _recorded_fees=lambda order_id: dict.fromkeys(order.order_fills, fee))
-        other_fills = tuple((Decimal(amount), Decimal(amount) * Decimal(price), fee) for amount, price in others)
+            _d=RangeInventoryLadderController._d, _sum_of_charges=RangeInventoryLadderController._sum_of_charges,
+            _has_another_entry=lambda executor_id: executor_id in entries,
+            _is_state_older_than=lambda run_started: run_started is None, _has_exact_records=lambda: is_exact)
+        other_fills = tuple(
+            (Decimal(amount), Decimal(amount) * Decimal(price), other_fee) for amount, price in others)
         origin = OrderOrigin("ladder", "rung", other_fills, set(later), is_stored, next_run_started)
         progress = None if booked is None else dict(zip(("base", "quote", "fees"), booked))
         return RangeInventoryLadderController._trades_in_the_ledger(ladder, order, origin, progress)
@@ -636,6 +697,7 @@ class TestWhichTradesTheLedgerHas(TestCase):
                 (("5", "50", "0.04"), (("4", "10"),), ()),
                 (("3", "30", "0.04"), (("1", "9"),), ()),  # only the amount in base comes out even
                 (("3", "29", "0.02"), (("1", "9"),), ()),  # only the fees do not
+                (("3", "29", "0.040001"), (("1", "9"),), ()),
                 (("5", "50", "0.04"), (), ("t-2",))):  # the run that has booked it did not have this trade
             with self.subTest(booked=booked, others=others, later=later):
                 self.assertIsNone(self.trades_in_the_ledger(booked, others, later))
@@ -644,14 +706,39 @@ class TestWhichTradesTheLedgerHas(TestCase):
         """The others have 2 XMR in 200 trades, and 0.0002 XMR more are booked. That is not nothing in this market."""
         self.assertIsNone(self.trades_in_the_ledger(("2.0002", "20.002", "4"), (("0.01", "10"),) * 200))
 
+    def test_a_large_order_hides_no_small_trade(self):
+        """The smallest amounts of a market can be a very small part of what is booked."""
+        trades = (("2000000", "10"), ("0.000002", "10"))
+        self.assertEqual(
+            ["t-1"], self.trades_in_the_ledger(("2000000", "20000000", "0.02"), trades=trades))
+        self.assertEqual(
+            ["t-1", "t-2"], self.trades_in_the_ledger(("2000000.000002", "20000000.00002", "0.04"), trades=trades))
+
+    def test_a_large_order_hides_no_small_difference_in_quote(self):
+        """The two trades of the order are booked, 200000 XMR for 200000 USDT. The first one makes as much XMR together
+        with the trade of the order before, but it is 0.0002 USDT less."""
+        others, trades = (("0.2", "0.999"),), (("199999.8", "1"), ("0.2", "1"))
+        self.assertIsNone(self.trades_in_the_ledger(("200000", "200000", "0.04"), others, trades=trades))
+        self.assertEqual(
+            ["t-1"], self.trades_in_the_ledger(("200000", "199999.9998", "0.04"), others, trades=trades))
+
     def test_the_database_must_have_all_of_the_other_orders(self):
         others = (("3", "10"),)
-        for changes in ({"is_exact": False}, {"fee": None}):  # it has cut something off, or a fee is not available
+        for changes in (
+                {"is_exact": False},  # it has cut something off
+                {"other_fee": None},  # it cannot be read
+                {"other_fee": a_fee("0.02", token="SOL")},
+                {"other_fee": a_fee("0.02", percent="0.001")}):
             with self.subTest(**changes):
                 self.assertIsNone(self.trades_in_the_ledger(("5", "50", "0.04"), others, **changes))
                 self.assertIsNone(self.trades_in_the_ledger(("3", "30", "0.02"), others, **changes))
                 # An executor with one order needs nothing from there
                 self.assertEqual(["t-1"], self.trades_in_the_ledger(("2", "20", "0.02"), **changes))
+
+    def test_a_fee_in_another_asset_can_only_be_compared_if_there_is_one_order(self):
+        fee = a_fee("0.01", token="SOL")
+        self.assertIsNone(self.trades_in_the_ledger(("5", "50", "0.04"), (("3", "10"),), fee=fee))
+        self.assertEqual(["t-1"], self.trades_in_the_ledger(("2", "20", "0.02"), fee=fee))
 
     def test_there_is_no_sum(self):
         all_trades = ("t-1", "t-2", "t-3")
@@ -664,6 +751,28 @@ class TestWhichTradesTheLedgerHas(TestCase):
                 (None, {"next_run_started": 5.0, "later": all_trades})):
             with self.subTest(**arguments):
                 self.assertEqual(expected, self.trades_in_the_ledger(None, **arguments))
+
+    def test_when_the_ledger_can_lack_trades(self):
+        a_trade = ((Decimal("1"), Decimal("10"), a_fee("0.02")),)
+        booked = {"base": "1", "quote": "10", "fees": "0.02"}
+        for expected, progress, trade_ids, other_fills, entries in (
+                (True, booked, None, a_trade, ()),
+                (True, None, [], a_trade, ()),  # nothing was booked of that trade
+                (False, booked, [], a_trade, ()),  # the sum comes out even
+                (False, None, [], (), ()),
+                (False, None, None, a_trade, ()),  # the executor was archived, so everything was booked before
+                (False, booked, None, a_trade, ("rung",))):  # the entry of its other order has the answer
+            with self.subTest(progress=progress, trade_ids=trade_ids, other_fills=other_fills, entries=entries):
+                ladder = SimpleNamespace(_has_another_entry=lambda executor_id: executor_id in entries)
+                origin = OrderOrigin("ladder", "rung", other_fills, set(), False, None)
+                self.assertIs(expected, RangeInventoryLadderController._can_lack_trades(
+                    ladder, origin, progress, trade_ids))
+
+    def test_a_new_fund_does_not_go_on_from_these_books(self):
+        entry = {"order_id": "c-1", "is_booking_unknown": True, "can_lack_trades": True}
+        ladder = SimpleNamespace(_earlier_orders={"c-1": entry})
+        self.assertEqual(
+            {"unresolved_orders": [{"order_id": "c-1"}]}, RangeInventoryLadderController._without_trade_ids(ladder))
 
     def test_only_one_order_of_an_executor_is_booked(self):
         booked = ("2", "20", "0.02")
