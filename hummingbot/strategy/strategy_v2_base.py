@@ -340,9 +340,14 @@ class StrategyV2Base(StrategyPyBase):
         self._booked_reports: Dict[str, Tuple[List[ExecutorInfo], List[Dict[str, Any]], List[str], Any]] = {}
         self.mqtt_enabled = False
         self._pub: Optional[ETopicPublisher] = None
-        # The last cancellation of each order while it is under way, and when it ended if that was without success
-        self._cancel_requests: Dict[str, asyncio.Future] = {}
-        self._failed_cancels: Dict[str, float] = {}
+        # The last cancellation of each order while it is under way, and when it ended if that was without success, by
+        # connector name and order ID
+        self._cancel_requests: Dict[Tuple[str, str], asyncio.Future] = {}
+        self._failed_cancels: Dict[Tuple[str, str], float] = {}
+        # The connector that the order tracker's note of a cancellation is about, by order ID, and the notes about an
+        # order with the same ID on another one (see _show_tracker_the_cancel_of)
+        self._cancelled_at: Dict[str, str] = {}
+        self._other_cancels: Dict[Tuple[str, str], float] = {}
 
         self.actions_queue = asyncio.Queue()
         self.listen_to_executor_actions_task: asyncio.Task = asyncio.create_task(self.listen_to_executor_actions())
@@ -750,28 +755,33 @@ class StrategyV2Base(StrategyPyBase):
         asks again gets through after a short pause if the last one ended without success and the order is still open.
         For the others, which for example only queue the request, everything goes through cancel_order.
 
+        Two exchanges can use the same order ID. The cancellation on one of them does not hold back that on the other.
+
         :param connector_name: The name of the connector
         :param trading_pair: The market trading pair
         :param order_id: The identifier assigned by the client of the order to be cancelled
         """
         market_pair = self._market_trading_pair_tuple(connector_name, trading_pair)
         connector = market_pair.market
+        self._show_tracker_the_cancel_of(connector_name, order_id)
         if any(getattr(getattr(connector, name, None), "__func__", None) is not getattr(ExchangePyBase, name)
                for name in ("cancel", "_execute_cancel", "_execute_order_cancel")):
             self.cancel_order(market_trading_pair_tuple=market_pair, order_id=order_id)
             return
 
-        if order_id in self._cancel_requests:  # also after the minute in which the order tracker knows of it
+        order_key = (connector_name, order_id)
+        if order_key in self._cancel_requests:  # also after the minute in which the order tracker knows of it
             return
         tracked_cancels = self.order_tracker.in_flight_cancels  # without the orders that have ended
         # Not the time of the clock: at a stop the clock no longer runs for the strategy
         now = time.monotonic()
         self._failed_cancels = {key: ended for key, ended in self._failed_cancels.items()
-                                if key in tracked_cancels or now - ended < self.cancel_retry_pause}
-        if order_id in self._failed_cancels:
-            if now - self._failed_cancels[order_id] < self.cancel_retry_pause:
+                                if key[1] in tracked_cancels or key in self._other_cancels
+                                or now - ended < self.cancel_retry_pause}
+        if order_key in self._failed_cancels:
+            if now - self._failed_cancels[order_key] < self.cancel_retry_pause:
                 return
-            del self._failed_cancels[order_id]
+            del self._failed_cancels[order_key]
             if order_id in connector.in_flight_orders:
                 del tracked_cancels[order_id]
         # From here on the same as cancel_order and ExchangePyBase.cancel, except that the request is kept
@@ -779,18 +789,34 @@ class StrategyV2Base(StrategyPyBase):
             self.log_with_clock(logging.INFO, f"({trading_pair}) Canceling the limit order {order_id}.")
             misses = self._not_found_count(connector, order_id)
             request = safe_ensure_future(connector._execute_cancel(trading_pair, order_id))
-            self._cancel_requests[order_id] = request
-            request.add_done_callback(lambda ended: self._did_end_cancel(connector, order_id, ended, misses))
+            self._cancel_requests[order_key] = request
+            request.add_done_callback(lambda ended: self._did_end_cancel(connector, order_key, ended, misses))
 
-    def _did_end_cancel(self, connector: ExchangePyBase, order_id: str, request: asyncio.Future, misses: int):
+    def _show_tracker_the_cancel_of(self, connector_name: str, order_id: str):
+        """
+        The order tracker knows a cancellation only by the order ID. Before it is asked about an order, take its note
+        about an order with the same ID on another exchange away, and give back the one about this order. As long as
+        an ID is used on one exchange only, this changes nothing.
+        """
+        tracked_cancels = self.order_tracker.in_flight_cancels
+        self._cancelled_at = {key: name for key, name in self._cancelled_at.items() if key in tracked_cancels}
+        noted_for = self._cancelled_at.get(order_id, connector_name)
+        if noted_for != connector_name:
+            self._other_cancels[(noted_for, order_id)] = tracked_cancels.pop(order_id)
+        if (connector_name, order_id) in self._other_cancels:
+            tracked_cancels[order_id] = self._other_cancels.pop((connector_name, order_id))
+        self._cancelled_at[order_id] = connector_name
+
+    def _did_end_cancel(
+            self, connector: ExchangePyBase, order_key: Tuple[str, str], request: asyncio.Future, misses: int):
         """
         Takes note of a cancellation that ended without success. One that found no such order on the exchange does not
         count: the connector gives the order up after a few of these, so they stay a minute apart.
         """
-        del self._cancel_requests[order_id]
+        del self._cancel_requests[order_key]
         if (not request.cancelled() and request.exception() is None and request.result() is None
-                and self._not_found_count(connector, order_id) <= misses):
-            self._failed_cancels[order_id] = time.monotonic()
+                and self._not_found_count(connector, order_key[1]) <= misses):
+            self._failed_cancels[order_key] = time.monotonic()
 
     @staticmethod
     def _not_found_count(connector: ExchangePyBase, order_id: str) -> int:

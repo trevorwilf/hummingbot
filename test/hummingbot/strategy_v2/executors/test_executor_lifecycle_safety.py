@@ -540,6 +540,15 @@ class TestOrchestratorStopPersistence(unittest.TestCase):
         for executor_class in ExecutorOrchestrator._executor_mapping.values():
             executor = MagicMock(spec=executor_class, is_active=False, awaits_late_fills=False)
             executor.config = MagicMock(id=executor_class.__name__)
+            if executor_class in ExecutorOrchestrator._EXECUTORS_ON_TWO_MARKETS:
+                # Its row is made from its orders on each market. A mock of the class does not have them.
+                executor._legs = (([], "binance"), ([], "binance"))
+                executor.buying_market = executor.selling_market = MagicMock(
+                    connector_name="binance", trading_pair="ETH-USDT")
+                executor.maker_connector = executor.taker_connector = "binance"
+                executor.maker_trading_pair = executor.taker_trading_pair = "ETH-USDT"
+                executor.failed_orders = executor._failed_taker_orders = []
+                executor._maker_orders = executor._taker_orders = []
             executors.append(executor)
         self.orchestrator.active_executors["ctrl"] = list(executors)
 

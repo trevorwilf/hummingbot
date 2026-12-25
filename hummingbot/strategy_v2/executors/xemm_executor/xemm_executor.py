@@ -385,6 +385,7 @@ class XEMMExecutor(ExecutorBase):
                 (self._taker_orders, self.taker_connector, self.taker_order_side)):
             tracked = next((order for order in orders if self._is_about(event, market, order, connector_name)), None)
             self._keep_event_fill(event, tracked, side, PositionAction.NIL, connector_name)
+            self._convert_new_fees_at(connector_name, tracked)
 
     def process_order_completed_event(self,
                                       event_tag: int,

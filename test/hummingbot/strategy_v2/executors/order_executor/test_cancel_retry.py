@@ -12,6 +12,10 @@ from test.hummingbot.strategy_v2.executors.order_executor.test_terminal_exposure
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
+from hummingbot.strategy_v2.executors.arbitrage_executor.arbitrage_executor import ArbitrageExecutor
+from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
+from hummingbot.strategy_v2.executors.data_types import ConnectorPair
+from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
 from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy
 from hummingbot.strategy_v2.executors.order_executor.order_executor import OrderExecutor
 from hummingbot.strategy_v2.models.executors import TrackedOrder
@@ -128,3 +132,76 @@ class TestRepeatingACancellation(_CancellingTestCase):
         for _ in range(3):
             await self.ask_again()
         queue.assert_awaited_once()
+
+    def an_order_on_two_exchanges(self):
+        """Both exchanges have an open order, and both orders have the same client order ID."""
+        self.track_with_status(1, "Active")
+        first, first_exchange = self.ex, self.exchange
+        first._api_post = first_exchange.post  # otherwise it posts to the exchange that the test has made last
+        self.start_over()
+        self.track_with_status(1, "Active")
+        self.connectors, self.exchanges = {"nonkyc": first, "other": self.ex}, (first_exchange, self.exchange)
+        with patch("hummingbot.strategy.strategy_v2_base.ExecutorOrchestrator"):
+            self.strategy = StrategyV2Base(self.connectors)
+        self.strategy._set_current_timestamp(NOW)
+        self.strategy.order_tracker._set_current_timestamp(NOW)
+
+    async def cancel_on_both(self, after=0.0):
+        self.seconds += after
+        for connector_name in self.connectors:
+            self.strategy.cancel(connector_name, PAIR, "c-1")
+        await self.finish_the_requests()
+
+    def assert_requests(self, *counts):
+        """How many cancellations each of the two exchanges has got."""
+        self.assertEqual([["EX-1"] * count for count in counts], [exchange.cancels for exchange in self.exchanges])
+
+    async def test_a_stop_cancels_on_both_exchanges_when_their_orders_have_one_id(self):
+        # The tracker of the strategy knows only the order ID. It held the second request back.
+        self.an_order_on_two_exchanges()
+        executor = ArbitrageExecutor(self.strategy, ArbitrageExecutorConfig(
+            id="arbitrage", timestamp=NOW, order_amount=Decimal("10"), min_profitability=Decimal("0.01"),
+            buying_market=ConnectorPair(connector_name="nonkyc", trading_pair=PAIR),
+            selling_market=ConnectorPair(connector_name="other", trading_pair=PAIR)))
+        executor.buy_order.order_id = executor.sell_order.order_id = "c-1"
+        executor.register_events()
+        with patch("hummingbot.strategy_v2.executors.executor_orchestrator.MarketsRecorder"):
+            orchestrator = ExecutorOrchestrator(self.strategy)
+            orchestrator.active_executors["main"] = [executor]
+            await orchestrator.stop()
+        await self.finish_the_requests()
+
+        self.assert_requests(1, 1)
+
+    async def test_each_exchange_has_its_own_pause_for_one_order_id(self):
+        self.an_order_on_two_exchanges()
+        await self.cancel_on_both()
+        await self.cancel_on_both(after=1.0)
+        self.assert_requests(1, 1)
+
+        await self.cancel_on_both(after=1.5)  # neither order has ended
+        self.assert_requests(2, 2)
+
+        # One of them waits for its answer now. That holds back only its own next request.
+        may_answer = asyncio.Event()
+        self.exchanges[0].on_cancel = lambda _: may_answer.wait()
+        await self.cancel_on_both(after=2.5)
+        await self.cancel_on_both(after=2.5)
+        self.assert_requests(3, 4)
+        may_answer.set()
+        await self.finish_the_requests()
+
+    async def test_two_connectors_that_only_queue_a_request_get_one_each_for_one_order_id(self):
+        self.an_order_on_two_exchanges()
+        queues = []
+        for connector in self.connectors.values():
+            connector._execute_order_cancel = AsyncMock(return_value=None)
+            queues.append(connector._execute_order_cancel)
+        for _ in range(3):
+            await self.cancel_on_both(after=5.0)
+        for queue in queues:
+            queue.assert_awaited_once()
+
+        self.strategy.order_tracker._set_current_timestamp(NOW + 61)
+        await self.cancel_on_both()
+        self.assertEqual([2, 2], [queue.await_count for queue in queues])
