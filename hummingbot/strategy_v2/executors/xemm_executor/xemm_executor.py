@@ -124,8 +124,8 @@ class XEMMExecutor(ExecutorBase):
             return  # no more orders; evaluate_max_retries ends the executor, or says why it waits
         if self.status == RunnableStatus.RUNNING:
             prices_ok = await self.update_prices_and_tx_costs()
-            if self.status != RunnableStatus.RUNNING:
-                return  # the maker order has filled while the prices were read
+            if self.status != RunnableStatus.RUNNING or self.is_paused:
+                return  # the maker order has filled, or the executor was stopped, while the prices were read
             if self.maker_order and (self._maker_cancel_timestamp is not None or not self._are_prices_known):
                 self._cancel_maker_order("what the trade would earn is not known")
             elif prices_ok:
@@ -154,8 +154,9 @@ class XEMMExecutor(ExecutorBase):
 
     @property
     def _is_unbalanced(self) -> bool:
-        return (self._has_earlier_maker_fill or self._fell_short(self.maker_order, self.maker_connector)
-                or self._fell_short(self.taker_order, self.taker_connector))
+        amount = self.config.order_amount
+        return (self._has_earlier_maker_fill or self._is_leg_uneven(self._maker_orders, amount, self.maker_connector)
+                or self._is_leg_uneven(self._taker_orders, amount, self.taker_connector))
 
     @property
     def _taker_orders(self) -> List[TrackedOrder]:
@@ -529,12 +530,18 @@ class XEMMExecutor(ExecutorBase):
                      Decimal("0"))
         if self._is_complete(self.config.order_amount, hedged, self.taker_connector, self.taker_trading_pair):
             return
+        # Some connectors make the amount of the quote asset out of this price, and Coinbase looks for no other one
+        price = self._taker_result_price
+        if price is None:
+            price = self.get_price(self.taker_connector, self.taker_trading_pair,
+                                   PriceType.BestAsk if self.taker_order_side == TradeType.BUY else PriceType.BestBid)
         taker_order_id = self.place_order(
             connector_name=self.taker_connector,
             trading_pair=self.taker_trading_pair,
             order_type=OrderType.MARKET,
             side=self.taker_order_side,
-            amount=self.config.order_amount - hedged)
+            amount=self.config.order_amount - hedged,
+            price=price)
         self.taker_order = TrackedOrder(order_id=taker_order_id)
 
     def process_order_canceled_event(self, _, market, event: OrderCancelledEvent):
@@ -584,6 +591,9 @@ class XEMMExecutor(ExecutorBase):
         return custom_info
 
     def early_stop(self, keep_position: bool = False):
+        """A stop that arrives after the executor has ended changes nothing: what it reports is stored and counted."""
+        if self.is_closed:
+            return
         if self.maker_order and self.maker_order.order and self.maker_order.order.is_open:
             self.logger().info(f"Cancelling maker order {self.maker_order.order_id}.")
             self._strategy.cancel(self.maker_connector, self.maker_trading_pair, self.maker_order.order_id)
@@ -635,7 +645,7 @@ class XEMMExecutor(ExecutorBase):
         """
         filled = [order for order in orders if order.executed_amount_base > Decimal("0")]
         return (sum((order.executed_amount_base for order in filled), Decimal("0")),
-                sum((order.executed_amount_base * order.average_executed_price for order in filled), Decimal("0")))
+                sum((order.executed_amount_quote for order in filled), Decimal("0")))  # as the exchange reports it
 
     def _orders_with_all_fills(self) -> Tuple[List[TrackedOrder], List[TrackedOrder]]:
         """Every maker order, and every hedge, each with the fills that only an event reported."""

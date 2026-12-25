@@ -112,8 +112,8 @@ class ArbitrageExecutor(ExecutorBase):
     def get_net_pnl_quote(self) -> Decimal:
         if self.close_type == CloseType.COMPLETED:
             buy_quote_amount, sell_quote_amount = (
-                sum(order.order.executed_amount_base * order.average_executed_price
-                    for order in self._with_all_fills(orders, connector_name) if order.order)
+                sum((order.executed_amount_quote  # what the exchange reports, which can be rounded
+                     for order in self._with_all_fills(orders, connector_name) if order.order), Decimal("0"))
                 for orders, connector_name in self._legs)
             return sell_quote_amount - buy_quote_amount - self.cum_fees_quote
         else:
@@ -178,7 +178,9 @@ class ArbitrageExecutor(ExecutorBase):
                 await self.update_trade_pnl_pct()
                 await self.update_tx_cost()
                 self._current_profitability = (self._trade_pnl_pct * self.order_amount - self._last_tx_cost) / self.order_amount
-                if self._current_profitability > self.min_profitability:
+                # It can have been stopped while the prices and the fees were asked for
+                if self._current_profitability > self.min_profitability and self.status == RunnableStatus.RUNNING \
+                        and not self.is_paused:
                     await self.execute_arbitrage()
             except Exception as e:
                 self.logger().error(f"Error calculating profitability: {e}")
@@ -240,6 +242,9 @@ class ArbitrageExecutor(ExecutorBase):
         return sum((self._executed_base(order, connector_name) for order in orders), Decimal("0"))
 
     def early_stop(self, keep_position: bool = False):
+        """A stop that arrives after the executor has ended changes nothing: what it reports is stored and counted."""
+        if self.is_closed:
+            return
         self.close_type = CloseType.POSITION_HOLD if keep_position else CloseType.EARLY_STOP
         self.stop()
 
@@ -249,13 +254,13 @@ class ArbitrageExecutor(ExecutorBase):
                and self._has_all_fills(orders[-1], connector_name) for orders, connector_name in self._legs):
             self.close_type = CloseType.COMPLETED
             for orders, connector_name in self._legs:
-                if self._fell_short(orders[-1], connector_name):
+                if self._is_leg_uneven(orders, self.order_amount, connector_name):
                     # As a held position, what each market is known to have traded is in the position of that market.
                     self.close_type = CloseType.POSITION_HOLD
                     self.logger().warning(
-                        f"Executor {self.config.id}: {connector_name} calls order {orders[-1].order_id} filled, but only "
-                        f"{self._executed_base(orders[-1], connector_name)} of {orders[-1].order.amount} are known to "
-                        f"have filled. What was traded is held. Check the position on both exchanges.")
+                        f"Executor {self.config.id}: {self._executed_amount(orders, connector_name)} are known to have "
+                        f"filled on {connector_name}, and {self.order_amount} were asked for. What was traded is held. "
+                        f"Check the position on both exchanges.")
             self.stop()
 
     async def execute_arbitrage(self):

@@ -289,6 +289,52 @@ class TestFinalRecord(XEMMTestCase):
 
         self.assert_record(executor, CloseType.POSITION_HOLD, maker="1", taker="0.99", fees="0.08", profit="9.82")
 
+    async def test_holds_what_was_traded_if_a_late_fill_makes_the_hedge_too_large(self):
+        """0.4 ETH of a hedge that has failed are reported after its replacement for 1 ETH. That was a profit of 40."""
+        executor = await self.an_open_maker_order()
+        await self.complete("OID-BUY-1")
+        self.at("kucoin")
+        await self.open("OID-SELL-2")
+        await self.update("OID-SELL-2", OrderState.FAILED)
+        await self.poll(executor)
+        self.fill_from_history("OID-SELL-2", Decimal("0.4"))
+        await self.complete("OID-SELL-3")
+        await self.poll(executor)
+
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="1")
+        self.assert_record(executor, CloseType.POSITION_HOLD, maker="1", taker="1.4", fees="0.12", profit="-0.12")
+
+    async def test_a_stop_after_the_end_changes_nothing(self):
+        executor = await self.an_open_maker_order()
+        await self.complete_the_trade(executor, "OID-BUY-1", "OID-SELL-2")
+
+        executor.early_stop(keep_position=True)
+
+        self.assert_record(executor, None, maker="1", taker="1", fees="0.08", profit="-0.08")
+
+    async def test_the_hedge_has_the_price_that_it_was_expected_to_get(self):
+        """Coinbase makes the amount of USDT to spend out of it, and sent NaN."""
+        executor = await self.an_open_maker_order(maker_side=TradeType.SELL)
+        self.assertEqual(Decimal("100"), executor._taker_result_price)
+
+        await self.complete("OID-SELL-1")
+
+        self.assertEqual(Decimal("100"), self.sell_order_prices["OID-BUY-2"])
+
+    async def test_places_no_maker_order_if_the_bot_stops_while_the_prices_are_read(self):
+        executor = self.an_xemm()
+        read_the_prices = executor.update_prices_and_tx_costs
+
+        async def read_them_and_pause():
+            executor.is_paused = True
+            return await read_the_prices()
+
+        executor.update_prices_and_tx_costs = read_them_and_pause
+
+        await executor.control_task()
+
+        self.assertEqual({}, self.placed)
+
     async def an_open_hedge_that_has_bought_enough(self) -> XEMMExecutor:
         """
         Gate.io takes 100 USDT. 95 of them have bought the 1 ETH that the maker order has sold, and the other 5 can buy

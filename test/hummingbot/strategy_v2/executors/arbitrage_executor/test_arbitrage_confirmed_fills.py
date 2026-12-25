@@ -274,6 +274,58 @@ class TestConfirmedFills(TwoMarketsTestCase):
         self.assert_ended(executor, CloseType.POSITION_HOLD)
         self.assert_recorded(executor, bought=("1", "100"), sold=("0.8", "80"), fees="0.08")
 
+    async def test_a_late_fill_of_a_replaced_sale_is_held(self):
+        """0.4 ETH of a sale that has failed are reported after its replacement for 1 ETH was placed. So 1.4 are sold."""
+        executor = await self.an_arbitrage()
+        self.at("binance")
+        await self.complete("OID-BUY-1")
+        self.at("kucoin")
+        await self.open("OID-SELL-2")
+        await self.update("OID-SELL-2", OrderState.FAILED)
+        await self.poll(executor)
+        self.fill_from_history("OID-SELL-2", Decimal("0.4"))
+        await self.complete("OID-SELL-3")
+        await self.poll(executor)
+
+        self.assert_ended(executor, CloseType.POSITION_HOLD)
+        self.assert_recorded(executor, bought=("1", "100"), sold=("1.4", "140"), fees="0.12")
+
+    async def test_places_nothing_if_it_is_stopped_while_the_prices_are_read(self):
+        """The kill switch arrives in between. The executor sent both orders all the same, and listened to neither."""
+        for stop in ("early_stop", "pause"):
+            with self.subTest(stop):
+                executor = self.an_arbitrage_executor()
+
+                async def stop_it():
+                    executor._trade_pnl_pct = Decimal("0.5")
+                    if stop == "early_stop":
+                        executor.early_stop()
+                    else:
+                        executor.is_paused = True
+
+                executor.update_trade_pnl_pct, executor.update_tx_cost = stop_it, AsyncMock()
+                executor._last_tx_cost = Decimal("0")
+
+                await executor.control_task()
+
+                self.assertEqual({}, self.placed)
+
+    async def test_a_stop_after_the_end_changes_nothing(self):
+        """The kill switch also stops the executors that have ended a short time ago. That took their profit away."""
+        executor = await self.an_arbitrage()
+        self.at("binance")
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "1", price=Decimal("99"))
+        await self.update("OID-BUY-1", OrderState.FILLED)
+        self.at("kucoin")
+        await self.complete("OID-SELL-2")
+        await self.poll(executor)
+
+        executor.early_stop()
+
+        self.assert_ended(executor, CloseType.COMPLETED)
+        self.assertEqual(Decimal("0.92"), executor.net_pnl_quote)
+
     async def test_a_dropped_purchase_that_an_answer_calls_filled_is_bought_again(self):
         """The answer was under way when the connector dropped the order. Only what is known to have filled counts."""
         executor = await self.an_open_purchase("0.4", price="100", exchange="binance")

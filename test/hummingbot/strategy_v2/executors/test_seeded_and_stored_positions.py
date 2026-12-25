@@ -9,6 +9,7 @@ from test.hummingbot.strategy_v2.executors.order_executor.test_fill_accounting i
 from test.hummingbot.strategy_v2.executors.test_retry_limit_and_fills import TwoMarketsTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from controllers.generic.arbitrage_controller import ArbitrageControllerConfig
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import OrderType, PositionMode, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
@@ -20,7 +21,7 @@ from hummingbot.strategy_v2.controllers.market_making_controller_base import Mar
 from hummingbot.strategy_v2.executors.arbitrage_executor.arbitrage_executor import ArbitrageExecutor
 from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
 from hummingbot.strategy_v2.executors.data_types import ConnectorPair
-from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
+from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator, PerformanceReport
 from hummingbot.strategy_v2.executors.order_executor.order_executor import OrderExecutor
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
 from hummingbot.strategy_v2.executors.xemm_executor.data_types import XEMMExecutorConfig
@@ -983,6 +984,43 @@ class TestABotLevelStopOfOtherExecutors(OtherExecutorsAccountingTestCase):
         for _ in range(2):
             self.assert_counted(volume="0", fees="0.5625", profit="25.375")
             await self.restart()
+
+    async def test_an_xemm_that_was_stopped_early_keeps_the_fee_of_an_earlier_maker_order(self):
+        """That order has filled 0.4 ETH and was cancelled. The row and the totals had neither its fee nor the loss."""
+        self.set_rates(EUR_USDT="1.25")
+        self.strategy.markets["kucoin"] = {"ETH-EUR"}
+        self.pairs["selling_market"] = ConnectorPair(connector_name="kucoin", trading_pair="ETH-EUR")
+        executor = await self.an_xemm()
+        self.trade_at("binance", "OID-BUY-1", "0.4", fee="0.25")
+        executor.failed_orders.append(executor.maker_order)
+        executor.maker_order = None
+
+        executor.early_stop()
+
+        for _ in range(2):
+            self.assert_counted(volume="0", fees="0.25", profit="-0.25")
+            await self.restart()
+
+    async def test_the_profit_is_what_the_exchange_reports_with_one_quote_asset_too(self):
+        """It pays 100.75 USDT for a sale of 1 ETH at 100.50, because it rounds."""
+        executor = await self.an_arbitrage_with_one_order_id()
+        self.trade_at("binance", "1000", "1", fee="0")
+        self.trade_at("kucoin", "1000", "1", price="100.5", quote_amount="100.75", fee="0")
+        await self.finish(executor)
+
+        self.assertEqual(Decimal("0.75"), executor.net_pnl_quote)
+
+    def test_the_first_market_is_the_first_one_that_the_configuration_names(self):
+        """Both are on one connector, so they are a set. The totals were in JPY, because that comes first in the set."""
+        config = ArbitrageControllerConfig(
+            id="main", exchange_pair_1=ConnectorPair(connector_name="binance", trading_pair="ETH-USD"),
+            exchange_pair_2=ConnectorPair(connector_name="binance", trading_pair="ETH-JPY"))
+        self.strategy.controllers["main"].config = config
+
+        report = PerformanceReport()
+
+        self.assertIs(report, self.orchestrator._report_in("USD", "main", report, {}))
+        self.assertEqual("USD", self.orchestrator._total_assets["main"])
 
     async def test_a_finished_trade_keeps_its_fee_when_the_rate_is_gone(self):
         """0.25 SOL were 0.5 USDT at the fill. The executor asked for the rate again, and without one it said zero."""

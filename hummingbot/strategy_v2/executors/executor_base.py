@@ -597,7 +597,7 @@ class ExecutorBase(RunnableBase):
         """
         Whether no more trades of a finished order will be reported. An exchange can call an order filled before it
         reports the trades. They can come as long as the connector follows the order, which it does for 30 seconds more.
-        After that, what is known is what has filled (see _fell_short). Only an order that was called filled without a
+        After that, what is known is what has filled (see _is_leg_uneven). Only an order that was called filled without a
         single known trade is waited for until the bot stops: it has filled, and nobody knows what.
         """
         if self._order_tracker_of(connector_name) is None or tracked.order is None:
@@ -613,19 +613,23 @@ class ExecutorBase(RunnableBase):
                 or isinstance(self.connectors[connector_name], GatewayBase)
                 or self._is_order_complete(tracked, connector_name))
 
-    def _fell_short(self, tracked: Optional[TrackedOrder], connector_name: str) -> bool:
+    def _is_leg_uneven(self, orders: List[TrackedOrder], amount: Decimal, connector_name: str) -> bool:
         """
-        Whether the exchange has called the order filled, and less than was asked for is known to have filled. A trade
+        Whether the orders of a finished leg are known to have filled less, or more, than the leg was for. Less: a trade
         was not reported, or the exchange has ended a market order early and calls that filled as well. Nobody can tell
-        the two apart, so the trade that the order belongs to is not complete. A swap can move a little less, and a
-        purchase for an amount of the quote asset buys what that amount pays for, so neither of them falls short.
+        the two apart. More: a fill of an order that has failed was reported after its replacement was placed. In both
+        cases the trade that the leg belongs to is not even. A swap can move a little less, and a purchase for an amount
+        of the quote asset buys what that amount pays for, so with one of them nothing is known by the amount.
         """
-        return (tracked is not None and tracked.order is not None
-                and self._order_tracker_of(connector_name) is not None
-                and self._is_called_filled(tracked, connector_name)
-                and not self._buys_for_a_quote_amount(tracked, connector_name)
-                and not isinstance(self.connectors[connector_name], GatewayBase)
-                and not self._is_order_complete(tracked, connector_name))
+        known = [tracked for tracked in orders if tracked is not None and tracked.order is not None]
+        if not known or self._order_tracker_of(connector_name) is None \
+                or isinstance(self.connectors[connector_name], GatewayBase) \
+                or any(self._buys_for_a_quote_amount(tracked, connector_name) for tracked in known):
+            return False
+        executed = sum((self._executed_base(tracked, connector_name) for tracked in known), Decimal("0"))
+        trading_pair = known[-1].order.trading_pair
+        return not (self._is_complete(amount, executed, connector_name, trading_pair)
+                    and self._is_complete(executed, amount, connector_name, trading_pair))
 
     def _filled_base(self, tracked: TrackedOrder) -> Decimal:
         """

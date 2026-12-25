@@ -430,14 +430,30 @@ class ExecutorOrchestrator:
         if controller_id not in self._total_assets:
             trading_pairs = []
             try:
-                markets = self.strategy.controllers[controller_id].config.update_markets(MarketDict())
-                trading_pairs = [min(pairs) for pairs in markets.values() if pairs]
+                config = self.strategy.controllers[controller_id].config
+                markets = config.update_markets(MarketDict())
+                trading_pairs = [self._first_pair(config, pairs) for pairs in markets.values() if pairs]
             except Exception:
                 self.logger().debug(f"Controller {controller_id} does not name its markets.", exc_info=True)
             self._total_assets[controller_id] = trading_pairs[0].split("-")[-1] if trading_pairs else quote_asset
         if quote_asset == self._total_assets[controller_id]:
             return report
         return in_other_assets.setdefault(quote_asset, PerformanceReport())
+
+    @staticmethod
+    def _first_pair(config, pairs: Set[str]) -> str:
+        """The markets of one connector are a set, so the order of several pairs is that of the configuration's fields."""
+        def first_in(values) -> Optional[str]:
+            for value in values:
+                if isinstance(value, str) and value in pairs:
+                    return value
+                if isinstance(value, (dict, list, tuple)):
+                    found = first_in(value.values() if isinstance(value, dict) else value)
+                    if found is not None:
+                        return found
+            return None
+
+        return min(pairs) if len(pairs) == 1 else first_in(config.model_dump().values()) or min(pairs)
 
     def _add_other_assets(self, controller_id: str, report: PerformanceReport,
                           in_other_assets: Dict[str, PerformanceReport]):
@@ -510,15 +526,16 @@ class ExecutorOrchestrator:
         total_asset, other_asset = (trading_pair.split("-")[-1] for _, trading_pair, _ in markets)
         if total_asset == other_asset and not is_held:
             return report
-        if isinstance(executor, XEMMExecutor) and not is_held:
-            # As in its own report: a maker order that has failed was not hedged, so it is no part of the trade
-            markets[0] = (*markets[0][:2], executor._maker_orders)
-
         amounts = []
-        for connector_name, _, orders in markets:
+        for is_first, (connector_name, _, orders) in zip((True, False), markets):
             filled = [order for order in (executor._with_event_fills(order, connector_name) for order in orders)
                       if order.executed_amount_base > Decimal("0")]
             known_fees = [executor._known_fee(order.order, True, connector_name) for order in filled]
+            if isinstance(executor, XEMMExecutor) and not is_held:
+                # As in its own report: an earlier maker order was not hedged, so it is no part of the trade. It has
+                # cost its fee all the same.
+                traded = {order.order_id for order in (executor._maker_orders if is_first else executor._taker_orders)}
+                filled = [order for order in filled if order.order_id in traded]
             amounts.append((sum((order.executed_amount_quote for order in filled), Decimal("0")),
                             sum((fee for fee, _ in known_fees), Decimal("0")),
                             all(is_whole_fee for _, is_whole_fee in known_fees)))
@@ -547,6 +564,8 @@ class ExecutorOrchestrator:
                 # The first market is the purchase, except for an XEMM executor whose maker order sells
                 sells_first = isinstance(executor, XEMMExecutor) and executor.maker_order_side == TradeType.SELL
                 profit = (volume - other_volume if sells_first else other_volume - volume) - fees
+            elif not is_held and report.is_done and isinstance(executor, XEMMExecutor):
+                profit = -fees  # stopped without a complete trade, as in its own report
             totals["net_pnl_quote"] = profit
             totals["net_pnl_pct"] = profit / executor.config.order_amount
         return report.model_copy(update={**totals, "custom_info": {**report.custom_info, **custom_info}})

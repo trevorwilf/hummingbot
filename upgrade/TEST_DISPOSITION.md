@@ -173,7 +173,7 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - The final record of arbitrage has in `custom_info` what each leg has traded, in the assets of its own market (`buy_filled_base`, `buy_filled_quote`, `sell_filled_base`, `sell_filled_quote`), and the difference `open_base`.
   - Both executors convert each charge of a fee on its own, so one without a rate hides no other. `cum_fees_quote` has to be a number and has the part that is known. If something is missing, `cum_fees_quote` in `custom_info` is None, as in the record of an order executor.
   - The record of both executors and their held positions read a fee with `_known_fee`, so they have the same number. It is converted when the fill is reported, and a later rate changes neither. A fee that had no rate then stays unavailable. The key of a fee names its connector, because two exchanges can give the same order ID and the same trade ID.
-  - Both executors keep an order that the exchange calls filled until its trades are known (`ExecutorBase._has_all_fills`). They can come as long as the connector follows the order, which is 30 seconds. After that, what is known counts, with one exception: an order without a single known trade is waited for until the bot stops. If less than was asked for is known then (`_fell_short`), a trade was not reported, or the exchange has ended a market order early and calls it filled all the same, as Gate.io does. Nobody can tell the two apart, so the trade does not count as complete: the executor ends as a held position with what is known, and a warning says so. A swap through Gateway is one trade, which can be for a little less, so there the first trade is enough. Gate.io, Bitget, BitMart and Coinbase take a market order that buys as an amount of the quote asset, so it can buy less or more than was asked for. Such an order is waited for until the connector lets go of it, and it never falls short. `CONNECTORS_THAT_BUY_FOR_A_QUOTE_AMOUNT` names them, from what each connector sends in `_place_order`; a new connector of that kind has to be added there.
+  - Both executors keep an order that the exchange calls filled until its trades are known (`ExecutorBase._has_all_fills`). They can come as long as the connector follows the order, which is 30 seconds. After that, what is known counts, with one exception: an order without a single known trade is waited for until the bot stops. If all orders of a leg together are known to have filled less than was asked for then (`_is_leg_uneven`), a trade was not reported, or the exchange has ended a market order early and calls it filled all the same, as Gate.io does. Nobody can tell the two apart. If they have filled more, a fill of an order that has failed was reported after its replacement was placed. In both cases the trade does not count as complete: the executor ends as a held position with what is known, and a warning says so. A swap through Gateway is one trade, which can be for a little less, so there the first trade is enough. Gate.io, Bitget, BitMart and Coinbase take a market order that buys as an amount of the quote asset, so it can buy less or more than was asked for. Such an order is waited for until the connector lets go of it, and its leg is never called uneven. `CONNECTORS_THAT_BUY_FOR_A_QUOTE_AMOUNT` names them, from what each connector sends in `_place_order`; a new connector of that kind has to be added there.
   - A completion event of a maker order that was lost, or that has failed, starts the hedge only if the order is complete by the quantity step. The tracker sends one for an order that is only nearly complete. `_settle_order` decides about such an order later.
   - The price of a maker order is in the quote asset of its own market. It was that of the hedge, not converted, and was then judged by the converted one. The cost of the maker order is worked out at that price too.
 
@@ -1066,6 +1066,19 @@ right: it looks at what was really opened and closed, and holds a difference.
 New tests are in `strategy_v2/executors/xemm_executor/test_xemm_costs_and_cancels.py` and
 `strategy_v2/executors/arbitrage_executor/test_arbitrage_confirmed_fills.py`, below `test/hummingbot/` too.
 
+
+### Changed after the review of the merged HB-7 (0 cleared)
+
+`test_net_pnl_short` is named above. New tests are in the four files of HB-7.1 to HB-7.3. What they settle:
+
+- A stop that reaches XEMM or arbitrage after its end changes nothing, as with the other executors. The manual kill switch stops every executor that the controller still has, also the ones that have ended a short time ago.
+- XEMM and arbitrage place no order if they are stopped, or the bot stops, while they ask for prices and fees.
+- The hedge of XEMM names the price that was expected. Coinbase makes the amount to spend out of it, and sent NaN without it.
+- With `deduct_base_fees`, a grid that ends as a held position hands over what the exchange has not kept, for all that was paid. The fee that was kept is in the price of the position and no longer in its fees.
+- A slice of a TWAP maker order is sized at the price of its order, and not at the mid price. If what is left of the total amount cannot be placed, the plan has ended, also with an empty slot.
+- The fee of an earlier maker order of XEMM stays in the report if the two markets have different quote assets.
+- If a controller has several pairs on one connector, the first one in its configuration names the asset of its totals.
+- The profit of XEMM and arbitrage is made of the quote amounts that the exchange reports, also with one quote asset.
 
 ## HB-7, after the switch: closed
 

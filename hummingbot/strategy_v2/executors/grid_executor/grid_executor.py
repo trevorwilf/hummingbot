@@ -91,6 +91,7 @@ class GridExecutor(ExecutorBase):
         # The value in quote of what each stored order was charged in the base asset, by order ID (see _record_of), and
         # what realized_buy_size_quote leaves out because of that.
         self._base_fees_quote: Dict[str, Decimal] = {}
+        self._base_fees: Dict[str, Decimal] = {}
         self._realized_base_fees_quote = Decimal("0")
         # What the current position adds to the volume (see filled_amount_quote). It is never below zero, although the
         # size of the position is if more was closed than opened.
@@ -421,6 +422,8 @@ class GridExecutor(ExecutorBase):
         held = super()._collect_held_position_orders()
         if not held and not self._round_rests:
             return held
+        for tracked in self._orders_with_fills:
+            self._note_base_fee(tracked)
         held_ids = {order.get("client_order_id") for order in held}
         return [order for order in self._filled_orders if order.get("client_order_id") not in held_ids] + held
 
@@ -559,8 +562,28 @@ class GridExecutor(ExecutorBase):
 
     def _record_of(self, tracked: TrackedOrder) -> Dict:
         """What is stored of an order. The realized profit also needs what it was charged in the base asset."""
-        self._base_fees_quote[tracked.order_id] = self._fee_in_base(tracked, in_quote=True)
+        self._note_base_fee(tracked)
         return self._order_json_safe(tracked)
+
+    def _note_base_fee(self, tracked: TrackedOrder):
+        self._base_fees[tracked.order_id] = self._fee_in_base(tracked)
+        self._base_fees_quote[tracked.order_id] = self._fee_in_base(tracked, in_quote=True)
+
+    def _as_held(self, record: Dict) -> Dict:
+        """
+        The record of an order for the position that takes it over. What the exchange has kept of a purchase (see
+        _fee_in_base) never got there: the position has only the rest, for all that was paid. So that part of the fee
+        is in its price, and is taken off the fee. The volume is what was traded.
+        """
+        kept = self._base_fees.get(record.get("client_order_id"), Decimal("0"))
+        if kept <= Decimal("0"):
+            return record
+        record = {**record, "executed_amount_base": str(Decimal(str(record["executed_amount_base"])) - kept)}
+        kept_quote = self._base_fees_quote[record["client_order_id"]]
+        for name in ("cumulative_fee_paid_quote", "known_fee_paid_quote"):
+            if name in record:
+                record[name] = float(max(Decimal(str(record[name])) - kept_quote, Decimal("0")))
+        return record
 
     def _is_rest_tradable(self, level: GridLevel) -> bool:
         """Whether the exchange takes a close order for what is still open of a level whose open order has ended."""
@@ -1045,7 +1068,7 @@ class GridExecutor(ExecutorBase):
             "side": self.config.side,
             "levels_by_state": {key.name: len(value) for key, value in self.levels_by_state.items()},
             "filled_orders": self._filled_orders,
-            "held_position_orders": self._held_position_orders,
+            "held_position_orders": [self._as_held(order) for order in self._held_position_orders],
             "held_position_value": held_position_value,
             "failed_orders": self._failed_orders,
             "canceled_orders": self._canceled_orders,

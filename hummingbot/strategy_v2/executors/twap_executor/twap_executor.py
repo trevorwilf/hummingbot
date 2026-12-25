@@ -42,6 +42,7 @@ class TWAPExecutor(ExecutorBase):
         self._order_plan: Dict[float, Optional[TrackedOrder]] = self.create_order_plan()
         self._failed_orders = []
         self._refreshed_orders = []
+        self._is_budget_spent = False  # nothing of the total amount is left that could be placed
         self._refresh_requests: Dict[str, float] = {}  # when the cancel of an order was asked for last, by order ID
         self._submitted: Dict[str, Tuple[Decimal, Decimal]] = {}  # amount and price of the orders, by order ID
         # order_amount_quote is in QUOTE units: compare against min_notional_size
@@ -209,16 +210,23 @@ class TWAPExecutor(ExecutorBase):
         orders_amount_quote_left = self.config.total_amount_quote - sum(
             [self._reserved_quote(order) for order in self._current_orders + self._failed_orders])
         number_or_orders_left = self.config.number_of_orders - len([order for order in self._order_plan.values() if order])
-        amount = (orders_amount_quote_left / number_or_orders_left) / price
+        if self.config.is_maker:
+            order_price = price * (1 + self.config.limit_order_buffer) if self.config.side == TradeType.SELL else price * (1 - self.config.limit_order_buffer)
+        else:
+            order_price = price
+        target = self.config.total_amount_quote / order_price
+        self._is_budget_spent = self._is_complete(target, target - orders_amount_quote_left / order_price)
+        if self._is_budget_spent:  # see evaluate_all_orders_completed
+            self._repeat_warning(
+                f"Executor {self.config.id} ({self.config.trading_pair}): what is left of the total amount, "
+                f"{orders_amount_quote_left}, is not placeable. No more slices are placed.")
+            return
+        amount = (orders_amount_quote_left / number_or_orders_left) / order_price
         if not amount.is_finite() or amount <= 0:
             self.logger().warning(
                 f"Executor {self.config.id} ({self.config.trading_pair}): computed slice amount "
                 f"{amount} is not placeable — skipping this TWAP slice.")
             return
-        if self.config.is_maker:
-            order_price = price * (1 + self.config.limit_order_buffer) if self.config.side == TradeType.SELL else price * (1 - self.config.limit_order_buffer)
-        else:
-            order_price = price
         order_id = self.place_order(
             connector_name=self.config.connector_name,
             trading_pair=self.config.trading_pair,
@@ -305,7 +313,10 @@ class TWAPExecutor(ExecutorBase):
             self.evaluate_all_orders_completed()
 
     def evaluate_all_orders_completed(self):
-        if self.evaluate_all_orders_created():
+        if self._is_budget_spent and not self._has_unfinished_orders:
+            # Orders at a better price than the plan's, or what a cancelled order had filled, have used up the amount
+            self._status = RunnableStatus.SHUTTING_DOWN
+        elif self.evaluate_all_orders_created():
             # An order that was just placed has no in-flight order yet, and is not filled.
             if all([self._is_order_filled(order) for order in self._order_plan.values()]):
                 self._status = RunnableStatus.SHUTTING_DOWN

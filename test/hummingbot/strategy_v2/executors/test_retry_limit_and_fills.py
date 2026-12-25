@@ -33,6 +33,7 @@ from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import Arbit
 from hummingbot.strategy_v2.executors.data_types import ConnectorPair
 from hummingbot.strategy_v2.executors.dca_executor.data_types import DCAExecutorConfig, DCAMode
 from hummingbot.strategy_v2.executors.dca_executor.dca_executor import DCAExecutor
+from hummingbot.strategy_v2.executors.executor_orchestrator import PositionHold
 from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecutorConfig
 from hummingbot.strategy_v2.executors.grid_executor.grid_executor import GridExecutor
 from hummingbot.strategy_v2.executors.position_executor.data_types import TrailingStop, TripleBarrierConfig
@@ -284,6 +285,28 @@ class TestGrid(OtherExecutorsTestCase):
         await self.poll(executor)
         await self.complete("OID-BUY-1")
         return executor
+
+    async def test_hands_over_only_what_the_exchange_has_not_kept(self):
+        """It has bought 1 ETH for 100 USDT, and the exchange has kept 0.01 of it. The position got the whole ETH."""
+        executor = self.a_grid(deduct_base_fees=True)
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        ExecutorOnAConnectorTestCase.fill(
+            self, "OID-BUY-1", Decimal("1"), flat_fees=[TokenAmount("ETH", Decimal("0.01"))])
+        await self.update("OID-BUY-1", OrderState.FILLED)
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="0.99")
+        await self.open("OID-SELL-2")
+        executor.early_stop(keep_position=True)
+        await self.update("OID-SELL-2", OrderState.CANCELED)
+        await self.poll(executor, 3)
+
+        self.assertEqual((RunnableStatus.TERMINATED, CloseType.POSITION_HOLD), (executor.status, executor.close_type))
+        position = PositionHold("binance", "ETH-USDT", TradeType.BUY)
+        position.add_orders_from_executor(executor.executor_info)
+        summary = position.get_position_summary(Decimal("100"))
+        self.assertEqual((Decimal("0.99"), Decimal("100")), (summary.amount, summary.volume_traded_quote))
+        self.assertAlmostEqual(-1, float(summary.unrealized_pnl_quote - summary.cum_fees_quote), places=9)
 
     async def test_a_close_order_that_is_still_open_outlasts_the_limit(self):
         executor = await self.a_filled_level()
@@ -1399,6 +1422,31 @@ class TestTWAP(OtherExecutorsTestCase):
 
         self.assert_placed(OID_BUY_2="0.85")  # 170 USDT are left for two orders
         self.assertEqual(Decimal("30"), executor.filled_amount_quote)
+
+    async def test_ends_when_the_total_amount_is_used_up_before_the_last_slot_is(self):
+        """The rest of a cancelled order is smaller than what can be placed. The plan waited for its order for good."""
+        executor = self.a_twap(**{**self.MAKER, "total_duration": 1, "order_interval": 1})
+        self.strategy.current_timestamp = 1100.0
+        await self.poll(executor)
+        self.assertEqual({"OID-BUY-1": Decimal("1"), "OID-BUY-2": Decimal("1")}, self.placed)
+        await self.complete("OID-BUY-1")
+        await self.open("OID-BUY-2")
+        self.fill("OID-BUY-2", "0.4", price=Decimal("100"))
+        self.fill("OID-BUY-2", "0.59", trade="BETTER", price=Decimal("101.694"))
+        executor._refresh_requests["OID-BUY-2"] = 1100.0
+        await self.update("OID-BUY-2", OrderState.CANCELED)
+
+        await self.poll(executor, 4)
+
+        self.assertEqual(["OID-BUY-1", "OID-BUY-2"], list(self.placed))
+        self.assertEqual((RunnableStatus.TERMINATED, CloseType.COMPLETED), (executor.status, executor.close_type))
+
+    async def test_a_maker_slice_is_sized_at_its_own_price(self):
+        """It sells for 105, so 100 USDT are 0.952 ETH. It asked for 1 ETH, which is more than its share."""
+        executor = self.a_twap(**{**self.MAKER, "limit_order_buffer": Decimal("0.05"), "side": TradeType.SELL})
+        await self.poll(executor)
+
+        self.assertAlmostEqual(100 / 105, float(self.placed["OID-SELL-1"]), places=9)
 
     async def test_an_order_that_fills_before_its_cancel_is_not_replaced(self):
         executor = await self.a_resting_order()
