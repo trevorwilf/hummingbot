@@ -11,11 +11,12 @@ from decimal import Decimal
 from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_cancelling import _CancellingTestCase, _FakeSharedAccount
 from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_unknown_orders import UNKNOWN, error_answer, http_error
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS
+from hummingbot.core.utils.async_utils import safe_ensure_future
 
 BALANCES = CONSTANTS.USER_BALANCES_PATH_URL
 ACTIVE_ORDERS = CONSTANTS.ACCOUNT_ORDERS_PATH_URL
@@ -869,6 +870,164 @@ class TestSeveralReconnects(_ReconnectTestCase):
         await self.let_the_tracker_finish()
         self.assertEqual((2, 2), self.requests_sent())
         await self.assert_open()
+
+
+class _FakeStreamConnection:
+    """One connection of the user stream. It is made once the test allows it. The exchange confirms the login, and the
+    subscription with the list of the active orders."""
+
+    def __init__(self, exchange, may_connect):
+        self.exchange = exchange
+        self.may_connect = may_connect
+        self.messages = asyncio.Queue()  # None is the end of the connection
+        self.last_recv_time = 1.0
+
+    async def connect(self, **kwargs):
+        await self.may_connect.wait()
+
+    async def send(self, request):
+        method = request.payload["method"]
+        if method != CONSTANTS.WS_METHOD_SUBSCRIBE_USER_BALANCE:
+            result = True if method == "login" else list(self.exchange.active_orders)
+            self.messages.put_nowait(
+                {"id": request.payload["id"], "jsonrpc": "2.0", "method": method, "result": result})
+
+    async def iter_messages(self):
+        while (message := await self.messages.get()) is not None:
+            yield SimpleNamespace(data=message)
+
+    async def ping(self):
+        pass
+
+    async def disconnect(self):
+        pass
+
+
+class TestBothWaysOfStarting(_ReconnectTestCase):
+    """HB-7.4: a bot calls start_network. The Hummingbot API calls stop_network and then starts the parts that it needs
+    one by one, because start_network would start the tracker of the order books too. The user stream runs here as it
+    does in the connector, only its connections are fake ones."""
+
+    WAYS = ("start_network", "part by part")
+
+    def start_connector(self, saved_states=None):
+        super().start_connector(saved_states)
+        self.ex._trading_required = True  # without it start_network leaves the user stream out
+        self.ex._set_order_book_tracker(MagicMock())
+        self.ex._update_trading_rules = AsyncMock()
+        self.ex._update_trading_fees = AsyncMock()
+        # Only start_network starts the status poll. It asks for nothing here, so every request is one of the settling.
+        self.ex._update_time_synchronizer = AsyncMock()
+        self.ex._status_polling_loop_fetch_updates = AsyncMock()
+        self.may_connect = asyncio.Event()
+        self.may_connect.set()
+        self.connections = []
+        self.ex._user_stream_tracker.data_source._api_factory = SimpleNamespace(get_ws_assistant=self.new_connection)
+
+    async def new_connection(self):
+        self.connections.append(_FakeStreamConnection(self.exchange, self.may_connect))
+        return self.connections[-1]
+
+    async def start(self, way):
+        if way == "start_network":
+            await self.ex.start_network()
+        else:
+            await self.ex.stop_network()
+            self.ex._trading_rules_polling_task = safe_ensure_future(self.ex._trading_rules_polling_loop())
+            self.ex._trading_fees_polling_task = safe_ensure_future(self.ex._trading_fees_polling_loop())
+            self.ex._user_stream_tracker_task = self.ex._create_user_stream_tracker_task()
+            self.ex._user_stream_event_listener_task = safe_ensure_future(self.ex._user_stream_event_listener())
+            self.ex._lost_orders_update_task = safe_ensure_future(self.ex._lost_orders_update_polling_loop())
+        await self.let_the_tracker_finish()
+
+    async def interrupt(self):
+        """The connection ends. The next one waits for connect_again."""
+        self.may_connect.clear()
+        self.connections[-1].messages.put_nowait(None)
+        await self.let_the_tracker_finish()
+
+    async def connect_again(self):
+        self.may_connect.set()
+        await self.let_the_tracker_finish()
+
+    def fill_the_order(self):
+        """The exchange fills the order "c-1", and no message tells it."""
+        self.set_order_status("Filled", "10")
+        self.exchange.trades.append(self.row("t-1", quantity="10"))
+        self.exchange.active_orders = []
+
+    async def assert_settled_once(self):
+        """What was missed is known after one request for each part. New orders wait for the new subscription."""
+        self.assertEqual((1, 1), self.requests_sent())
+        self.assert_recorded_once(["t-1"])
+        self.assertEqual(1, len(self.completed.event_log))
+        await self.assert_blocked()
+
+        await self.connect_again()
+        self.assertFalse(self.ex.is_balance_settling)
+        self.assertEqual((1, 1), self.requests_sent())
+        await self.assert_open()
+
+    async def stop_and_assert_that_nothing_is_asked_for(self):
+        requests, interruptions = list(self.exchange.requests), self.ex._ws_reconnect_count
+        await self.ex.stop_network()
+        await self.let_the_tracker_finish()
+        self.assertEqual(interruptions + 1, self.ex._ws_reconnect_count)  # the end of the stream
+        self.assertTrue(self.ex.is_balance_settling)
+        self.assertIsNone(self.ex._settling_task)
+        self.assertEqual(requests, self.exchange.requests)
+
+    async def test_an_interruption_and_then_a_stop(self):
+        for way in self.WAYS:
+            with self.subTest(way=way):
+                self.start_over()
+                self.track_with_status(1, "Active")
+                self.exchange.active_orders = [self.entry()]
+                await self.start(way)
+                self.assertTrue(self.ex._stream_subscribed.is_set())
+                self.assertEqual((1, (0, 0)), (len(self.connections), self.requests_sent()))
+                self.assertFalse(self.ex.is_balance_settling)
+
+                self.fill_the_order()
+                await self.interrupt()
+
+                await self.assert_settled_once()
+                await self.stop_and_assert_that_nothing_is_asked_for()
+
+    async def test_a_stop_while_the_settling_is_under_way(self):
+        for way in self.WAYS:
+            with self.subTest(way=way):
+                self.start_over()
+                await self.start(way)
+                self.exchange.next_answers_to[ACTIVE_ORDERS].append(IOError("boom"))
+                await self.interrupt()
+                self.assertEqual(((1, 1), 1), (self.requests_sent(), self.pauses.count(2)))
+                settling = self.ex._settling_task
+                self.assertFalse(settling.done())
+
+                await self.stop_and_assert_that_nothing_is_asked_for()
+
+                self.assertTrue(settling.done())
+                await self.end_the_pause()
+                self.assertEqual((1, 1), self.requests_sent())
+                await self.assert_blocked()
+
+    async def test_a_start_after_a_stop(self):
+        # The stop ends the stream, and the order fills before the next start. That start asks for what was missed.
+        for first, second in itertools.product(self.WAYS, self.WAYS):
+            with self.subTest(first=first, second=second):
+                self.start_over()
+                self.track_with_status(1, "Active")
+                self.exchange.active_orders = [self.entry()]
+                await self.start(first)
+                await self.stop_and_assert_that_nothing_is_asked_for()
+                self.fill_the_order()
+                self.may_connect.clear()
+
+                await self.start(second)
+
+                await self.assert_settled_once()
+                await self.stop_and_assert_that_nothing_is_asked_for()
 
 
 class TestTheNewSubscription(_ReconnectTestCase):
