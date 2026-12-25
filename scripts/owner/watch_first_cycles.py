@@ -88,6 +88,7 @@ class StopRules:
     def __init__(self, now):
         self.fired = []
         self.reports = 0
+        self._first_report_ms = None  # when the first one came, by the same clock as in the messages of the bot
         self.unreadable = 0
         self.was_silent = False
         self.was_a_ladder_idle = False
@@ -167,6 +168,7 @@ class StopRules:
         # What was missing until now was missing too long, also if nobody has looked in the meantime.
         self.look_for_silence(now)
         if not self.reports:
+            self._first_report_ms = int(time.time() * 1000)
             self._print("first report")
         elif self._is_silent:
             self._print("the reports are back")
@@ -242,10 +244,12 @@ class StopRules:
         self._last_event = max(self._last_event, message["timestamp"])
 
     def _status(self, message):
-        # The bot says "online" each time that it has connected. If it does so again, or after a report, the connection
-        # was lost, and what the bot sent in that moment with it.
+        # The bot says "online" each time that it has connected. If it does so again, the connection was lost, and what
+        # the bot sent in that moment with it. The same is true if a report came before the time of this message,
+        # because it came by an earlier connection. But the bot begins to report while it still connects. Those reports
+        # wait, so they arrive after that time, although before this message.
         if (message["type"], message["msg"]) == ("availability", "online"):
-            if self._was_online or self.reports:
+            if self._was_online or (self.reports and self._first_report_ms < message["timestamp"]):
                 self.was_disconnected = True
                 self._print("the bot has connected to the message broker again, events can be missing")
             self._was_online = True

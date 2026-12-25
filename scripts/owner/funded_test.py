@@ -16,8 +16,8 @@ It needs NONKYC_API_KEY and NONKYC_API_SECRET in the environment. The limits do 
   only looks in any case. The tool never cancels by symbol, or by an id that it was told.
 - An order has only ended if the exchange says so without a contradiction: it is the order in the spend file, it is not
   active, its status is a final one, its trades add up to what it has filled, and each of them says what fee was paid in
-  which asset. It also has everything that the exchange has shown of it before. Otherwise the tool goes on as with an
-  open order. It asks again, cancels it when its time is over, and sells nothing.
+  which asset. It also has every trade that the exchange has shown of it before, with the same amount, price and fee.
+  Otherwise the tool goes on as with an open order. It asks again, cancels it when its time is over, and sells nothing.
 
 If the tool is stopped, or loses its connection, start it again with the same spend file. It first ends the order that
 is still open, and then goes on with the next one. What it bought and could not sell stays on the account. If the buy
@@ -192,7 +192,7 @@ class FundedTest:
         cancel_from = time.monotonic() + (0 if self._was_interrupted else seconds)
         was_cancel_sent = was_cancel_confirmed = False
         answered = 0  # cancellations
-        most_filled, seen_trades = Decimal(0), set()  # an old answer can come after a newer one, and has less
+        most_filled, seen = Decimal(0), {}  # an old answer can come after a newer one, and has less
         while True:
             is_unknown = is_open = False
             try:
@@ -203,9 +203,11 @@ class FundedTest:
                     if not is_unknown:
                         end = _end_of(order, answer)
                         filled, trades = _fills_in(order, answer)
-                        if end is not None and filled >= most_filled and trades >= seen_trades:
+                        if end is not None and filled >= most_filled and _has_all(trades, seen):
                             break
-                        most_filled, seen_trades = max(most_filled, filled), seen_trades | trades
+                        # What was read first stays. If a later answer says something else, nobody knows which is right.
+                        known = {trade_id: terms for trade_id, terms in seen.items() if terms}
+                        most_filled, seen = max(most_filled, filled), {**seen, **trades, **known}
                         is_open = answer["isActive"] and _state_of(answer) not in ENDS
                 # The order can be open although the look had no answer. But the exchange can block a key that keeps
                 # sending wrong requests, and it can go on showing an order as open that it has cancelled. So there is
@@ -279,17 +281,34 @@ def _is_about(order, answer):
         and number_of(answer, "price") == order.price)
 
 
-def _fills_in(order, answer):
-    """How much of the order has filled according to the answer, and the ids of the trades. Nothing if the answer cannot
-    be right."""
+def _terms_of(trade):
+    """The amount, the price, and the fee with its asset if that is not the quote asset. They decide how much can be
+    sold, and never change. None if one of them cannot be read."""
     try:
-        trades = {text_of(trade, "id"): number_of(trade, "quantity") for trade in answer["trades"]}
-        filled = max(number_of(answer, "executedQuantity"), sum(trades.values()))
+        asset = alternate_fee_asset_of(trade)
+        fee = number_of(trade, "alternateFee" if asset else "fee")
+        return number_of(trade, "quantity"), number_of(trade, "price"), fee, asset
+    except NoAnswerError:
+        return None
+
+
+def _fills_in(order, answer):
+    """How much of the order has filled according to the answer, and the terms of its trades by their ids. Nothing if
+    the answer cannot be right."""
+    try:
+        trades = {text_of(trade, "id"): _terms_of(trade) for trade in answer["trades"]}
+        filled = max(
+            number_of(answer, "executedQuantity"), sum(number_of(trade, "quantity") for trade in answer["trades"]))
         if _is_about(order, answer) and filled <= order.quantity:
-            return filled, set(trades)
+            return filled, trades
     except NoAnswerError:  # one of the fields cannot be read
         pass
-    return Decimal(0), set()
+    return Decimal(0), {}
+
+
+def _has_all(trades, seen):
+    """Whether these trades have all that were seen before, and with the same terms, if those could be read."""
+    return all(trade_id in trades and terms in (None, trades[trade_id]) for trade_id, terms in seen.items())
 
 
 def _end_of(order, answer):
@@ -298,14 +317,11 @@ def _end_of(order, answer):
     try:
         state = _state_of(answer)
         filled = number_of(answer, "executedQuantity")
-        for trade in answer["trades"]:  # what was paid decides how much can be sold
-            number_of(trade, "price")
-            if alternate_fee_asset_of(trade) is None:
-                number_of(trade, "fee")
         has_ended = (
             not answer["isActive"]
             and state in ENDS
             and _is_about(order, answer)
+            and all(_terms_of(trade) for trade in answer["trades"])
             and filled == sum(number_of(trade, "quantity") for trade in answer["trades"])
             and (filled == order.quantity if state == OrderState.FILLED else filled <= order.quantity))
     except NoAnswerError:  # one of the fields cannot be read

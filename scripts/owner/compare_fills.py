@@ -12,8 +12,11 @@ nothing. Amounts without another name are in the base asset of the pair.
 
 An order is only right if its coins, its money and its fees are. In the database that holds for each trade: it has to be
 there with its id, for this exchange and this pair, as a buy or a sale, with its amount, price and fee. The database has
-the fee twice, as it was paid and in the quote asset, and both have to be right. An order with a fee in another asset is
-"not comparable", and the result is "fail".
+the fee twice, as it was paid and in the quote asset, and both have to be right. What was paid has to be an amount, as
+the connector writes it, and no percentage: the bot's reports would take that off the money of a sale twice. An order
+with a fee in another asset is "not comparable", and the result is "fail". The order also needs a row of its own, for
+this exchange and this pair. The id that the exchange has given it can be missing there and in its trades, if the answer
+to its creation was lost, but it must not be another one.
 
 The books keep only the sum of each executor. If an executor had more than one order, all of them count as right or as
 different together. The books drop an executor some time after its last fill was booked, so an order that is no longer
@@ -29,12 +32,12 @@ in which the bot got it, if the database knows when that was.
 
 A part that begins before --since also has older fills, which nobody has asked for. So a complete answer needs a time
 shortly before an opening. But such a part differs for sure if its last booking is older than the newest fill, or if it
-has fewer fees than the fills since then.
+has fewer fees than the fills since then and those of the hour before --since together.
 """
 
 import json
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from itertools import chain
@@ -50,6 +53,7 @@ from tool_output import ToolError, say
 from sqlalchemy import select
 
 from controllers._shared.purse_ledger import EPOCH_OPENING_KINDS, PurseError, PurseLedger
+from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
@@ -153,8 +157,10 @@ class JournalPart:
         if self.is_whole:
             self.lacks = _minus(_flows_of(trades), self._booked)
         elif trades:
-            fees = _filled_by(trades).fees
-            self._has_a_gap = newest_ms > self.updated_ms or (fees is not None and fees - self._booked[2] > EXACT)
+            # A fee in another asset can only make the sum of the journal larger. So the others have to be in it anyway.
+            fees = sum(
+                (number_of(trade, "fee") for trade in trades if alternate_fee_asset_of(trade) is None), Decimal(0))
+            self._has_a_gap = newest_ms > self.updated_ms or fees - self._booked[2] > EXACT
 
     @property
     def has_all(self):
@@ -229,8 +235,9 @@ class StoredTrade(NamedTuple):
     side: str
     amount: Decimal
     price: Decimal
-    paid: Optional[Dict[str, Decimal]]  # the fee by its asset, which the bot's own reports use; None if it is damaged
+    paid: Optional[Dict[str, Decimal]]  # the fee by its asset, which the bot's own reports use; None if they cannot
     fee: Optional[Decimal]  # the same in the quote asset; None if it was not converted
+    order_id: Optional[str]  # of its order, given by the exchange; None if the bot did not know it
     received_ms: Optional[int] = None  # when the bot got the trade, by its own clock
 
 
@@ -238,41 +245,48 @@ def _cut(amount):
     return amount.quantize(DATABASE_STEP, rounding=ROUND_DOWN)
 
 
-def _to_be_stored(trade, pair):
+def _to_be_stored(trade, order_id, pair):
     """What the database has to have for a trade of the exchange."""
     base, quote = pair.split("-")
     other_asset = alternate_fee_asset_of(trade)
     paid = number_of(trade, "alternateFee" if other_asset else "fee")
     return StoredTrade(
         (pair, base, quote), "BUY" if _is_buy(trade) else "SELL", _cut(number_of(trade, "quantity")),
-        _cut(number_of(trade, "price")), {other_asset or quote: paid}, None if other_asset else _cut(paid))
+        _cut(number_of(trade, "price")), {other_asset or quote: paid}, None if other_asset else _cut(paid), order_id)
 
 
-def _paid(trade_fee, amount, price, quote):
-    """The fee of a stored trade by its asset, added up as in PerformanceMetrics. None if it cannot be read."""
+def _paid(trade_fee):
+    """The fee of a stored trade by the exact name of its asset, as PerformanceMetrics adds it up. None if the bot's own
+    reader does not understand it, or if it has a percentage. The connector only writes amounts. A percentage can come
+    to the same fee, but PerformanceMetrics also takes it off the money of a sale, and then the fee once more. While it
+    is zero, the type of the fee and the asset of the percentage change nothing, so they are not compared."""
     paid = defaultdict(Decimal)
     try:
-        paid[quote] += amount * price * Decimal(str(trade_fee.get("percent") or 0))
-        for fee in trade_fee.get("flat_fees", []):
-            paid[fee["token"].strip()] += Decimal(str(fee["amount"]))
-    except (AttributeError, KeyError, TypeError, InvalidOperation):
+        fee = TradeFeeBase.from_json(trade_fee)
+        for asset, amount in fee.flat_fees:
+            paid[asset] += amount
+        is_usable = fee.percent == 0 and all(amount.is_finite() for amount in paid.values())
+    except (KeyError, TypeError, ValueError, InvalidOperation):
         return None
-    return dict(paid) if all(fee.is_finite() for fee in paid.values()) else None
+    return dict(paid) if is_usable else None
 
 
 def _is_right(expected, stored):
-    """The fee in the quote asset is not compared if another asset was paid."""
+    """The fee in the quote asset is not compared if another asset was paid, and the id of the order is not if the bot
+    did not know it."""
     return (
-        expected[:4] == stored[:4] and expected.fee in (None, stored.fee) and stored.paid is not None
+        expected[:4] == stored[:4] and expected.fee in (None, stored.fee)
+        and stored.order_id in (None, expected.order_id) and stored.paid is not None
         and not _differ(
             expected.paid.get(asset, Decimal(0)) - stored.paid.get(asset, Decimal(0))
             for asset in expected.paid.keys() | stored.paid.keys()))
 
 
-def _wrong_trades(trades, stored, pair):
-    """How many trades the database does not have, has in another way, or has although the exchange does not know
-    them."""
-    expected = {(CONSTANTS.EXCHANGE_NAME, text_of(trade, "id")): _to_be_stored(trade, pair) for trade in trades}
+def _wrong_trades(trades, stored, order_id, pair):
+    """How many trades of an order the database does not have, has in another way, or has although the exchange does not
+    know them."""
+    expected = {
+        (CONSTANTS.EXCHANGE_NAME, text_of(trade, "id")): _to_be_stored(trade, order_id, pair) for trade in trades}
     return sum(
         key not in expected or key not in stored or not _is_right(expected[key], stored[key])
         for key in expected.keys() | stored.keys())
@@ -282,13 +296,21 @@ def _amount_to_be_stored(trades):
     return sum((_cut(number_of(trade, "quantity")) for trade in trades), Decimal(0))
 
 
+def _is_row_of(row, order_id, pair):
+    """Whether this row of the table of orders is there, and is the one of the order with that id of the exchange."""
+    return (
+        row is not None and row.exchange_order_id in (*NO_EXCHANGE_ID, order_id)
+        and (row.market, row.symbol, row.base_asset, row.quote_asset)
+        == (CONSTANTS.EXCHANGE_NAME, pair, *pair.split("-")))
+
+
 def _read_orders(connection, column, values):
     """The rows of the orders whose `column` has one of these values."""
     rows, values = [], sorted(values)
     for start in range(0, len(values), IDS_PER_QUERY):
         rows += connection.execute(
-            select(Order.id, Order.exchange_order_id, Order.symbol, Order.controller_id, Order.executor_id,
-                   Order.creation_timestamp)
+            select(Order.id, Order.exchange_order_id, Order.market, Order.symbol, Order.base_asset, Order.quote_asset,
+                   Order.controller_id, Order.executor_id, Order.creation_timestamp)
             .where(column.in_(values[start:start + IDS_PER_QUERY]))).all()
     return rows
 
@@ -301,13 +323,13 @@ def _read_fills(connection, client_ids):
         for row in connection.execute(
                 select(TradeFill.order_id, TradeFill.market, TradeFill.exchange_trade_id, TradeFill.symbol,
                        TradeFill.base_asset, TradeFill.quote_asset, TradeFill.trade_type, TradeFill.amount,
-                       TradeFill.price, TradeFill.trade_fee, TradeFill.trade_fee_in_quote,
+                       TradeFill.price, TradeFill.trade_fee, TradeFill.trade_fee_in_quote, TradeFill.exchange_order_id,
                        TradeFill.received_timestamp_ms)
                 .where(TradeFill.order_id.in_(client_ids[start:start + IDS_PER_QUERY]))):
             fills[row.order_id][row.market, row.exchange_trade_id] = StoredTrade(
                 (row.symbol, row.base_asset, row.quote_asset), row.trade_type, row.amount, row.price,
-                _paid(row.trade_fee, row.amount, row.price, row.quote_asset), row.trade_fee_in_quote,
-                row.received_timestamp_ms)
+                _paid(row.trade_fee), row.trade_fee_in_quote,
+                None if row.exchange_order_id in NO_EXCHANGE_ID else row.exchange_order_id, row.received_timestamp_ms)
     return fills
 
 
@@ -396,7 +418,11 @@ def main(given=None):
     # Whose orders are they? The trades have only the id of the exchange.
     with reading(options.database) as connection:
         rows = _read_orders(connection, Order.exchange_order_id, listed)
-        known = {row.exchange_order_id: row for row in rows if row.symbol == options.pair}
+        # If two rows have the same id, one of them is wrong. Then the exchange is asked whose id it is.
+        times = Counter(row.exchange_order_id for row in rows)
+        known = {
+            row.exchange_order_id: row for row in rows
+            if row.symbol == options.pair and times[row.exchange_order_id] == 1}
         fills = _read_fills(connection, [row.id for row in known.values()])
 
     def received(trade):
@@ -419,12 +445,13 @@ def main(given=None):
             parts[books.part_at(moment_of(trade))].append(trade)
         return parts
 
-    # A trade counts if one of the two clocks says that it is new.
-    trades = {
-        order_id: [trade for trade in rows if max(number_of(trade, "timestamp"), moment_of(trade)) >= since_ms]
-        for order_id, rows in listed.items()}
-    trades = {order_id: rows for order_id, rows in trades.items() if rows}
-    client_ids = {order_id: row.id for order_id, row in known.items() if order_id in trades}
+    # A trade counts if one of the two clocks says that it is new. The others only help with the journal, see below.
+    trades, older = defaultdict(list), defaultdict(list)
+    for order_id, its_trades in listed.items():
+        for trade in its_trades:
+            is_new = max(number_of(trade, "timestamp"), moment_of(trade)) >= since_ms
+            (trades if is_new else older)[order_id].append(trade)
+    client_ids = {order_id: row.id for order_id, row in known.items()}
     for order_id in trades.keys() - known.keys():
         client_ids[order_id] = exchange.client_id(order_id)
     with reading(options.database) as connection:
@@ -439,28 +466,27 @@ def main(given=None):
         for row in _read_orders(connection, Order.executor_id, executor_ids):
             orders_of_executor[row.executor_id][row.id] = row
 
-    others, ours = 0, []
-    for order_id in trades:
+    def is_of_the_ladder(order_id):
         owner = (known[order_id].controller_id if order_id in known else None) or books.controller_id
-        if client_ids[order_id].startswith(CONSTANTS.HBOT_ORDER_ID_PREFIX) and owner == books.controller_id:
-            ours.append(order_id)
-        else:
-            others += 1
+        return client_ids[order_id].startswith(CONSTANTS.HBOT_ORDER_ID_PREFIX) and owner == books.controller_id
 
-    in_the_database, wrong_trades = Comparison(), 0
+    ours = [order_id for order_id in trades if is_of_the_ladder(order_id)]
+
+    in_the_database, wrong_trades, wrong_rows = Comparison(), 0, 0
     executors = defaultdict(set)  # an order that the database does not know stands for itself
     for order_id in ours:
-        stored = fills.get(client_ids[order_id], {})
-        its_trades = exchange.trades_of(order_id, known.get(order_id))
-        if _wrong_trades(its_trades, stored, options.pair):
+        row, stored = known.get(order_id), fills.get(client_ids[order_id], {})
+        its_trades = exchange.trades_of(order_id, row)
+        if _wrong_trades(its_trades, stored, order_id, options.pair):
             its_trades = exchange.trades_of(order_id)
-        wrong, filled = _wrong_trades(its_trades, stored, options.pair), _filled_by(its_trades)
+        wrong, filled = _wrong_trades(its_trades, stored, order_id, options.pair), _filled_by(its_trades)
+        has_its_row = _is_row_of(row, order_id, options.pair)
         wrong_trades += wrong
+        wrong_rows += not has_its_row
         in_the_database.add(
             filled.base, _total(trade.amount for trade in stored.values()), _amount_to_be_stored(its_trades),
-            is_right=not wrong, is_fee_known=filled.fees is not None)
-        executor_id = known[order_id].executor_id if order_id in known else None
-        executors[executor_id or order_id].add(order_id)
+            is_right=has_its_row and not wrong, is_fee_known=filled.fees is not None)
+        executors[(row.executor_id if row else None) or order_id].add(order_id)
 
     in_the_books, only_as_a_sum = Comparison(), 0
     apart = []  # how far the books are from the exchange, for each executor that they list
@@ -493,26 +519,33 @@ def main(given=None):
         if len(every) > 1:
             only_as_a_sum += len(order_ids)
 
+    def is_surely_in(trade, part):
+        """Whether a trade that `by_part` has put into this part cannot belong to the one before it or after it. If only
+        the exchange knows its time, it has to be far enough from both ends for that."""
+        moment = moment_of(trade)
+        return received(trade) is not None or (
+            part.begins_ms <= moment - CLOCKS_DIFFER_MS and moment + CLOCKS_DIFFER_MS < part.ends_ms)
+
     in_part = by_part(trade for order_id in ours for trade in trades[order_id])
+    older_in_part = by_part(
+        trade for order_id, rows in older.items() if order_id in client_ids and is_of_the_ladder(order_id)
+        for trade in rows)
     parts = [part for part in books.parts if part.ends_ms > since_ms or part in in_part]
     for part in parts:
-        part.compare(in_part[part], max(
-            (received(trade) or moment_of(trade) - CLOCKS_DIFFER_MS for trade in in_part[part]), default=0))
+        its_trades = in_part[part]
+        if not part.is_whole:  # its sum has the older fills as well, and without them it seems to have enough
+            its_trades = its_trades + [trade for trade in older_in_part[part] if is_surely_in(trade, part)]
+        part.compare(its_trades, max(
+            (received(trade) or moment_of(trade) - CLOCKS_DIFFER_MS for trade in its_trades), default=0))
     unlisted_in_part = by_part(trade for entry in unlisted for trade in entry.trades)
     is_booked = {
         part: part.has_trades(unlisted_in_part[part], apart_in_part[part]) for part in parts if part.is_whole}
 
-    def is_after_the_last_booking(trade, part):
-        """Whether the part has no booking after this trade. If only the exchange knows its time, the trade has to be so
-        far from both ends of the part that it cannot belong to the one before it or after it."""
-        moment = moment_of(trade)
-        return moment > part.updated_ms and (received(trade) is not None or (
-            part.begins_ms <= moment - CLOCKS_DIFFER_MS and moment + CLOCKS_DIFFER_MS < part.ends_ms))
-
     missed, gone, undecided = [], [], []
     for entry in unlisted:
         its_parts = by_part(entry.trades)
-        if all(is_booked.get(part) is False and all(is_after_the_last_booking(trade, part) for trade in rows)
+        if all(is_booked.get(part) is False
+               and all(moment_of(trade) > part.updated_ms and is_surely_in(trade, part) for trade in rows)
                for part, rows in its_parts.items()):
             missed.append(entry)
             continue
@@ -523,7 +556,7 @@ def main(given=None):
 
     say("trades of the pair since that time", sum(len(rows) for rows in trades.values()))
     say("orders of the ladder with such trades", len(ours))
-    say("orders of anybody else with such trades", others)
+    say("orders of anybody else with such trades", len(trades) - len(ours))
     in_the_books.report("books")
     for number, what in enumerate(("quote asset", "fees"), 1):
         say(f"books: difference in the {what}", _total(
@@ -535,6 +568,7 @@ def main(given=None):
         sum(entry.orders for entry in undecided))
     in_the_database.report("database")
     say("database: trades that are missing, wrong or not known to the exchange", wrong_trades)
+    say("database: orders whose own row is missing, or is the one of another order, exchange or pair", wrong_rows)
     say("journal: parts since that time", len(parts))
     say("journal: parts that have all fills", sum(part.has_all is True for part in parts))
     say("journal: parts that differ", sum(part.has_all is False for part in parts))

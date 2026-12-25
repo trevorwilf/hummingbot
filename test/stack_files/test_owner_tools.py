@@ -120,7 +120,7 @@ def order_row(client_id, exchange_order_id=None, controller_id=CONTROLLER_ID, ex
         executor_id=executor_id)
 
 
-def fill_row(client_id, trade, received_ms=None):
+def fill_row(client_id, trade, received_ms=None, exchange_order_id=None):
     """What the recorder writes for a trade of the exchange. The connector makes the fee like this, and the recorder
     leaves out the one in the quote asset if it cannot convert it."""
     side, other_asset = TradeType[trade["side"].upper()], trade["alternateFeeAsset"]
@@ -132,7 +132,7 @@ def fill_row(client_id, trade, received_ms=None):
         timestamp=1, order_id=client_id, trade_type=side.name, order_type="LIMIT", price=Decimal(trade["price"]),
         amount=Decimal(trade["quantity"]), trade_fee=fee.to_json(),
         trade_fee_in_quote=None if other_asset else paid.amount, exchange_trade_id=trade["id"],
-        received_timestamp_ms=received_ms)
+        exchange_order_id=exchange_order_id, received_timestamp_ms=received_ms)
 
 
 def position_row(controller_id, side, amount, connector="nonkyc", pair="XMR-USDT"):
@@ -402,7 +402,7 @@ class TestCompareFills(ToolTest):
                 self.journal_fills.append((booked, side, Decimal(amount), Decimal(price)))
         self.rows[number] = [
             order_row(client_id, order["id"], controller_id, executor_id, created=(OPENED + created) * 1000),
-            *(fill_row(client_id, trade, int((OPENED + second) * 1000))
+            *(fill_row(client_id, trade, int((OPENED + second) * 1000), order["id"])
               for trade, second in zip(order["trades"], received))]
         old, new = self.booked.get(executor_id), progress(sum(Decimal(amount) for amount in amounts), price)
         self.booked[executor_id] = new if old is None else {
@@ -460,6 +460,7 @@ class TestCompareFills(ToolTest):
             "database: different: 1", "database: amount that is different: 0.005",
             "database: not comparable: 0", "database: amount that is not comparable: 0",
             "database: trades that are missing, wrong or not known to the exchange: 2",
+            "database: orders whose own row is missing, or is the one of another order, exchange or pair: 0",
             "journal: parts since that time: 1", "journal: parts that have all fills: 0",
             "journal: parts that differ: 1", "journal: parts that cannot be decided: 0",
             "journal: difference in the base asset: 0.015", "journal: difference in the quote asset: 6.012",
@@ -735,14 +736,24 @@ class TestCompareFills(ToolTest):
                 self.assertIn("journal: parts that differ: 1", lines)
 
     def test_a_part_that_begins_before_the_time_can_still_show_that_it_lacks_a_fill(self):
-        # The state file and the database are right each time. Order 1 is older than the time.
-        for reason, booked, code, differ in (
-            ("the journal has no booking", (), 1, 1), ("its last booking is older than the last fill", (0,), 1, 1),
-            ("a later booking follows the missed one", (0, 2), 1, 1), ("everything was booked", (0, 1, 2), 0, 0),
+        # The state file and the database are right each time. Order 1 is older than the time. If its fee is as large as
+        # the one that the journal lacks, it has to be counted as well. One in another asset must not hide anything.
+        coins = ("XMR", "0.000002")
+        for reason, older, other_fee, booked, code, differ in (
+            ("the journal has no booking", "0.001", None, (), 1, 1),
+            ("its last booking is older than the last fill", "0.001", None, (0,), 1, 1),
+            ("a later booking follows the missed one", "0.001", None, (0, 2), 1, 1),
+            ("a later booking follows it, and the older fill is as large", "0.01", None, (0, 2), 1, 1),
+            ("a later booking follows it, and the older fill has another fee", "0.001", coins, (0, 2), 1, 1),
+            ("the older fill was missed", "0.01", None, (1, 2), 1, 1),
+            ("everything was booked", "0.01", None, (0, 1, 2), 0, 0),
+            ("everything was booked, and the older fill has another fee", "0.01", coins, (0, 1, 2), 0, 0),
         ):
             with self.subTest(reason=reason):
                 self.setUp()
-                self.add_order(1, amounts=("0.001",))
+                self.exchange.other_fee = other_fee
+                self.add_order(1, amounts=(older,))
+                self.exchange.other_fee = None
                 self.add_order(10)
                 self.add_order(20)
                 self.journal_fills = [self.journal_fills[number] for number in booked]
@@ -754,6 +765,30 @@ class TestCompareFills(ToolTest):
                 self.assertIn(f"journal: parts that cannot be decided: {1 - differ}", lines)
                 self.assertIn("journal: parts that have all fills: 0", lines)
                 self.assertIn("journal: difference in the base asset: unknown", lines)
+
+    def test_an_older_fill_only_counts_in_the_part_that_it_surely_belongs_to(self):
+        # The second part begins in second 105, before the time. The clock of the exchange is ahead, so its time puts
+        # the older fill into that part. The ladder had booked it in the first one, or not at all.
+        for reason, second, received, is_stored, is_booked, differ in (
+            ("the database knows when the bot got it", 110, 100, True, True, 0),
+            ("nobody knows that", 110, 100, False, True, 0),
+            ("nobody knows that, but it is too far away for the clocks", 5000, 5000, False, False, 1),
+        ):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.add_order(1, seconds=(second,), created=90, received=(received,))
+                self.add_order(2, seconds=(second + 100,))
+                if not is_stored:
+                    self.rows[1].pop()
+                if not is_booked:
+                    del self.journal_fills[0]
+                code, lines = self.compare(since=second + 50, parts=((0, 105), (105, 10000)))
+                self.assertEqual(differ, code, lines)
+                self.assertIn("trades of the pair since that time: 1", lines)
+                self.assertIn("books: right: 1", lines)
+                self.assertIn("database: right: 1", lines)
+                self.assertIn("journal: parts since that time: 1", lines)
+                self.assertIn(f"journal: parts that differ: {differ}", lines)
 
     def test_a_fill_belongs_to_the_part_in_which_the_bot_got_it(self):
         # Order 1 was made in second 90, and there were new start amounts in second 105. So the books have dropped it.
@@ -890,7 +925,8 @@ class TestCompareFills(ToolTest):
                 "fee_type": "DeductedFromReturns", "percent": "0", "percent_token": "USDT",
                 "flat_fees": [{"token": token, "amount": amount}], **changes}}
 
-        for reason, changes in (("a flat fee", paid()), ("a percentage", paid(percent="0.002", flat_fees=[]))):
+        # The connector writes both, the second one for a fill that it finds again after a restart.
+        for reason, changes in (("a flat fee", paid()), ("without the asset", paid(percent_token=None))):
             with self.subTest(reason=reason):
                 self.setUp()
                 self.add_order(1, side="sell")
@@ -909,7 +945,14 @@ class TestCompareFills(ToolTest):
             ("another quote asset", {"quote_asset": "BTC"}, False, 1, "0"),
             ("another fee as it was paid", paid("0.009"), False, 1, "0"),
             ("the fee in another asset", paid(token="XMR"), False, 1, "0"),
+            ("the asset with a space", paid(token="USDT "), False, 1, "0"),
             ("a percentage on top of it", paid(percent="0.002"), False, 1, "0"),
+            # It comes to the same fee. But the bot's report takes it off the money of the sale as well.
+            ("a percentage instead of it", paid(percent="0.002", flat_fees=[]), False, 1, "0"),
+            ("an empty percentage", paid(percent=""), False, 1, "0"),
+            ("no percentage", paid(percent=None), False, 1, "0"),
+            ("a percentage that is no number", paid(percent="sNaN"), False, 1, "0"),
+            ("a type of fee that the bot does not know", paid(fee_type="another"), False, 1, "0"),
             ("no fee as it was paid", {"trade_fee": {}}, False, 1, "0"),
             ("a damaged fee", paid(flat_fees=[{"token": "USDT"}]), False, 1, "0"),
             ("another amount", {"amount": Decimal("0.0099")}, False, 1, "0.0001"),
@@ -932,6 +975,42 @@ class TestCompareFills(ToolTest):
                 self.assertIn(f"database: amount that is different: {apart}", lines)
                 self.assertIn(
                     f"database: trades that are missing, wrong or not known to the exchange: {wrong}", lines)
+
+    def test_the_database_has_to_have_the_right_order_with_its_trades(self):
+        # The amounts are right each time. The bot does not always know the id that the exchange has given an order.
+        for reason, order_changes, trade_changes, wrong_rows, wrong_trades in (
+            ("everything is right", {}, {}, 0, 0),
+            ("the answer to its creation was lost", {"exchange_order_id": "UNKNOWN"}, {"exchange_order_id": "UNKNOWN"},
+             0, 0),
+            ("an old row without the ids", {"exchange_order_id": None}, {"exchange_order_id": None}, 0, 0),
+            ("the order has an id that nobody knows", {"exchange_order_id": "another"}, {}, 1, 0),
+            ("the order has the id of order 2", {"exchange_order_id": 2}, {}, 1, 0),
+            ("its trade has another id", {}, {"exchange_order_id": "another"}, 0, 1),
+            ("another exchange", {"market": "kraken"}, {}, 1, 0),
+            ("another pair", {"symbol": "DASH-USDT"}, {}, 1, 0),
+            ("another base asset", {"base_asset": "DASH"}, {}, 1, 0),
+            ("another quote asset", {"quote_asset": "BTC"}, {}, 1, 0),
+        ):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.add_order(1)
+                order_2 = self.add_order(2)
+                for row, changes in zip(self.rows[1], (order_changes, trade_changes)):
+                    for name, value in changes.items():
+                        setattr(row, name, order_2["id"] if value == 2 else value)
+                code, lines = self.compare()
+                wrong = wrong_rows + wrong_trades
+                self.assertEqual(wrong, code, lines)
+                self.assertIn("books: right: 2", lines)
+                self.assertIn("journal: parts that have all fills: 1", lines)
+                self.assertIn(f"database: right: {2 - wrong}", lines)
+                self.assertIn(f"database: different: {wrong}", lines)
+                self.assertIn("database: amount that is different: 0", lines)
+                self.assertIn(
+                    f"database: trades that are missing, wrong or not known to the exchange: {wrong_trades}", lines)
+                self.assertIn(
+                    "database: orders whose own row is missing, or is the one of another order, exchange or pair: "
+                    f"{wrong_rows}", lines)
 
     def test_what_the_database_cuts_off_is_not_missing(self):
         # It keeps six decimals of each trade, so it has 0.000003 of these.
@@ -967,11 +1046,19 @@ class TestCompareFills(ToolTest):
         self.assertIn("orders of anybody else with such trades: 2", lines)
 
     def test_an_order_of_the_bot_that_the_database_does_not_know(self):
-        self.add_order(1)
-        self.rows[1] = []
-        code, lines = self.compare()
-        self.assertEqual(1, code)
-        self.assertIn("database: missing: 1", lines)
+        for reason, rows_that_are_gone, line in (
+            ("it has nothing of it", 2, "database: missing: 1"), ("it has only its fill", 1, "database: different: 1"),
+        ):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.add_order(1)
+                del self.rows[1][:rows_that_are_gone]
+                code, lines = self.compare()
+                self.assertEqual(1, code, lines)
+                self.assertIn(line, lines)
+                self.assertIn(
+                    "database: orders whose own row is missing, or is the one of another order, exchange or pair: 1",
+                    lines)
 
     def test_a_wrong_or_damaged_file_is_refused(self):
         self.add_order(1)
@@ -1680,6 +1767,65 @@ class TestFundedTest(ToolTest):
                         self.assertIn("it is not known whether the order has ended", printed)
                         self.assertEqual(["buy"], [side for side, _, _ in self.created()])
 
+    def test_a_trade_that_was_seen_with_other_terms_before_is_not_used(self):
+        # The buy is open at the first look, with a trade of 0.004 that has cost coins. Then another 0.001 fills, for
+        # money. The answer after that has both trades and does not contradict itself, but the first one has changed.
+        for reason, changes in (
+            ("it has cost fewer coins", {"alternateFee": "0.00002"}),
+            ("it has cost another asset", {"alternateFeeAsset": "BTC"}),
+            ("it has cost money", {"alternateFeeAsset": None, "alternateFee": None, "fee": "0.0032"}),
+            ("its price is another one", {"price": "399"}),
+        ):
+            for is_once in (True, False):
+                with self.subTest(reason=reason, is_once=is_once):
+                    self.setUp()
+                    self.exchange.fills_at_once, self.exchange.other_fee = Decimal("0.8"), ("XMR", "0.0002")
+                    answers = []
+
+                    def fill_the_rest_and_change_the_first_trade():
+                        if not self.exchange.bodies("/cancelorder"):
+                            return
+                        order = next(iter(self.exchange.orders.values()))
+                        if len(order["trades"]) == 1:
+                            self.exchange.fills_at_once, self.exchange.other_fee = Decimal(1), None  # for the sale too
+                            self.exchange.add_trade(order, "0.0010", 1)
+                        if not (is_once and answers):
+                            first, second = order["trades"]
+                            answers.append([{**first, **changes}, second])
+                            self.exchange.change_next_answer("/getorderwithtrades", trades=answers[-1])
+
+                    self.exchange.on_request = fill_the_rest_and_change_the_first_trade
+                    code, printed = self.run_test("--live", fill_seconds=0)
+                    if is_once:  # it has asked again
+                        self.assertEqual(0, code, printed)
+                        self.assertEqual([("buy", "0.0050", "400"), ("sell", "0.0046", "399")], self.created())
+                        self.assertIn("buy: fee that was paid in the base asset: 0.0002\n", printed)
+                        self.assertEqual(4, self.looks_at_the_buy())
+                    else:
+                        self.assertEqual(2, code, printed)
+                        self.assertIn("it is not known whether the order has ended", printed)
+                        self.assertEqual(["buy"], [side for side, _, _ in self.created()])
+
+    def test_a_wrong_fee_that_was_seen_first_only_costs_another_start(self):
+        # The tool cannot tell which of the two answers was right. The next run only sees the right one.
+        self.exchange.fills_at_once, self.exchange.other_fee = Decimal("0.8"), ("XMR", "0.0002")
+
+        def change_the_fee():
+            order = next(iter(self.exchange.orders.values()))
+            self.exchange.change_next_answer(
+                "/getorderwithtrades", trades=[{**order["trades"][0], "alternateFee": "0.00002"}])
+
+        self.after_the_buy(change_the_fee)
+        code, printed = self.run_test("--live", fill_seconds=0)
+        self.assertEqual(2, code, printed)
+        self.assertIn("it is not known whether the order has ended", printed)
+        self.assertEqual(["Cancelled"], [order["status"] for order in self.exchange.orders.values()])
+        self.exchange.fills_at_once = Decimal(1)
+        code, printed = self.run_test("--live", fill_seconds=0)
+        self.assertEqual(1, code, printed)  # the buy has not filled completely
+        self.assertEqual([("buy", "0.0050", "400"), ("sell", "0.0036", "399")], self.created())
+        self.assertIn("sale: filled completely: yes\n", printed)
+
     def test_an_order_that_the_exchange_does_not_show_has_its_time_before_it_is_cancelled(self):
         self.after_the_buy(lambda: self.exchange.refuse_next("/getorderwithtrades", 503, 503))
         code, printed = self.run_test("--live")
@@ -1889,13 +2035,15 @@ def created_order(milliseconds):
         seconds, OrderType.LIMIT, "XMR-USDT", Decimal("0.01"), Decimal(300), "HBOT-1", seconds))
 
 
-def bot_is_online():
-    """The topic and the message that the bot itself sends each time that it has connected to the message broker."""
+def bot_is_online(in_seconds=0):
+    """The topic and the message that the bot itself sends each time that it has connected to the message broker. It has
+    the time of the connection, which is now or in so many seconds."""
     sent = []
     gateway = SimpleNamespace(namespace="hbot", publish=lambda topic, payload, qos: sent.append((topic, payload)))
     MQTTStatusUpdates(SimpleNamespace(ev_loop=None, instance_id="bot-1"), gateway).add_msg_to_queue(
         "online", msg_type="availability")
     [(topic, payload)] = sent
+    payload["timestamp"] += in_seconds * 1000
     return topic, json.loads(mqtt_serialize(payload))
 
 
@@ -2335,7 +2483,10 @@ class TestWatchFirstCycles(ToolTest):
             ("this tool was not connected for a moment", [report], 1, 1),
             ("the bot was not", [bot_is_online(), report, bot_is_online(), report], 0, 1),
             ("the bot was not, before its first report", [bot_is_online(), bot_is_online(), report], 0, 1),
+            ("the bot was not, and its first message about that was lost", [report, bot_is_online(3600)], 0, 1),
             ("the bot has connected once", [bot_is_online(), report], 0, 0),
+            # It was connected when it wrote that message, but the report had been waiting for longer.
+            ("the bot has connected once, and has reported before", [report, bot_is_online(), report], 0, 0),
         ):
             with self.subTest(reason=reason):
                 database = self.database(BotRun(id="new", started_ts_ms=self.begins), name=f"{reason}.sqlite")
