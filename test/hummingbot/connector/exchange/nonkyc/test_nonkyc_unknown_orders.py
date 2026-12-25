@@ -1305,6 +1305,18 @@ class TestTheRecordOfAnUnknownCreation(_UnknownOrdersTestCase):
         self.assert_record("BuyOrderCreated", "OrderFilled", "OrderCancelled", trade_ids=["t-1"])
         self.assertEqual("c-1", self.ex._exchange_order_ids["EX-1"])
 
+    async def test_the_event_log_does_not_have_the_placeholder_as_an_id(self):
+        # HB-8.1: the connector writes this event itself, when the creation is answered.
+        for answer, exchange_id in (({}, None), ({"createdAt": 1}, None), ({"id": "EX-1", "createdAt": 1}, "EX-1")):
+            with self.subTest(answer=answer):
+                self.start_over()
+                with patch("hummingbot.logger.structured_event_logger.get_structured_logger") as get_logger:
+                    order = await self.create(answer)
+                self.assertEqual([exchange_id], [
+                    call.kwargs["exchange_order_id"] for call in get_logger.return_value.emit.call_args_list
+                    if call.args[0] == "order_submit_requested"])
+                self.assertEqual(exchange_id or UNKNOWN, order.exchange_order_id)
+
     async def test_a_suspended_order_is_not_created_a_second_time_after_a_restart(self):
         await self.create({"id": "EX-1", "createdAt": 1})
         await self.receive(self.report("Suspended", "0"))

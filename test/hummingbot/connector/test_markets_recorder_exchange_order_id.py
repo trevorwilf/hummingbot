@@ -175,6 +175,22 @@ class MarketsRecorderExchangeOrderIdTests(IsolatedAsyncioWrapperTestCase):
                         self.assertEqual("EX-1", session.query(Order).one().exchange_order_id)
                     self.market.add_exchange_order_ids_from_market_recorder.assert_called_once_with({"EX-1": "OID1"})
 
+    def test_a_fill_that_is_recorded_already_still_brings_the_real_id(self):
+        for stored in (None, "UNKNOWN"):
+            with self.subTest(stored=stored):
+                HummingbotBase.metadata.drop_all(self.engine)
+                HummingbotBase.metadata.create_all(self.engine)
+                self._create(exchange_id="UNKNOWN")
+                self._fill(exchange_id="UNKNOWN")
+                self._store_id("OID1", stored)
+
+                self._fill()
+
+                with self.manager.get_new_session() as session:
+                    self.assertEqual("EX-1", session.query(Order).one().exchange_order_id)
+                    self.assertEqual(1, session.query(TradeFill).count())
+                    self.assertEqual(2, session.query(OrderStatus).count())  # the creation and the first report
+
     def test_an_event_with_the_placeholder_takes_the_id_of_the_tracked_order(self):
         self._create(exchange_id="UNKNOWN")
         self._tracked()

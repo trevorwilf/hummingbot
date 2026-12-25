@@ -982,13 +982,17 @@ class MarketsRecorder:
                 raise
             # The transaction is rolled back by the context manager; re-checkpoint the market states in a
             # SEPARATE session so a benign duplicate never silently skips save_market_states (which
-            # previously aborted together with the failed transaction).
+            # previously aborted together with the failed transaction). The exchange order ID that this
+            # report may have been the first to name was rolled back too, so it is filled in again.
             self.logger().debug(
                 f"Duplicate TradeFill ignored for order {order_id} trade {evt.exchange_trade_id} "
                 f"({evt.trading_pair}); market-state checkpoint preserved.")
             try:
                 with self._sql_manager.get_new_session() as recovery_session:
                     with recovery_session.begin():
+                        order_record = recovery_session.get(Order, order_id)
+                        if order_record is not None:
+                            self._fill_in_exchange_order_id(market, order_record, exchange_order_id)
                         self.save_market_states(self._config_file_path, market, session=recovery_session)
             except Exception:
                 self.logger().warning(

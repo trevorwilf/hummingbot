@@ -1214,7 +1214,7 @@ class NonkycExchange(ExchangePyBase):
                 order_type=order_type.name,
                 price=str(price),
                 amount=str(amount),
-                exchange_order_id=o_id,
+                exchange_order_id=None if o_id == self.UNKNOWN_EXCHANGE_ORDER_ID else o_id,
             )
         except Exception:
             pass
@@ -1609,7 +1609,11 @@ class NonkycExchange(ExchangePyBase):
             self.logger().warning(
                 f"The answer to the cancellation of order {order_id} refuses it or does not name it: "
                 f"{str(cancel_result)[:200]}. Its status is asked for.")
-        return await self._is_cancelled_on_exchange(tracked_order)
+        is_cancelled = await self._is_cancelled_on_exchange(tracked_order)
+        if self._names_cancelled_order(cancel_result, tracked_order):
+            # The answer to a cancellation by the client order id can name an exchange id that is known only now.
+            self._accepted_cancellations.add(order_id)
+        return is_cancelled
 
     @classmethod
     def _names_cancelled_order(cls, answer: Any, order: InFlightOrder) -> bool:
@@ -1619,9 +1623,20 @@ class NonkycExchange(ExchangePyBase):
             is_named = cls._read_id(answer, "id") in (order.exchange_order_id, order.client_order_id)
         except (KeyError, TypeError, ValueError):
             return False
-        is_refusal = (answer.get("success", True) is not True or bool(answer.get("error"))
-                      or web_utils.read_error_code(answer) is not None)
-        return is_named and not is_refusal
+        return is_named and not cls._is_refusal(answer)
+
+    @staticmethod
+    def _is_refusal(answer: Any) -> bool:
+        """True if the answer to a cancellation, of one order or of a whole market, says that it was not accepted."""
+        return isinstance(answer, dict) and (
+            answer.get("success", True) is not True or bool(answer.get("error"))
+            or web_utils.read_error_code(answer) is not None)
+
+    @property
+    def accepted_cancellations(self) -> frozenset:
+        """The client order ids of the orders whose cancellation the exchange has accepted by now. TradingCore reads it
+        while a stop waits for their end, because an answer can still come after cancel_all has returned."""
+        return frozenset(self._accepted_cancellations)
 
     async def _is_cancelled_on_exchange(self, order: InFlightOrder) -> bool:
         """
@@ -1700,6 +1715,7 @@ class NonkycExchange(ExchangePyBase):
 
                 # Step 2: Detect orphans — orders on exchange but not in local tracker — and the symbols with orders
                 symbols_with_orders = set()
+                listed_order_ids = set()  # the client order ids of the tracked ones among them
                 for ex_order in exchange_orders:
                     if not isinstance(ex_order, dict):
                         self.logger().warning(f"An entry of the active orders cannot be read: {ex_order!r}")
@@ -1710,7 +1726,10 @@ class NonkycExchange(ExchangePyBase):
                     has_symbol = isinstance(symbol, str) and symbol != ""
                     if has_symbol:
                         symbols_with_orders.add(symbol)
-                    if self._order_shown_by(ex_order) is None:
+                    listed_order = self._order_shown_by(ex_order)
+                    if listed_order is not None:
+                        listed_order_ids.add(listed_order.client_order_id)
+                    else:
                         self.logger().warning(
                             f"Orphaned order detected on exchange: id={ex_order.get('id')}, "
                             f"symbol={symbol}, side={ex_order.get('side', '?')}, "
@@ -1739,10 +1758,15 @@ class NonkycExchange(ExchangePyBase):
 
                 # Step 4: Batch cancel per symbol
                 async def cancel_symbol(symbol: str) -> dict:
+                    # Only those that the exchange certainly had before. Another one can arrive after the cancellation.
+                    covered_ids = [
+                        order_id for order_id, order_symbol in symbol_by_order_id.items() if order_symbol == symbol
+                        and (order_id in listed_order_ids
+                             or tracked_orders[order_id].exchange_order_id not in self._NO_EXCHANGE_ORDER_ID)]
                     answer = await self._cancel_all_for_symbol(symbol)
                     # Noted at once: the time can run out while another symbol is not answered yet.
-                    self._accepted_cancellations.update(
-                        order_id for order_id, order_symbol in symbol_by_order_id.items() if order_symbol == symbol)
+                    if not self._is_refusal(answer):
+                        self._accepted_cancellations.update(covered_ids)
                     return answer
 
                 cancel_results = await safe_gather(

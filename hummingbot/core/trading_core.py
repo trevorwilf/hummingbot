@@ -1141,6 +1141,7 @@ class TradingCore:
         try:
             while left:
                 left = asked.intersection(self._tracked_order_ids(connector))
+                accepted |= self._accepted_cancellations(connector)
                 self._note_cancel_failures(record, name, left, accepted)
                 if not left or time.monotonic() >= deadline:
                     break
@@ -1158,6 +1159,15 @@ class TradingCore:
         record.cancel_failures = [failure for failure in record.cancel_failures if failure["connector"] != name] + [
             {"connector": name, "order_id": order_id, "reason": "not confirmed" if order_id in accepted else "failed"}
             for order_id in sorted(order_ids)]
+
+    @staticmethod
+    def _accepted_cancellations(connector: ExchangeBase) -> FrozenSet[str]:
+        """
+        The orders whose cancellation the exchange has accepted by now, for a connector that says so. The answer to an
+        earlier cancellation, for example the one of the strategy, can come after the sweep has got its own answers.
+        """
+        accepted = getattr(connector, "accepted_cancellations", None)
+        return accepted if isinstance(accepted, frozenset) else frozenset()
 
     @staticmethod
     def _tracked_order_ids(connector: ExchangeBase) -> List[str]:
