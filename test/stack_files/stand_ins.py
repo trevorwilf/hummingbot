@@ -108,7 +108,7 @@ case "$1" in
     done
     if [ "$image" = "none" ]; then echo "the stand-in has only the image that was built" >&2; exit 125; fi
     case "$*" in
-      *version_info*) echo "3.13" ;;
+      *version_info*) echo "3.12" ;;
       *"--entrypoint /opt/conda/bin/conda @IMAGE_ID@ list --name hummingbot --export")
         printf '%s\n' "# platform: linux-64" "python=3.13.9=h1" "aiohttp=3.13.5=py313" \
           "psycopg2-binary=2.9.11=pypi_0" ;;

@@ -12,7 +12,7 @@ dependencies:
   - diff-cover>=7.7.0
   - pip>=23.2.1
   - pre-commit>=3.3.3
-  - python>=3.11
+  - python>=3.11,<3.13  # on 3.13, bip-utils needs coincurve>=21 and injective-py needs an older one
   - pytest>=7.4.0
   - pytest-asyncio>=0.16.0
   - pytest-timeout>=2.1.0
@@ -73,8 +73,8 @@ dependencies:
     # the pip section so paho-mqtt 2.x is sourced consistently with setup.py's
     # install_requires.
     - aiomqtt>=2.0.0
-    # From PyPI, because the conda package needs coincurve<20 and that needs cffi<2, while cryptography>=48.0.1 needs
-    # cffi>=2 on Python 3.13. With the conda package the solver searches without an end.
+    # From PyPI, because the conda package needs coincurve<20 and that needs cffi<2, while the new versions of
+    # cryptography need cffi>=2. With the conda package the solver searched without an end.
     - bip-utils>=2.13
     - injective-py==1.14.*
     - decibel-python-sdk==0.2.1

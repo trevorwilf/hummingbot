@@ -420,10 +420,10 @@ class TestBuild(unittest.TestCase):
         self.assertNotIn("--entrypoint python", in_image)
 
     def test_the_python_version_is_fixed_and_checked(self):
-        for wanted, found, accepted in (("3.13", "3.13", True), ("3.12", "3.12", True), ("3.13", "3.12", False)):
+        for wanted, found, accepted in (("3.12", "3.12", True), ("3.11", "3.11", True), ("3.12", "3.13", False)):
             with self.subTest(wanted=wanted, found=found):
                 stand_ins = StandIns(self, docker=f'case "$*" in *version_info*) echo {found}; exit 0 ;; esac')
-                changes = {} if wanted == "3.13" else {"--python": wanted}
+                changes = {} if wanted == "3.12" else {"--python": wanted}
                 result = build_image(stand_ins, changes=changes)
                 environment = (stand_ins.folder / "environment.used").read_text(encoding="utf-8")
                 self.assertEqual([f"python={wanted}"], re.findall(r"^\s*- (python(?![\w-]).*)$", environment, re.M))
@@ -443,7 +443,7 @@ class TestBuild(unittest.TestCase):
         lines = manifest.read_text(encoding="utf-8").splitlines()
         controllers = sha256(manifest_of(controllers_of(source_tree())).encode("utf-8"))
         for line in (
-            f"image={IMAGE}", f"image_id={IMAGE_ID}", f"commit={COMMIT}", "python=3.13",
+            f"image={IMAGE}", f"image_id={IMAGE_ID}", f"commit={COMMIT}", "python=3.12",
             f"base_image=continuumio/miniconda3@{BASE_DIGEST}", f"controllers_manifest_sha256={controllers}",
             f"packages_sha256={sha256(packages.read_bytes())}",
         ):

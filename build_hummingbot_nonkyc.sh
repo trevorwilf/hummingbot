@@ -70,7 +70,8 @@ COMMIT=""
 ARCHIVE_SHA256=""
 BASE_DIGEST=""
 BUILD_DIR=""
-PYTHON_VERSION="3.13"
+# The version that every package accepts (see setup/environment.yml) and that the API image has too.
+PYTHON_VERSION="3.12"
 PACKAGE_LIST=""
 SAVE_FILE=""
 CACHE_OPTION=()
@@ -245,7 +246,7 @@ done
 [ -n "$BASE_DIGEST" ] || die "--base-digest DIGEST is required (see --help)."
 check_commit_id "$COMMIT"
 check_base_digest "$BASE_DIGEST"
-[[ "$PYTHON_VERSION" =~ ^3\.[0-9]+$ ]] || die "--python needs a version such as 3.13, not '$PYTHON_VERSION'."
+[[ "$PYTHON_VERSION" =~ ^3\.[0-9]+$ ]] || die "--python needs a version such as 3.12, not '$PYTHON_VERSION'."
 [ -z "$PACKAGE_LIST" ] || [ -s "$PACKAGE_LIST" ] || die "The package list is missing or empty: $PACKAGE_LIST"
 if [ -n "$SAVE_FILE" ]; then
   [ -d "$(dirname "$SAVE_FILE")" ] || die "The folder for --save does not exist: $(dirname "$SAVE_FILE")"

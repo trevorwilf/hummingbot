@@ -72,6 +72,12 @@ class TestDependencyLimits(unittest.TestCase):
         self.assertNotIn("bip-utils", from_conda)
         self.assertIn("bip-utils", from_pypi)
 
+    def test_python_is_a_version_that_every_package_accepts(self):
+        # On 3.13, bip-utils needs coincurve>=21, and bip32, which injective-py needs, does not accept that.
+        self.assertEqual(">=3.11,<3.13", version_limits(self.in_environment)["python"])
+        script = (REPO_ROOT / "build_hummingbot_nonkyc.sh").read_text(encoding="utf-8")
+        self.assertEqual(["3.12"], re.findall(r'^PYTHON_VERSION="(.*)"$', script, re.M))
+
     def test_web3_stays_on_the_tested_major_version(self):
         self.assertEqual(">=7.16,<8", version_limits(self.in_environment)["web3"])
 
