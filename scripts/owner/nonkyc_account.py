@@ -40,10 +40,11 @@ class NoAnswerError(ToolError):
 class RefusedError(ToolError):
     """The exchange has answered with an error. Its text is left out, only the numbers are kept."""
 
-    def __init__(self, status, code):
+    def __init__(self, status, code, names_an_order=False):
         # The code comes from the server, so it is only used if it is a number.
         self.code = code if code is not None and re.fullmatch(r"\d{1,6}", code) else None
         self.status = status
+        self.names_an_order = names_an_order
         super().__init__(f"the exchange answered with an error, HTTP {status}, code {self.code or 'unknown'}")
 
     @property
@@ -53,9 +54,10 @@ class RefusedError(ToolError):
     @property
     def says_order_was_not_created(self):
         """The same rule as in the connector, see _is_creation_outcome_unknown and _is_rejection there. An answer with
-        HTTP 5xx is no refusal, whatever its code says: it has placed orders all the same."""
-        return self.status == 401 or (
-            self.status // 100 in (2, 4) and self.code in CONSTANTS.CREATION_REFUSAL_ERROR_CODES)
+        HTTP 5xx is no refusal, whatever its code says: it has placed orders all the same. An answer that has the id of
+        an order next to its error is none either."""
+        return not self.names_an_order and (self.status == 401 or (
+            self.status // 100 in (2, 4) and self.code in CONSTANTS.CREATION_REFUSAL_ERROR_CODES))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -149,10 +151,11 @@ class NonkycAccount:
         }
         self._signed("POST", CONSTANTS.CREATE_ORDER_PATH_URL, body=body)
 
-    def cancel_order(self, exchange_order_id):
+    def cancel_order(self, client_id):
         """Asks for the end of this one order. Only another look at it tells whether it was cancelled or has filled. The
-        tools never cancel by symbol."""
-        self._signed("POST", CONSTANTS.CANCEL_ORDER_PATH_URL, body={"id": exchange_order_id})
+        exchange also takes its own id of the order. But that comes from an answer, and a wrong one would name the order
+        of somebody else. The tools never cancel by symbol."""
+        self._signed("POST", CONSTANTS.CANCEL_ORDER_PATH_URL, body={"id": client_id})
 
     # -- Transport ----------------------------------------------------------------
 
@@ -188,15 +191,15 @@ class NonkycAccount:
                     status, received = error.code, error.read()
         except (OSError, http.client.HTTPException):
             raise NoAnswerError() from None
-        received = received.decode("utf-8", errors="replace")
-        if status >= 300:
-            raise RefusedError(status, read_error_code(received))
         try:
-            answer = json.loads(received, parse_float=Decimal)
+            answer = json.loads(received.decode("utf-8", errors="replace"), parse_float=Decimal)
         except ValueError:
-            raise NoAnswerError() from None
-        if isinstance(answer, dict) and answer.get("error"):  # an error can also come with HTTP 200
-            raise RefusedError(status, read_error_code(answer))
+            answer = None
+        fields = answer if isinstance(answer, dict) else {}
+        if status >= 300 or fields.get("error"):  # an error can also come with HTTP 200
+            raise RefusedError(status, read_error_code(answer), names_an_order=bool(fields.get("id")))
+        if answer is None:
+            raise NoAnswerError()
         return answer
 
 

@@ -14,9 +14,11 @@ The five stop rules. One that has fired stays fired, and is printed once:
 - a rejected order: an event says that an order has failed, or the database has an order of this run that failed. One
   that the connector itself held back for a moment, after a lost connection, does not count;
 - a balance that does not add up: for 150 seconds the ladders together own more than the wallet has, by more than 1 USD,
-  or a ladder has lowered its books to the wallet, or could not load its state or save its books;
+  or a ladder has lowered its books to the wallet, or could not load its state or save its books. A ladder that is not
+  ready is left out of the sum, the others are compared without it;
 - an error that repeats: the same error in the log for the third time, numbers and ids aside;
-- a restart: the run of a ladder begins again, or the database has a newer run of a bot.
+- a restart: the run of a ladder begins again, the database has a newer run of a bot, or two runs began during the
+  watch. So a bot that ended before its first report is noticed too.
 
 One line for each change, a summary at the end. Reports that stay away are no stop rule, and neither is a ladder that is
 not ready, because it has no price or could not begin. But nothing was watched then. So the result is "fail" if the
@@ -80,7 +82,7 @@ class StopRules:
         self.database_failed = False
         self._is_silent = False
         self._last_report = now
-        self._ladders = {}  # the newest report of each ladder that is ready, by its id
+        self._ladders = {}  # the newest report with which each ladder was ready, by its id
         self._last_ready = {}  # when each ladder was ready, or was first seen
         self._not_ready = set()  # the ladders whose newest report says so
         self._idle = set()  # those that have not been ready for a minute
@@ -150,8 +152,7 @@ class StopRules:
                 if elapsed < self._elapsed.get(controller_id, 0) - 1:
                     self._fire(RESTART)
                 self._elapsed[controller_id] = elapsed
-        if not self._not_ready:  # a ladder without a price reports a price of zero, and coins would be worth nothing
-            self._compare_with_the_wallet(now)
+        self._compare_with_the_wallet(now)
 
     def _note_whether_ready(self, controller_id, info, now):
         self._last_ready.setdefault(controller_id, now)
@@ -166,18 +167,24 @@ class StopRules:
             self._print("a ladder is ready again")
 
     def _compare_with_the_wallet(self, now):
-        owned, wallet, price = defaultdict(Decimal), {}, {}
-        for info in self._ladders.values():
+        """Compare what the ladders that are ready own. The others would only add to it, so a shortage that is seen
+        without them is real. But it is not over because a ladder that was part of the sum is not ready any more."""
+        owned, wallet, price, undecided = defaultdict(Decimal), {}, {}, set()
+        for controller_id, info in self._ladders.items():
             base, quote = info["trading_pair"].split("-")
             for asset, kind, its_price in ((base, "base", Decimal(info["reference_price"])), (quote, "quote", 1)):
                 key = (info["connector"], asset)
+                if controller_id in self._not_ready:
+                    undecided.add(key)
+                    continue
                 owned[key] += Decimal(info[f"managed_{kind}_total"])
                 wallet[key], price[key] = Decimal(info[f"total_{kind}_balance"]), its_price
         for key in owned:
-            if (owned[key] - wallet[key]) * price[key] <= BALANCE_TOLERANCE_USD:
+            if (owned[key] - wallet[key]) * price[key] > BALANCE_TOLERANCE_USD:
+                if now - self._too_little_since.setdefault(key, now) >= BALANCE_SECONDS:
+                    self._fire(BALANCE)
+            elif key not in undecided:
                 self._too_little_since.pop(key, None)
-            elif now - self._too_little_since.setdefault(key, now) >= BALANCE_SECONDS:
-                self._fire(BALANCE)
 
     def _event(self, message):
         # The database does not have an order that was refused at once, because it was never created.
@@ -193,17 +200,24 @@ class StopRules:
             if max(self._errors.values()) >= ERROR_REPEATS:
                 self._fire(ERROR)
 
-    def database(self, facts):
-        """What the database has: the start of its newest run, and the counts since then. None if it cannot be read."""
+    def database(self, facts, has_reported=True):
+        """What read_database has returned, None if the database cannot be read. `has_reported` tells whether there was
+        a report before that look. If not, only the number of runs counts: the newest run can still be the one before
+        this bot, and a bot that starts can be changing the database to a new form."""
         if facts is None:
-            if not self.database_failed:
-                self._print("the database cannot be read")
-            self.database_failed = True
+            if has_reported:
+                if not self.database_failed:
+                    self._print("the database cannot be read")
+                self.database_failed = True
             return
-        run, ownerless, rejected = facts
+        newest_run, runs, ownerless, rejected = facts
+        if runs > 1:
+            self._fire(RESTART)
+        if not has_reported:
+            return
         if self._run is None:
-            self._run = run or 0
-        if (run or 0) > self._run:
+            self._run = newest_run or 0
+        if (newest_run or 0) > self._run:
             self._fire(RESTART)
         if ownerless:
             self._fire(OWNERLESS)
@@ -226,11 +240,14 @@ class StopRules:
                 self._print("a ladder has not been ready for a minute")
 
 
-def read_database(file, otherwise_since_ms):
-    """The start of the newest run in ms, and since then: the orders without a controller, and those that failed."""
+def read_database(file, began_ms):
+    """The start of the newest run in ms, the number of runs since the watch began, and since the newest run: the orders
+    without a controller, and those that failed."""
     with reading(file, DATABASE_WAIT) as connection:
-        run = connection.execute(select(func.max(BotRun.started_ts_ms))).scalar()
-        since = otherwise_since_ms if run is None else run
+        newest_run = connection.execute(select(func.max(BotRun.started_ts_ms))).scalar()
+        runs = connection.execute(
+            select(func.count()).select_from(BotRun).where(BotRun.started_ts_ms >= began_ms)).scalar()
+        since = began_ms if newest_run is None else newest_run
         ownerless = connection.execute(
             select(func.count()).select_from(Order)
             .where(Order.creation_timestamp >= since, or_(Order.controller_id.is_(None), Order.controller_id == ""))
@@ -238,7 +255,7 @@ def read_database(file, otherwise_since_ms):
         rejected = connection.execute(
             select(func.count()).select_from(OrderStatus)
             .where(OrderStatus.timestamp >= since, OrderStatus.status == "OrderFailure")).scalar()
-    return run, ownerless, rejected
+    return newest_run, runs, ownerless, rejected
 
 
 async def _listen(rules, bot):
@@ -258,7 +275,7 @@ async def _listen(rules, bot):
         await asyncio.sleep(RECONNECT_SECONDS)
 
 
-async def _read_in_time(file, otherwise_since_ms):
+async def _read_in_time(file, began_ms):
     """What read_database returns, or an error if that takes too long. PostgreSQL itself ends a query that waits for a
     lock. Nobody ends one whose connection was lost, so nothing waits for its thread, not even the end of the tool."""
     loop = asyncio.get_running_loop()
@@ -266,7 +283,7 @@ async def _read_in_time(file, otherwise_since_ms):
 
     def read():
         try:
-            finish, result = answer.set_result, read_database(file, otherwise_since_ms)
+            finish, result = answer.set_result, read_database(file, began_ms)
         except Exception as error:
             finish, result = answer.set_exception, error
         with contextlib.suppress(RuntimeError):  # the watch is over, and its loop is closed
@@ -279,19 +296,19 @@ async def _read_in_time(file, otherwise_since_ms):
         raise ToolError("the database does not answer") from None
 
 
-async def _look_at_the_database(rules, database, started_ms):
+async def _look_at_the_database(rules, database, began_ms):
+    has_reported = rules.reports > 0  # the first report can come while the database is read
     try:
-        facts = await _read_in_time(database, started_ms)
+        facts = await _read_in_time(database, began_ms)
     except ToolError:
         facts = None
-    rules.database(facts)
+    rules.database(facts, has_reported)
 
 
-async def _watch(rules, bot, seconds, database):
-    started_ms = int(time.time() * 1000)
+async def _watch(rules, bot, seconds, database, began_ms):
     end = time.monotonic() + seconds
     next_look = 0.0
-    is_over = False
+    is_over = had_reports = False
     listener = asyncio.create_task(_listen(rules, bot))
     try:
         while not is_over:
@@ -300,10 +317,12 @@ async def _watch(rules, bot, seconds, database):
             if listener.done():
                 listener.result()  # it only ends with an error
             rules.look_for_silence(time.monotonic())
-            # Before the first report, the newest run in the database can be the one before this bot. The last look is
+            # The first report brings a look of its own: it tells which run is the one that is watched. The last look is
             # at the end, or nobody would see what the database got since the one before.
-            if rules.reports and (is_over or time.monotonic() >= next_look):
-                await _look_at_the_database(rules, database, started_ms)
+            has_first_report = rules.reports > 0 and not had_reports
+            if is_over or has_first_report or time.monotonic() >= next_look:
+                had_reports = rules.reports > 0
+                await _look_at_the_database(rules, database, began_ms)
                 next_look = time.monotonic() + DATABASE_SECONDS
     finally:
         listener.cancel()
@@ -329,11 +348,12 @@ def main(given=None):
     add_argument(parser)
     options = parser.parse_args(given)
 
-    asyncio.run(_read_in_time(options.database, 0))  # a wrong file or address is an error now and not after a minute
+    began_ms = int(time.time() * 1000)
+    asyncio.run(_read_in_time(options.database, began_ms))  # a wrong file or address is an error now, not in a minute
     begin = time.monotonic()
     rules = StopRules(begin)
     try:
-        asyncio.run(_watch(rules, options.bot, options.minutes * 60, options.database))
+        asyncio.run(_watch(rules, options.bot, options.minutes * 60, options.database, began_ms))
         was_complete = True
     except KeyboardInterrupt:
         was_complete = False
@@ -346,7 +366,7 @@ def main(given=None):
     say("summary: ladders that are not ready at the end", rules.ladders_not_ready)
     say("summary: a ladder that was ready stayed away for a time", rules.was_a_ladder_idle)
     say("summary: reports stayed away for a time", rules.was_silent)
-    say("summary: the database could always be read", not rules.database_failed)
+    say("summary: the database could always be read after the first report", not rules.database_failed)
     for rule in STOP_RULES:
         say(f"summary: STOP - {rule}", rule in rules.fired)
     return bool(

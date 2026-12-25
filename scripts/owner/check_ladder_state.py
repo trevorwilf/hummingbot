@@ -15,13 +15,13 @@ A difference in the base asset also needs --price. Nothing happens at once: a st
 wallet, and the seconds below start with the first cycle and only count while no balance is being updated.
 
 There is one exception. If the configuration asks for new start amounts (reseed_fund_from_wallet_once) that the state
-does not have yet, the ladder replaces its books with amounts from the wallet, as soon as it has no open order and the
-balances are settled. The tool says so, and gives no answer about a difference then, because the books it would be a
-difference from are gone.
+does not have yet, the ladder replaces its books with amounts from the wallet. It only does so when it has no open
+order, the balances are settled, its journal loads, and the wallet has enough for them. The tool cannot see the wallet,
+so it says how much is enough. Until the ladder has taken them, the answer about a difference holds. After that, the
+books that it is a difference from are gone.
 """
 
 import os
-import re
 import sys
 import tempfile
 import time
@@ -48,11 +48,16 @@ JOURNAL_LOADS, JOURNAL_NEW, JOURNAL_MISSING, JOURNAL_BAD = fixed_texts(
 
 
 def _refuse_a_file_in_place(file):
-    """The ladder keeps its files in a folder with the name data, or in folders below it. It writes a file with the
-    ending .owner next to a state file that it uses. The journal of that state file has none of its own."""
+    """The ladder keeps its files in a folder with the name data, or in folders below it. Its configuration can also
+    name any other file for the state, with any ending. Next to a state file that it uses, the ladder writes a file with
+    the same name and .owner. The journal has none of its own, but its name is made from the name of the state file."""
     real = file.resolve()
-    state = real.with_name(re.sub(r"\.purse\.json$", ".json", real.name))
-    if "data" in real.parent.parts or Path(f"{state}.owner").exists():
+    try:
+        states = [marker.with_suffix("") for marker in real.parent.iterdir() if marker.suffix == ".owner"]
+    except OSError:
+        raise ToolError("the folder of one of the files cannot be read") from None
+    in_use = {name for state in states for name in (state.name, purse_path_for_state(state).name)}
+    if "data" in real.parent.parts or real.name in in_use:
         raise ToolError("this can be the file that the ladder uses, copy it to another folder and name the copy")
 
 
@@ -119,15 +124,21 @@ def _load(config_data, state_data, journal_data):
     return controller, reasons[0] if reasons else None, journal
 
 
-def _waits_for_new_start_amounts(controller):
-    """The same question as at the beginning of _maybe_reseed_fund, which the ladder asks before it looks at a
-    difference."""
+def _report_new_start_amounts(controller, journal):
+    """Whether the ladder still has to take new start amounts, and what it waits for: the rules of _maybe_reseed_fund,
+    which come before the ladder looks at a difference. Returns whether it still has to."""
     config = controller.config
     target = config.reseed_fund_target_quote
     if target is None:
         target = config.total_amount_quote
     token = f"{int(config.reseed_generation)}:{Decimal(target)}"
-    return config.reseed_fund_from_wallet_once and controller._state.get("last_reseed_token") != token
+    if not config.reseed_fund_from_wallet_once or controller._state.get("last_reseed_token") == token:
+        return False
+    say("wallet: the configuration asks for new start amounts that the ladder has not taken yet", True)
+    say("wallet: it takes them only if the wallet has at least this for them, in the quote asset",
+        Decimal(target) * config.reseed_min_claim_fraction)
+    say("wallet: it has to wait for its journal first", journal in (JOURNAL_MISSING, JOURNAL_BAD))
+    return True
 
 
 def _report_wallet(controller, quote, base, price):
@@ -181,10 +192,12 @@ def main(given=None):
         say("reason", reason)
         say("the ladder would take its start amounts from the wallet", True)
     say("journal", journal)
-    if not reason and _waits_for_new_start_amounts(controller):
-        say("wallet: the ladder replaces its books with new start amounts from it", True)
-    elif not reason and (quote or base):
-        _report_wallet(controller, quote, base, price or Decimal(0))
+    if not reason:
+        has_to_take = _report_new_start_amounts(controller, journal)
+        if quote or base:
+            if has_to_take:
+                say("wallet: the next lines only hold until it has taken them", True)
+            _report_wallet(controller, quote, base, price or Decimal(0))
     unchanged = [_read(file) for file in copies] == before
     say("the copies are unchanged", unchanged)
     return not reason and journal in (JOURNAL_LOADS, JOURNAL_NEW) and unchanged

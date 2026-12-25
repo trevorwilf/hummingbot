@@ -21,7 +21,7 @@ only estimated. The result is "fail" if the journal does not decide about an ord
 import json
 import sys
 from collections import defaultdict
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
 
 import tool_output
@@ -36,7 +36,7 @@ from controllers._shared.purse_ledger import EPOCH_OPENING_KINDS, PurseError, Pu
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
-DATABASE_ROUNDING = Decimal("0.000001")  # per trade: the database cuts an amount off after six decimals
+DATABASE_STEP = Decimal("0.000001")  # the database cuts the amount of each trade off after six decimals
 EXACT = Decimal("0.000000001")  # the books keep all decimals, and no exchange has an amount as small as this
 MOST_QUESTIONS = 300  # orders that are asked for one by one
 IDS_PER_QUERY = 500
@@ -122,15 +122,14 @@ class Comparison:
     def __init__(self):
         self.right, self.missing, self.different = [], [], []
 
-    def add(self, on_the_exchange, found, tolerance, amount=None, orders=1):
-        """`on_the_exchange` and `found` are compared. `amount` is what these orders have of it, if that is not all."""
-        amount = on_the_exchange if amount is None else amount
-        if found is not None and abs(on_the_exchange - found) <= tolerance:
+    def add(self, expected, found, amount, orders=1):
+        """`expected` and `found` are compared. `amount` is what these orders have filled on the exchange."""
+        if found is not None and abs(expected - found) <= EXACT:
             self.right.append((orders, amount))
         elif not found:
             self.missing.append((orders, amount))
         else:
-            self.different.append((orders, abs(on_the_exchange - found)))
+            self.different.append((orders, abs(expected - found)))
 
     @property
     def has_all(self):
@@ -171,14 +170,16 @@ class Exchange:
         return str(order.get("userProvidedId") or "")
 
     def filled(self, order_id, row=None):
-        """The amount that an order has filled, and in how many trades. The exchange is asked, unless the `row` of the
-        database says that the order is not older than --since: then all its trades are known."""
+        """The amount that an order has filled, and what the database has to have for it. The exchange is asked, unless
+        the `row` of the database says that the order is not older than --since: then all its trades are known."""
         if row is not None and row.creation_timestamp >= self._since_ms:
             trades = self._trades.get(order_id, [])
         else:
             # An order that was never accepted, or that ended without a fill, can be unknown.
             trades = (self._order(order_id) or {"trades": []})["trades"]
-        return sum((number_of(trade, "quantity") for trade in trades), Decimal(0)), len(trades)
+        amounts = [number_of(trade, "quantity") for trade in trades]
+        in_the_database = [amount.quantize(DATABASE_STEP, rounding=ROUND_DOWN) for amount in amounts]
+        return sum(amounts, Decimal(0)), sum(in_the_database, Decimal(0))
 
 
 def _read_orders(connection, column, values):
@@ -251,11 +252,11 @@ def main(given=None):
     in_the_database = Comparison()
     executors = defaultdict(set)  # an order that the database does not know stands for itself
     for order_id in ours:
-        filled, count = exchange.filled(order_id, known.get(order_id))
+        filled, expected = exchange.filled(order_id, known.get(order_id))
         stored = fills.get(client_ids[order_id])
-        if stored is None or abs(filled - stored) > DATABASE_ROUNDING * count:
-            filled, count = exchange.filled(order_id)
-        in_the_database.add(filled, stored, DATABASE_ROUNDING * count)
+        if stored != expected:
+            filled, expected = exchange.filled(order_id)
+        in_the_database.add(expected, stored, filled)
         executor_id = known[order_id].executor_id if order_id in known else None
         executors[executor_id or order_id].add(order_id)
 
@@ -280,7 +281,7 @@ def main(given=None):
         if abs(in_all - booked) > EXACT:
             amount = sum(exchange.filled(order_id)[0] for order_id in order_ids)
             in_all = amount + sum(exchange.filled(row.id)[0] for row in more)
-        in_the_books.add(in_all, booked, EXACT, amount=amount, orders=len(order_ids))
+        in_the_books.add(in_all, booked, amount, orders=len(order_ids))
         if len(order_ids) + len(more) > 1:
             only_as_a_sum += len(order_ids)
 

@@ -10,12 +10,16 @@ It needs NONKYC_API_KEY and NONKYC_API_SECRET in the environment. The limits do 
   would pass a limit, nothing is sent.
 - Each of the two orders always has the same client id. So the exchange knows whether the test was already made. If it
   has an order that the spend file does not name, because the file is gone or an old one, nothing is sent.
-- An order that does not fill within two minutes is cancelled, by its own id. The tool never cancels by symbol.
-- What the exchange says about an order only counts if it is the order in the spend file, and if its trades add up to
-  what it has filled. Otherwise the tool asks again. It neither cancels nor sells anything because of such an answer.
+- An order that does not fill within two minutes is cancelled, by its own client id, which no other order has. The tool
+  never cancels by symbol, or by an id that it was told.
+- An order has only ended if the exchange says so without a contradiction: it is the order in the spend file, it is not
+  active, its status is a final one, and its trades add up to what it has filled. Otherwise the tool goes on as with an
+  open order. It asks again, cancels it when its time is over, and sells nothing.
 
 If the tool is stopped, or loses its connection, start it again with the same spend file. It first ends the order that
-is still open, and then goes on with the next one. What it bought and could not sell stays on the account.
+is still open, and then goes on with the next one. What it bought and could not sell stays on the account. If the buy
+paid its fee in coins, as many are kept back for the fee of the sale. A sale that took more coins than the buy had left
+is a "fail", because it used some that the account had before.
 """
 
 import json
@@ -40,7 +44,10 @@ from nonkyc_account import (
     symbol_of,
     text_of,
 )
-from tool_output import ToolError, say
+from tool_output import ToolError, fixed_texts, say
+
+# isort: split
+from hummingbot.core.data_type.in_flight_order import OrderState
 
 LIMIT_USD = Decimal(5)
 BUY_USD = Decimal(2)
@@ -49,6 +56,10 @@ ORDERS = (BUY, SALE)
 SIDES = {BUY: CONSTANTS.SIDE_BUY, SALE: CONSTANTS.SIDE_SELL}
 # No other program uses this prefix. The orders of the bot start with HBOT-.
 CLIENT_IDS = {BUY: "HBXT-FUNDED-TEST-BUY", SALE: "HBXT-FUNDED-TEST-SALE"}
+# The final ones of the states that the connector knows. A status that it does not know counts as open, as there.
+ENDS = dict(zip(
+    (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED),
+    fixed_texts("filled", "cancelled or expired", "rejected")))
 
 FILL_SECONDS = 120  # how long an order may take to fill
 END_SECONDS = 60  # how long it may take to learn that a cancelled order has ended
@@ -187,12 +198,12 @@ class FundedTest:
                     answer = self._account.order(CLIENT_IDS[order.name])
                     is_unknown = answer is None
                     if answer is not None:
-                        self._check(order, answer)
-                        if not answer["isActive"]:
+                        end = _end_of(order, answer)
+                        if end is not None:
                             break
                         if time.monotonic() >= cancel_from:
                             was_cancel_sent = True
-                            self._account.cancel_order(text_of(answer, "id"))
+                            self._account.cancel_order(CLIENT_IDS[order.name])
                 except (NoAnswerError, RefusedError):
                     pass  # the next look tells what became of it
                 if time.monotonic() >= cancel_from + END_SECONDS:
@@ -206,32 +217,18 @@ class FundedTest:
                     raise
                 self._was_interrupted = True
                 cancel_from = time.monotonic()
-        self._report(order, answer, was_cancel_sent)
+        self._report(order, answer, end, was_cancel_sent)
         if self._was_interrupted:
             raise ToolError("the tool was interrupted. Its order has ended. Start it again to go on")
         return answer
 
     @staticmethod
-    def _check(order, answer):
-        """Raise if the answer is about another order, or if it does not fit together. It counts as no answer then."""
-        filled = number_of(answer, "executedQuantity")
-        if (
-            text_of(answer, "userProvidedId") != CLIENT_IDS[order.name]
-            or pair_of(answer) != order.pair
-            or text_of(answer, "side").lower() != SIDES[order.name]
-            or number_of(answer, "quantity") != order.quantity
-            or number_of(answer, "price") != order.price
-            or filled > order.quantity
-            or (not answer["isActive"] and filled != sum(number_of(trade, "quantity") for trade in answer["trades"]))
-        ):
-            raise NoAnswerError()
-
-    @staticmethod
-    def _report(order, answer, was_cancel_sent):
-        name, is_complete = order.name, _is_complete(order, answer)
-        # The order can also have filled before its cancellation arrived.
-        say(f"{name}: cancelled by this tool, because it did not fill in time", was_cancel_sent and not is_complete)
-        say(f"{name}: filled completely", is_complete)
+    def _report(order, answer, end, was_cancel_sent):
+        name = order.name
+        # Two lines, because the order can have filled, or have been rejected, before its cancellation arrived.
+        say(f"{name}: this tool asked for its cancellation", was_cancel_sent)
+        say(f"{name}: how it ended", ENDS[end])
+        say(f"{name}: filled completely", _is_complete(order, answer))
         say(f"{name}: filled amount in the base asset", number_of(answer, "executedQuantity"))
         say(f"{name}: filled amount in USD",
             sum(number_of(trade, "price") * number_of(trade, "quantity") for trade in answer["trades"]))
@@ -240,6 +237,27 @@ class FundedTest:
         say(f"{name}: fee", None if has_other_fee else sum(number_of(trade, "fee") for trade in answer["trades"]))
         if has_other_fee:
             say(f"{name}: fee that was paid in the base asset", _fee_in_base(order, answer))
+
+
+def _end_of(order, answer):
+    """The final state of the order, one of ENDS. None if the answer does not show without a contradiction that it has
+    ended: the order can still be open then."""
+    try:
+        state = CONSTANTS.ORDER_STATE.get(text_of(answer, "status"))
+        filled = number_of(answer, "executedQuantity")
+        has_ended = (
+            not answer["isActive"]
+            and state in ENDS
+            and text_of(answer, "userProvidedId") == CLIENT_IDS[order.name]
+            and pair_of(answer) == order.pair
+            and text_of(answer, "side").lower() == SIDES[order.name]
+            and number_of(answer, "quantity") == order.quantity
+            and number_of(answer, "price") == order.price
+            and filled == sum(number_of(trade, "quantity") for trade in answer["trades"])
+            and (filled == order.quantity if state == OrderState.FILLED else filled <= order.quantity))
+    except NoAnswerError:  # one of the fields cannot be read
+        return None
+    return state if has_ended else None
 
 
 def _is_complete(order, answer):
@@ -282,14 +300,19 @@ def _run_live(account, spend_file, orders, pair):
         bought = test.send(buy)
         time.sleep(SETTLE_SECONDS)
 
-    quantity = number_of(bought, "executedQuantity") - _fee_in_base(buy, bought)
+    buy_fee = _fee_in_base(buy, bought)
+    left = number_of(bought, "executedQuantity") - buy_fee
     price = account.best_price(symbol, "bids")
-    sale = PlannedOrder(SALE, pair, quantity.quantize(step, rounding=ROUND_DOWN), price)
+    # The sale can cost coins as well, but not more than the buy, because it is not larger.
+    sale = PlannedOrder(SALE, pair, (left - buy_fee).quantize(step, rounding=ROUND_DOWN), price)
     if sale.quantity <= 0 or sale.usd < least_usd:
         say("sale: there is enough to sell", False)
         return False
     sold = test.send(sale)
-    return _is_complete(buy, bought) and _is_complete(sale, sold)
+    # The exchange can also take a fee in coins only for the sale. Nobody knows that before it is made.
+    taken = max(number_of(sold, "executedQuantity") + _fee_in_base(sale, sold) - left, Decimal(0))
+    say("sale: coins that it took from what the account had before the test", taken)
+    return _is_complete(buy, bought) and _is_complete(sale, sold) and not taken
 
 
 def main(given=None):

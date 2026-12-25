@@ -101,7 +101,7 @@ class StandInExchange:
         self._faults.append({"path": path, "is_lost": True})
 
     def change_next_answer(self, path, **changes):
-        """The next request for this path is carried out, and then these fields of the answer are wrong."""
+        """The next request for this path is carried out, and then these fields of the answer are wrong, or are added."""
         self._faults.append({"path": path, "changes": changes})
 
     # -- What a test looks at -----------------------------------------------------
@@ -201,7 +201,7 @@ class StandInExchange:
                 order.update(isActive=False, status="Filled")
             return 200, self._with_amounts(order)
         if path == "/cancelorder":
-            order = self.orders.get(body["id"])  # not by the client id: the tools have to use the other one
+            order = self._find(body["id"])
             if order is None or not order["isActive"]:
                 return 400, self._error(20002)
             order.update(isActive=False, status="Cancelled")
