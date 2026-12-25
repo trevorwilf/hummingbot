@@ -1,6 +1,6 @@
 """Watches a bot during its first cycles and says when it should be stopped. It stops and sends nothing itself.
 
-    python watch_first_cycles.py --bot NAME --minutes 30 --database "/home/hummingbot/data/NAME.sqlite"
+    python watch_first_cycles.py --bot NAME --ladders 2 --minutes 30 --database "/home/hummingbot/data/NAME.sqlite"
 
 It listens to the reports, the events and the log lines that the bot sends to the message broker by itself, and reads
 the database every 15 seconds and once more at the end. BROKER_HOST, BROKER_PORT, BROKER_USERNAME and BROKER_PASSWORD
@@ -11,6 +11,9 @@ on by default), and nobody repeats an event.
 NAME is the `instance_name` of the deployment. The API adds the date, the time and a random part to it, and nobody knows
 those before the bot runs. So the tool follows the first bot that sends something under that name, with or without such
 an addition, and no other one. The whole name of a bot works too.
+
+`--ladders` is how many ladders were deployed. The bot leaves out one whose configuration it does not accept, with one line
+in its log, and trades with the others. Another number of ladders that report is a "fail".
 
 The five stop rules. One that has fired stays fired, and is printed once:
 
@@ -415,6 +418,12 @@ def _bot_name(text):
     return text
 
 
+def _ladders(text):
+    if not 1 <= int(text) <= 99:
+        raise ValueError
+    return int(text)
+
+
 def _minutes(text):
     if not 1 <= int(text) <= 240:
         raise ValueError
@@ -424,6 +433,7 @@ def _minutes(text):
 def main(given=None):
     parser = tool_output.arguments("Watch the first cycles of a bot. It only reports, it stops nothing.")
     parser.add_argument("--bot", required=True, type=_bot_name, metavar="NAME", help="the instance_name that the bot is deployed with")
+    parser.add_argument("--ladders", required=True, type=_ladders, metavar="N", help="how many ladders were deployed, 1 to 99")
     parser.add_argument("--minutes", type=_minutes, default=30, help="how long to watch, 1 to 240 (default: 30)")
     add_argument(parser)
     options = parser.parse_args(given)
@@ -443,6 +453,7 @@ def main(given=None):
     say("summary: reports", rules.reports)
     say("summary: messages that could not be read", rules.unreadable)
     say("summary: ladders", rules.ladders)
+    say("summary: ladders that were deployed", options.ladders)
     say("summary: ladders that are not ready at the end", rules.ladders_not_ready)
     say("summary: a ladder that was ready stayed away for a time", rules.was_a_ladder_idle)
     say("summary: reports stayed away for a time", rules.was_silent)
@@ -454,7 +465,8 @@ def main(given=None):
     for rule in STOP_RULES:
         say(f"summary: STOP - {rule}", rule in rules.fired)
     return bool(
-        was_complete and rules.ladders and not rules.ladders_not_ready and was_database_seen and rules.saw_the_beginning
+        was_complete and rules.ladders == options.ladders and not rules.ladders_not_ready and was_database_seen
+        and rules.saw_the_beginning
         and rules.has_events
         and not (rules.fired or rules.unreadable or rules.was_silent or rules.was_a_ladder_idle
                  or rules.was_disconnected))

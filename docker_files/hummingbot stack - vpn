@@ -178,6 +178,8 @@ services:
       - TZ=Europe/Tirane
       - AUTOHEAL_CONTAINER_LABEL=autoheal
       - AUTOHEAL_INTERVAL=10
+      # After its own start it leaves the others ten minutes to come up, also after a restart of the NAS
+      - AUTOHEAL_START_PERIOD=600
     volumes:
       - /mnt/sharedrive/.hummingbot-hardening/socket-policy/autoheal:/run/filtered:ro
     restart: unless-stopped

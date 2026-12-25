@@ -55,7 +55,7 @@ CONTROL_FIELDS = {"Image", "Env", "Labels", "Volumes", "HostConfig", "Tty", "Ope
 ALLOWED_ENV = {"CONFIG_PASSWORD", "HEADLESS_MODE", "SCRIPT_CONFIG", "RESUMED_FROM_SCRIPT_CONFIG"}
 # A single name, and all that the API allows. A script can be named without its ending.
 CONFIG_FILE = {
-    "SCRIPT_CONFIG": re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,250}"),
+    "SCRIPT_CONFIG": re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}"),
     "RESUMED_FROM_SCRIPT_CONFIG": re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,250}\.yml"),
 }
 NO_NEW_PRIVILEGES = (["no-new-privileges"], ["no-new-privileges:true"])
@@ -432,6 +432,8 @@ class Policy:
                     entry=json.loads((self.state/(label+".json")).read_bytes())
                     require(entry["name"]==c["Name"].removeprefix("/"))
                     self.mounts(label,entry["binds"])
+                    # On other folders than its own now, the bot would go on with books that the API cannot archive.
+                    require(all(self.is_same_folder(bind[0],self.mount_dir(label,idx)) for idx,bind in enumerate(entry["binds"])))
                 else:
                     require(set(parameters)<={"t"})
                     require("t" not in parameters or bool(re.fullmatch(r"[0-9]{1,2}",parameters["t"])))

@@ -2432,7 +2432,7 @@ class TestWatchFirstCycles(ToolTest):
         super().setUp()
         self.begins = int(time.time() * 1000) + 60_000  # a run that begins after the tool listens, whenever that is
 
-    def watch(self, messages, database, later=None, database_seconds=0.05, events=None, **broker_options):
+    def watch(self, messages, database, later=None, database_seconds=0.05, events=None, ladders=1, **broker_options):
         """Watch for 0.6 seconds. If a test does not name the `events`, the run that begins at `begins` has created an
         order."""
         events = [created_order(self.begins)] if events is None else events
@@ -2443,7 +2443,7 @@ class TestWatchFirstCycles(ToolTest):
                 patch.object(watch_first_cycles, "RECONNECT_SECONDS", 0.05), \
                 patch.object(watch_first_cycles, "DATABASE_SECONDS", database_seconds):
             code, printed = self.run_tool(
-                watch_first_cycles, "--bot", "bot-1", "--minutes", "1", "--database", database)
+                watch_first_cycles, "--bot", "bot-1", "--ladders", str(ladders), "--minutes", "1", "--database", database)
         return code, printed.splitlines(), broker
 
     def test_a_healthy_start(self):
@@ -2461,7 +2461,7 @@ class TestWatchFirstCycles(ToolTest):
         self.assertEqual([
             "summary: minutes that were watched: 0", "summary: watched until the end: yes", "summary: reports: 3",
             "summary: messages that could not be read: 0", "summary: ladders: 1",
-            "summary: ladders that are not ready at the end: 0",
+            "summary: ladders that were deployed: 1", "summary: ladders that are not ready at the end: 0",
             "summary: a ladder that was ready stayed away for a time: no",
             "summary: reports stayed away for a time: no",
             "summary: a connection to the message broker was lost: no",
@@ -2475,6 +2475,17 @@ class TestWatchFirstCycles(ToolTest):
         self.assertEqual(
             [f"hbot/+/{kind}" for kind in ("performance", "events", "log", "status_updates")], broker.topics)
         self.assertEqual(before, database.read_bytes())
+
+    def test_a_ladder_that_is_missing_or_too_many_is_no_pass(self):
+        """The bot leaves out a ladder whose configuration it does not accept, and trades with the others."""
+        database = self.database(BotRun(id="new", started_ts_ms=self.begins))
+        report = ("hbot/bot-1/performance", {CONTROLLER_ID: ladder_report()})
+        for ladders, code in ((1, 0), (2, 1)):
+            with self.subTest(ladders=ladders):
+                result, lines, _ = self.watch([report] * 3, database, ladders=ladders)
+                self.assertEqual(code, result, lines)
+                self.assertIn("summary: ladders: 1", lines)
+                self.assertIn(f"summary: ladders that were deployed: {ladders}", lines)
 
     def test_a_lost_connection_to_the_message_broker_is_no_pass(self):
         # An order that is refused in that moment is only in an event, and nobody repeats it.

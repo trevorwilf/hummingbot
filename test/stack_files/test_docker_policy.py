@@ -180,6 +180,7 @@ class DockerPolicyTest(unittest.TestCase):
         self._bot_with_pinned_folders()
         bot = self.bots[0]
         bot["HostConfig"]["SecurityOpt"] = ["no-new-privileges:true"]
+        self.policy.is_same_folder = lambda source, mounted: True
         for image, code in ((IMAGE_ID, 201), ("sha256:" + "f" * 64, None)):
             bot["Image"] = image
             with self.subTest(image=image):
@@ -189,6 +190,15 @@ class DockerPolicyTest(unittest.TestCase):
                 else:
                     self.assertEqual(code, self.ask("POST", f"/containers/{NAME}/start")[0])
         self.assertEqual(201, self.ask("POST", f"/containers/{NAME}/stop")[0])
+
+    def test_a_bot_does_not_start_on_folders_that_were_replaced(self):
+        self._bot_with_pinned_folders()
+        self.bots[0].update(Image=IMAGE_ID)
+        self.bots[0]["HostConfig"]["SecurityOpt"] = ["no-new-privileges:true"]
+        self.policy.is_same_folder = lambda source, mounted: not source.endswith("/data")
+        with self.assertRaises(policy_module.Refused):
+            self.ask("POST", f"/containers/{NAME}/start")
+        self.assertFalse([sent for sent in self.sent if sent[0] == "POST"])
 
     def test_a_folder_that_is_gone_does_not_keep_the_policy_from_starting(self):
         records = []
