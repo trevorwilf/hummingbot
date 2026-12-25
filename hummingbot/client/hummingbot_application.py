@@ -82,6 +82,11 @@ class HummingbotApplication(*commands):
         # Script configuration support
         self.script_config: Optional[str] = None
 
+        # Set by SIGTERM. None until listen_for_stop_signal is called.
+        self.stop_requested: Optional[asyncio.Event] = None
+        # The shutdown that the signal has started
+        self._signal_shutdown: Optional[asyncio.Task] = None
+
         # Initialize UI components only if not in headless mode
         if not headless_mode:
             self._init_ui_components()
@@ -211,8 +216,43 @@ class HummingbotApplication(*commands):
         except Exception as e:
             self.logger().error(e, exc_info=True)
 
+    def listen_for_stop_signal(self):
+        """
+        Docker asks a container to stop with SIGTERM and kills it some seconds later. ``run`` calls this. Whoever starts
+        a strategy before ``run`` calls it before that start, because the signal can come while the strategy starts.
+        """
+        if self.stop_requested is not None:
+            return
+        self.stop_requested = asyncio.Event()
+        try:
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, self._shut_down_by_signal)
+        except (NotImplementedError, RuntimeError, ValueError):  # Windows, or not the main thread
+            self.logger().warning("This bot cannot be stopped with a signal.")
+
+    def _shut_down_by_signal(self):
+        """A stop that is under way goes on, and the shutdown waits for it. A second signal changes nothing."""
+        if self._signal_shutdown is not None:
+            return
+        self.logger().info("Shutdown requested by a signal...")
+        # The process ends after this stop. For the core it is never over, so that no strategy can start in between.
+        self.trading_core.announce_stop(asyncio.get_running_loop().create_future())
+        self._signal_shutdown = asyncio.ensure_future(self._shut_down_and_end_the_ui())
+        self.stop_requested.set()
+
+    async def _shut_down_and_end_the_ui(self):
+        await self.trading_core.shutdown()
+        if self.app is not None:
+            try:
+                self.app.exit()
+            except Exception:  # it did not start, or "exit" has ended it already
+                pass
+
     async def run(self):
-        """Run the application - either UI mode or headless mode."""
+        """
+        Run the application - either UI mode or headless mode. SIGTERM shuts the trading core down and ends both. Then
+        this returns, and the process can end with code 0.
+        """
+        self.listen_for_stop_signal()
         if self.headless_mode:
             # Start MQTT market events forwarding if MQTT is available. If it is not yet, start_mqtt_async does it.
             self._forward_market_events = True
@@ -220,7 +260,10 @@ class HummingbotApplication(*commands):
                 self._mqtt.start_market_events_fw()
             await self.run_headless()
         else:
-            await self.app.run()
+            if not self.stop_requested.is_set():
+                await self.app.run()
+            if self._signal_shutdown is not None:
+                await self._signal_shutdown
 
     async def run_headless(self):
         """Run in headless mode - just keep alive for MQTT/strategy execution."""
@@ -241,14 +284,8 @@ class HummingbotApplication(*commands):
             self.logger().info("MQTT enabled - waiting for MQTT commands...")
             self.logger().info("Bot is ready to receive commands via MQTT")
 
-            # Keep running until shutdown. Docker asks a container to stop with SIGTERM and kills it some seconds later.
-            stop_requested = asyncio.Event()
-            try:
-                asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop_requested.set)
-            except (NotImplementedError, RuntimeError, ValueError):  # Windows, or not the main thread
-                self.logger().warning("This bot cannot be stopped with a signal.")
-            await stop_requested.wait()
-            self.logger().info("Shutdown requested by a signal...")
+            # Keep running until shutdown
+            await self.stop_requested.wait()
 
         except KeyboardInterrupt:
             self.logger().info("Shutdown requested...")
@@ -256,7 +293,10 @@ class HummingbotApplication(*commands):
             self.logger().error(f"Error in headless mode: {e}")
             raise
         finally:
-            await self.trading_core.shutdown()
+            if self._signal_shutdown is not None:
+                await self._signal_shutdown
+            else:
+                await self.trading_core.shutdown()
 
     def add_application_warning(self, app_warning: ApplicationWarning):
         self._expire_old_application_warnings()

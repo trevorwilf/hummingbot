@@ -44,6 +44,7 @@ from hummingbot.core.data_type.in_flight_order import (  # noqa: E402
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount, TradeFeeBase  # noqa: E402
 from hummingbot.core.event.events import MarketEvent, OrderFilledEvent  # noqa: E402
 from hummingbot.core.trading_core import TradingCore  # noqa: E402
+from hummingbot.model.order import Order  # noqa: E402
 from hummingbot.model.sql_connection_manager import SQLConnectionManager, SQLConnectionType  # noqa: E402
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base  # noqa: E402
 from hummingbot.strategy_v2.controllers.controller_base import ControllerBase, ControllerConfigBase  # noqa: E402
@@ -658,11 +659,46 @@ class TestAnOrderThatIsLeftOpen(LadderStopTestCase):
         self.assert_on_disk("0.4", "259.96", fills=1)
         self.assertEqual(booking["unresolved_orders"], self.read()[0]["unresolved_orders"])
 
-        await self.strategy.on_stop()  # nothing is open this time
+        await self.strategy.on_stop()  # the connector does not know the order, and nothing shows that it has ended
 
-        self.assertEqual({"ladder": NOTHING_TO_BOOK}, self.strategy.controller_bookings)
-        self.assertEqual([], self.read()[0]["unresolved_orders"])
+        self.assertEqual(
+            {"ladder": {**NOTHING_TO_BOOK, "unresolved_orders": booking["unresolved_orders"]}},
+            self.strategy.controller_bookings)
+        self.assertEqual(booking["unresolved_orders"], self.read()[0]["unresolved_orders"])
         self.assert_on_disk("0.4", "259.96", fills=1)
+
+    async def test_the_next_stop_keeps_it_until_something_shows_how_it_has_ended(self):
+        """The connector does not know it, for example because the bot has a new name. A failure in the database is no
+        end: a connector also gives up an order that the exchange did not find for a while."""
+        await self.leave_an_order_open()
+        left_open = self.strategy.controller_bookings["ladder"]["unresolved_orders"]
+        self.assertEqual(["OID-1"], [order["order_id"] for order in left_open])
+
+        for last_status, expected in (
+                (None, left_open), ("BuyOrderCreated", left_open), ("OrderFilled", left_open),
+                ("OrderFailure", left_open), ("OrderCancelled", [])):
+            with self.subTest(last_status=last_status):
+                if last_status is not None:
+                    self.record_the_order("OID-1", last_status)
+                await self.start_bot()
+
+                with self.assertLogs(RangeInventoryLadderController.logger(), "WARNING") as logs:
+                    await self.strategy.on_stop()
+
+                self.assertEqual(
+                    {"ladder": {**NOTHING_TO_BOOK, "unresolved_orders": expected}}, self.strategy.controller_bookings)
+                self.assertEqual(expected, self.read()[0]["unresolved_orders"])
+                self.assertEqual(1, len({line for line in logs.output if "OID-1" in line}))
+                self.assert_on_disk("0.4", "259.96", fills=1)
+
+    @staticmethod
+    def record_the_order(order_id, last_status):
+        with MarketsRecorder.get_instance().sql_manager.get_new_session() as session, session.begin():
+            session.merge(Order(
+                id=order_id, config_file_path="ladder.yml", strategy="final_booking", market="binance",
+                symbol="ETH-USDT", base_asset="ETH", quote_asset="USDT", creation_timestamp=1000000,
+                order_type="LIMIT", amount=Decimal("1"), price=Decimal("100"), last_status=last_status,
+                last_update_timestamp=1000000, exchange_order_id=f"E-{order_id}"))
 
     async def test_the_next_stop_keeps_it_as_long_as_the_connector_follows_it(self):
         """The connector takes over an open and a lost order from the run before, but no executor does."""
@@ -682,10 +718,11 @@ class TestAnOrderThatIsLeftOpen(LadderStopTestCase):
                     self.assertEqual(["OID-1"], list(tracker.lost_orders))
                 saved = {order_id: order.to_json() for order_id, order in tracker.all_updatable_orders.items()}
 
-                for is_restored, expected in ((True, left_open), (False, [])):
-                    await self.start_bot(ladder_id)
-                    if is_restored:
-                        self.exchange.tracker.restore_tracking_states(saved)
+                for does_it_end, expected in ((False, left_open), (True, [])):
+                    await self.start_bot(
+                        ladder_id, prepare=lambda ladder: self.exchange.tracker.restore_tracking_states(saved))
+                    if does_it_end:
+                        await self.exchange.update("OID-1", OrderState.CANCELED)
 
                     await self.strategy.on_stop()
 
@@ -1491,6 +1528,18 @@ class TestTheRecordOfTheStop(LadderStopTestCase):
                 self.with_numbers(booking["unresolved_orders"]))
             self.assert_recorded(core, booking, base, quote, fills=len(trades))
             self.assert_in_the_database("ladder", base, fee=fees)
+
+    async def test_an_order_that_the_connector_does_not_know_is_named_at_every_stop(self):
+        await self.leave_an_order_open()
+        left_open = self.strategy.controller_bookings["ladder"]["unresolved_orders"]
+        for _ in range(2):
+            await self.start_bot()  # its connector takes nothing over
+            core = self.a_core()
+
+            self.assertTrue(await core.shutdown())
+
+            self.assert_recorded(
+                core, {**NOTHING_TO_BOOK, "unresolved_orders": left_open}, "0.4", "259.96", fills=1)
 
     async def test_an_executor_places_no_order_between_the_announcement_and_the_stop(self):
         """Its first turn comes before the one of the task that stops the bot. Without the announcement it places its
