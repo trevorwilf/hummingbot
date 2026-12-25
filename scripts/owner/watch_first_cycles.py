@@ -13,7 +13,9 @@ those before the bot runs. So the tool follows the first bot that sends somethin
 an addition, and no other one. The whole name of a bot works too.
 
 `--ladders` is how many ladders were deployed. The bot leaves out one whose configuration it does not accept, with one line
-in its log, and trades with the others. Another number of ladders that report is a "fail".
+in its log, and trades with the others. Another number of ladders that report is a "fail". A ladder whose
+`manual_kill_switch` is on is not one of them: name it with `--stopped ID`, once for each. It has to report, or the bot does
+not have it at all, and its cycles have to stand still. Whether it has no order, the exchange has to say.
 
 The five stop rules. One that has fired stays fired, and is printed once:
 
@@ -82,6 +84,7 @@ BALANCE_TOLERANCE_USD = Decimal(1)
 BALANCE_SECONDS = 150  # a fill reaches the books and the wallet at different times; a ladder itself waits 120 seconds
 ERROR_REPEATS = 3
 SILENCE_SECONDS = 60
+STOPPED_WITHIN_SECONDS = 60  # the strategy stops a ladder with its manual_kill_switch on in the first cycles
 LAST_SECONDS = 15  # the same at the end, when nobody waits for the minute to be over; a report comes every second
 DATABASE_SECONDS = 15
 DATABASE_WAIT = 10  # seconds that one look at the database may take
@@ -92,8 +95,12 @@ RECONNECT_SECONDS = 5
 class StopRules:
     """What the bot has reported, and which rules have fired. `now` is always a number of seconds that only grows."""
 
-    def __init__(self, now):
+    def __init__(self, now, stopped=()):
         self.fired = []
+        self.stopped = set(stopped)  # the ids of the ladders whose manual_kill_switch is on
+        self.stopped_seen = set()
+        self.has_a_stopped_one_that_runs = False
+        self._stopped_cycles = {}  # when each of them was first seen, and its cycle
         self.reports = 0
         self._first_report_ms = None  # when the first one came, by the same clock as in the messages of the bot
         self.unreadable = 0
@@ -184,6 +191,9 @@ class StopRules:
         self._last_report = now
         for controller_id, report in message.items():
             info = report.get("custom_info") or {}  # empty before the first cycle and at the end of the bot
+            if controller_id in self.stopped:
+                self._note_stopped(controller_id, info, now)
+                continue
             if info and info.get("strategy") != "range_inventory_ladder":
                 continue
             self._note_whether_ready(controller_id, info, now)
@@ -205,6 +215,17 @@ class StopRules:
                     self._fire(RESTART)
                 self._elapsed[controller_id] = elapsed
         self._compare_with_the_wallet(now)
+
+    def _note_stopped(self, controller_id, info, now):
+        """The strategy stops such a ladder in its first cycle. The report of that cycle, or an empty one, is repeated."""
+        self.stopped_seen.add(controller_id)
+        first, cycle = self._stopped_cycles.setdefault(controller_id, (now, info.get("session_elapsed_s")))
+        if info.get("session_elapsed_s") != cycle:
+            if now - first <= STOPPED_WITHIN_SECONDS:
+                self._stopped_cycles[controller_id] = (first, info.get("session_elapsed_s"))
+            elif not self.has_a_stopped_one_that_runs:
+                self.has_a_stopped_one_that_runs = True
+                self._print("a ladder that should be stopped goes on")
 
     def _note_whether_ready(self, controller_id, info, now):
         self._last_ready.setdefault(controller_id, now)
@@ -434,6 +455,8 @@ def main(given=None):
     parser = tool_output.arguments("Watch the first cycles of a bot. It only reports, it stops nothing.")
     parser.add_argument("--bot", required=True, type=_bot_name, metavar="NAME", help="the instance_name that the bot is deployed with")
     parser.add_argument("--ladders", required=True, type=_ladders, metavar="N", help="how many ladders were deployed, 1 to 99")
+    parser.add_argument("--stopped", action="append", default=[], type=_bot_name, metavar="ID",
+                        help="the id of a ladder whose manual_kill_switch is on; it does not count as one of --ladders")
     parser.add_argument("--minutes", type=_minutes, default=30, help="how long to watch, 1 to 240 (default: 30)")
     add_argument(parser)
     options = parser.parse_args(given)
@@ -441,7 +464,7 @@ def main(given=None):
     began_ms = int(time.time() * 1000)
     asyncio.run(_read_in_time(options.database, began_ms))  # a wrong file or address is an error now, not in a minute
     begin = time.monotonic()
-    rules = StopRules(begin)
+    rules = StopRules(begin, options.stopped)
     try:
         asyncio.run(_watch(rules, options.bot, options.minutes * 60, options.database, began_ms))
         was_complete = True
@@ -454,6 +477,9 @@ def main(given=None):
     say("summary: messages that could not be read", rules.unreadable)
     say("summary: ladders", rules.ladders)
     say("summary: ladders that were deployed", options.ladders)
+    say("summary: stopped ladders", len(rules.stopped_seen))
+    say("summary: stopped ladders that were named", len(rules.stopped))
+    say("summary: a ladder that should be stopped goes on", rules.has_a_stopped_one_that_runs)
     say("summary: ladders that are not ready at the end", rules.ladders_not_ready)
     say("summary: a ladder that was ready stayed away for a time", rules.was_a_ladder_idle)
     say("summary: reports stayed away for a time", rules.was_silent)
@@ -467,7 +493,7 @@ def main(given=None):
     return bool(
         was_complete and rules.ladders == options.ladders and not rules.ladders_not_ready and was_database_seen
         and rules.saw_the_beginning
-        and rules.has_events
+        and rules.has_events and rules.stopped_seen == rules.stopped and not rules.has_a_stopped_one_that_runs
         and not (rules.fired or rules.unreadable or rules.was_silent or rules.was_a_ladder_idle
                  or rules.was_disconnected))
 

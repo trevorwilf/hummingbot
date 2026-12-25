@@ -2228,6 +2228,25 @@ class TestStopRules(ToolTest):
                 self.order_fails(str(held_back.exception))
                 self.assertEqual(([], 0), (self.rules.fired, self.rules.unreadable))
 
+    def test_a_ladder_that_should_be_stopped_goes_on(self):
+        for reason, cycles, goes_on in (
+            ("it stands still", ((0, "1"), (61, "1"), (200, "1")), False),
+            ("it is stopped after its first cycles", ((0, "1"), (5, "3"), (60, "8"), (61, "8"), (200, "8")), False),
+            ("it is never stopped", ((0, "1"), (30, "31"), (61, "62"), (200, "201")), True),
+            ("it begins again later", ((0, "1"), (61, "1"), (200, "2")), True),
+            ("it begins only later", ((0, None), (61, None), (200, "2")), True),
+        ):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.rules = watch_first_cycles.StopRules(0, ["stopped_1"])
+                for now, elapsed in cycles:
+                    report = {} if elapsed is None else ladder_report("SUN-USDT", session_elapsed_s=elapsed)
+                    self.rules.receive("performance", json.dumps({"stopped_1": report}), now)
+                self.assertEqual((goes_on, 0, 0), (
+                    self.rules.has_a_stopped_one_that_runs, self.rules.unreadable, self.rules.ladders))
+                self.assertEqual(int(goes_on), self.changes().count("a ladder that should be stopped goes on"))
+                self.assertEqual({"stopped_1"}, self.rules.stopped_seen)
+
     def test_reports_that_stay_away_are_named_once(self):
         self.report()
         for now in (30, 61, 70, 200):
@@ -2432,7 +2451,8 @@ class TestWatchFirstCycles(ToolTest):
         super().setUp()
         self.begins = int(time.time() * 1000) + 60_000  # a run that begins after the tool listens, whenever that is
 
-    def watch(self, messages, database, later=None, database_seconds=0.05, events=None, ladders=1, **broker_options):
+    def watch(self, messages, database, later=None, database_seconds=0.05, events=None, ladders=1, stopped=(),
+              **broker_options):
         """Watch for 0.6 seconds. If a test does not name the `events`, the run that begins at `begins` has created an
         order."""
         events = [created_order(self.begins)] if events is None else events
@@ -2443,7 +2463,8 @@ class TestWatchFirstCycles(ToolTest):
                 patch.object(watch_first_cycles, "RECONNECT_SECONDS", 0.05), \
                 patch.object(watch_first_cycles, "DATABASE_SECONDS", database_seconds):
             code, printed = self.run_tool(
-                watch_first_cycles, "--bot", "bot-1", "--ladders", str(ladders), "--minutes", "1", "--database", database)
+                watch_first_cycles, "--bot", "bot-1", "--ladders", str(ladders), "--minutes", "1", "--database", database,
+                *(part for ladder in stopped for part in ("--stopped", ladder)))
         return code, printed.splitlines(), broker
 
     def test_a_healthy_start(self):
@@ -2461,7 +2482,9 @@ class TestWatchFirstCycles(ToolTest):
         self.assertEqual([
             "summary: minutes that were watched: 0", "summary: watched until the end: yes", "summary: reports: 3",
             "summary: messages that could not be read: 0", "summary: ladders: 1",
-            "summary: ladders that were deployed: 1", "summary: ladders that are not ready at the end: 0",
+            "summary: ladders that were deployed: 1", "summary: stopped ladders: 0",
+            "summary: stopped ladders that were named: 0",
+            "summary: a ladder that should be stopped goes on: no", "summary: ladders that are not ready at the end: 0",
             "summary: a ladder that was ready stayed away for a time: no",
             "summary: reports stayed away for a time: no",
             "summary: a connection to the message broker was lost: no",
@@ -2486,6 +2509,26 @@ class TestWatchFirstCycles(ToolTest):
                 self.assertEqual(code, result, lines)
                 self.assertIn("summary: ladders: 1", lines)
                 self.assertIn(f"summary: ladders that were deployed: {ladders}", lines)
+
+    def test_a_ladder_that_is_stopped_on_purpose(self):
+        """Its manual_kill_switch is on. The bot reports it all the same, without a cycle or always with the same one."""
+        database = self.database(BotRun(id="new", started_ts_ms=self.begins))
+        runs = {CONTROLLER_ID: ladder_report()}
+        nothing, one_cycle = {"stopped_1": {}}, {"stopped_1": ladder_report("SUN-USDT", session_elapsed_s="1")}
+        for reason, others, stopped, code in (
+            ("it has never had a cycle", nothing, ["stopped_1"], 0),
+            ("it repeats its only cycle", one_cycle, ["stopped_1"], 0),
+            ("nobody has said that it is stopped", nothing, [], 1),
+            ("the bot does not have it", {}, ["stopped_1"], 1),
+            ("one of two is missing", nothing, ["stopped_1", "stopped_2"], 1),
+        ):
+            with self.subTest(reason=reason):
+                result, lines, _ = self.watch(
+                    [("hbot/bot-1/performance", {**runs, **others})] * 3, database, stopped=stopped)
+                self.assertEqual(code, result, lines)
+                self.assertIn(f"summary: stopped ladders: {len(set(others) & set(stopped))}", lines)
+                self.assertIn(f"summary: stopped ladders that were named: {len(stopped)}", lines)
+                self.assertIn("summary: a ladder that should be stopped goes on: no", lines)
 
     def test_a_lost_connection_to_the_message_broker_is_no_pass(self):
         # An order that is refused in that moment is only in an event, and nobody repeats it.
