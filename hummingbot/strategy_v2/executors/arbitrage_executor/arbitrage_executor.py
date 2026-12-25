@@ -252,14 +252,20 @@ class ArbitrageExecutor(ExecutorBase):
     def _has_spent_its_budget(self, tracked: TrackedOrder, connector_name: str) -> bool:
         """
         Whether a purchase for an amount of the quote asset is all there: the connector does not follow the order any
-        more, and it has spent what it was to cost. Some connectors work that out from a price of their own, which can
-        be a little lower.
+        more, and what is left of its expected cost does not buy another quantity step. The cheapest offers go first,
+        so that step would cost at least as much as the dearest trade. Some connectors work out what to spend from a
+        price of their own, which can be a little lower.
         """
         if self._find_in_tracker(tracked.order_id, connector_name) is not None:
             return False
         order = self._with_event_fills(tracked, connector_name).order
         price = usable_rate(order.price)
-        return price is not None and order.executed_amount_quote >= Decimal("0.99") * price * order.amount
+        if price is None or order.executed_amount_quote <= Decimal("0"):
+            return False
+        unspent = Decimal("0.99") * price * order.amount - order.executed_amount_quote
+        dearest_price = max(fill.fill_price for fill in order.order_fills.values())
+        bought = order.executed_amount_base
+        return self._is_complete(bought + unspent / dearest_price, bought, connector_name, order.trading_pair)
 
     def _end_past_retry_limit(self):
         """

@@ -17,6 +17,7 @@ from test.hummingbot.strategy_v2.executors.test_seeded_and_stored_positions impo
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from hummingbot.connector.gateway.gateway_base import GatewayBase
+from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount, TradeFeeBase
@@ -236,10 +237,10 @@ class TestFinalRecord(XEMMTestCase):
         self.assert_placed(OID_SELL_2="1")
         self.assert_record(executor, None, maker="1", taker="1", fees="0.12", profit="-0.12")
 
-    async def a_hedge_that_buys(self, amount, price, exchange, is_price_known=True) -> XEMMExecutor:
+    async def a_hedge_that_buys(self, amount, price, exchange, is_price_known=True, next_trade=None) -> XEMMExecutor:
         """
-        The maker order has sold 1 ETH. This exchange calls the hedge filled, and this trade of it is known, or none.
-        The connector does not follow the order any more.
+        The maker order has sold 1 ETH. This exchange calls the hedge filled, and this trade of it is known, or none,
+        and the next one, if there is one. The connector does not follow the order any more.
         """
         self.buy_at(exchange)
         executor = await self.an_open_maker_order(maker_side=TradeType.SELL)
@@ -254,6 +255,8 @@ class TestFinalRecord(XEMMTestCase):
         await self.open("OID-BUY-2")
         if amount is not None:
             self.fill("OID-BUY-2", amount, price=Decimal(price))
+        if next_trade is not None:
+            self.fill("OID-BUY-2", next_trade[0], trade="NEXT", price=Decimal(next_trade[1]))
         await self.update("OID-BUY-2", OrderState.FILLED)
         await self.poll(executor, 3)
         self.assert_is_waiting(executor)  # as long as the connector follows the order, another trade can come
@@ -279,6 +282,43 @@ class TestFinalRecord(XEMMTestCase):
                 executor = await self.a_hedge_that_buys("0.8", price="125", exchange=exchange)
 
                 self.assert_record(executor, None, maker="1", taker="0.8", fees="0.08", profit="-0.08")
+
+    def set_quantity_step(self, step):
+        """Both exchanges trade only multiples of it."""
+        for connector, _, _ in self.markets.values():
+            connector.trading_rules = {"ETH-USDT": TradingRule("ETH-USDT", min_base_amount_increment=Decimal(step))}
+
+    async def test_does_not_wait_if_the_rest_buys_no_other_quantity_step(self):
+        """
+        100 USDT buy 1 ETH at 98. The other 2 USDT buy nothing if only every 0.1 ETH can be traded. All trades are
+        known, but the executor waited until 99 USDT were spent, which was never.
+        """
+        self.set_quantity_step("0.1")
+
+        executor = await self.a_hedge_that_buys("1", price="98", exchange="gate_io")
+
+        self.assert_record(executor, None, maker="1", taker="1", fees="0.08", profit="-2.08")
+
+    async def test_does_not_wait_for_a_hedge_that_falls_one_quantity_step_short(self):
+        """BitMart takes the last price, here 99.9, for what it spends. 99.9 USDT buy only 0.9 ETH at 100."""
+        self.set_quantity_step("0.1")
+
+        executor = await self.a_hedge_that_buys("0.9", price="100", exchange="bitmart")
+
+        self.assert_record(executor, None, maker="1", taker="0.9", fees="0.08", profit="-10.08")
+
+    async def test_measures_the_rest_of_a_hedge_by_its_dearest_trade(self):
+        """89 of 100 USDT are spent. The rest would buy 0.1 ETH at the average price, but not at 114 or more."""
+        self.set_quantity_step("0.1")
+
+        executor = await self.a_hedge_that_buys("0.8", price="97", exchange="gate_io", next_trade=("0.1", "114"))
+
+        self.assert_record(executor, None, maker="1", taker="0.9", fees="0.12", profit="-11.12")
+
+    async def test_waits_if_the_rest_buys_another_quantity_step(self):
+        """80 of 100 USDT are spent, and 0.1 ETH costs 10, so a trade is missing."""
+        self.set_quantity_step("0.1")
+        await self.assert_waits_for_the_last_trade_of_a_hedge(known="0.8", late="0.2", exchange="gate_io")
 
     async def test_waits_for_the_trades_of_a_hedge_that_has_not_spent_enough(self):
         """40 of 100 USDT are spent, so a trade is missing, also when only its event is left to report it."""

@@ -473,8 +473,9 @@ class XEMMExecutor(ExecutorBase):
     def _has_spent_its_budget(self, tracked: TrackedOrder, connector_name: str) -> bool:
         """
         Whether a hedge that buys for an amount of the quote asset is all there: the connector does not follow the order
-        any more, and it has spent what it was to cost. Some connectors work that out from a price of their own, which
-        can be a little lower.
+        any more, and what is left of its expected cost does not buy another quantity step. The cheapest offers go
+        first, so that step would cost at least as much as the dearest trade. Some connectors work out what to spend
+        from a price of their own, which can be a little lower.
 
         If the price of the hedge was missing when it was placed, nobody can say what it was to cost. Then it is all
         there once the connector has let go of it, which it does 30 seconds after the exchange has called it filled.
@@ -485,7 +486,12 @@ class XEMMExecutor(ExecutorBase):
         price = usable_rate(self._taker_result_price)  # the order itself has none
         if price is None:
             return order.executed_amount_base > Decimal("0")
-        return order.executed_amount_quote >= Decimal("0.99") * price * order.amount
+        if order.executed_amount_quote <= Decimal("0"):
+            return False
+        unspent = Decimal("0.99") * price * order.amount - order.executed_amount_quote
+        dearest_price = max(fill.fill_price for fill in order.order_fills.values())
+        bought = order.executed_amount_base
+        return self._is_complete(bought + unspent / dearest_price, bought, connector_name, order.trading_pair)
 
     @property
     def _net_profitability(self) -> Optional[Decimal]:

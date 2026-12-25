@@ -17,6 +17,7 @@ from test.hummingbot.strategy_v2.executors.test_seeded_and_stored_positions impo
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from hummingbot.connector.gateway.gateway_base import GatewayBase
+from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
@@ -189,9 +190,17 @@ class TestConfirmedFills(TwoMarketsTestCase):
         self.assert_is_waiting(executor)
         return executor
 
-    async def a_purchase_the_connector_does_not_follow_any_more(self, amount, price, exchange) -> ArbitrageExecutor:
-        """This exchange calls the purchase filled, and this trade of it is known."""
+    def set_quantity_step(self, step):
+        """Both exchanges trade only multiples of it."""
+        for connector, _, _ in self.markets.values():
+            connector.trading_rules = {"ETH-USDT": TradingRule("ETH-USDT", min_base_amount_increment=Decimal(step))}
+
+    async def a_purchase_the_connector_does_not_follow_any_more(
+            self, amount, price, exchange, next_trade=None) -> ArbitrageExecutor:
+        """This exchange calls the purchase filled. This trade of it is known, and the next one, if there is one."""
         executor = await self.an_open_purchase(amount, price, exchange)
+        if next_trade is not None:
+            self.fill("OID-BUY-1", next_trade[0], trade="NEXT", price=Decimal(next_trade[1]))
         await self.update("OID-BUY-1", OrderState.FILLED)
         await self.poll(executor, 3)
         self.assert_is_waiting(executor)  # as long as the connector follows the order, another trade can come
@@ -242,6 +251,42 @@ class TestConfirmedFills(TwoMarketsTestCase):
 
         self.assert_ended(executor, CloseType.COMPLETED)
         self.assert_recorded(executor, bought=("0.8", "100"), sold=("1", "100"), fees="0.08")
+
+    async def test_a_purchase_whose_rest_buys_no_other_quantity_step_completes_its_leg(self):
+        """
+        100 USDT buy 1 ETH at 98. The other 2 USDT buy nothing if only every 0.1 ETH can be traded. All trades are
+        known, but the executor waited until 99 USDT were spent, which was never.
+        """
+        self.set_quantity_step("0.1")
+
+        executor = await self.a_purchase_the_connector_does_not_follow_any_more("1", price="98", exchange="gate_io")
+
+        self.assert_ended(executor, CloseType.COMPLETED)
+        self.assert_recorded(executor, bought=("1", "98"), sold=("1", "100"), fees="0.08")
+
+    async def test_a_purchase_that_falls_one_quantity_step_short_completes_its_leg(self):
+        """BitMart takes the last price, here 99.9, for what it spends. 99.9 USDT buy only 0.9 ETH at 100."""
+        self.set_quantity_step("0.1")
+
+        executor = await self.a_purchase_the_connector_does_not_follow_any_more("0.9", price="100", exchange="bitmart")
+
+        self.assert_ended(executor, CloseType.COMPLETED)
+        self.assert_recorded(executor, bought=("0.9", "90"), sold=("1", "100"), fees="0.08")
+
+    async def test_the_rest_of_a_purchase_is_measured_by_its_dearest_trade(self):
+        """89 of 100 USDT are spent. The rest would buy 0.1 ETH at the average price, but not at 114 or more."""
+        self.set_quantity_step("0.1")
+
+        executor = await self.a_purchase_the_connector_does_not_follow_any_more(
+            "0.8", price="97", exchange="gate_io", next_trade=("0.1", "114"))
+
+        self.assert_ended(executor, CloseType.COMPLETED)
+        self.assert_recorded(executor, bought=("0.9", "89"), sold=("1", "100"), fees="0.12")
+
+    async def test_a_purchase_whose_rest_buys_another_quantity_step_is_not_complete(self):
+        """80 of 100 USDT are spent, and 0.1 ETH costs 10, so a trade is missing."""
+        self.set_quantity_step("0.1")
+        await self.assert_waits_for_the_last_trade_of_the_purchase(known="0.8", late="0.2", exchange="gate_io")
 
     async def test_a_purchase_that_has_not_spent_enough_is_not_complete(self):
         """40 of 100 USDT are spent, so a trade is missing, also when only its event is left to report it."""
