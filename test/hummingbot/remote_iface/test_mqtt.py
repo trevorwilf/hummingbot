@@ -18,6 +18,7 @@ from hummingbot.connector.test_support.mock_paper_exchange import MockPaperExcha
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.limit_order import LimitOrder
 from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent, OrderExpiredEvent, SellOrderCreatedEvent
+from hummingbot.core.gateway.gateway_http_client import GatewayHttpClient
 from hummingbot.core.trading_core import StopRecord
 from hummingbot.core.utils.async_utils import call_sync
 from hummingbot.model.order import Order
@@ -123,6 +124,8 @@ class RemoteIfaceMQTTTests(TestCase):
         self.patch_loggers_patcher.stop()
 
         self.async_loop.stop()
+        # The application has started the gateway monitor, which is one for the whole process. Its task must not outlive the loop.
+        GatewayHttpClient.get_instance().stop_monitor()
         self.async_loop.close()
         asyncio.set_event_loop(self._original_async_loop)
 
