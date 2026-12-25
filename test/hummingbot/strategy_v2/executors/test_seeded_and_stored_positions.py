@@ -1011,10 +1011,15 @@ class TestABotLevelStopOfOtherExecutors(OtherExecutorsAccountingTestCase):
         self.assertEqual(Decimal("0.75"), executor.net_pnl_quote)
 
     def test_the_first_market_is_the_first_one_that_the_configuration_names(self):
-        """Both are on one connector, so they are a set. The totals were in JPY, because that comes first in the set."""
+        """
+        Both are on one connector, so they are a set. The totals were in JPY, because that comes first in the set. The ID
+        of the controller and its first positions can also name a pair, but they are not asked.
+        """
         config = ArbitrageControllerConfig(
-            id="main", exchange_pair_1=ConnectorPair(connector_name="binance", trading_pair="ETH-USD"),
-            exchange_pair_2=ConnectorPair(connector_name="binance", trading_pair="ETH-JPY"))
+            id="ETH-JPY", exchange_pair_1=ConnectorPair(connector_name="binance", trading_pair="ETH-USD"),
+            exchange_pair_2=ConnectorPair(connector_name="binance", trading_pair="ETH-JPY"),
+            initial_positions=[InitialPositionConfig(
+                connector_name="binance", trading_pair="ETH-JPY", amount=Decimal("1"), side=TradeType.BUY)])
         self.strategy.controllers["main"].config = config
 
         report = PerformanceReport()

@@ -51,6 +51,8 @@ class TWAPExecutorConfig(ExecutorConfigBase):
             if self.limit_order_buffer is None:
                 raise ValueError("limit_order_buffer is required for MAKER mode")
             require_non_negative("limit_order_buffer", self.limit_order_buffer)
+            if self.side == TradeType.BUY and self.limit_order_buffer >= 1:
+                raise ValueError("limit_order_buffer has to be below 1 for a purchase, or its price is not above zero")
             require_positive("order_resubmission_time", self.order_resubmission_time)
         return self
 

@@ -634,7 +634,8 @@ class FoxbitExchange(ExchangePyBase):
                             fill_timestamp=foxbit_utils.datetime_val_or_now(trade.get("created_at"), on_error_return_now=True).timestamp(),
                             fill_price=foxbit_utils.decimal_val_or_none(trade.get("price")),
                             fill_base_amount=foxbit_utils.decimal_val_or_none(trade.get("quantity")),
-                            fill_quote_amount=foxbit_utils.decimal_val_or_none(trade.get("quantity")),
+                            fill_quote_amount=(foxbit_utils.decimal_val_or_none(trade.get("quantity"))
+                                               * foxbit_utils.decimal_val_or_none(trade.get("price"))),
                             fee=fee,
                         )
                         self._order_tracker.process_trade_update(trade_update)
@@ -820,7 +821,8 @@ class FoxbitExchange(ExchangePyBase):
                     trading_pair=trading_pair,
                     fee=fee,
                     fill_base_amount=foxbit_utils.decimal_val_or_none(trade.get("quantity")),
-                    fill_quote_amount=foxbit_utils.decimal_val_or_none(trade.get("quantity")),
+                    fill_quote_amount=(foxbit_utils.decimal_val_or_none(trade.get("quantity"))
+                                       * foxbit_utils.decimal_val_or_none(trade.get("price"))),
                     fill_price=foxbit_utils.decimal_val_or_none(trade.get("price")),
                     fill_timestamp=foxbit_utils.datetime_val_or_now(trade.get("created_at"), on_error_return_now=True).timestamp(),
                 )

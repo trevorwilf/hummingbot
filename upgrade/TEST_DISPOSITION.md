@@ -1067,17 +1067,18 @@ New tests are in `strategy_v2/executors/xemm_executor/test_xemm_costs_and_cancel
 `strategy_v2/executors/arbitrage_executor/test_arbitrage_confirmed_fills.py`, below `test/hummingbot/` too.
 
 
-### Changed after the review of the merged HB-7 (0 cleared)
+### Changed after the two reviews of the merged HB-7 (0 cleared)
 
 `test_net_pnl_short` is named above. New tests are in the four files of HB-7.1 to HB-7.3. What they settle:
 
 - A stop that reaches XEMM or arbitrage after its end changes nothing, as with the other executors. The manual kill switch stops every executor that the controller still has, also the ones that have ended a short time ago.
 - XEMM and arbitrage place no order if they are stopped, or the bot stops, while they ask for prices and fees.
-- The hedge of XEMM names the price that was expected. Coinbase makes the amount to spend out of it, and sent NaN without it.
-- With `deduct_base_fees`, a grid that ends as a held position hands over what the exchange has not kept, for all that was paid. The fee that was kept is in the price of the position and no longer in its fees.
-- A slice of a TWAP maker order is sized at the price of its order, and not at the mid price. If what is left of the total amount cannot be placed, the plan has ended, also with an empty slot.
+- The hedge of XEMM names no price, so each connector takes the one of the moment. Coinbase makes the amount to spend out of a price, and sent NaN without one. Now it asks the order book, as Gate.io does, and refuses the order if that has no price.
+- Foxbit named the quantity of a trade as its quote amount in the two places that ask for trades. It is the quantity times the price.
+- With `deduct_base_fees`, a grid that ends as a held position hands over what the exchange has not kept, for all that was paid. The fee that was kept is in the price of the position and no longer in its fees. A sale whose fee was taken in the base asset has taken that much more from the position.
+- A slice of a TWAP maker order is sized at the price of its order, and not at the mid price. If what is left of the total amount cannot be placed and no order is open, the plan has ended, also with an empty slot. A purchase cannot have a `limit_order_buffer` of 1 or more, because its price would not be above zero.
 - The fee of an earlier maker order of XEMM stays in the report if the two markets have different quote assets.
-- If a controller has several pairs on one connector, the first one in its configuration names the asset of its totals.
+- If a controller has several pairs on one connector, the first one in its configuration names the asset of its totals. Only fields with "pair" in their name are asked for it.
 - The profit of XEMM and arbitrage is made of the quote amounts that the exchange reports, also with one quote asset.
 
 ## HB-7, after the switch: closed

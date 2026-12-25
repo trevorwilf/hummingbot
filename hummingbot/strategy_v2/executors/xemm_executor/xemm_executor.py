@@ -530,18 +530,12 @@ class XEMMExecutor(ExecutorBase):
                      Decimal("0"))
         if self._is_complete(self.config.order_amount, hedged, self.taker_connector, self.taker_trading_pair):
             return
-        # Some connectors make the amount of the quote asset out of this price, and Coinbase looks for no other one
-        price = self._taker_result_price
-        if price is None:
-            price = self.get_price(self.taker_connector, self.taker_trading_pair,
-                                   PriceType.BestAsk if self.taker_order_side == TradeType.BUY else PriceType.BestBid)
         taker_order_id = self.place_order(
             connector_name=self.taker_connector,
             trading_pair=self.taker_trading_pair,
             order_type=OrderType.MARKET,
             side=self.taker_order_side,
-            amount=self.config.order_amount - hedged,
-            price=price)
+            amount=self.config.order_amount - hedged)
         self.taker_order = TrackedOrder(order_id=taker_order_id)
 
     def process_order_canceled_event(self, _, market, event: OrderCancelledEvent):

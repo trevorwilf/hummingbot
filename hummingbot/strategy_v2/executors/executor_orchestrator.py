@@ -442,7 +442,10 @@ class ExecutorOrchestrator:
 
     @staticmethod
     def _first_pair(config, pairs: Set[str]) -> str:
-        """The markets of one connector are a set, so the order of several pairs is that of the configuration's fields."""
+        """
+        The markets of one connector are a set, so the order of several pairs is that of the fields of the configuration
+        that are for a pair. The ID of the controller and its first positions can have the name of one as well.
+        """
         def first_in(values) -> Optional[str]:
             for value in values:
                 if isinstance(value, str) and value in pairs:
@@ -453,7 +456,9 @@ class ExecutorOrchestrator:
                         return found
             return None
 
-        return min(pairs) if len(pairs) == 1 else first_in(config.model_dump().values()) or min(pairs)
+        if len(pairs) == 1:
+            return min(pairs)
+        return first_in([value for name, value in config.model_dump().items() if "pair" in name]) or min(pairs)
 
     def _add_other_assets(self, controller_id: str, report: PerformanceReport,
                           in_other_assets: Dict[str, PerformanceReport]):

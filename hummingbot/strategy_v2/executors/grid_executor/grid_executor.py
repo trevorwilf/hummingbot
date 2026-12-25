@@ -571,18 +571,19 @@ class GridExecutor(ExecutorBase):
 
     def _as_held(self, record: Dict) -> Dict:
         """
-        The record of an order for the position that takes it over. What the exchange has kept of a purchase (see
-        _fee_in_base) never got there: the position has only the rest, for all that was paid. So that part of the fee
-        is in its price, and is taken off the fee. The volume is what was traded.
+        The record of an order for the position that takes it over. A fee in the base asset (see _fee_in_base) has made
+        the position smaller: a purchase has added less for all that was paid, and a sale has taken more for all that it
+        got. So that part of the fee is in the price, and is taken off the fee. The volume is what was traded.
         """
         kept = self._base_fees.get(record.get("client_order_id"), Decimal("0"))
         if kept <= Decimal("0"):
             return record
-        record = {**record, "executed_amount_base": str(Decimal(str(record["executed_amount_base"])) - kept)}
+        change = -kept if record["trade_type"] == TradeType.BUY.name else kept
+        record = {**record, "executed_amount_base": str(Decimal(str(record["executed_amount_base"])) + change)}
         kept_quote = self._base_fees_quote[record["client_order_id"]]
         for name in ("cumulative_fee_paid_quote", "known_fee_paid_quote"):
             if name in record:
-                record[name] = float(max(Decimal(str(record[name])) - kept_quote, Decimal("0")))
+                record[name] = float(Decimal(str(record[name])) - kept_quote)  # below zero if there was a rebate
         return record
 
     def _is_rest_tradable(self, level: GridLevel) -> bool:

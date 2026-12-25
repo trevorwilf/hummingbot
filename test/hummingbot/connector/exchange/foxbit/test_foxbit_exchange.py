@@ -719,6 +719,26 @@ class FoxbitExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests)
         request_params = request.kwargs["params"]
         self.assertEqual(self.exchange_symbol_for_tokens(self.base_asset, self.quote_asset), request_params["market_symbol"])
 
+    async def test_a_trade_that_is_asked_for_has_its_quote_amount(self):
+        """It was the quantity: a purchase of 0.01 BTC at 500000 BRL seemed to cost 0.01 BRL, and not 5000."""
+        self.exchange._set_current_timestamp(1640780000)
+        self.exchange._last_poll_timestamp = 0
+        self.exchange.start_tracking_order(
+            order_id="OID1", exchange_order_id="100234", trading_pair=self.trading_pair, order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY, price=Decimal("500000"), amount=Decimal("0.01"))
+        order = self.exchange.in_flight_orders["OID1"]
+        trade = {
+            "id": 28457, "order_id": 100234, "price": "500000", "quantity": "0.01", "fee": "0",
+            "fee_currency_symbol": self.quote_asset, "created_at": "2021-02-15T22:06:32.999Z"}
+
+        with patch.object(self.exchange, "_api_get", new=AsyncMock(return_value=[trade])):
+            updates = await self.exchange._all_trade_updates_for_order(order)
+        with patch.object(self.exchange, "_api_get", new=AsyncMock(return_value={"data": [trade]})):
+            await self.exchange._update_order_fills_from_trades()
+
+        self.assertEqual([Decimal("5000")], [update.fill_quote_amount for update in updates])
+        self.assertEqual(Decimal("5000"), order.executed_amount_quote)
+
     @aioresponses()
     async def test_update_order_fills_request_parameters(self, mock_api):
         self.exchange._set_current_timestamp(1640780000)

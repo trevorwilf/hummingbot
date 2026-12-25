@@ -301,12 +301,58 @@ class TestGrid(OtherExecutorsTestCase):
         await self.update("OID-SELL-2", OrderState.CANCELED)
         await self.poll(executor, 3)
 
+        summary = self.held_position(executor)
+        self.assertEqual((Decimal("0.99"), Decimal("100")), (summary.amount, summary.volume_traded_quote))
+        self.assertAlmostEqual(-1, self.total_profit(summary), places=9)
+
+    async def test_a_held_position_has_lost_the_fee_of_a_sale_too(self):
+        """
+        It has bought 1 ETH and sold 0.4, and the exchange has taken 0.01 and 0.004 ETH for that. So 0.586 are left. All
+        was at 100 USDT, so the two fees are the whole loss.
+        """
+        executor = self.a_grid(deduct_base_fees=True)
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        ExecutorOnAConnectorTestCase.fill(
+            self, "OID-BUY-1", Decimal("1"), flat_fees=[TokenAmount("ETH", Decimal("0.01"))])
+        await self.update("OID-BUY-1", OrderState.FILLED)
+        await self.poll(executor)
+        await self.open("OID-SELL-2")
+        ExecutorOnAConnectorTestCase.fill(
+            self, "OID-SELL-2", Decimal("0.4"), flat_fees=[TokenAmount("ETH", Decimal("0.004"))])
+        executor.early_stop(keep_position=True)
+        await self.update("OID-SELL-2", OrderState.CANCELED)
+        await self.poll(executor, 3)
+
+        summary = self.held_position(executor)
+        self.assertEqual((Decimal("0.586"), Decimal("140")), (summary.amount, summary.volume_traded_quote))
+        self.assertAlmostEqual(-1.4, self.total_profit(summary), places=9)
+
+    async def test_a_held_position_keeps_the_rebate_of_another_fill(self):
+        """The first half has cost 0.005 ETH, which are 0.5 USDT, and the second one has earned 0.1 USDT."""
+        executor = self.a_grid(deduct_base_fees=True)
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        for trade, fee in (("TAKER", TokenAmount("ETH", Decimal("0.005"))), ("MAKER", TokenAmount("USDT", Decimal("-0.1")))):
+            ExecutorOnAConnectorTestCase.fill(self, "OID-BUY-1", Decimal("0.5"), trade=trade, flat_fees=[fee])
+        await self.update("OID-BUY-1", OrderState.FILLED)
+        executor.early_stop(keep_position=True)
+        await self.poll(executor, 3)
+
+        summary = self.held_position(executor)
+        self.assertEqual(Decimal("0.995"), summary.amount)
+        self.assertAlmostEqual(-0.4, self.total_profit(summary), places=9)
+
+    def held_position(self, executor):
+        """What the position has that takes over what the executor holds, at a price of 100 USDT."""
         self.assertEqual((RunnableStatus.TERMINATED, CloseType.POSITION_HOLD), (executor.status, executor.close_type))
         position = PositionHold("binance", "ETH-USDT", TradeType.BUY)
         position.add_orders_from_executor(executor.executor_info)
-        summary = position.get_position_summary(Decimal("100"))
-        self.assertEqual((Decimal("0.99"), Decimal("100")), (summary.amount, summary.volume_traded_quote))
-        self.assertAlmostEqual(-1, float(summary.unrealized_pnl_quote - summary.cum_fees_quote), places=9)
+        return position.get_position_summary(Decimal("100"))
+
+    @staticmethod
+    def total_profit(summary) -> float:
+        return float(summary.realized_pnl_quote + summary.unrealized_pnl_quote - summary.cum_fees_quote)
 
     async def test_a_close_order_that_is_still_open_outlasts_the_limit(self):
         executor = await self.a_filled_level()
@@ -1440,6 +1486,40 @@ class TestTWAP(OtherExecutorsTestCase):
 
         self.assertEqual(["OID-BUY-1", "OID-BUY-2"], list(self.placed))
         self.assertEqual((RunnableStatus.TERMINATED, CloseType.COMPLETED), (executor.status, executor.close_type))
+
+    async def test_does_not_end_when_an_open_order_gives_back_its_part(self):
+        """
+        The first order has used up its share before its cancel, so nothing is left as long as the other two are open.
+        Then the second one is cancelled without a fill, and the third one fills before the next turn. It ended there,
+        with 200 of 300 USDT.
+        """
+        executor = self.a_twap(**{
+            **self.MAKER, "total_amount_quote": Decimal("300"), "total_duration": 2, "order_interval": 1})
+        self.strategy.current_timestamp = 1100.0
+        await self.poll(executor)
+        self.assertEqual({f"OID-BUY-{number}": Decimal("1") for number in (1, 2, 3)}, self.placed)
+        for number in (1, 2, 3):
+            await self.open(f"OID-BUY-{number}")
+        self.fill("OID-BUY-1", "0.99", price=Decimal("101.0101"))
+        executor._refresh_requests.update({"OID-BUY-1": 1100.0, "OID-BUY-2": 1100.0})
+        await self.update("OID-BUY-1", OrderState.CANCELED)
+        await self.poll(executor)
+        self.assertTrue(executor._is_budget_spent)
+
+        await self.update("OID-BUY-2", OrderState.CANCELED)
+        await self.complete("OID-BUY-3")
+        self.assertEqual(RunnableStatus.RUNNING, executor.status)
+        await self.poll(executor)
+
+        self.assertEqual(["OID-BUY-4", "OID-BUY-5"], list(self.placed)[3:])
+        self.assertAlmostEqual(1, float(self.placed["OID-BUY-4"] + self.placed["OID-BUY-5"]), places=3)
+
+    def test_a_purchase_needs_a_price_above_zero(self):
+        """With a buffer of 1 the price was zero, and the executor divided by it in every turn."""
+        for buffer in ("1", "1.5"):
+            with self.assertRaisesRegex(ValueError, "limit_order_buffer"):
+                self.a_twap(**{**self.MAKER, "limit_order_buffer": Decimal(buffer)})
+            self.a_twap(**{**self.MAKER, "limit_order_buffer": Decimal(buffer), "side": TradeType.SELL})
 
     async def test_a_maker_slice_is_sized_at_its_own_price(self):
         """It sells for 105, so 100 USDT are 0.952 ETH. It asked for 1 ETH, which is more than its share."""

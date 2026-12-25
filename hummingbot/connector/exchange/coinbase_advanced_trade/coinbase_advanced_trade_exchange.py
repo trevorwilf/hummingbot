@@ -338,6 +338,10 @@ class CoinbaseAdvancedTradeExchange(ExchangePyBase):
         #     }
         elif type_str == "MARKET":
             if side_str == constants.SIDE_BUY:
+                if price.is_nan():  # a market order does not have to name one
+                    price = self.get_price_for_volume(trading_pair, True, amount).result_price
+                    if not price.is_finite():
+                        raise ValueError(f"No price is known for a purchase of {amount_str} {symbol}.")
                 quote_size: Decimal = (amount * price).quantize(
                     self._trading_rules[trading_pair].min_quote_amount_increment)
                 order_configuration = {

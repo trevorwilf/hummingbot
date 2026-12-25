@@ -312,14 +312,14 @@ class TestFinalRecord(XEMMTestCase):
 
         self.assert_record(executor, None, maker="1", taker="1", fees="0.08", profit="-0.08")
 
-    async def test_the_hedge_has_the_price_that_it_was_expected_to_get(self):
-        """Coinbase makes the amount of USDT to spend out of it, and sent NaN."""
-        executor = await self.an_open_maker_order(maker_side=TradeType.SELL)
-        self.assertEqual(Decimal("100"), executor._taker_result_price)
+    async def test_the_hedge_names_no_price(self):
+        """The one that the executor has read can be old. The connector takes the price of the moment."""
+        await self.an_open_maker_order(maker_side=TradeType.SELL)
 
         await self.complete("OID-SELL-1")
 
-        self.assertEqual(Decimal("100"), self.sell_order_prices["OID-BUY-2"])
+        self.assertEqual({"OID-SELL-1": Decimal("1"), "OID-BUY-2": Decimal("1")}, self.placed)
+        self.assertTrue(self.strategy.buy.call_args.args[4].is_nan())
 
     async def test_places_no_maker_order_if_the_bot_stops_while_the_prices_are_read(self):
         executor = self.an_xemm()

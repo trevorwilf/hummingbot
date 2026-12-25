@@ -1933,6 +1933,28 @@ class CoinbaseAdvancedTradeExchangeTests(AbstractExchangeConnectorTests.Exchange
         self.assertEqual(order_id, '54321')
         self.assertEqual(transact_time, 1234567890.0)
 
+    @patch.object(CoinbaseAdvancedTradeExchange, "get_price_for_volume")
+    @patch.object(ExchangePyBase, "_api_post", new_callable=AsyncMock)
+    @patch.object(CoinbaseAdvancedTradeExchange, "exchange_symbol_associated_to_pair", new_callable=AsyncMock)
+    def test_place_order_market_buy_without_a_price(self, mock_pair, mock_post, mock_price):
+        """It asked for a purchase of NaN USD. Now it takes the price of the order book, and without one it refuses."""
+        mock_post.return_value = {'success': True, 'success_response': {'order_id': '54321'}}
+        mock_pair.return_value = 'BTC-USD'
+        self.exchange._trading_rules["BTC-USD"] = MagicMock(min_quote_amount_increment=Decimal("0.01"))
+        order = ("my_order_id_3", "BTC-USD", Decimal("0.3"), TradeType.BUY, OrderType.MARKET, Decimal("NaN"))
+
+        mock_price.return_value = MagicMock(result_price=Decimal("3000"))
+        self.async_run_with_timeout(self.exchange._place_order(*order))
+
+        mock_price.assert_called_once_with("BTC-USD", True, Decimal("0.3"))
+        self.assertEqual({"market_market_ioc": {"quote_size": "900.00"}},
+                         mock_post.call_args.kwargs["data"]["order_configuration"])
+
+        mock_price.return_value = MagicMock(result_price=Decimal("NaN"))
+        with self.assertRaises(ValueError):
+            self.async_run_with_timeout(self.exchange._place_order(*order))
+        mock_post.assert_called_once()
+
     @patch.object(ExchangePyBase, "_api_post", new_callable=AsyncMock)
     @patch.object(CoinbaseAdvancedTradeExchange, "exchange_symbol_associated_to_pair", new_callable=AsyncMock)
     @patch.object(TimeSynchronizer, "time", new_callable=MagicMock)
