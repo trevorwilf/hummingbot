@@ -1,12 +1,13 @@
 import asyncio
 import logging
+from collections import defaultdict
 from decimal import Decimal
 from typing import Dict, List, Set, Tuple, Union
 
 from hummingbot.connector.gateway.gateway_base import GatewayBase
 from hummingbot.connector.utils import split_hb_trading_pair
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
-from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.event.events import (
     BuyOrderCreatedEvent,
     MarketOrderFailureEvent,
@@ -20,6 +21,7 @@ from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
 from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
 from hummingbot.strategy_v2.executors.validation import are_tokens_interchangeable
+from hummingbot.strategy_v2.executors.xemm_executor.data_types import CONNECTORS_THAT_BUY_FOR_A_QUOTE_AMOUNT
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
@@ -59,6 +61,7 @@ class ArbitrageExecutor(ExecutorBase):
         self._replaced_buy_orders: List[TrackedOrder] = []
         self._replaced_sell_orders: List[TrackedOrder] = []
         self._failed_order_ids: Set[Tuple[str, str]] = set()  # with the connector: both can use the same order ID
+        self._fees_by_side: Dict[TradeType, Dict] = defaultdict(dict)  # see _known_fee
 
         self._last_buy_price = Decimal("1")
         self._last_sell_price = Decimal("1")
@@ -141,13 +144,21 @@ class ArbitrageExecutor(ExecutorBase):
     def _known_fees(self) -> Tuple[Decimal, bool]:
         """
         What is known of the fees of both legs, and whether that is all of them. Each charge is converted on its own, so
-        one without a rate hides neither the others nor the fees of the next fills.
+        one without a rate hides neither the others nor the fees of the next fills. A held position has the same
+        numbers, and a later rate does not change them (see _known_fee).
         """
-        fees = [self._convert_fee(tracked.order, fill, to_quote=True)
+        fees = [self._known_fee(tracked.order, to_quote=True)
                 for orders, connector_name in self._legs
-                for tracked in self._with_all_fills(orders, connector_name) if tracked.order is not None
-                for fill in tracked.order.order_fills.values()]
+                for tracked in self._with_all_fills(orders, connector_name) if tracked.order is not None]
         return sum((known for known, _ in fees), Decimal("0")), all(is_whole_fee for _, is_whole_fee in fees)
+
+    def _known_fee(self, order: InFlightOrder, *args, **kwargs) -> Tuple[Decimal, bool]:
+        """
+        Both exchanges can give the same order ID and the same trade ID, so the fees of what was bought are kept apart
+        from those of what was sold. The two legs are never on the same market.
+        """
+        self._fees = self._fees_by_side[order.trade_type]
+        return super()._known_fee(order, *args, **kwargs)
 
     @property
     def _legs(self) -> Tuple[Tuple[List[TrackedOrder], str], Tuple[List[TrackedOrder], str]]:
@@ -230,12 +241,13 @@ class ArbitrageExecutor(ExecutorBase):
     def _has_spent_its_budget(self, tracked: TrackedOrder, connector_name: str) -> bool:
         """
         Whether a purchase is all there, although it has bought less than was asked for. Some exchanges take a market
-        order that buys as an amount of the quote asset, so a higher price buys less. No connector says so. No trade is
-        missing if the connector does not follow the order any more, and the order has spent what it was to cost. Some
-        connectors work that out from a price of their own, which can be a little lower.
+        order that buys as an amount of the quote asset, so a higher price buys less. No trade is missing if the
+        connector does not follow the order any more, and the order has spent what it was to cost. Some connectors work
+        that out from a price of their own, which can be a little lower.
         """
         order = self._with_event_fills(tracked, connector_name).order
-        if order.order_type is not OrderType.MARKET or order.trade_type is not TradeType.BUY \
+        if connector_name not in CONNECTORS_THAT_BUY_FOR_A_QUOTE_AMOUNT \
+                or order.order_type is not OrderType.MARKET or order.trade_type is not TradeType.BUY \
                 or self._find_in_tracker(tracked.order_id, connector_name) is not None:
             return False
         price = usable_rate(order.price)

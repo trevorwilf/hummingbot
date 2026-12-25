@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections import defaultdict
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
@@ -7,7 +8,7 @@ from hummingbot.connector.connector_base import ConnectorBase, Union
 from hummingbot.connector.gateway.gateway_base import GatewayBase
 from hummingbot.connector.utils import split_hb_trading_pair
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
-from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.data_type.order_candidate import OrderCandidate
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
@@ -24,7 +25,10 @@ from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
 from hummingbot.strategy_v2.executors.validation import are_tokens_interchangeable
-from hummingbot.strategy_v2.executors.xemm_executor.data_types import XEMMExecutorConfig
+from hummingbot.strategy_v2.executors.xemm_executor.data_types import (
+    CONNECTORS_THAT_BUY_FOR_A_QUOTE_AMOUNT,
+    XEMMExecutorConfig,
+)
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
@@ -89,6 +93,7 @@ class XEMMExecutor(ExecutorBase):
         self.failed_orders = []  # and the maker orders that were cancelled. Each can have traded a part of the amount
         self._failed_taker_orders: List[TrackedOrder] = []  # those of the failed orders that were a hedge
         self._degenerate_target_warning_ts: float = 0.0
+        self._fees_by_side: Dict[TradeType, Dict] = defaultdict(dict)  # see _known_fee
         super().__init__(strategy=strategy,
                          connectors=[config.buying_market.connector_name, config.selling_market.connector_name],
                          config=config, update_interval=update_interval, max_retries=max_retries)
@@ -458,16 +463,22 @@ class XEMMExecutor(ExecutorBase):
     def _has_spent_its_budget(self, tracked: TrackedOrder, connector_name: str) -> bool:
         """
         Whether a market order that buys the hedge is all there, although it has bought less than was asked for. Some
-        exchanges take such an order as an amount of the quote asset, so a higher price buys less. No connector says
-        so. No trade is missing if the connector does not follow the order any more, and the order has spent what it
-        was to cost. Some connectors work that out from a price of their own, which can be a little lower.
+        exchanges take such an order as an amount of the quote asset, so a higher price buys less. No trade is missing
+        if the connector does not follow the order any more, and the order has spent what it was to cost. Some
+        connectors work that out from a price of their own, which can be a little lower.
+
+        If the price of the hedge was missing when it was placed, nobody can say what it was to cost. Then it is all
+        there once the connector has let go of it, which it does 30 seconds after the exchange has called it filled.
         """
         order = self._with_event_fills(tracked, connector_name).order
-        if order.order_type is not OrderType.MARKET or order.trade_type is not TradeType.BUY \
+        if connector_name not in CONNECTORS_THAT_BUY_FOR_A_QUOTE_AMOUNT \
+                or order.order_type is not OrderType.MARKET or order.trade_type is not TradeType.BUY \
                 or self._find_in_tracker(tracked.order_id, connector_name) is not None:
             return False
         price = usable_rate(self._taker_result_price)  # the order itself has none
-        return price is not None and order.executed_amount_quote >= Decimal("0.99") * price * order.amount
+        if price is None:
+            return order.executed_amount_base > Decimal("0")
+        return order.executed_amount_quote >= Decimal("0.99") * price * order.amount
 
     @property
     def _net_profitability(self) -> Optional[Decimal]:
@@ -611,13 +622,21 @@ class XEMMExecutor(ExecutorBase):
     def _known_fees(self) -> Tuple[Decimal, bool]:
         """
         What is known of the fees of every maker order and every hedge, and whether that is all of them. Each charge is
-        converted on its own, so one without a rate hides neither the others nor the fees of the next fills.
+        converted on its own, so one without a rate hides neither the others nor the fees of the next fills. A held
+        position has the same numbers, and a later rate does not change them (see _known_fee).
         """
         maker_orders, taker_orders = self._orders_with_all_fills()
-        fees = [self._convert_fee(tracked.order, fill, to_quote=True)
-                for tracked in maker_orders + taker_orders if tracked.order is not None
-                for fill in tracked.order.order_fills.values()]
+        fees = [self._known_fee(tracked.order, to_quote=True)
+                for tracked in maker_orders + taker_orders if tracked.order is not None]
         return sum((known for known, _ in fees), Decimal("0")), all(is_whole_fee for _, is_whole_fee in fees)
+
+    def _known_fee(self, order: InFlightOrder, *args, **kwargs) -> Tuple[Decimal, bool]:
+        """
+        Both exchanges can give the same order ID and the same trade ID, so the fees of what was bought are kept apart
+        from those of what was sold. The two sides of the trade are never on the same market.
+        """
+        self._fees = self._fees_by_side[order.trade_type]
+        return super()._known_fee(order, *args, **kwargs)
 
     def get_net_pnl_quote(self) -> Decimal:
         """

@@ -19,10 +19,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from hummingbot.connector.gateway.gateway_base import GatewayBase
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
-from hummingbot.core.data_type.trade_fee import TokenAmount
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
+from hummingbot.core.event.events import OrderFilledEvent
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.strategy_v2.executors.arbitrage_executor.arbitrage_executor import ArbitrageExecutor
 from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
+from hummingbot.strategy_v2.executors.data_types import ConnectorPair
 from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
 from hummingbot.strategy_v2.models.executors import CloseType
 
@@ -30,12 +32,15 @@ from hummingbot.strategy_v2.models.executors import CloseType
 class TestConfirmedFills(TwoMarketsTestCase):
     """Buys 1 ETH on Binance and sells it on KuCoin. Two retries are allowed."""
 
-    async def an_arbitrage(self) -> ArbitrageExecutor:
+    def an_arbitrage_executor(self) -> ArbitrageExecutor:
         for _, tracker, _ in self.markets.values():
             tracker.TRADE_FILLS_WAIT_TIMEOUT = 0.01
-        executor = self.running(ArbitrageExecutor(self.strategy, ArbitrageExecutorConfig(
+        return self.running(ArbitrageExecutor(self.strategy, ArbitrageExecutorConfig(
             id="test-arbitrage", timestamp=1000.0, order_amount=Decimal("1"), min_profitability=Decimal("0.01"),
             **self.pairs), update_interval=0, max_retries=2))
+
+    async def an_arbitrage(self) -> ArbitrageExecutor:
+        executor = self.an_arbitrage_executor()
         await executor.execute_arbitrage()
         self.assertEqual(["OID-BUY-1", "OID-SELL-2"], list(self.placed))
         return executor
@@ -128,12 +133,48 @@ class TestConfirmedFills(TwoMarketsTestCase):
         self.assertEqual((Decimal("0.08"), Decimal("-0.08")), (executor.cum_fees_quote, executor.net_pnl_quote))
         self.assert_recorded(executor, bought=("1", "100"), sold=("1", "100"), fees=None)
 
-    async def a_purchase_the_connector_does_not_follow_any_more(self, amount, price) -> ArbitrageExecutor:
-        """The sale is complete. The exchange calls the purchase filled, and this trade of it is known."""
+    async def test_a_later_rate_does_not_change_a_fee(self):
+        """The purchase costs 0.01 SOL. Every report converted it again, so the profit of a closed trade changed."""
+        executor = await self.an_arbitrage()
+        self.at("binance")
+        await self.open("OID-BUY-1")
+        ExecutorOnAConnectorTestCase.fill(
+            self, "OID-BUY-1", Decimal("1"), flat_fees=[TokenAmount("SOL", Decimal("0.01"))])
+        await self.update("OID-BUY-1", OrderState.FILLED)
+        self.at("kucoin")
+        await self.complete("OID-SELL-2")
+        await self.poll(executor)
+
+        for rate in ("100", "110"):
+            with self.subTest(rate=rate), self.a_rate(rate):
+                self.assert_ended(executor, CloseType.COMPLETED)
+                self.assertEqual((Decimal("1.04"), Decimal("-1.04")), (executor.cum_fees_quote, executor.net_pnl_quote))
+                self.assertEqual(Decimal("1.04"), executor.get_custom_info()["cum_fees_quote"])
+
+    async def test_two_orders_with_the_same_ids_have_a_fee_each(self):
+        """Both exchanges have given the same order ID and the same trade ID. One trade cost 0.04, the other 0.10."""
+        self.strategy.buy.side_effect = ["1000"]
+        self.strategy.sell.side_effect = ["1000"]
+        executor = self.an_arbitrage_executor()
+        await executor.execute_arbitrage()
+
+        for exchange, side, fee in (("binance", TradeType.BUY, "0.04"), ("kucoin", TradeType.SELL, "0.10")):
+            executor.process_order_filled_event(None, self.markets[exchange][0], OrderFilledEvent(
+                timestamp=1000.0, order_id="1000", trading_pair="ETH-USDT", trade_type=side,
+                order_type=OrderType.MARKET, price=Decimal("100"), amount=Decimal("1"), exchange_trade_id="T",
+                trade_fee=AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", Decimal(fee))])))
+
+        self.assertEqual(Decimal("0.14"), executor.cum_fees_quote)
+
+    async def a_purchase_the_connector_does_not_follow_any_more(self, amount, price, exchange) -> ArbitrageExecutor:
+        """The sale is complete. This exchange calls the purchase filled, and this trade of it is known."""
+        self.markets[exchange] = self.markets.pop("binance")
+        self.strategy.connectors = {name: connector for name, (connector, _, _) in self.markets.items()}
+        self.pairs["buying_market"] = ConnectorPair(connector_name=exchange, trading_pair="ETH-USDT")
         executor = await self.an_arbitrage()
         self.at("kucoin")
         await self.complete("OID-SELL-2")
-        self.at("binance")
+        self.at(exchange)
         self.sell_order_types["OID-BUY-1"] = OrderType.MARKET  # the tracker gets the type from here
         await self.open("OID-BUY-1")
         self.fill("OID-BUY-1", amount, price=Decimal(price))
@@ -146,18 +187,29 @@ class TestConfirmedFills(TwoMarketsTestCase):
         return executor
 
     async def test_a_purchase_that_could_not_buy_more_completes_its_leg(self):
-        """Some exchanges take a market order that buys as an amount of USDT. At 125, 100 USDT buy 0.8 ETH."""
-        executor = await self.a_purchase_the_connector_does_not_follow_any_more("0.8", price="125")
+        """Gate.io takes a market order that buys as an amount of USDT. At 125, 100 USDT buy 0.8 ETH."""
+        executor = await self.a_purchase_the_connector_does_not_follow_any_more("0.8", price="125", exchange="gate_io")
 
         self.assert_ended(executor, CloseType.COMPLETED)
         self.assert_recorded(executor, bought=("0.8", "100"), sold=("1", "100"), fees="0.08")
 
     async def test_a_purchase_that_has_not_spent_enough_is_not_complete(self):
         """40 of 100 USDT are spent, so a trade is missing, also when only its event is left to report it."""
-        executor = await self.a_purchase_the_connector_does_not_follow_any_more("0.4", price="100")
+        await self.assert_waits_for_the_last_trade_of_the_purchase(known="0.4", late="0.6", exchange="gate_io")
+
+    async def test_a_purchase_of_a_fixed_amount_is_not_complete_without_its_last_trade(self):
+        """
+        Binance is asked for 1 ETH and not for 100 USDT, so the last 0.01 ETH are missing, although 99 USDT are spent.
+        The executor ended without them and without their fee.
+        """
+        await self.assert_waits_for_the_last_trade_of_the_purchase(known="0.99", late="0.01", exchange="binance")
+
+    async def assert_waits_for_the_last_trade_of_the_purchase(self, known, late, exchange):
+        executor = await self.a_purchase_the_connector_does_not_follow_any_more(known, price="100", exchange=exchange)
+        await self.poll(executor, MANY_POLLS)
         self.assert_is_waiting(executor)
 
-        self.fill_from_history("OID-BUY-1", Decimal("0.6"), trade="LATE")
+        self.fill_from_history("OID-BUY-1", Decimal(late), trade="LATE")
         await self.poll(executor)
 
         self.assert_ended(executor, CloseType.COMPLETED)

@@ -17,11 +17,11 @@ from test.hummingbot.strategy_v2.executors.test_seeded_and_stored_positions impo
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from hummingbot.connector.gateway.gateway_base import GatewayBase
-from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
-from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount, TradeFeeBase
 from hummingbot.core.event.event_forwarder import EventForwarder
-from hummingbot.core.event.events import MarketEvent
+from hummingbot.core.event.events import BuyOrderCompletedEvent, MarketEvent, OrderFilledEvent
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.strategy_v2.executors.data_types import ConnectorPair
 from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
@@ -236,15 +236,24 @@ class TestFinalRecord(XEMMTestCase):
         self.assert_placed(OID_SELL_2="1")
         self.assert_record(executor, None, maker="1", taker="1", fees="0.12", profit="-0.12")
 
-    async def a_hedge_that_buys(self, amount, price) -> XEMMExecutor:
-        """The maker order has sold 1 ETH. The exchange calls the hedge filled, and this trade of it is known."""
+    async def a_hedge_that_buys(self, amount, price, exchange, is_price_known=True) -> XEMMExecutor:
+        """
+        The maker order has sold 1 ETH. This exchange calls the hedge filled, and this trade of it is known, or none.
+        The connector does not follow the order any more.
+        """
+        self.buy_at(exchange)
         executor = await self.an_open_maker_order(maker_side=TradeType.SELL)
+        if not is_price_known:
+            self.quote(exchange, None)
+            await self.poll(executor)
+            self.strategy.cancel.assert_called_once_with("kucoin", "ETH-USDT", "OID-SELL-1")
         await self.complete("OID-SELL-1")
         self.assertEqual({"OID-SELL-1": Decimal("1"), "OID-BUY-2": Decimal("1")}, self.placed)
-        self.at("binance")
+        self.at(exchange)
         self.tracker.TRADE_FILLS_WAIT_TIMEOUT = 0.01
         await self.open("OID-BUY-2")
-        self.fill("OID-BUY-2", amount, price=Decimal(price))
+        if amount is not None:
+            self.fill("OID-BUY-2", amount, price=Decimal(price))
         await self.update("OID-BUY-2", OrderState.FILLED)
         await self.poll(executor, 3)
         self.assert_is_waiting(executor)  # as long as the connector follows the order, another trade can come
@@ -253,21 +262,89 @@ class TestFinalRecord(XEMMTestCase):
         await self.poll(executor, 3)
         return executor
 
-    async def test_does_not_wait_for_more_than_a_hedge_could_buy(self):
-        """Some exchanges take a market order that buys as an amount of USDT. At 125, 100 USDT buy 0.8 ETH."""
-        executor = await self.a_hedge_that_buys("0.8", price="125")
+    def buy_at(self, exchange):
+        """The market on which the executor buys belongs to this exchange from now on."""
+        self.markets[exchange] = self.markets.pop(self.pairs["buying_market"].connector_name)
+        self.strategy.connectors = {name: connector for name, (connector, _, _) in self.markets.items()}
+        self.pairs["buying_market"] = ConnectorPair(connector_name=exchange, trading_pair="ETH-USDT")
 
-        self.assert_record(executor, None, maker="1", taker="0.8", fees="0.08", profit="-0.08")
+    async def test_does_not_wait_for_more_than_a_hedge_could_buy(self):
+        """These connectors send a market order that buys as an amount of USDT. At 125, 100 USDT buy 0.8 ETH."""
+        for exchange in ("bitget", "bitmart", "coinbase_advanced_trade", "gate_io"):
+            with self.subTest(exchange):
+                self.placed.clear()
+                for _, tracker, _ in self.markets.values():
+                    tracker._cached_orders.clear()
+
+                executor = await self.a_hedge_that_buys("0.8", price="125", exchange=exchange)
+
+                self.assert_record(executor, None, maker="1", taker="0.8", fees="0.08", profit="-0.08")
 
     async def test_waits_for_the_trades_of_a_hedge_that_has_not_spent_enough(self):
         """40 of 100 USDT are spent, so a trade is missing, also when only its event is left to report it."""
-        executor = await self.a_hedge_that_buys("0.4", price="100")
+        await self.assert_waits_for_the_last_trade_of_a_hedge(known="0.4", late="0.6", exchange="gate_io")
+
+    async def test_waits_for_the_last_trade_of_a_hedge_with_a_fixed_amount(self):
+        """
+        Binance is asked for 1 ETH and not for 100 USDT, so the last 0.01 ETH are missing, although 99 USDT are spent.
+        The executor ended without them and without their fee.
+        """
+        await self.assert_waits_for_the_last_trade_of_a_hedge(known="0.99", late="0.01", exchange="binance")
+
+    async def assert_waits_for_the_last_trade_of_a_hedge(self, known, late, exchange):
+        executor = await self.a_hedge_that_buys(known, price="100", exchange=exchange)
+        await self.poll(executor, MANY_POLLS)
         self.assert_is_waiting(executor)
 
-        self.fill_from_history("OID-BUY-2", Decimal("0.6"), trade="LATE")
+        self.fill_from_history("OID-BUY-2", Decimal(late), trade="LATE")
         await self.poll(executor)
 
         self.assert_record(executor, None, maker="1", taker="1", fees="0.12", profit="-0.12")
+
+    async def test_does_not_wait_for_more_than_a_hedge_without_a_price_could_buy(self):
+        """
+        The price of the hedge was missing, and the maker order filled before its cancel. The connector finds a price of
+        its own, but nobody can say which. The executor waited until the bot stopped.
+        """
+        executor = await self.a_hedge_that_buys("0.8", price="125", exchange="gate_io", is_price_known=False)
+
+        self.assert_record(executor, None, maker="1", taker="0.8", fees="0.08", profit="-0.08")
+
+    async def test_waits_for_a_trade_of_a_hedge_without_a_price(self):
+        """The exchange calls it filled, so there is at least one."""
+        executor = await self.a_hedge_that_buys(None, price=None, exchange="gate_io", is_price_known=False)
+        await self.poll(executor, MANY_POLLS)
+        self.assert_is_waiting(executor)
+
+        self.fill_from_history("OID-BUY-2", Decimal("0.8"), price=Decimal("125"))
+        await self.poll(executor)
+
+        self.assert_record(executor, None, maker="1", taker="0.8", fees="0.08", profit="-0.08")
+
+    async def test_has_the_fees_of_two_orders_with_the_same_ids(self):
+        """Both exchanges have given the same order ID and the same trade ID. One trade cost 0.04, the other 0.10."""
+        self.strategy.buy.side_effect = ["1000"]
+        self.strategy.sell.side_effect = ["1000"]
+        binance, kucoin = (self.markets[name][0] for name in ("binance", "kucoin"))
+
+        def report_fill(connector, side, fee):
+            executor.process_order_filled_event(None, connector, OrderFilledEvent(
+                timestamp=1000.0, order_id="1000", trading_pair="ETH-USDT", trade_type=side,
+                order_type=OrderType.LIMIT, price=Decimal("100"), amount=Decimal("1"), exchange_trade_id="T",
+                trade_fee=AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", Decimal(fee))])))
+
+        executor = self.an_xemm()
+        await self.poll(executor)
+        report_fill(binance, TradeType.BUY, "0.04")
+        executor.process_order_completed_event(None, binance, BuyOrderCompletedEvent(
+            timestamp=1000.0, order_id="1000", base_asset="ETH", quote_asset="USDT", base_asset_amount=Decimal("1"),
+            quote_asset_amount=Decimal("100"), order_type=OrderType.LIMIT))
+        self.assertEqual("1000", executor.taker_order.order_id)
+        report_fill(kucoin, TradeType.SELL, "0.10")
+
+        executor.early_stop()
+
+        self.assert_record(executor, CloseType.EARLY_STOP, maker="1", taker="1", fees="0.14", profit="-0.14")
 
     async def test_does_not_wait_for_what_a_swap_has_not_moved(self):
         """
@@ -630,6 +707,42 @@ class TestPositionsOfAnXEMM(OtherExecutorsAccountingTestCase):
             self.assert_positions(("binance", TradeType.BUY, "1.4"), ("kucoin", TradeType.SELL, "1"))
             self.assert_counted(volume="240", fees="0.12", profit="-0.12")
             await self.restart()
+
+    async def a_held_xemm_with_a_fee_in_sol(self) -> XEMMExecutor:
+        """The first maker order has failed. What it had filled cost 0.01 SOL, and the other two fills 0.04 USDT each."""
+        executor = await self.an_xemm()
+        ExecutorOnAConnectorTestCase.fill(
+            self, "OID-BUY-1", Decimal("0.4"), flat_fees=[TokenAmount("SOL", Decimal("0.01"))])
+        await self.update("OID-BUY-1", OrderState.FAILED)
+        await self.poll(executor)
+        await self.complete("OID-BUY-2")
+        self.at("kucoin")
+        await self.complete("OID-SELL-3")
+        await self.poll(executor)
+        self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+        return executor
+
+    def assert_fees(self, executor, fees, is_every_fee_known=True):
+        """The positions and the record of the executor have the same ones."""
+        self.assert_counted(volume="240", fees=fees, profit=f"-{fees}")
+        info = executor.executor_info
+        self.assertEqual((Decimal(fees), Decimal(f"-{fees}")), (info.cum_fees_quote, info.net_pnl_quote))
+        self.assertEqual(Decimal(fees) if is_every_fee_known else None, info.custom_info["cum_fees_quote"])
+
+    async def test_have_the_same_fees_as_the_final_record_when_a_rate_changes(self):
+        """A SOL costs 100 USDT at the first report, and 110 later. The record then had 1.10 for a fee of 1."""
+        executor = await self.a_held_xemm_with_a_fee_in_sol()
+        for rate in ("100", "110"):
+            with self.subTest(rate=rate), self.a_rate(rate):
+                self.assert_fees(executor, "1.08")
+
+    async def test_a_fee_that_was_not_known_stays_so_in_the_final_record(self):
+        """The positions have it as not known for good, so a rate that is found later must not change the record."""
+        executor = await self.a_held_xemm_with_a_fee_in_sol()
+        with patch.object(TradeFeeBase, "_get_exchange_rate", side_effect=ValueError("there is no rate")):
+            self.assert_fees(executor, "0.08", is_every_fee_known=False)
+        with self.a_rate("110"):
+            self.assert_fees(executor, "0.08", is_every_fee_known=False)
 
     async def test_have_what_a_cancelled_maker_order_had_filled_when_the_bot_stops(self):
         """Nobody knew the order any more once XEMM had asked to cancel it."""
