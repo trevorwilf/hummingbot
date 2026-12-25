@@ -135,16 +135,17 @@ class NonkycAPIUserStreamDataSource(UserStreamTrackerDataSource):
                     # Success ack: "result" holds a live snapshot of ALL open orders on the
                     # account (including the operator's manual ones). Feed it to the
                     # connector's read-only external-holds accounting — never adopt, track
-                    # or cancel those orders.
-                    snapshot = data.get("result")
-                    if isinstance(snapshot, list):
-                        try:
-                            await self._connector._update_external_holds_from_order_snapshot(snapshot)
-                        except Exception:
-                            self.logger().debug(
-                                "Failed to update external order holds from subscribeReports snapshot",
-                                exc_info=True,
-                            )
+                    # or cancel those orders. After a reconnect it also shows whether an order
+                    # of this bot has ended before the stream was subscribed again. The connector
+                    # hears of every subscription, also of one without such a list: it allows no
+                    # new order before.
+                    try:
+                        await self._connector.process_subscription_snapshot(data.get("result"))
+                    except Exception:
+                        self.logger().warning(
+                            "Failed to use the open orders of the subscribeReports snapshot",
+                            exc_info=True,
+                        )
                     return
                 raise IOError("WebSocket closed before subscribeReports was acknowledged")
         except asyncio.TimeoutError:
@@ -234,20 +235,9 @@ class NonkycAPIUserStreamDataSource(UserStreamTrackerDataSource):
             )
             # Reset balance WS confirmation state so the watchdog can
             # re-evaluate after reconnect
-            if hasattr(self._connector, '_reset_balance_ws_state'):
-                self._connector._reset_balance_ws_state()
-            # Mark orders as not yet reconciled (prevents premature settling exit)
-            if hasattr(self._connector, '_orders_reconciled_after_reconnect'):
-                self._connector._orders_reconciled_after_reconnect = False
-            # Force an immediate REST balance refresh to ensure consistency
-            if hasattr(self._connector, '_update_balances'):
-                asyncio.ensure_future(self._connector._update_balances())
-                self.logger().info("Forced REST balance refresh after WS reconnect")
-            # Force active orders reconciliation after reconnect
-            if hasattr(self._connector, '_reconcile_active_orders_after_reconnect'):
-                asyncio.ensure_future(self._connector._reconcile_active_orders_after_reconnect())
-                self.logger().info("Forced active orders reconciliation after WS reconnect")
-        except AttributeError:
-            pass
+            self._connector._reset_balance_ws_state()
+            # Ask for the balances and the active orders at once. New orders are blocked until both are settled and the
+            # stream is subscribed again.
+            self._connector._settle_after_reconnect()
         except Exception as e:
             self.logger().warning(f"Post-reconnect cleanup failed: {repr(e)}")

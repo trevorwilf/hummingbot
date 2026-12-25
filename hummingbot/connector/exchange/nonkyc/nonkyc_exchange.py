@@ -168,6 +168,14 @@ class NonkycExchange(ExchangePyBase):
     _NO_EXCHANGE_ORDER_ID = (None, "", UNKNOWN_EXCHANGE_ORDER_ID)
     # NKC-9: unknown status strings coerce to OPEN (fail-open on state) but must be loud in logs.
     _UNKNOWN_STATUS_WARN_INTERVAL_S = 30.0
+    # Seconds for a cancellation, and as many again for the question what became of the order.
+    _CANCEL_REQUEST_TIMEOUT = 15.0
+    # After a reconnect: the seconds that one attempt to settle the balances or the orders can take, the first and the
+    # longest pause before the next attempt, and after how many seconds the log has an error.
+    _SETTLE_ATTEMPT_TIMEOUT = 30.0
+    _SETTLE_FIRST_PAUSE = 2.0
+    _SETTLE_MAX_PAUSE = 30.0
+    _SETTLE_ERROR_AFTER = 60.0
 
     web_utils = web_utils
 
@@ -180,13 +188,21 @@ class NonkycExchange(ExchangePyBase):
                  trading_required: bool = True,
                  domain: str = CONSTANTS.DEFAULT_DOMAIN,
                  cancel_exchange_orphans: bool = False,
+                 allow_market_buys: bool = False,
                  ):
+        """
+        :param cancel_exchange_orphans: the orphan mode, see cancel_all. It cancels every order on the account in the
+            markets concerned, also those of other bots and of people.
+        :param allow_market_buys: sends market buys too. They are refused otherwise, because nobody has verified whether
+            the exchange takes their quantity in the base or in the quote asset (upgrade/NONKYC_CONTRACT.md).
+        """
         self.api_key = nonkyc_api_key
         self.secret_key = nonkyc_api_secret
         self._domain = domain
         self._trading_required = trading_required
         self._trading_pairs = trading_pairs
         self._cancel_exchange_orphans = cancel_exchange_orphans
+        self._allow_market_buys = allow_market_buys
         # Watermark of the bulk fill poll, in seconds: every trade up to here was applied or set aside. Zero means that
         # there is none yet. Saved with the tracking state.
         self._last_trades_poll_nonkyc_timestamp = 0.0
@@ -252,17 +268,27 @@ class NonkycExchange(ExchangePyBase):
         self._error_counters_last_reset: float = time.time()
         self._balance_settling: bool = False
         self._balance_settle_start: float = 0.0
-        self._BALANCE_SETTLE_TIMEOUT: float = 15.0
+        # The number of the last reconnect. The balances and the orders are settled anew for each of them, and an answer
+        # to a request from before it settles nothing, see _settle_after_reconnect.
+        self._reconnect_number: int = 0
+        self._balances_settled_after_reconnect: bool = True
+        self._orders_reconciled_after_reconnect: bool = True
+        # Not set from an interruption of the user stream until it is subscribed again. New orders wait for that too.
+        self._stream_subscribed: asyncio.Event = asyncio.Event()
+        self._stream_subscribed.set()
+        self._last_subscription_error: float = 0.0  # when the log had the last error about a missing subscription
+        self._balance_requests_before_reconnect: int = 0
+        self._settling_task: Optional[asyncio.Task] = None
+        self._settling_problems: Dict[str, str] = {}  # why the last attempt has failed, for the balances and the orders
+        self._is_network_stopped: bool = False
         # NonKYC has returned successful but incomplete /balances snapshots in production
         # (for example, omitting a non-zero USDT row for one poll). Treating an omitted row as
         # zero can make shared-account controllers permanently write down their ledgers. Keep
         # an incomplete snapshot quarantined until REST explicitly reports every previously
-        # non-zero omitted asset again. Unlike ordinary reconnect settling, this condition must
-        # never fail open merely because the short reconnect timeout elapsed.
+        # non-zero omitted asset again. This condition must never fail open because of a timer.
         self._balance_snapshot_incomplete: bool = False
         self._missing_nonzero_balance_assets: set = set()
         self._last_incomplete_balance_warn: float = 0.0
-        self._orders_reconciled_after_reconnect: bool = True
         # Orphan exchange-order ids already warned about: a persistent orphan (e.g. an order
         # left by a previous session) otherwise re-warns at EVERY reconnect reconciliation.
         self._warned_orphan_ids: set = set()
@@ -289,7 +315,8 @@ class NonkycExchange(ExchangePyBase):
         super().__init__(balance_asset_limit, rate_limits_share_pct)
         self.logger().info(
             "NonKYC connector supports LIMIT and MARKET order types. "
-            "Post-only/maker-only (LIMIT_MAKER) orders are not supported by this exchange."
+            "Post-only/maker-only (LIMIT_MAKER) orders are not supported by this exchange. "
+            f"Market buys are {'allowed' if allow_market_buys else 'refused'}."
         )
 
     @property
@@ -315,11 +342,135 @@ class NonkycExchange(ExchangePyBase):
             self.logger().info(
                 "Balance WS state reset for new session — awaiting re-confirmation"
             )
+
+    def _settle_after_reconnect(self):
+        """
+        To be called when the user stream was interrupted. Messages can be missing from then on, so the balances and the
+        orders are asked for. New orders stay blocked until both are settled and the stream is subscribed again, however
+        long that takes. Cancelling is not blocked.
+
+        Every interruption starts both parts over, because nobody knows what was missed since the one before. Without a
+        connection the stream reports one every few seconds. The pause between failed attempts goes on growing then.
+        process_subscription_snapshot starts them over too, if something has happened before the new subscription.
+        """
+        were_both_settled = self._are_balances_and_orders_settled
+        self._reconnect_number += 1
+        self._balance_requests_before_reconnect = self._balance_requests
+        self._balances_settled_after_reconnect = False
+        self._orders_reconciled_after_reconnect = False
+        self._stream_subscribed.clear()
         self._enter_balance_settling()
+        if were_both_settled or self._settling_task is None or self._settling_task.done():
+            self._start_settling()
+
+    @property
+    def _are_balances_and_orders_settled(self) -> bool:
+        return self._balances_settled_after_reconnect and self._orders_reconciled_after_reconnect
+
+    @property
+    def _is_settled_after_reconnect(self) -> bool:
+        """Before the new subscription an order can end after it was asked for, and no message tells it. So the answers
+        alone are not enough."""
+        return self._are_balances_and_orders_settled and self._stream_subscribed.is_set()
+
+    def _start_settling(self):
+        self._stop_settling()
+        if not self._is_network_stopped:  # otherwise start_network does it
+            self._settling_task = safe_ensure_future(self._settle_until_all_is_known())
+
+    def _stop_settling(self):
+        if self._settling_task is not None:
+            self._settling_task.cancel()
+            self._settling_task = None
+
+    async def _settle_until_all_is_known(self):
+        """Asks for the balances and the orders until both are settled for the last reconnect. Only the part that is
+        missing is asked for again. Then it waits for the new subscription of the stream and sends nothing: the data
+        source of the stream connects again by itself."""
+        pause = self._SETTLE_FIRST_PAUSE
+        may_go_on_at_once = True
+        while not self._is_settled_after_reconnect:
+            if self._are_balances_and_orders_settled:
+                await self._wait_for_the_subscription()
+                continue
+            reconnect = self._reconnect_number
+            self._settling_problems = {}
+            attempts = []
+            if not self._balances_settled_after_reconnect:
+                attempts.append(self._refresh_balances_after_reconnect())
+            if not self._orders_reconciled_after_reconnect:
+                attempts.append(self._reconcile_active_orders_after_reconnect())
+            await safe_gather(*attempts)
+            if self._are_balances_and_orders_settled:
+                continue
+            if may_go_on_at_once and not self._settling_problems and reconnect != self._reconnect_number:
+                # Nothing has failed, but the stream was interrupted again meanwhile. Only the first time: a stream that
+                # is interrupted during every attempt gets the pauses and the error below like any other failure.
+                may_go_on_at_once = False
+                continue
+            if time.time() - self._balance_settle_start >= self._SETTLE_ERROR_AFTER:
+                self._report_long_settling(f"The next attempt is in {pause:.0f} seconds.")
+            await self._sleep(pause)
+            pause = min(2 * pause, self._SETTLE_MAX_PAUSE)
+
+    async def _wait_for_the_subscription(self):
+        """Returns once the stream is subscribed, or once the log has the error that this takes long. Every failed
+        connection starts this anew, so the time of the last error is kept outside."""
+        next_error = max(self._balance_settle_start + self._SETTLE_ERROR_AFTER,
+                         self._last_subscription_error + self._SETTLE_MAX_PAUSE)
+        try:
+            async with timeout(max(next_error - time.time(), 0)):
+                await self._stream_subscribed.wait()
+        except asyncio.TimeoutError:
+            if not self._stream_subscribed.is_set():
+                self._last_subscription_error = time.time()
+                self._report_long_settling("The stream connects again by itself.")
+
+    def _report_long_settling(self, what_is_next: str):
+        no_answer = "there is no usable answer from after the last interruption"
+        problems = [f"{part}: {self._settling_problems.get(part, no_answer)}" for part, is_settled in (
+            ("balances", self._balances_settled_after_reconnect),
+            ("orders", self._orders_reconciled_after_reconnect)) if not is_settled]
+        if not self._stream_subscribed.is_set():
+            problems.append("user stream: it is not subscribed again")
+        self.logger().error(
+            f"No new order has been allowed for {time.time() - self._balance_settle_start:.0f} seconds. The user stream "
+            f"was interrupted, and it is still not known what was missed ({'; '.join(problems)}). {what_is_next}")
+
+    async def _refresh_balances_after_reconnect(self):
+        """One attempt to settle the balances. _update_balances says whether its answer can be used for that."""
+        reconnect = self._reconnect_number
+        problem = None
+        try:
+            async with timeout(self._SETTLE_ATTEMPT_TIMEOUT):
+                await self._update_balances()
+            if reconnect == self._reconnect_number:
+                problem = (f"the answer is without {sorted(self._missing_nonzero_balance_assets)}"
+                           if self._balance_snapshot_incomplete else
+                           "the balances were asked for before the last order was confirmed")
+        except Exception as error:
+            # Not its repr. That of aiohttp can have the headers of the request, and with them the API key.
+            problem = f"{type(error).__name__} {error}"
+        if problem is not None and not self._balances_settled_after_reconnect:
+            self._settling_problems["balances"] = problem
+            self.logger().warning(f"Post-reconnect balance refresh failed: {problem}")
+
+    async def start_network(self):
+        await super().start_network()  # it stops the network first
+        self._is_network_stopped = False
+        if not self._is_settled_after_reconnect:
+            self._start_settling()
+
+    async def stop_network(self):
+        # The end of the user stream counts as an interruption, but nothing is asked for while the network is stopped.
+        self._is_network_stopped = True
+        self._stop_settling()
+        await super().stop_network()
 
     def _enter_balance_settling(self):
-        self._balance_settling = True
-        self._balance_settle_start = time.time()
+        if not self._balance_settling:
+            self._balance_settling = True
+            self._balance_settle_start = time.time()
         self.logger().info("Balance settling: ACTIVE — order creation paused until REST balance sync")
         self._emit_structured_event("balance_settling_entered", {
             "reason": "ws_reconnect",
@@ -332,9 +483,12 @@ class NonkycExchange(ExchangePyBase):
                     "Balance settling: REST snapshot is still incomplete; keeping order creation paused"
                 )
                 return
-            # Wait for both balances AND active orders reconciliation
-            if not self._orders_reconciled_after_reconnect:
-                self.logger().debug("Balance settling: balances refreshed but orders not yet reconciled")
+            # Wait for both balances AND active orders reconciliation, and for the new subscription
+            if not self._is_settled_after_reconnect:
+                self.logger().debug(
+                    f"Balance settling: balances refreshed: {self._balances_settled_after_reconnect}, orders "
+                    f"reconciled: {self._orders_reconciled_after_reconnect}, user stream subscribed: "
+                    f"{self._stream_subscribed.is_set()}")
                 return
             elapsed = time.time() - self._balance_settle_start
             self._balance_settling = False
@@ -441,73 +595,199 @@ class NonkycExchange(ExchangePyBase):
             return None
 
     async def _reconcile_active_orders_after_reconnect(self):
-        """Fetch active orders from exchange after reconnect and reconcile with tracked orders."""
+        """
+        Fetch active orders from exchange after reconnect and reconcile with tracked orders. A tracked order that is not
+        among them is asked for, and what the exchange says of it goes to the order tracker. That includes one that was
+        sent and whose exchange id is not known yet.
+
+        The orders count as reconciled only if the list was complete and readable and there is a usable answer about
+        each of those orders, and once the tracker has processed it. Otherwise _settle_until_all_is_known tries again.
+        """
+        reconnect = self._reconnect_number
+        problems = []
         try:
-            exchange_orders = await self._api_get(
-                path_url=CONSTANTS.ACCOUNT_ORDERS_PATH_URL,
-                params={"status": "active"},
-                is_auth_required=True,
-            )
-            if not isinstance(exchange_orders, list):
-                self.logger().warning(f"Unexpected active orders response type: {type(exchange_orders)}")
-                return
-
-            exchange_order_ids = set()
-            for eo in exchange_orders:
-                eo_id = str(eo.get("id", ""))
-                if eo_id:
-                    exchange_order_ids.add(eo_id)
-
-            tracked = self._order_tracker.active_orders
-            tracked_exchange_ids = set()
-            for o in tracked.values():
-                if o.exchange_order_id:
-                    tracked_exchange_ids.add(o.exchange_order_id)
-
-            orphans = exchange_order_ids - tracked_exchange_ids
-            missing = tracked_exchange_ids - exchange_order_ids
-
-            if orphans:
-                new_orphans = orphans - self._warned_orphan_ids
-                if new_orphans:
+            async with timeout(self._SETTLE_ATTEMPT_TIMEOUT):
+                exchange_orders, is_complete = await self._read_active_orders()
+                if reconnect != self._reconnect_number:
+                    return  # the stream was interrupted again since, so another list is asked for
+                if not is_complete:
                     self.logger().warning(
-                        f"Post-reconnect reconciliation: {len(orphans)} exchange orders "
-                        f"not tracked locally (orphans): {orphans}. These hold balance on the "
-                        "exchange; cancel manually if they are not intentional."
-                    )
-                else:
-                    self.logger().debug(
-                        f"Post-reconnect reconciliation: {len(orphans)} known orphan(s) still "
-                        f"active on exchange: {orphans}"
-                    )
-            # Replace (not update) so an orphan that resolves and later reappears warns again.
-            self._warned_orphan_ids = set(orphans)
-            # Refresh the read-only external-holds accounting from this reconciliation snapshot.
-            await self._update_external_holds_from_order_snapshot(exchange_orders)
-            if missing:
-                self.logger().warning(
-                    f"Post-reconnect reconciliation: {len(missing)} tracked orders "
-                    f"not found on exchange (may have filled/cancelled during disconnect): {missing}"
-                )
-                for client_id, order in tracked.items():
-                    if order.exchange_order_id in missing:
-                        try:
-                            await self._request_order_status(order)
-                        except Exception as e:
-                            self.logger().debug(f"Status check for {client_id} failed: {repr(e)}")
+                        f"Post-reconnect reconciliation: the exchange has listed {len(exchange_orders)} active orders, "
+                        f"and there may be more. Orders that are not tracked locally, and what they hold, may be missing "
+                        f"here.")
+                    problems.append("the list of active orders may be incomplete")
 
-            self._emit_structured_event("post_reconnect_order_reconciliation", {
-                "exchange_active": len(exchange_order_ids),
-                "tracked_active": len(tracked_exchange_ids),
-                "orphans": len(orphans),
-                "missing_from_exchange": len(missing),
-            })
+                exchange_order_ids = set()
+                for eo in exchange_orders:
+                    try:
+                        exchange_order_ids.add(self._read_id(eo, "id"))
+                    except (KeyError, TypeError, ValueError):
+                        pass  # _use_open_orders reports it
+
+                tracked_exchange_ids = set()
+                for o in self._order_tracker.active_orders.values():
+                    if o.exchange_order_id:
+                        tracked_exchange_ids.add(o.exchange_order_id)
+
+                orphans = exchange_order_ids - tracked_exchange_ids
+                missing = self._sent_orders_not_among(exchange_orders)
+
+                if orphans:
+                    new_orphans = orphans - self._warned_orphan_ids
+                    if new_orphans:
+                        self.logger().warning(
+                            f"Post-reconnect reconciliation: {len(orphans)} exchange orders "
+                            f"not tracked locally (orphans): {orphans}. These hold balance on the "
+                            "exchange; cancel manually if they are not intentional."
+                        )
+                    else:
+                        self.logger().debug(
+                            f"Post-reconnect reconciliation: {len(orphans)} known orphan(s) still "
+                            f"active on exchange: {orphans}"
+                        )
+                # Replace (not update) so an orphan that resolves and later reappears warns again.
+                self._warned_orphan_ids = set(orphans)
+                if missing:
+                    missing_ids = {order.client_order_id: order.exchange_order_id for order in missing}
+                    self.logger().warning(
+                        f"Post-reconnect reconciliation: {len(missing)} tracked orders "
+                        f"not found on exchange (may have filled/cancelled during disconnect): {missing_ids}"
+                    )
+                    for order in missing:
+                        # An order can end while another one is asked for.
+                        if order.client_order_id in self._order_tracker.active_orders:
+                            problem = await self._reconcile_missing_order(order)
+                            if problem is not None:
+                                problems.append(problem)
+                if reconnect == self._reconnect_number:
+                    # Refresh the read-only external-holds accounting from this reconciliation snapshot. After the
+                    # questions about single orders: an entry without a client order id can be one of them, and only the
+                    # answer tells its exchange id. It would count as an order of somebody else before.
+                    problem = await self._use_open_orders(exchange_orders)
+                    if problem is not None:
+                        problems.append(problem)
+
+                self._emit_structured_event("post_reconnect_order_reconciliation", {
+                    "exchange_active": len(exchange_order_ids),
+                    "tracked_active": len(tracked_exchange_ids),
+                    "orphans": len(orphans),
+                    "missing_from_exchange": len(missing),
+                })
         except Exception as e:
-            self.logger().warning(f"Post-reconnect order reconciliation failed: {repr(e)}")
-        finally:
+            problems.append(f"{type(e).__name__} {e}")  # not its repr, see _refresh_balances_after_reconnect
+        if problems:
+            self._settling_problems["orders"] = "; ".join(problems)
+            self.logger().warning(f"Post-reconnect order reconciliation failed: {self._settling_problems['orders']}")
+        elif reconnect == self._reconnect_number:
             self._orders_reconciled_after_reconnect = True
             # Now try to exit balance settling (balances may already be refreshed)
             self._exit_balance_settling()
+
+    async def _reconcile_missing_order(self, order: InFlightOrder) -> Optional[str]:
+        """
+        Asks for an order that is not among the active ones, records its trades, and passes its state on. When this
+        returns, the tracker has processed the state and everybody has heard of an end.
+
+        :return: what is still not known about it, None if the answer was usable or the order has ended meanwhile. "Order
+            not found" is not usable: it says neither what became of the order nor what it has filled. It ends no order
+            either. The status poll is asked for, because only that counts such answers, see _end_of_missing_order.
+        """
+        try:
+            order_update = await self._request_order_status(order)
+        except Exception as error:
+            if order.client_order_id not in self._order_tracker.active_orders:
+                return None
+            if self._is_order_not_found_during_status_update_error(status_update_exception=error):
+                self._ask_for_active_order_soon(order.client_order_id)
+            return f"the status of order {order.client_order_id} cannot be read ({type(error).__name__} {error})"
+        # Shielded, because an attempt that runs out of time must not stop the tracker between the end of an order and
+        # its event.
+        await asyncio.shield(self._order_tracker.process_order_update(order_update))
+        if self._are_fills_missing(order, OrderState.FAILED, {}):
+            return (f"the exchange has reported an executed quantity of "
+                    f"{self._reported_executions.get(order.client_order_id)} for order {order.client_order_id}, but its "
+                    f"recorded fills add up to {order.executed_amount_base}")
+        return None
+
+    def _sent_orders_not_among(self, open_orders: List[Any]) -> List[InFlightOrder]:
+        """The active orders of this bot that a list of open orders shows neither by the exchange id nor by the client
+        order id. An order without an exchange id counts only if it was sent, which its hold says. The two kinds of ids
+        are kept apart: the client order id of somebody else on the account can be any text, also the exchange id of an
+        order of this bot."""
+        listed_ids, listed_client_ids = set(), set()
+        for entry in open_orders:
+            for field, ids in (("id", listed_ids), ("userProvidedId", listed_client_ids)):
+                try:
+                    ids.add(self._read_id(entry, field))
+                except (KeyError, TypeError, ValueError):
+                    pass
+        listed_ids.difference_update(self._NO_EXCHANGE_ORDER_ID)
+        return [order for client_id, order in self._order_tracker.active_orders.items()
+                if client_id not in listed_client_ids and order.exchange_order_id not in listed_ids
+                and (order.exchange_order_id is not None or client_id in self._all_creation_holds)]
+
+    async def process_subscription_snapshot(self, open_orders: Any):
+        """
+        To be called with the list of open orders that comes with every subscription of the user stream. From here on
+        the stream tells what happens, so new orders are allowed again if everything else is settled.
+
+        After an interruption the balances and the orders are asked for before the stream is subscribed again. What
+        happens between those answers and the subscription is in neither of them, and no message tells it. But an order
+        that has ended by then is not in this list. So if one of this bot is missing, both parts are settled once more,
+        now with the stream running. If none is, this sends nothing. An answer that is no list shows none of them.
+        """
+        is_list = isinstance(open_orders, list)
+        missing = self._sent_orders_not_among(open_orders if is_list else [])
+        if self._reconnect_number > 0:  # the first subscription after the start follows no interruption
+            if missing:
+                missing_ids = [order.client_order_id for order in missing]
+                self.logger().warning(
+                    f"The new subscription of the user stream does not list {missing_ids}. The balances and the orders "
+                    f"are asked for again.")
+                self._settle_after_reconnect()
+            elif self._balance_snapshot_incomplete:
+                # The last balance answer is later than the one that has settled the balances. They are asked for again.
+                self._balances_settled_after_reconnect = False
+        self._stream_subscribed.set()
+        problem = (await self._use_open_orders(open_orders) if is_list
+                   else f"the answer is not a list but {type(open_orders).__name__}")
+        if problem is not None:
+            self.logger().warning(f"The open orders that came with the subscription: {problem}")
+        self._exit_balance_settling()
+
+    async def _use_open_orders(self, open_orders: List[Any]) -> Optional[str]:
+        """
+        Takes from a list of open orders what was executed of the orders of this bot, and what the others hold.
+
+        :return: None, or why the list is not used for the holds. The last ones stay then: with an entry that cannot be
+            read they would be too small.
+        """
+        reasons = []
+        for entry in open_orders:
+            try:
+                self._check_open_order_fields(entry)
+            except (ArithmeticError, KeyError, TypeError, ValueError) as reason:
+                reasons.append(repr(reason))
+        if not reasons:
+            await self._update_external_holds_from_order_snapshot(open_orders)
+            return None
+        await self._note_reported_executions(open_orders)
+        return f"{len(reasons)} of {len(open_orders)} entries of the list of open orders cannot be read ({reasons[0]})"
+
+    @classmethod
+    def _check_open_order_fields(cls, entry: Dict[str, Any]):
+        """Raises if an entry of a list of open orders does not say which order it is and what that holds. A market that
+        the connector does not know is no error: an order in it holds nothing that a pair of this bot needs."""
+        cls._read_id(entry, "id")
+        if entry["userProvidedId"] not in (None, ""):  # an order that somebody has placed by hand need not have one
+            cls._read_id(entry, "userProvidedId")
+        market = entry.get("market")
+        cls._read_text(market if not entry.get("symbol") and isinstance(market, dict) else entry, "symbol")
+        side = cls._read_text(entry, "side").lower()
+        if side not in ("buy", "sell"):
+            raise ValueError(f"its side is {side!r}")
+        for field in ("quantity", "executedQuantity") + (("price",) if side == "buy" else ()):
+            cls._read_finite_number(entry, field)
 
     def external_order_holds(self, trading_pair: str) -> Dict[str, Decimal]:
         """Balance held by untracked (manual/external) active exchange orders for the pair.
@@ -523,7 +803,8 @@ class NonkycExchange(ExchangePyBase):
         post-reconnect reconciliation response, or the subscribeReports ack `result`).
 
         For each ACTIVE order not tracked locally (matched by neither exchange id nor
-        client/userProvidedId — the latter covers UNKNOWN-sentinel orders):
+        client/userProvidedId — the latter covers UNKNOWN-sentinel orders). One of this bot that has
+        ended since the list was made is none of them either:
           BUY:  quote hold = price × (quantity − executedQuantity)
           SELL: base hold  = remaining quantity
         The dict is REPLACED wholesale so holds of orders that resolved since the last
@@ -531,7 +812,7 @@ class NonkycExchange(ExchangePyBase):
         if not isinstance(orders, list):
             return
         await self._note_reported_executions(orders)
-        tracked = self._order_tracker.active_orders
+        tracked = self._order_tracker.all_orders
         tracked_exchange_ids = {o.exchange_order_id for o in tracked.values() if o.exchange_order_id}
         tracked_client_ids = set(tracked.keys())
         holds: Dict[str, Dict[str, Decimal]] = {}
@@ -782,6 +1063,40 @@ class NonkycExchange(ExchangePyBase):
         has_only_trade_fee = "tradeFee" in trade_data and trade_data.get("fee") in (None, "", 0)
         return quote_asset, cls._read_number(trade_data, "tradeFee" if has_only_trade_fee else "fee")
 
+    def _check_market_buy(self, order_type: OrderType, trade_type: TradeType):
+        """Raises if this is a market buy and they are not allowed."""
+        if order_type is OrderType.MARKET and trade_type is TradeType.BUY and not self._allow_market_buys:
+            # The words of the base class for an order type that is not supported. The position executor does not try
+            # again then.
+            raise ValueError(
+                f"A purchase with {order_type} is not in the list of supported order types: nobody has verified whether "
+                f"NonKYC takes its quantity in the base or in the quote asset. It was not sent, see allow_market_buys.")
+
+    async def _create_order(self,
+                            trade_type: TradeType,
+                            order_id: str,
+                            trading_pair: str,
+                            amount: Decimal,
+                            order_type: OrderType,
+                            price: Optional[Decimal] = None,
+                            **kwargs):
+        """Refuses a market buy before the base class asks for a price, which it compares with the minimum value of an
+        order. If the order book is empty or missing that raises, and the order would stay open without having been
+        sent."""
+        try:
+            self._check_market_buy(order_type, trade_type)
+        except ValueError as refusal:
+            self.start_tracking_order(
+                order_id=order_id, exchange_order_id=None, trading_pair=trading_pair, trade_type=trade_type,
+                price=price, amount=amount, order_type=order_type, **kwargs)
+            self._on_order_failure(
+                order_id=order_id, trading_pair=trading_pair, amount=amount, trade_type=trade_type,
+                order_type=order_type, price=price, exception=refusal, **kwargs)
+            return
+        await super()._create_order(
+            trade_type=trade_type, order_id=order_id, trading_pair=trading_pair, amount=amount, order_type=order_type,
+            price=price, **kwargs)
+
     # NOTE: The connector reports accurate available/held balances. However, position
     # executors that create exit orders (take-profit/stop-loss) must size them from
     # connector-reported *spendable free* balance, not the nominal filled quantity.
@@ -798,6 +1113,7 @@ class NonkycExchange(ExchangePyBase):
         Creates the order. Raises if it was not sent or if the exchange has rejected it. If nobody can say whether the
         exchange has it, the order is kept with the exchange id "UNKNOWN" and looked up by its client order id.
         """
+        self._check_market_buy(order_type, trade_type)  # here too, because this is the only place that sends an order
         amount_str = f"{amount:f}"
         type_str = NonkycExchange.nonkyc_order_type(order_type)
         side_str = CONSTANTS.SIDE_BUY if trade_type is TradeType.BUY else CONSTANTS.SIDE_SELL
@@ -975,17 +1291,12 @@ class NonkycExchange(ExchangePyBase):
                     f"Order creation blocked: incomplete REST balance snapshot omitted previously "
                     f"non-zero asset(s) {missing_assets}. Waiting for a complete REST balance sync."
                 )
-            elif elapsed > self._BALANCE_SETTLE_TIMEOUT:
-                self.logger().warning(
-                    f"Balance settling: TIMEOUT after {elapsed:.1f}s — allowing order creation")
-                self._balance_settling = False
-                self._emit_structured_event("balance_settling_timeout", {
-                    "elapsed_s": round(elapsed, 1),
-                })
-            else:
-                raise Exception(
-                    f"Order creation blocked: balance settling in progress "
-                    f"(elapsed={elapsed:.1f}s). Waiting for REST balance sync after reconnect.")
+            # No timer ends this. Only the answers of the exchange do, see _settle_after_reconnect.
+            raise Exception(
+                f"Order creation blocked: balance settling in progress (elapsed={elapsed:.1f}s, balances "
+                f"settled: {self._balances_settled_after_reconnect}, orders settled: "
+                f"{self._orders_reconciled_after_reconnect}, user stream subscribed: "
+                f"{self._stream_subscribed.is_set()}). Waiting for REST balance sync after reconnect.")
         # Taken off the balance before the order is sent, and not only once it is answered: another order would count on
         # the same funds meanwhile. Calculated once, because the rates of the account can change until the answer comes.
         order_id = order.client_order_id
@@ -1196,6 +1507,11 @@ class NonkycExchange(ExchangePyBase):
                 self.logger().debug(f"Failed to log insufficient funds context: {repr(ctx_err)}")
 
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
+        """
+        Sends the cancellation of one order. No answer to it says what the order has filled, so none of them is a
+        success by itself: it returns True, which finishes the order as cancelled, only if the order itself says so when
+        it is asked for afterwards, see _is_cancelled_on_exchange. Until then the order stays open.
+        """
         cancel_id = tracked_order.exchange_order_id
         if cancel_id in self._NO_EXCHANGE_ORDER_ID:
             # Fallback: NonKYC API accepts cancel by userProvidedId
@@ -1218,13 +1534,12 @@ class NonkycExchange(ExchangePyBase):
             )
         except Exception:
             pass
-        CANCEL_REQUEST_TIMEOUT = 15.0
         t_start = time.monotonic()
         try:
             # async_timeout (not asyncio.timeout): asyncio.timeout needs Python >= 3.11 while
             # the env pin allows resolving lower; async_timeout raises asyncio.TimeoutError so
             # the except clause below is unchanged. Keeps parity with cancel_all.
-            async with timeout(CANCEL_REQUEST_TIMEOUT):
+            async with timeout(self._CANCEL_REQUEST_TIMEOUT):
                 cancel_result = await self._api_post(
                     path_url=CONSTANTS.CANCEL_ORDER_PATH_URL,
                     data=api_params,
@@ -1233,23 +1548,23 @@ class NonkycExchange(ExchangePyBase):
             t_elapsed = (time.monotonic() - t_start) * 1000
             self._record_api_latency("cancelorder", t_elapsed)
             self.logger().warning(
-                f"Cancel request timed out after {CANCEL_REQUEST_TIMEOUT}s for {order_id}. "
+                f"Cancel request timed out after {self._CANCEL_REQUEST_TIMEOUT}s for {order_id}. "
                 f"Will retry on next cycle."
             )
             self._emit_structured_event("cancel_request_timeout", {
                 "order_id": order_id,
-                "timeout_s": CANCEL_REQUEST_TIMEOUT,
+                "timeout_s": self._CANCEL_REQUEST_TIMEOUT,
             })
+            self._ask_for_active_order_soon(order_id)  # the exchange can have cancelled it all the same
             return False
         except Exception as cancel_error:
             if not self._is_order_not_found_during_cancelation_error(cancel_error):
+                self._ask_for_active_order_soon(order_id)  # here too
                 raise
-            # The order has filled, was cancelled before, or cannot be found. Only a status answer says which of them,
-            # so this one does not count as a sign that the order is gone.
+            # The order has filled, was cancelled before, cannot be cancelled yet, or cannot be found. Only a status
+            # answer says which of them, so this one does not count as a sign that the order is gone.
             self.logger().warning(f"Failed to cancel order {order_id} (order not found). Its status is asked for.")
-            if order_id in self._order_tracker.active_orders:  # the loop of the lost orders asks by itself
-                self._poll_notifier.set()
-            return False
+            return await self._is_cancelled_on_exchange(tracked_order)
         t_elapsed = (time.monotonic() - t_start) * 1000
         self._record_api_latency("cancelorder", t_elapsed)
         self.logger().debug(
@@ -1259,25 +1574,51 @@ class NonkycExchange(ExchangePyBase):
             self.logger().warning(
                 f"REST SLOW: cancelorder {tracked_order.trading_pair} took {t_elapsed:.0f}ms"
             )
-        if cancel_result.get("id") is None:
-            return False
-        self._misses.pop(order_id, None)  # the exchange has the order
-        # A True here finishes the order as cancelled. What was filled before it was cancelled says only the order itself.
-        # Until it says so the order stays open, and the next status poll asks again.
+        if self._names_cancelled_order(cancel_result, tracked_order):
+            self._misses.pop(order_id, None)  # the exchange has the order
+        else:
+            self.logger().warning(
+                f"The answer to the cancellation of order {order_id} refuses it or does not name it: "
+                f"{str(cancel_result)[:200]}. Its status is asked for.")
+        return await self._is_cancelled_on_exchange(tracked_order)
+
+    @classmethod
+    def _names_cancelled_order(cls, answer: Any, order: InFlightOrder) -> bool:
+        """True if the answer to a cancellation names this order, by its exchange id or its client order id. A refusal
+        does not count: an id in it can be just the one that was sent, also if the exchange does not know the order."""
         try:
-            async with timeout(CANCEL_REQUEST_TIMEOUT):
-                order_update = await self._request_order_status(tracked_order)
+            is_named = cls._read_id(answer, "id") in (order.exchange_order_id, order.client_order_id)
+        except (KeyError, TypeError, ValueError):
+            return False
+        is_refusal = (answer.get("success", True) is not True or bool(answer.get("error"))
+                      or web_utils.read_error_code(answer) is not None)
+        return is_named and not is_refusal
+
+    async def _is_cancelled_on_exchange(self, order: InFlightOrder) -> bool:
+        """
+        Asks for an order after its cancellation, records its trades, and passes its state on. True only if the exchange
+        calls it cancelled and its recorded fills are complete. Otherwise the order stays as the exchange describes it,
+        or as it was if there is no usable answer, and the next status poll asks again.
+        """
+        try:
+            async with timeout(self._CANCEL_REQUEST_TIMEOUT):
+                order_update = await self._request_order_status(order)
         except Exception as status_error:
             self.logger().warning(
-                f"Order {order_id} was cancelled, but its status and its trades cannot be read yet: "
-                f"{type(status_error).__name__} {status_error}")
-            self._poll_notifier.set()
+                f"Nobody can say yet whether order {order.client_order_id} is cancelled, because its status and its "
+                f"trades cannot be read: {type(status_error).__name__} {status_error}")
+            self._ask_for_active_order_soon(order.client_order_id)
             return False
+        # The base class reports the end once more after _place_cancel. The tracker takes only the first one.
+        self._order_tracker.process_order_update(order_update)
         if order_update.new_state == OrderState.CANCELED:
             return True
-        self._order_tracker.process_order_update(order_update)
-        self._poll_notifier.set()
+        self._ask_for_active_order_soon(order.client_order_id)
         return False
+
+    def _ask_for_active_order_soon(self, order_id: str):
+        if order_id in self._order_tracker.active_orders:  # the loop of the lost orders asks for those by itself
+            self._poll_notifier.set()
 
     async def cancel_all(self, timeout_seconds: float) -> List[CancellationResult]:
         """
@@ -1293,80 +1634,75 @@ class NonkycExchange(ExchangePyBase):
             Queries the exchange for ALL active orders, detects orphans (orders
             present on the exchange but not tracked locally), and batch-cancels per
             symbol via ``/cancelallorders``.  Only enable this with a dedicated API
-            key that is not shared with other sessions.
+            key that is not shared with other sessions.  Its answer confirms no single
+            order, so each tracked order is asked for afterwards.
 
         :param timeout_seconds: maximum time to wait for cancel operations
-        :return: list of CancellationResult for each tracked order
+        :return: list of CancellationResult for each tracked order. It is a success only if the exchange calls the order
+            cancelled and its fills are recorded.
         """
-        # Collect locally tracked incomplete orders for result reporting
-        tracked_orders = {o.client_order_id: o for o in self.in_flight_orders.values() if not o.is_done}
+        # Collect locally tracked incomplete orders for result reporting. Their state decides and not is_done: that is true
+        # as soon as less than a billionth is left, which of a large order can be a quantity that still trades.
+        tracked_orders = {o.client_order_id: o for o in self.in_flight_orders.values() if o.is_open}
 
         # Default safe mode: only cancel orders this bot instance is tracking
         if not self._cancel_exchange_orphans:
             return await self._cancel_all_fallback(timeout_seconds, tracked_orders)
 
-        tracked_exchange_ids = {o.exchange_order_id for o in tracked_orders.values() if o.exchange_order_id}
-
-        results = []
+        confirmed_ids = set()  # kept outside, so that what is confirmed counts also if the time runs out for the others
         try:
             async with timeout(timeout_seconds):
                 # Step 1: Query ALL active orders from the exchange
                 try:
-                    exchange_orders = await self._api_get(
-                        path_url=CONSTANTS.ACCOUNT_ORDERS_PATH_URL,
-                        params={"status": "active"},
-                        is_auth_required=True,
-                        limit_id=CONSTANTS.ACCOUNT_ORDERS_PATH_URL,
-                    )
+                    exchange_orders, is_complete = await self._read_active_orders()
                 except Exception as e:
                     self.logger().warning(
-                        f"Failed to query active orders from exchange: {e}. "
+                        f"Failed to query active orders from exchange: {type(e).__name__} {e}. "
                         f"Falling back to individual cancel."
                     )
                     # Fall back to base class behavior (cancel tracked orders individually)
                     return await self._cancel_all_fallback(timeout_seconds, tracked_orders)
-
-                if not isinstance(exchange_orders, list):
+                if not is_complete:
                     self.logger().warning(
-                        f"Unexpected /account/orders response type: {type(exchange_orders)}. "
-                        f"Falling back to individual cancel."
-                    )
-                    return await self._cancel_all_fallback(timeout_seconds, tracked_orders)
+                        f"cancel_all: the exchange has listed {len(exchange_orders)} active orders, and there may be "
+                        f"more. Orphaned orders in markets that are not listed stay open.")
                 await self._note_reported_executions(exchange_orders)
 
-                # Step 2: Detect orphans — orders on exchange but not in local tracker
-                for ex_order in exchange_orders:
-                    ex_id = str(ex_order.get("id", ""))
-                    if ex_id and ex_id not in tracked_exchange_ids:
-                        # Defensive symbol extraction (top-level or nested under market)
-                        symbol = ex_order.get("symbol") or ex_order.get("market", {}).get("symbol", "unknown")
-                        self.logger().warning(
-                            f"Orphaned order detected on exchange: id={ex_id}, "
-                            f"symbol={symbol}, side={ex_order.get('side', '?')}, "
-                            f"price={ex_order.get('price', '?')}, "
-                            f"qty={ex_order.get('quantity', '?')}. Will be cancelled."
-                        )
-
-                # Step 3: Extract unique symbols that have active orders
+                # Step 2: Detect orphans — orders on exchange but not in local tracker — and the symbols with orders
                 symbols_with_orders = set()
                 for ex_order in exchange_orders:
-                    symbol = ex_order.get("symbol") or ex_order.get("market", {}).get("symbol")
-                    if symbol:
+                    if not isinstance(ex_order, dict):
+                        self.logger().warning(f"An entry of the active orders cannot be read: {ex_order!r}")
+                        continue
+                    # Defensive symbol extraction (top-level or nested under market)
+                    market = ex_order.get("market")
+                    symbol = ex_order.get("symbol") or (market.get("symbol") if isinstance(market, dict) else None)
+                    has_symbol = isinstance(symbol, str) and symbol != ""
+                    if has_symbol:
                         symbols_with_orders.add(symbol)
+                    if self._order_shown_by(ex_order) is None:
+                        self.logger().warning(
+                            f"Orphaned order detected on exchange: id={ex_order.get('id')}, "
+                            f"symbol={symbol}, side={ex_order.get('side', '?')}, "
+                            f"price={ex_order.get('price', '?')}, "
+                            f"qty={ex_order.get('quantity', '?')}. "
+                            f"{'Will be cancelled.' if has_symbol else 'Its symbol cannot be read, so it stays open.'}"
+                        )
 
                 if not symbols_with_orders and not tracked_orders:
                     self.logger().info("cancel_all: No active orders on exchange and no tracked orders.")
                     return []
 
-                # Also include symbols from tracked orders that might not be on exchange yet
-                for order in tracked_orders.values():
+                # Step 3: Also include symbols from tracked orders that might not be on exchange yet
+                symbol_by_order_id = {}
+                for client_oid, order in tracked_orders.items():
                     try:
-                        exchange_symbol = await self.exchange_symbol_associated_to_pair(
+                        symbol_by_order_id[client_oid] = await self.exchange_symbol_associated_to_pair(
                             trading_pair=order.trading_pair
                         )
-                        symbols_with_orders.add(exchange_symbol)
                     except Exception:
-                        pass  # Symbol mapping not available, skip
+                        pass  # Symbol mapping not available, the order is cancelled individually
+                symbols_with_orders.update(symbol_by_order_id.values())
 
                 # Convert to stable list for deterministic zip alignment
                 symbols_list = sorted(symbols_with_orders)
@@ -1385,57 +1721,71 @@ class NonkycExchange(ExchangePyBase):
                     else:
                         self.logger().info(f"cancel_all for {symbol}: {cr}")
 
-                # Step 5: Build CancellationResult list from tracked orders
-                # After batch cancel, mark all tracked orders as successfully cancelled
-                # (if the batch call succeeded for their symbol)
-                cancelled_symbols = set()
-                for symbol, cr in zip(symbols_list, cancel_results):
-                    if not isinstance(cr, Exception):
-                        cancelled_symbols.add(symbol)
+                # Step 5: The answer for a symbol confirms no single order, so each tracked one is asked for. One whose
+                # symbol was not cancelled gets a cancellation of its own.
+                cancelled_symbols = {
+                    symbol for symbol, cr in zip(symbols_list, cancel_results) if not isinstance(cr, Exception)}
 
-                for client_oid, order in tracked_orders.items():
-                    try:
-                        exchange_symbol = await self.exchange_symbol_associated_to_pair(
-                            trading_pair=order.trading_pair
-                        )
-                        success = exchange_symbol in cancelled_symbols
-                    except Exception:
-                        success = False
-                    results.append(CancellationResult(client_oid, success))
+                async def confirm(order: InFlightOrder):
+                    order_id = order.client_order_id
+                    if symbol_by_order_id.get(order_id) in cancelled_symbols:
+                        is_cancelled = order.is_cancelled or await self._is_cancelled_on_exchange(order)
+                    else:
+                        is_cancelled = await self._execute_cancel(order.trading_pair, order_id) is not None
+                    if is_cancelled:
+                        confirmed_ids.add(order_id)
+
+                await safe_gather(*(confirm(order) for order in tracked_orders.values()), return_exceptions=True)
 
         except asyncio.TimeoutError:
-            self.logger().warning(f"cancel_all timed out after {timeout_seconds}s")
-            # Mark any un-reported tracked orders as failed
-            reported_ids = {r.order_id for r in results}
-            for client_oid in tracked_orders:
-                if client_oid not in reported_ids:
-                    results.append(CancellationResult(client_oid, False))
+            self._note_cancel_all_timeout(timeout_seconds)
         except Exception:
             self.logger().network(
                 "Unexpected error cancelling orders.",
                 exc_info=True,
                 app_warning_msg="Failed to cancel orders. Check API key and network connection."
             )
-            for client_oid in tracked_orders:
-                if not any(r.order_id == client_oid for r in results):
-                    results.append(CancellationResult(client_oid, False))
+        return self._cancellation_results(tracked_orders, confirmed_ids)
 
-        return results
+    def _note_cancel_all_timeout(self, timeout_seconds: float):
+        self.logger().warning(f"cancel_all timed out after {timeout_seconds}s")
+        self._poll_notifier.set()  # the exchange can have cancelled orders whose requests were given up
 
-    async def _cancel_all_for_symbol(self, symbol: str) -> dict:
+    @staticmethod
+    def _cancellation_results(
+            tracked_orders: Dict[str, InFlightOrder], confirmed_ids: set) -> List[CancellationResult]:
+        """One result for each order. The stream or a status poll can have confirmed a cancellation meanwhile, too."""
+        return [CancellationResult(order_id, order_id in confirmed_ids or order.is_cancelled)
+                for order_id, order in tracked_orders.items()]
+
+    async def _post_cancel_for_whole_symbol(self, symbol: str) -> Any:
         """
-        Call POST /cancelallorders for a single symbol.
-
-        :param symbol: Exchange symbol in slash format (e.g., "BTC/USDT")
-        :return: API response dict
-        :raises: Exception on API error
+        The only place that sends POST /cancelallorders. It cancels the orders of everybody who uses the account in this
+        market, so outside the orphan mode it is refused, and nothing is sent.
         """
-        response = await self._api_post(
+        self._check_orphan_mode()
+        return await self._api_post(
             path_url=CONSTANTS.CANCEL_ALL_ORDERS_PATH_URL,
             data={"symbol": symbol},
             is_auth_required=True,
             limit_id=CONSTANTS.CANCEL_ALL_ORDERS_PATH_URL,
         )
+
+    def _check_orphan_mode(self):
+        if not self._cancel_exchange_orphans:
+            raise PermissionError(
+                "Cancelling all orders of a market is refused: it would cancel orders of others on this account too. "
+                "Only the orphan mode allows it, see cancel_exchange_orphans.")
+
+    async def _cancel_all_for_symbol(self, symbol: str) -> dict:
+        """
+        Call POST /cancelallorders for a single symbol. Only in the orphan mode.
+
+        :param symbol: Exchange symbol in slash format (e.g., "BTC/USDT")
+        :return: API response dict
+        :raises: Exception on API error
+        """
+        response = await self._post_cancel_for_whole_symbol(symbol)
         # The endpoint returns HTTP 200 even for errors — check response body
         if isinstance(response, dict) and "error" in response:
             error_msg = response["error"].get("description", response["error"].get("message", "Unknown"))
@@ -1448,36 +1798,37 @@ class NonkycExchange(ExchangePyBase):
         tracked_orders: dict,
     ) -> List[CancellationResult]:
         """
-        Fallback: cancel tracked orders individually (base class behavior).
-        Used when /account/orders query fails.
+        Cancel tracked orders individually, and no others. This is what cancel_all does unless
+        the orphan mode is on, and also in that mode when the /account/orders query fails.
         """
-        tasks = [self._execute_cancel(o.trading_pair, o.client_order_id) for o in tracked_orders.values()]
-        order_id_set = set(tracked_orders.keys())
-        successful = []
+        confirmed_ids = set()
+
+        async def cancel(order: InFlightOrder):
+            if await self._execute_cancel(order.trading_pair, order.client_order_id) is not None:
+                confirmed_ids.add(order.client_order_id)
+
         try:
             async with timeout(timeout_seconds):
-                cancellation_results = await safe_gather(*tasks, return_exceptions=True)
-                for cr in cancellation_results:
-                    if isinstance(cr, Exception):
-                        continue
-                    if cr is not None:
-                        order_id_set.discard(cr)
-                        successful.append(CancellationResult(cr, True))
+                await safe_gather(*(cancel(order) for order in tracked_orders.values()), return_exceptions=True)
+        except asyncio.TimeoutError:
+            self._note_cancel_all_timeout(timeout_seconds)
         except Exception:
             self.logger().network("Unexpected error in cancel fallback.", exc_info=True)
-        failed = [CancellationResult(oid, False) for oid in order_id_set]
-        return successful + failed
+        return self._cancellation_results(tracked_orders, confirmed_ids)
 
     async def cancel_all_orders_on_exchange(self, trading_pair: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         Cancels all open orders on the exchange, optionally filtered by trading pair.
         NonKYC's /cancelallorders endpoint requires a symbol parameter, so when
         trading_pair is None, we fan out across all pairs with tracked orders.
+        It also cancels the orders of others on the account, so it is refused with a
+        PermissionError unless the orphan mode is on.
 
         :param trading_pair: if provided (Hummingbot format, e.g. 'BTC-USDT'),
                              only cancel orders for this pair. If None, cancel all active pairs.
         :return: list of cancelled order data dicts from the exchange
         """
+        self._check_orphan_mode()
         results = []
 
         if trading_pair is not None:
@@ -1501,13 +1852,7 @@ class NonkycExchange(ExchangePyBase):
     async def _cancel_all_for_pair(self, trading_pair: str) -> List[Dict[str, Any]]:
         """Cancel all orders for a specific trading pair."""
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-        api_params = {"symbol": symbol}
-
-        result = await self._api_post(
-            path_url=CONSTANTS.CANCEL_ALL_ORDERS_PATH_URL,
-            data=api_params,
-            is_auth_required=True,
-            limit_id=CONSTANTS.CANCEL_ALL_ORDERS_PATH_URL)
+        result = await self._post_cancel_for_whole_symbol(symbol)
 
         # Check for error responses (NonKYC can return errors inside HTTP 200)
         if isinstance(result, dict) and "error" in result:
@@ -2235,16 +2580,25 @@ class NonkycExchange(ExchangePyBase):
             return False
         return True
 
-    @classmethod
-    def _read_number(cls, data: Dict[str, Any], field: str) -> Decimal:
-        """Returns the number in a field of a trade. Raises if there is none, if it is anything but a number or a text
-        with one, or if the database cannot hold it: the order would have such a fill, and no record of it."""
+    @staticmethod
+    def _read_finite_number(data: Dict[str, Any], field: str) -> Decimal:
+        """Returns the number in a field of an answer. Raises if there is none, or if it is anything but a number or a
+        text with one. Decimal takes True and "NaN" too."""
         value = data.get(field)
         if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
             raise ValueError(f"its {field} is {value!r}")
         number = Decimal(str(value))
-        if not (number.is_finite() and abs(number) <= cls._MAX_RECORDED_NUMBER):
+        if not number.is_finite():
             raise ValueError(f"its {field} is {value!r}")
+        return number
+
+    @classmethod
+    def _read_number(cls, data: Dict[str, Any], field: str) -> Decimal:
+        """Returns the number in a field of a trade. Raises if there is none, if it is anything but a number or a text
+        with one, or if the database cannot hold it: the order would have such a fill, and no record of it."""
+        number = cls._read_finite_number(data, field)
+        if abs(number) > cls._MAX_RECORDED_NUMBER:
+            raise ValueError(f"its {field} is {data[field]!r}")
         return number
 
     @classmethod
@@ -2752,16 +3106,26 @@ class NonkycExchange(ExchangePyBase):
                 f"NonKYC does not find order {order.client_order_id} ({order.exchange_order_id}), but that does not prove "
                 f"yet that it has ended ({reason}). The order is kept.")
 
-    async def _find_active_order(self, order: InFlightOrder) -> Optional[Dict[str, Any]]:
-        """Returns the entry of the order in the list of the active orders of the account, None if it is not active.
-        Raises if the list cannot say so: it is as long as the limit, or an entry of it cannot be read."""
+    async def _read_active_orders(self) -> Tuple[List[Any], bool]:
+        """
+        Asks for the active orders of the whole account. Everybody who needs the list gets it here. It cannot be paged,
+        so all of them are asked for at once.
+
+        :return: the entries, which nobody has checked, and False if there may be more of them: the list is as long as
+            the limit. Raises if the answer is not a list.
+        """
         entries = await self._api_get(
             path_url=CONSTANTS.ACCOUNT_ORDERS_PATH_URL,
             params={"status": "active", "limit": CONSTANTS.ACCOUNT_ORDERS_LIMIT},
             is_auth_required=True)
         if not isinstance(entries, list):
             raise IOError(f"the answer of {CONSTANTS.ACCOUNT_ORDERS_PATH_URL} is not a list but {type(entries).__name__}")
-        is_complete = len(entries) < CONSTANTS.ACCOUNT_ORDERS_LIMIT
+        return entries, len(entries) < CONSTANTS.ACCOUNT_ORDERS_LIMIT
+
+    async def _find_active_order(self, order: InFlightOrder) -> Optional[Dict[str, Any]]:
+        """Returns the entry of the order in the list of the active orders of the account, None if it is not active.
+        Raises if the list cannot say so: it may be incomplete, or an entry of it cannot be read."""
+        entries, is_complete = await self._read_active_orders()
         active_order, other_entries = None, []
         for entry in entries:
             try:
@@ -2799,6 +3163,9 @@ class NonkycExchange(ExchangePyBase):
             is_auth_required=True)
         t_elapsed = (time.monotonic() - t_start) * 1000
         self._record_api_latency("balances", t_elapsed)
+        if not isinstance(balances, list):  # an empty object would look like an account without any asset
+            raise IOError(
+                f"the answer of {CONSTANTS.USER_BALANCES_PATH_URL} is not a list but {type(balances).__name__}")
         self.logger().debug(f"REST latency: balances -> {t_elapsed:.0f}ms ({len(balances)} assets)")
         if t_elapsed > 3000:
             self.logger().warning(f"REST SLOW: balance poll took {t_elapsed:.0f}ms")
@@ -2806,6 +3173,11 @@ class NonkycExchange(ExchangePyBase):
             # It can still call the funds of an order available whose hold has ended with a later answer.
             self.logger().debug("Ignoring a balance answer that is older than the one that was used last.")
             return
+        # Before anything is taken from the answer: one entry that cannot be read makes all of it unusable.
+        for balance_entry in balances:
+            self._read_text(balance_entry, "asset")
+            for field in ("available", "held"):
+                self._read_finite_number(balance_entry, field)
 
         reconciliation_diffs = []
         for balance_entry in balances:
@@ -2870,6 +3242,11 @@ class NonkycExchange(ExchangePyBase):
             previous_missing = set(getattr(self, "_missing_nonzero_balance_assets", set()))
             self._balance_snapshot_incomplete = True
             self._missing_nonzero_balance_assets = set(missing_nonzero_assets)
+            if not self._orders_reconciled_after_reconnect:
+                # An earlier answer can have settled the balances. With that, nobody would ask for them again once the
+                # orders are settled too, although new orders stay blocked. If only the subscription of the stream is
+                # missing, process_subscription_snapshot does the same.
+                self._balances_settled_after_reconnect = False
             if not self._balance_settling:
                 self._balance_settling = True
                 self._balance_settle_start = time.time()
@@ -2956,6 +3333,11 @@ class NonkycExchange(ExchangePyBase):
             return
 
         if not missing_nonzero_assets:
+            # An answer to a request from before the last reconnect does not know what was missed since. And if an order
+            # was confirmed after the request, the balance of its asset was not taken from the answer, see above.
+            if request > self._balance_requests_before_reconnect and all(
+                    request > self._outdated_balance_requests.get(asset_name, 0) for asset_name in remote_asset_names):
+                self._balances_settled_after_reconnect = True
             self._exit_balance_settling()
 
         asset_names_to_remove = missing_asset_names.difference(missing_nonzero_assets)

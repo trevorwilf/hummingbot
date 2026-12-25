@@ -65,6 +65,18 @@ class TestPhase5DCrashRecovery(unittest.TestCase):
         self.exchange._order_tracker._in_flight_orders[client_order_id] = order
         return order
 
+    @staticmethod
+    def _mock_cancelled_order(mock_api, client_order_id: str, exchange_order_id: str, symbol: str = "BTC/USDT"):
+        """HB-5.3: the answer for a whole symbol confirms no single order. Each tracked order is asked for afterwards,
+        and only its own answer says that it is cancelled."""
+        url = web_utils.private_rest_url(f"{CONSTANTS.ORDER_WITH_TRADES_PATH_URL}/{exchange_order_id}")
+        mock_api.get(re.compile(f"^{url}".replace(".", r"\.").replace("?", r"\?")), body=json.dumps({
+            "id": exchange_order_id, "userProvidedId": client_order_id, "market": {"id": "m-1", "symbol": symbol},
+            "side": "buy", "type": "limit", "price": "65000", "quantity": "0.001", "executedQuantity": "0",
+            "remainQuantity": "0.001", "status": "Cancelled", "isActive": False, "createdAt": 1700000000000,
+            "updatedAt": 1700000100000, "trades": [],
+        }))
+
     # -- Test 1: ACCOUNT_ORDERS_PATH_URL constant exists --
 
     def test_account_orders_path_url_exists(self):
@@ -87,8 +99,10 @@ class TestPhase5DCrashRecovery(unittest.TestCase):
 
     @aioresponses()
     def test_cancel_all_batch_cancels_per_symbol(self, mock_api):
-        """Tracked orders on one symbol -> queries exchange, calls /cancelallorders once."""
+        """Tracked orders on one symbol -> queries exchange, calls /cancelallorders once. HB-5.3: the result is a success
+        because the order itself says afterwards that it is cancelled."""
         self._create_tracked_order("HBOT-001", "ex-001")
+        self._mock_cancelled_order(mock_api, "HBOT-001", "ex-001")
 
         # Mock /account/orders returning the same order
         orders_url = web_utils.private_rest_url(CONSTANTS.ACCOUNT_ORDERS_PATH_URL)
@@ -112,9 +126,11 @@ class TestPhase5DCrashRecovery(unittest.TestCase):
 
     @aioresponses()
     def test_cancel_all_detects_orphans(self, mock_api):
-        """Exchange has orders not in tracker -> logs warning, still cancels."""
+        """Exchange has orders not in tracker -> logs warning, still cancels. HB-5.3: the tracked order is asked for
+        before its result is a success."""
         # Tracker has ONE order
         self._create_tracked_order("HBOT-001", "ex-001")
+        self._mock_cancelled_order(mock_api, "HBOT-001", "ex-001")
 
         # Exchange has TWO orders (ex-002 is orphaned)
         orders_url = web_utils.private_rest_url(CONSTANTS.ACCOUNT_ORDERS_PATH_URL)
@@ -143,13 +159,16 @@ class TestPhase5DCrashRecovery(unittest.TestCase):
 
     @aioresponses()
     def test_cancel_all_multiple_symbols(self, mock_api):
-        """Orders on two symbols -> two /cancelallorders calls."""
+        """Orders on two symbols -> two /cancelallorders calls. HB-5.3: each order is asked for before its result is a
+        success."""
         # Need ETH-USDT mapping too
         self.exchange._set_trading_pair_symbol_map(
             bidict({"BTC/USDT": "BTC-USDT", "ETH/USDT": "ETH-USDT"})
         )
         self._create_tracked_order("HBOT-001", "ex-001", trading_pair="BTC-USDT")
         self._create_tracked_order("HBOT-002", "ex-002", trading_pair="ETH-USDT")
+        self._mock_cancelled_order(mock_api, "HBOT-001", "ex-001")
+        self._mock_cancelled_order(mock_api, "HBOT-002", "ex-002", symbol="ETH/USDT")
 
         orders_url = web_utils.private_rest_url(CONSTANTS.ACCOUNT_ORDERS_PATH_URL)
         regex_orders = re.compile(f"^{orders_url}".replace(".", r"\.").replace("?", r"\?"))
@@ -173,12 +192,14 @@ class TestPhase5DCrashRecovery(unittest.TestCase):
 
     @aioresponses()
     def test_cancel_all_partial_failure(self, mock_api):
-        """One symbol cancel succeeds, another fails -> mixed results."""
+        """One symbol cancel succeeds, another fails -> mixed results. HB-5.3: the order of the first symbol is asked for
+        before its result is a success. The one of the other gets a cancellation of its own, which fails here too."""
         self.exchange._set_trading_pair_symbol_map(
             bidict({"BTC/USDT": "BTC-USDT", "ETH/USDT": "ETH-USDT"})
         )
         self._create_tracked_order("HBOT-001", "ex-001", trading_pair="BTC-USDT")
         self._create_tracked_order("HBOT-002", "ex-002", trading_pair="ETH-USDT")
+        self._mock_cancelled_order(mock_api, "HBOT-001", "ex-001")
 
         orders_url = web_utils.private_rest_url(CONSTANTS.ACCOUNT_ORDERS_PATH_URL)
         regex_orders = re.compile(f"^{orders_url}".replace(".", r"\.").replace("?", r"\?"))
@@ -194,13 +215,17 @@ class TestPhase5DCrashRecovery(unittest.TestCase):
         mock_api.post(regex_cancel, body=json.dumps(
             {"error": {"code": 500, "message": "Internal Server Error", "description": "Something broke"}}
         ))
+        single_cancel_url = web_utils.private_rest_url(CONSTANTS.CANCEL_ORDER_PATH_URL)
+        mock_api.post(single_cancel_url, status=500, body="Internal Server Error")
 
         results = self.async_run(self.exchange.cancel_all(timeout_seconds=10))
 
         self.assertEqual(len(results), 2)
-        # At least one should have succeeded, at least one may have failed
-        success_count = sum(1 for r in results if r.success)
-        self.assertGreaterEqual(success_count, 1)
+        self.assertEqual({"HBOT-001": True, "HBOT-002": False}, {r.order_id: r.success for r in results})
+        # Only the order whose symbol failed gets a cancellation of its own
+        single_cancels = [json.loads(call.kwargs["data"]) for (method, url), calls in mock_api.requests.items()
+                          if method == "POST" and str(url) == single_cancel_url for call in calls]
+        self.assertEqual([{"id": "ex-002"}], single_cancels)
 
     # -- Test 7: cancel_all falls back when /account/orders fails --
 

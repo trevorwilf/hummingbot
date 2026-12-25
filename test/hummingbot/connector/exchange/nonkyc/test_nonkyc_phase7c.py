@@ -310,7 +310,8 @@ class TestMarketOrderNoPrice(_Base):
         self.assertEqual("limit", captured["type"])
 
     def test_market_order_excludes_price(self):
-        """MARKET order must not include price."""
+        """MARKET order must not include price. HB-5.3: a market buy is sent only with allow_market_buys."""
+        self.exchange._allow_market_buys = True
         captured = {}
 
         async def mock_api_post(path_url, data, **kwargs):
@@ -389,6 +390,10 @@ class TestCancelAllTimeout(_Base):
     """7C-9: cancel_all timeout marks unreported orders as failed."""
 
     def test_cancel_all_timeout_marks_all_as_failed(self):
+        """HB-5.3: a whole symbol is cancelled only in the orphan mode, so it is on here. The requests for both symbols
+        are sent and hang. No order gets a cancellation of its own, and each one has a result."""
+        self.exchange._cancel_exchange_orphans = True
+
         # Set up exchange with 2 pairs
         self.exchange._set_trading_pair_symbol_map(bidict({
             "BTC/USDT": "BTC-USDT",
@@ -405,27 +410,34 @@ class TestCancelAllTimeout(_Base):
             )
             self.exchange._order_tracker._in_flight_orders[cid] = order
 
+        gets, posts = [], []
+
         async def mock_get(path_url, params=None, **kwargs):
+            gets.append(path_url)
             return [
                 {"id": "EX1", "symbol": "BTC/USDT", "userProvidedId": "O1", "status": "Active"},
                 {"id": "EX2", "symbol": "ETH/USDT", "userProvidedId": "O2", "status": "Active"},
             ]
 
-        async def mock_cancel_slow(symbol):
+        async def mock_post_slow(path_url, data=None, **kwargs):
+            posts.append((path_url, data))
             await asyncio.sleep(999)
             return [{"id": "123"}]
 
         self.exchange._api_get = mock_get
-        self.exchange._cancel_all_for_symbol = mock_cancel_slow
+        self.exchange._api_post = mock_post_slow
 
-        # The gather + result-building are both inside the timeout block
-        # so when timeout fires, all orders are marked as failed
+        # When the timeout fires, all orders that are not confirmed are marked as failed
         results = self.async_run(self.exchange.cancel_all(timeout_seconds=0.3))
 
         self.assertIsInstance(results, list)
         for r in results:
             self.assertIsInstance(r, CancellationResult)
             self.assertFalse(r.success, f"Order {r.order_id} should be marked failed on timeout")
+        self.assertEqual(["O1", "O2"], [r.order_id for r in results])
+        self.assertEqual([CONSTANTS.ACCOUNT_ORDERS_PATH_URL], gets)
+        self.assertEqual([(CONSTANTS.CANCEL_ALL_ORDERS_PATH_URL, {"symbol": "BTC/USDT"}),
+                          (CONSTANTS.CANCEL_ALL_ORDERS_PATH_URL, {"symbol": "ETH/USDT"})], posts)
 
 
 # =========================================================================
@@ -571,6 +583,9 @@ class TestHttp200WithErrorBody(_Base):
     """7C-12: _cancel_all_for_symbol detects error in HTTP 200 response."""
 
     def test_cancel_all_for_symbol_detects_error_in_200(self):
+        """HB-5.3: a whole symbol is cancelled only in the orphan mode."""
+        self.exchange._cancel_exchange_orphans = True
+
         async def mock_post(path_url, data, **kwargs):
             return {"error": {"code": 400, "message": "Bad Request", "description": "Missing required input"}}
 
@@ -581,6 +596,9 @@ class TestHttp200WithErrorBody(_Base):
         self.assertIn("Missing required input", str(ctx.exception))
 
     def test_cancel_all_for_symbol_success(self):
+        """HB-5.3: a whole symbol is cancelled only in the orphan mode."""
+        self.exchange._cancel_exchange_orphans = True
+
         async def mock_post(path_url, data, **kwargs):
             return [{"id": "123", "status": "cancelled"}]
 

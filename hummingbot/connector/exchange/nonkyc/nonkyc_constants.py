@@ -83,8 +83,9 @@ ACCOUNT_TRADES_OVERLAP = 10 * ONE_MINUTE
 # Seconds the first poll after a start looks back at least. The owner allows outages of up to five days.
 ACCOUNT_TRADES_START_LOOKBACK = 6 * ONE_DAY
 
-# Reading /account/orders: it cannot be paged. A list as long as the limit may be incomplete.
-ACCOUNT_ORDERS_LIMIT = 500
+# Reading /account/orders: 80 rows unless `limit` asks for more, up to 3000. It cannot be paged. A list as long as the
+# limit may be incomplete.
+ACCOUNT_ORDERS_LIMIT = 3000
 
 # "Order not found" ends an order only after this many misses in a row. The first of them is at least this many seconds
 # after the creation, and the last one as many after the first. A request is given up after five minutes (the default of

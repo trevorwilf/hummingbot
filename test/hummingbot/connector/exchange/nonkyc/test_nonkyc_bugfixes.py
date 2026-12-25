@@ -285,15 +285,26 @@ class TestFixDBalanceSettling(unittest.TestCase):
         self.assertTrue(balance_settling and elapsed <= BALANCE_SETTLE_TIMEOUT)
 
     def test_balance_settling_timeout_allows_order(self):
-        """When _balance_settling=True but timeout exceeded, order should proceed."""
+        """HB-5.4: there is no timeout any more that allows an order. However long ago the interruption was, new orders
+        stay blocked until the balances and the orders are settled."""
+        import asyncio
         import time
-        balance_settling = True
-        balance_settle_start = time.time() - 20.0  # 20s ago
-        BALANCE_SETTLE_TIMEOUT = 15.0
 
-        elapsed = time.time() - balance_settle_start
-        # Timeout exceeded — should allow
-        self.assertTrue(elapsed > BALANCE_SETTLE_TIMEOUT)
+        from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
+
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        exchange = NonkycExchange(
+            nonkyc_api_key="k", nonkyc_api_secret="s", trading_pairs=["BTC-USDT"], trading_required=False)
+        for balances_settled, orders_settled in ((False, False), (True, False), (False, True)):
+            for seconds in (1.0, 20.0, 86400.0):
+                exchange._balance_settling = True
+                exchange._balance_settle_start = time.time() - seconds
+                exchange._balances_settled_after_reconnect = balances_settled
+                exchange._orders_reconciled_after_reconnect = orders_settled
+                with self.assertRaisesRegex(Exception, "Order creation blocked"):
+                    loop.run_until_complete(exchange._place_order_and_process_update(MagicMock()))
+                self.assertTrue(exchange.is_balance_settling)
 
     def test_balance_settling_resolved_by_exit(self):
         """_exit_balance_settling should set _balance_settling to False."""

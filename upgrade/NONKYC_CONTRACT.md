@@ -63,9 +63,10 @@ parameter), 20001 (insufficient funds), 403 (not allowed for this key or account
 retrying". With `strictValidate` true the exchange rejects excess decimals; without it, it cuts them off.
 
 Cancelling, `POST /cancelorder`: by exchange id or client order id; answer `success` and `id`. Codes 400, 20002 ("order not found or not cancellable yet"), 20004, 429, 1002, 1034.
+The connector takes no answer to it for the end of an order (HB-5.3): it asks for the order, and only the status `Cancelled` with its fills recorded counts. Code 20002 confirms nothing.
 
 Reading lists: `/account/orders` returns only active orders unless `status` says `filled`, `cancelled` or `all` (**tried**); `limit` goes up to 3000 (**tried**; the account's 813 orders came in one
-answer). Its `skip` still does not page cleanly (**tried**). `/account/trades` has `limit` up to 500, and `type` is `spot` by default.
+answer). Its `skip` still does not page cleanly (**tried**). The connector asks for the active orders with `limit` 3000 everywhere, and takes a list of that length as possibly incomplete. `/account/trades` has `limit` up to 500, and `type` is `spot` by default.
 
 Fees: `GET /tradingfees` returns `makerFee` and `takerFee` in percent (**tried**: 0.2 and 0.2, exactly what 239 trades had paid).
 
@@ -82,18 +83,24 @@ Login errors: 10001, 1004, 1002, 1034, 1029 (too many attempts), 503.
 
 - Whether an order can expire or be removed by the exchange without a cancel request (no expiry field was
   seen; that is not proof that orders never expire).
-- Order types beyond limit and market: post-only and other time-in-force values.
+- Order types beyond limit and market: post-only and other time-in-force values. The connector refuses post-only orders.
 - The exact response to cancelling an order that is already filled or already cancelled. The description has code 20002 for
-  one that is "not found or not cancellable yet".
+  one that is "not found or not cancellable yet". The connector does not depend on it, see above.
+- What `POST /cancelallorders` answers, and whether it lists the orders it has cancelled. The connector sends it only in its
+  orphan mode, and asks for each of its own orders afterwards.
 - The exact response to creating an order whose `userProvidedId` was already used.
 - Whether the response to creating an order repeats its `userProvidedId`. The connector does not compare it.
-- The unit of the quantity of a market buy: base or quote asset.
+- The unit of the quantity of a market buy: base or quote asset. Until it is verified, the connector refuses market buys unless
+  its setting `allow_market_buys` is on. It is off by default.
 - The numbers of the rate limits. The responses are published (HTTP 429 with `Retry-After`, code 1034), but neither was seen
   live, and neither was the form of `Retry-After`. The connector takes seconds and a date.
 - How long a key stays blocked after code 1034. The five minutes of the connector are the owner's.
 - The form of `tradeTime` in a trade report: a number of milliseconds, of seconds, or a text. The connector does not use it. It
   takes `updatedAt` of the report as the time of the fill, as before.
-- Behaviour of the user websocket stream after a server-side disconnect: whether missed events are replayed.
+- Behaviour of the user websocket stream after a server-side disconnect: whether missed events are replayed. The connector does
+  not count on it (HB-5.4): it asks for the balances and the active orders, and allows no new order until it has both and the
+  stream is subscribed again. If the list of open orders that comes with the new subscription is without an order of the bot,
+  it asks for both once more.
 - Whether fees are always charged in the quote asset on these pairs. The 500 rows of 2026-12-24 had no alternate
   fee asset, which is no proof.
 
