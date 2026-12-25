@@ -29,6 +29,11 @@ ready at the end, or if there was none. It is also "fail" if the database was ne
 this tool or the bot has lost its connection to the message broker, even for a moment: an event can be missing then.
 And it is "fail" if the newest run in the database did not begin after that line. Then the bot was started too early, or
 the database is not the one of this bot, for example an old copy.
+
+The last reason for a "fail" is a run that has sent no event at all, not even that an order was created. A bot that
+reaches the message broker only at a later attempt, half a minute after its start, sends its reports then, but no events
+in the whole run. Nobody would hear of an order that was refused. A bot that had no reason yet to place an order looks
+the same, so watch it again when it has one.
 """
 
 import asyncio
@@ -104,7 +109,14 @@ class StopRules:
         self._too_little_since = {}
         self._lowered = {}  # how often each ladder had lowered its books when it was first seen
         self._errors = Counter()
-        self._run = None
+        self._run = None  # when the run began that is watched, in ms
+        self._newest_run = None  # the same of the newest run in the database
+        self._last_event = 0  # the time in seconds that the bot has given to its newest event
+
+    @property
+    def has_events(self):
+        """Whether the newest run has sent an event. Then the bot sends them all, also one of a refused order."""
+        return self._newest_run is not None and self._last_event >= self._newest_run // 1000
 
     @property
     def ladders(self):
@@ -227,6 +239,7 @@ class StopRules:
         if message["type"] == "OrderFailure":
             if not str(message["data"].get("error_message")).startswith(HELD_BACK):
                 self._fire(REJECTED)
+        self._last_event = max(self._last_event, message["timestamp"])
 
     def _status(self, message):
         # The bot says "online" each time that it has connected. If it does so again, or after a report, the connection
@@ -261,6 +274,7 @@ class StopRules:
         if not has_reported:
             return
         self.was_database_read = True
+        self._newest_run = newest_run
         self.saw_the_beginning = (
             newest_run is not None and self._listening_since is not None and newest_run >= self._listening_since)
         if self._run is None:
@@ -418,10 +432,12 @@ def main(given=None):
     was_database_seen = rules.was_database_read and not rules.database_failed
     say("summary: the database could always be read after the first report", was_database_seen)
     say("summary: the newest run in the database began while this tool was listening", rules.saw_the_beginning)
+    say("summary: that run has sent events of its orders", rules.has_events)
     for rule in STOP_RULES:
         say(f"summary: STOP - {rule}", rule in rules.fired)
     return bool(
         was_complete and rules.ladders and not rules.ladders_not_ready and was_database_seen and rules.saw_the_beginning
+        and rules.has_events
         and not (rules.fired or rules.unreadable or rules.was_silent or rules.was_a_ladder_idle
                  or rules.was_disconnected))
 

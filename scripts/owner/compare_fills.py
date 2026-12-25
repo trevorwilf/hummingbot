@@ -11,17 +11,25 @@ The clocks of the bot and of the exchange can differ, so it also reads the trade
 nothing. Amounts without another name are in the base asset of the pair.
 
 An order is only right if its coins, its money and its fees are. In the database that holds for each trade: it has to be
-there with its id, as a buy or a sale, with its amount, price and fee. An order with a fee in another asset is "not
-comparable", and the result is "fail".
+there with its id, for this exchange and this pair, as a buy or a sale, with its amount, price and fee. The database has
+the fee twice, as it was paid and in the quote asset, and both have to be right. An order with a fee in another asset is
+"not comparable", and the result is "fail".
 
 The books keep only the sum of each executor. If an executor had more than one order, all of them count as right or as
 different together. The books drop an executor some time after its last fill was booked, so an order that is no longer
-listed was booked and dropped, or missed. The journal decides that. It has one sum for each of its parts, and a part is
-the time from one opening (or new start amount) to the next one. All fills in that time have to add up to the same
-coins, the same money and the same fees. If they do not, and exactly one order that is no longer listed, or the newest
-ones of them, make up the whole rest, those are missing and the others were booked. Everything else stays undecided, and
-the result is "fail". So does a part that begins before --since: a complete answer needs a time shortly before an
-opening. No order is called missing only because of its time.
+listed was booked and dropped, or missed. Only the journal can tell. It has one sum for each of its parts, and a part is
+the time from one opening (or new start amount) to the next one, by the clock of the bot. So a fill belongs to the part
+in which the bot got it, if the database knows when that was.
+
+- If all fills of a part add up to the same coins, the same money and the same fees, its orders were booked.
+- If a part lacks exactly all of its orders that are no longer listed, and nothing was booked in it after their fills,
+  they are missing.
+- Everything else stays undecided, because other orders, or pieces of them, can have the same sum. The result is "fail",
+  and the lines about the journal say how much it lacks.
+
+A part that begins before --since also has older fills, which nobody has asked for. So a complete answer needs a time
+shortly before an opening. But such a part differs for sure if its last booking is older than the newest fill, or if it
+has fewer fees than the fills since then.
 """
 
 import json
@@ -31,7 +39,7 @@ from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from itertools import chain
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import tool_output
 from bot_database import add_argument, reading
@@ -129,47 +137,46 @@ def _flows_of(trades):
 class JournalPart:
     """The journal from one opening to the next one, with its sum of the fills in that time."""
 
-    def __init__(self, opening, ends_ms, rollup):
+    def __init__(self, opening, ends_ms, rollup, since_ms):
         self.begins_ms, self.ends_ms = opening["ts"] * 1000, ends_ms
+        self.is_whole = self.begins_ms >= since_ms  # all fills in its time are known
+        self.updated_ms = rollup["last_update_ts"] * 1000 if rollup else float("-inf")  # its last booking
         self._booked = [
             Decimal(rollup[name]) if rollup else Decimal(0)
             for name in ("base_delta_cum", "quote_delta_cum", "fees_quote_cum")]
-        self.lacks = [None] * 3  # what the exchange has more than the part; not known before it is compared
-        self.is_explained = False
+        self.lacks = [None] * 3  # what the exchange has more than the part; it stays unknown if the part is not whole
+        self._has_a_gap = False
 
-    def compare(self, trades):
-        """Compare the part with all fills of the ladder in its time."""
-        self.lacks = _minus(_flows_of(trades), self._booked)
+    def compare(self, trades, newest_ms):
+        """Compare the part with the known fills of the ladder in its time. The bot got the newest one at `newest_ms` or
+        later."""
+        if self.is_whole:
+            self.lacks = _minus(_flows_of(trades), self._booked)
+        elif trades:
+            fees = _filled_by(trades).fees
+            self._has_a_gap = newest_ms > self.updated_ms or (fees is not None and fees - self._booked[2] > EXACT)
 
     @property
     def has_all(self):
         """None if it is not known."""
-        if _differ(self.lacks):
+        if self._has_a_gap or _differ(self.lacks):
             return False
         return None if None in self.lacks else True
 
-    def explain(self, listed, unlisted):
-        """Which orders make up what the part lacks? `listed` is what the executors in the state file lack themselves,
-        `unlisted` are the orders that are not in there any more. Returns those of them that were missed. If neither one
-        of them nor the newest ones fit exactly, the part stays unexplained."""
-        rest, newest_ones = _minus(self.lacks, listed), NOTHING
-        self.is_explained = _is_nothing(rest)
-        if self.is_explained or None in rest:
-            return []
-        unlisted = sorted(unlisted, key=lambda entry: entry.newest, reverse=True)
-        for number, entry in enumerate(unlisted, 1):
-            newest_ones = _plus(newest_ones, entry.flows)
-            for flows, missed in ((entry.flows, [entry]), (newest_ones, unlisted[:number])):
-                if _is_nothing(_minus(rest, flows)):
-                    self.is_explained = True
-                    return missed
-        return []
+    def has_trades(self, unlisted, listed):
+        """Whether the part has the trades `unlisted`, whose orders are not in the state file any more: True if it has
+        them all, False if it has none of them, None if that is not clear. `listed` is what the executors in the state
+        file lack themselves."""
+        rest = _minus(self.lacks, listed)
+        if _is_nothing(rest):
+            return True
+        return False if _is_nothing(_minus(rest, _flows_of(unlisted))) else None
 
 
 class Books:
     """What the copies of the state file and of the journal say."""
 
-    def __init__(self, state_file, journal_file, pair):
+    def __init__(self, state_file, journal_file, pair, since_ms):
         try:
             state = json.loads(state_file.read_text(encoding="utf-8"))
             self.controller_id = state["controller_id"]
@@ -193,7 +200,7 @@ class Books:
         rollups = {record["epoch_id"]: record for record in records if record["kind"] == "fills_rollup"}
         ends = [opening["ts"] * 1000 for opening in openings[1:]] + [float("inf")]
         self.parts = [
-            JournalPart(opening, ends_ms, rollups.get(opening["epoch_id"]))
+            JournalPart(opening, ends_ms, rollups.get(opening["epoch_id"]), since_ms)
             for opening, ends_ms in zip(openings, ends)]
 
     def booked(self, executor_id):
@@ -210,9 +217,7 @@ class Unlisted:
     """The orders of an executor that the state file does not list, and their trades since --since."""
     orders: int
     amount: Decimal  # what the orders have filled in their whole life
-    newest: Decimal  # the time of their last trade
-    parts: set  # of the journal
-    flows: list
+    trades: List[Dict[str, Any]]
 
 
 # -- The database -----------------------------------------------------------------
@@ -220,31 +225,61 @@ class Unlisted:
 
 class StoredTrade(NamedTuple):
     """A trade as the database keeps it."""
+    pair: Tuple[str, str, str]  # the pair, its base asset and its quote asset; the bot looks for trades by each of them
     side: str
     amount: Decimal
     price: Decimal
-    fee: Optional[Decimal]
+    paid: Optional[Dict[str, Decimal]]  # the fee by its asset, which the bot's own reports use; None if it is damaged
+    fee: Optional[Decimal]  # the same in the quote asset; None if it was not converted
+    received_ms: Optional[int] = None  # when the bot got the trade, by its own clock
 
 
-def _to_be_stored(trade):
-    """What the database has to have for a trade of the exchange. The fee is None if it was paid in another asset."""
-    names = ("quantity", "price") if alternate_fee_asset_of(trade) else ("quantity", "price", "fee")
-    amount, price, *fee = (number_of(trade, name).quantize(DATABASE_STEP, rounding=ROUND_DOWN) for name in names)
-    return StoredTrade("BUY" if _is_buy(trade) else "SELL", amount, price, fee[0] if fee else None)
+def _cut(amount):
+    return amount.quantize(DATABASE_STEP, rounding=ROUND_DOWN)
 
 
-def _wrong_trades(trades, stored):
-    """How many trades the database does not have, has in another way, or has although the exchange does not know them.
-    A fee in another asset is not compared."""
-    expected = {text_of(trade, "id"): _to_be_stored(trade) for trade in trades}
+def _to_be_stored(trade, pair):
+    """What the database has to have for a trade of the exchange."""
+    base, quote = pair.split("-")
+    other_asset = alternate_fee_asset_of(trade)
+    paid = number_of(trade, "alternateFee" if other_asset else "fee")
+    return StoredTrade(
+        (pair, base, quote), "BUY" if _is_buy(trade) else "SELL", _cut(number_of(trade, "quantity")),
+        _cut(number_of(trade, "price")), {other_asset or quote: paid}, None if other_asset else _cut(paid))
+
+
+def _paid(trade_fee, amount, price, quote):
+    """The fee of a stored trade by its asset, added up as in PerformanceMetrics. None if it cannot be read."""
+    paid = defaultdict(Decimal)
+    try:
+        paid[quote] += amount * price * Decimal(str(trade_fee.get("percent") or 0))
+        for fee in trade_fee.get("flat_fees", []):
+            paid[fee["token"].strip()] += Decimal(str(fee["amount"]))
+    except (AttributeError, KeyError, TypeError, InvalidOperation):
+        return None
+    return dict(paid) if all(fee.is_finite() for fee in paid.values()) else None
+
+
+def _is_right(expected, stored):
+    """The fee in the quote asset is not compared if another asset was paid."""
+    return (
+        expected[:4] == stored[:4] and expected.fee in (None, stored.fee) and stored.paid is not None
+        and not _differ(
+            expected.paid.get(asset, Decimal(0)) - stored.paid.get(asset, Decimal(0))
+            for asset in expected.paid.keys() | stored.paid.keys()))
+
+
+def _wrong_trades(trades, stored, pair):
+    """How many trades the database does not have, has in another way, or has although the exchange does not know
+    them."""
+    expected = {(CONSTANTS.EXCHANGE_NAME, text_of(trade, "id")): _to_be_stored(trade, pair) for trade in trades}
     return sum(
-        trade_id not in expected or trade_id not in stored or expected[trade_id][:3] != stored[trade_id][:3]
-        or expected[trade_id].fee not in (None, stored[trade_id].fee)
-        for trade_id in expected.keys() | stored.keys())
+        key not in expected or key not in stored or not _is_right(expected[key], stored[key])
+        for key in expected.keys() | stored.keys())
 
 
 def _amount_to_be_stored(trades):
-    return sum((_to_be_stored(trade).amount for trade in trades), Decimal(0))
+    return sum((_cut(number_of(trade, "quantity")) for trade in trades), Decimal(0))
 
 
 def _read_orders(connection, column, values):
@@ -259,14 +294,20 @@ def _read_orders(connection, column, values):
 
 
 def _read_fills(connection, client_ids):
-    """The trades that the database has for each order, by client id. Those of an order are by the id of the trade."""
+    """The trades that the database has for each order, by client id. Those of an order are by the name of the exchange
+    and the id of the trade, as in the key of the table."""
     fills, client_ids = defaultdict(dict), sorted(client_ids)
     for start in range(0, len(client_ids), IDS_PER_QUERY):
-        for client_id, trade_id, *trade in connection.execute(
-                select(TradeFill.order_id, TradeFill.exchange_trade_id, TradeFill.trade_type, TradeFill.amount,
-                       TradeFill.price, TradeFill.trade_fee_in_quote)
+        for row in connection.execute(
+                select(TradeFill.order_id, TradeFill.market, TradeFill.exchange_trade_id, TradeFill.symbol,
+                       TradeFill.base_asset, TradeFill.quote_asset, TradeFill.trade_type, TradeFill.amount,
+                       TradeFill.price, TradeFill.trade_fee, TradeFill.trade_fee_in_quote,
+                       TradeFill.received_timestamp_ms)
                 .where(TradeFill.order_id.in_(client_ids[start:start + IDS_PER_QUERY]))):
-            fills[client_id][trade_id] = StoredTrade(*trade)
+            fills[row.order_id][row.market, row.exchange_trade_id] = StoredTrade(
+                (row.symbol, row.base_asset, row.quote_asset), row.trade_type, row.amount, row.price,
+                _paid(row.trade_fee, row.amount, row.price, row.quote_asset), row.trade_fee_in_quote,
+                row.received_timestamp_ms)
     return fills
 
 
@@ -343,8 +384,8 @@ def main(given=None):
     add_argument(parser)
     options = parser.parse_args(given)
 
-    books = Books(options.state, options.journal, options.pair)
     since_ms = int(options.since.timestamp() * 1000)
+    books = Books(options.state, options.journal, options.pair, since_ms)
     account = NonkycAccount()
     listed = defaultdict(list)  # by the exchange id of the order
     for trade in account.trades(max(since_ms - CLOCKS_DIFFER_MS, 0)):
@@ -355,15 +396,33 @@ def main(given=None):
     # Whose orders are they? The trades have only the id of the exchange.
     with reading(options.database) as connection:
         rows = _read_orders(connection, Order.exchange_order_id, listed)
-    known = {row.exchange_order_id: row for row in rows if row.symbol == options.pair}
+        known = {row.exchange_order_id: row for row in rows if row.symbol == options.pair}
+        fills = _read_fills(connection, [row.id for row in known.values()])
+
+    def received(trade):
+        """When the bot got a trade, by its own clock. None if the database does not have that."""
+        row = known.get(text_of(trade, "orderid"))
+        stored = fills[row.id].get((CONSTANTS.EXCHANGE_NAME, text_of(trade, "id"))) if row else None
+        return (stored.received_ms or None) if stored else None
 
     def moment_of(trade):
-        """The time of a trade, but not one before its order was made. The books and the database have the clock of the
-        bot. If that of the exchange is behind, the first fill of an order seems to be older than the order."""
+        """The time of a trade by the clock of the bot, which the journal has too. If nobody knows when the bot got it,
+        this is the time of the exchange, but not one before the order was made: if the clock of the exchange is behind,
+        the first fill of an order seems to be older than the order."""
         row = known.get(text_of(trade, "orderid"))
-        return max(number_of(trade, "timestamp"), row.creation_timestamp if row else 0)
+        return received(trade) or max(number_of(trade, "timestamp"), row.creation_timestamp if row else 0)
 
-    trades = {order_id: [trade for trade in rows if moment_of(trade) >= since_ms] for order_id, rows in listed.items()}
+    def by_part(rows):
+        """These trades by the part of the journal that they belong to."""
+        parts = defaultdict(list)
+        for trade in rows:
+            parts[books.part_at(moment_of(trade))].append(trade)
+        return parts
+
+    # A trade counts if one of the two clocks says that it is new.
+    trades = {
+        order_id: [trade for trade in rows if max(number_of(trade, "timestamp"), moment_of(trade)) >= since_ms]
+        for order_id, rows in listed.items()}
     trades = {order_id: rows for order_id, rows in trades.items() if rows}
     client_ids = {order_id: row.id for order_id, row in known.items() if order_id in trades}
     for order_id in trades.keys() - known.keys():
@@ -374,7 +433,7 @@ def main(given=None):
         for order_id, client_id in client_ids.items():
             if client_id in by_client_id:
                 known[order_id] = by_client_id[client_id]
-        fills = _read_fills(connection, client_ids.values())
+        fills.update(_read_fills(connection, client_ids.values()))
         executor_ids = {row.executor_id for row in known.values()} - {None, ""}
         orders_of_executor = defaultdict(dict)
         for row in _read_orders(connection, Order.executor_id, executor_ids):
@@ -393,9 +452,9 @@ def main(given=None):
     for order_id in ours:
         stored = fills.get(client_ids[order_id], {})
         its_trades = exchange.trades_of(order_id, known.get(order_id))
-        if _wrong_trades(its_trades, stored):
+        if _wrong_trades(its_trades, stored, options.pair):
             its_trades = exchange.trades_of(order_id)
-        wrong, filled = _wrong_trades(its_trades, stored), _filled_by(its_trades)
+        wrong, filled = _wrong_trades(its_trades, stored, options.pair), _filled_by(its_trades)
         wrong_trades += wrong
         in_the_database.add(
             filled.base, _total(trade.amount for trade in stored.values()), _amount_to_be_stored(its_trades),
@@ -412,9 +471,7 @@ def main(given=None):
         since = [trade for order_id in order_ids for trade in trades[order_id]]
         if booked is None:
             whole = chain(*(exchange.trades_of(order_id, known.get(order_id)) for order_id in order_ids))
-            unlisted.append(Unlisted(
-                len(order_ids), _filled_by(whole).base, max(moment_of(trade) for trade in since),
-                {books.part_at(moment_of(trade)) for trade in since}, _flows_of(since)))
+            unlisted.append(Unlisted(len(order_ids), _filled_by(whole).base, since))
             continue
         # The executor can have had more orders, which have not filled since then.
         every = {order_id: known.get(order_id) for order_id in order_ids}
@@ -436,16 +493,33 @@ def main(given=None):
         if len(every) > 1:
             only_as_a_sum += len(order_ids)
 
-    parts = [part for part in books.parts if part.ends_ms > since_ms]
-    whole_parts = [part for part in parts if part.begins_ms >= since_ms]
-    missed = []
-    for part in whole_parts:
-        part.compare([
-            trade for order_id in ours for trade in trades[order_id] if books.part_at(moment_of(trade)) is part])
-        missed += part.explain(apart_in_part[part], [entry for entry in unlisted if entry.parts == {part}])
+    in_part = by_part(trade for order_id in ours for trade in trades[order_id])
+    parts = [part for part in books.parts if part.ends_ms > since_ms or part in in_part]
+    for part in parts:
+        part.compare(in_part[part], max(
+            (received(trade) or moment_of(trade) - CLOCKS_DIFFER_MS for trade in in_part[part]), default=0))
+    unlisted_in_part = by_part(trade for entry in unlisted for trade in entry.trades)
+    is_booked = {
+        part: part.has_trades(unlisted_in_part[part], apart_in_part[part]) for part in parts if part.is_whole}
+
+    def is_after_the_last_booking(trade, part):
+        """Whether the part has no booking after this trade. If only the exchange knows its time, the trade has to be so
+        far from both ends of the part that it cannot belong to the one before it or after it."""
+        moment = moment_of(trade)
+        return moment > part.updated_ms and (received(trade) is not None or (
+            part.begins_ms <= moment - CLOCKS_DIFFER_MS and moment + CLOCKS_DIFFER_MS < part.ends_ms))
+
+    missed, gone, undecided = [], [], []
+    for entry in unlisted:
+        its_parts = by_part(entry.trades)
+        if all(is_booked.get(part) is False and all(is_after_the_last_booking(trade, part) for trade in rows)
+               for part, rows in its_parts.items()):
+            missed.append(entry)
+            continue
+        gone.append(entry)
+        if not all(is_booked.get(part) for part in its_parts):
+            undecided.append(entry)
     in_the_books.missing += [(entry.orders, entry.amount) for entry in missed]
-    gone = [entry for entry in unlisted if entry not in missed]
-    undecided = [entry for entry in gone if not all(part is not None and part.is_explained for part in entry.parts)]
 
     say("trades of the pair since that time", sum(len(rows) for rows in trades.values()))
     say("orders of the ladder with such trades", len(ours))
@@ -471,7 +545,7 @@ def main(given=None):
 
     return (
         in_the_books.has_all and in_the_database.has_all and not undecided
-        and all(part.has_all for part in whole_parts))
+        and all(part.has_all or (part.has_all is None and not part.is_whole) for part in parts))
 
 
 if __name__ == "__main__":

@@ -12,12 +12,12 @@ It needs NONKYC_API_KEY and NONKYC_API_SECRET in the environment. The limits do 
   has an order that the spend file does not name, because the file is gone or an old one, nothing is sent.
 - An order that does not fill within two minutes is cancelled, by its own client id, which no other order has. That does
   not need an answer about the order, so it is also done if the exchange cannot show it. After the exchange has
-  confirmed it, the tool only looks, unless the order is still shown as open. The tool never cancels by symbol, or by an
-  id that it was told.
+  confirmed it, the tool only looks, unless the order is still shown as open. After three answers to a cancellation it
+  only looks in any case. The tool never cancels by symbol, or by an id that it was told.
 - An order has only ended if the exchange says so without a contradiction: it is the order in the spend file, it is not
   active, its status is a final one, its trades add up to what it has filled, and each of them says what fee was paid in
-  which asset. Otherwise the tool goes on as with an open order. It asks again, cancels it when its time is over, and
-  sells nothing.
+  which asset. It also has everything that the exchange has shown of it before. Otherwise the tool goes on as with an
+  open order. It asks again, cancels it when its time is over, and sells nothing.
 
 If the tool is stopped, or loses its connection, start it again with the same spend file. It first ends the order that
 is still open, and then goes on with the next one. What it bought and could not sell stays on the account. If the buy
@@ -68,7 +68,7 @@ ENDS = dict(zip(
 FILL_SECONDS = 120  # how long an order may take to fill
 END_SECONDS = 60  # how long it may take to learn that a cancelled order has ended
 POLL_SECONDS = 3
-MOST_REFUSALS = 3  # how often the exchange may refuse a cancellation of an order that it does not show as open
+MOST_CANCELLATIONS = 3  # of one order that the exchange has answered, with a confirmation or a refusal
 SETTLE_SECONDS = 5  # until the bought amount can be sold
 
 
@@ -191,7 +191,8 @@ class FundedTest:
         client_id = CLIENT_IDS[order.name]
         cancel_from = time.monotonic() + (0 if self._was_interrupted else seconds)
         was_cancel_sent = was_cancel_confirmed = False
-        refusals = 0  # of the cancellation
+        answered = 0  # cancellations
+        most_filled, seen_trades = Decimal(0), set()  # an old answer can come after a newer one, and has less
         while True:
             is_unknown = is_open = False
             try:
@@ -201,21 +202,25 @@ class FundedTest:
                     is_unknown = answer is None
                     if not is_unknown:
                         end = _end_of(order, answer)
-                        if end is not None:
+                        filled, trades = _fills_in(order, answer)
+                        if end is not None and filled >= most_filled and trades >= seen_trades:
                             break
+                        most_filled, seen_trades = max(most_filled, filled), seen_trades | trades
                         is_open = answer["isActive"] and _state_of(answer) not in ENDS
                 # The order can be open although the look had no answer. But the exchange can block a key that keeps
-                # sending wrong requests. So unless it shows the order as open, it is not asked again after it has
-                # confirmed the cancellation, has refused it some times, or does not know the order.
-                is_enough = (
-                    was_cancel_confirmed or refusals >= MOST_REFUSALS or (is_unknown and was_cancel_sent))
-                if time.monotonic() >= cancel_from and (is_open or not is_enough):
+                # sending wrong requests, and it can go on showing an order as open that it has cancelled. So there is
+                # an end to it. And if it does not show the order as open, one cancellation is enough that it has
+                # confirmed, or that was sent for an order that it does not know.
+                is_enough = answered >= MOST_CANCELLATIONS or (
+                    not is_open and (was_cancel_confirmed or (is_unknown and was_cancel_sent)))
+                if time.monotonic() >= cancel_from and not is_enough:
                     self._keep_a_pause(cancel_from + END_SECONDS)
                     was_cancel_sent = True
                     try:  # the next look tells what became of it
                         was_cancel_confirmed = self._account.cancel_order(client_id)
+                        answered += 1
                     except RefusedError as error:
-                        refusals += error.says_request_was_wrong
+                        answered += error.says_request_was_wrong
                     except NoAnswerError:
                         pass
                 if time.monotonic() >= cancel_from + END_SECONDS:
@@ -265,6 +270,28 @@ def _state_of(answer):
     return CONSTANTS.ORDER_STATE.get(text_of(answer, "status"))
 
 
+def _is_about(order, answer):
+    return (
+        text_of(answer, "userProvidedId") == CLIENT_IDS[order.name]
+        and pair_of(answer) == order.pair
+        and text_of(answer, "side").lower() == SIDES[order.name]
+        and number_of(answer, "quantity") == order.quantity
+        and number_of(answer, "price") == order.price)
+
+
+def _fills_in(order, answer):
+    """How much of the order has filled according to the answer, and the ids of the trades. Nothing if the answer cannot
+    be right."""
+    try:
+        trades = {text_of(trade, "id"): number_of(trade, "quantity") for trade in answer["trades"]}
+        filled = max(number_of(answer, "executedQuantity"), sum(trades.values()))
+        if _is_about(order, answer) and filled <= order.quantity:
+            return filled, set(trades)
+    except NoAnswerError:  # one of the fields cannot be read
+        pass
+    return Decimal(0), set()
+
+
 def _end_of(order, answer):
     """The final state of the order, one of ENDS. None if the answer does not show without a contradiction that it has
     ended: the order can still be open then."""
@@ -278,11 +305,7 @@ def _end_of(order, answer):
         has_ended = (
             not answer["isActive"]
             and state in ENDS
-            and text_of(answer, "userProvidedId") == CLIENT_IDS[order.name]
-            and pair_of(answer) == order.pair
-            and text_of(answer, "side").lower() == SIDES[order.name]
-            and number_of(answer, "quantity") == order.quantity
-            and number_of(answer, "price") == order.price
+            and _is_about(order, answer)
             and filled == sum(number_of(trade, "quantity") for trade in answer["trades"])
             and (filled == order.quantity if state == OrderState.FILLED else filled <= order.quantity))
     except NoAnswerError:  # one of the fields cannot be read
