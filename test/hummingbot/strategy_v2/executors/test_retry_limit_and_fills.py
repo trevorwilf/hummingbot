@@ -813,6 +813,128 @@ class TestGrid(OtherExecutorsTestCase):
         self.assertAlmostEqual(Decimal("3.68"), executor.net_pnl_quote, places=9)
         self.assertAlmostEqual(Decimal("107.8"), executor.filled_amount_quote, places=9)
 
+    async def fill_all(self, order_id, price):
+        """The exchange fills the whole order at this price."""
+        await self.open(order_id)
+        self.fill(order_id, self.placed[order_id], price=Decimal(price))
+        await self.update(order_id, OrderState.FILLED)
+
+    async def test_what_the_exchange_has_kept_is_lost_at_the_price_of_its_fill(self):
+        """0.6 ETH were bought at 90, and 0.4 at 100, for 94 USDT. The exchange has kept 0.04 ETH of the 0.4."""
+        executor = self.a_grid(deduct_base_fees=True, triple_barrier_config=TripleBarrierConfig(
+            stop_loss=Decimal("0.03"), take_profit=Decimal("0.02"), take_profit_order_type=OrderType.LIMIT))
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "0.6", price=Decimal("90"))
+        ExecutorOnAConnectorTestCase.fill(self, "OID-BUY-1", Decimal("0.4"), trade="LAST", fee_token="ETH")
+        await self.update("OID-BUY-1", OrderState.FILLED)
+        self.price = Decimal("95.25")
+
+        await self.poll(executor)
+
+        # The other 0.96 are worth 91.44, and the first fill had a fee of 0.04 USDT. That is less than 3% of 94.
+        self.assertEqual(Decimal("0.96"), executor.position_size_base)
+        self.assertAlmostEqual(Decimal("-2.6"), executor.net_pnl_quote, places=9)
+        self.assertAlmostEqual(Decimal("94"), executor.filled_amount_quote, places=9)
+        self.assertEqual(RunnableStatus.RUNNING, executor.status)
+        self.assert_placed(OID_SELL_2="0.96")
+
+        await self.fill_all("OID-SELL-2", "95.25")
+        await self.poll(executor)
+        # A sale at the same price changes nothing, apart from its own fee.
+        self.assertEqual(Decimal("0"), executor.position_size_base)
+        self.assertAlmostEqual(Decimal("-2.64"), executor.net_pnl_quote, places=9)
+        self.assertAlmostEqual(Decimal("185.44"), executor.filled_amount_quote, places=9)
+
+    async def test_the_barriers_leave_out_what_a_level_has_sold(self):
+        """One level has bought 1 ETH at 100 and sold 0.9 of it. The other one has bought 0.9 ETH at 90."""
+        executor = self.a_grid(
+            total_amount_quote=Decimal("200"), min_order_amount_quote=Decimal("80"),
+            triple_barrier_config=TripleBarrierConfig(
+                stop_loss=Decimal("0.05"), take_profit=Decimal("0.02"), take_profit_order_type=OrderType.LIMIT))
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        await self.fill_all("OID-BUY-2", "100")
+        await self.poll(executor)
+        self.assert_placed(OID_BUY_2="1", OID_SELL_3="1")
+        await self.open("OID-SELL-3")
+        self.fill("OID-SELL-3", "0.9", price=Decimal("112.2"))
+        self.fill("OID-BUY-1", "0.9", price=Decimal("90"))
+        self.price = Decimal("90.1")
+
+        await self.poll(executor)
+
+        # What is left has cost 91 USDT, and a tenth of the one fee and all of the other.
+        self.assertEqual(Decimal("1"), executor.position_size_base)
+        self.assertEqual(Decimal("91"), executor.position_break_even_price)
+        self.assertAlmostEqual(Decimal("-0.944") / Decimal("91"), executor.position_pnl_pct, places=9)
+        self.assertEqual(RunnableStatus.RUNNING, executor.status)
+        self.price = Decimal("86.4")
+        await self.poll(executor)
+        self.assertEqual(CloseType.STOP_LOSS, executor.close_type)
+
+    async def test_a_round_that_has_closed_too_much_and_an_entry_at_another_price(self):
+        """1 ETH was bought at 90, and 1.3 were sold at 102. Then 1 ETH was bought at 100, the price of now."""
+        executor = self.a_grid(triple_barrier_config=TripleBarrierConfig(
+            stop_loss=Decimal("0.04"), take_profit=Decimal("0.02"), take_profit_order_type=OrderType.LIMIT))
+        await self.poll(executor)
+        await self.fill_all("OID-BUY-1", "90")
+        await self.poll(executor)
+        await self.open("OID-SELL-2")
+        await self.update("OID-SELL-2", OrderState.CANCELED)
+        await self.poll(executor)
+        await self.fill_all("OID-SELL-3", "102")
+        await self.poll(executor)
+        self.fill_from_history("OID-SELL-2", Decimal("0.3"), price=Decimal("102"))
+        await self.fill_all("OID-BUY-4", "100")
+
+        await self.poll(executor)
+
+        # Sold for 132.6 and bought for 190, 0.7 ETH are left, and there were four fees.
+        self.assertEqual(Decimal("0.7"), executor.position_size_base)
+        self.assertAlmostEqual(Decimal("12.44"), executor.net_pnl_quote, places=9)
+        self.assertAlmostEqual(Decimal("322.6"), executor.filled_amount_quote, places=9)
+        self.assertEqual(RunnableStatus.RUNNING, executor.status)  # the new entry has lost nothing
+
+        await self.open("OID-SELL-5")
+        executor.early_stop()
+        await self.update("OID-SELL-5", OrderState.CANCELED)
+        await self.poll(executor)
+        await self.open("OID-SELL-6")
+        self.fill("OID-SELL-6", "0.2")
+        await self.poll(executor)
+        self.assertEqual(Decimal("0.5"), executor.position_size_base)
+        self.assertAlmostEqual(Decimal("12.44"), executor.net_pnl_quote, places=9)
+
+        await self.complete("OID-SELL-6")
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="1", OID_BUY_4="1", OID_SELL_5="1", OID_SELL_6="0.7")
+        self.assert_ended(executor, CloseType.EARLY_STOP)
+        self.assertAlmostEqual(Decimal("12.36"), executor.net_pnl_quote, places=9)
+        self.assertAlmostEqual(Decimal("392.6"), executor.filled_amount_quote, places=9)
+
+    async def test_a_round_that_has_bought_back_too_much_and_an_entry_at_another_price(self):
+        """The same for a grid that sells: 1 ETH at 110, 1.3 bought back at 98, and 1 more sold at 100."""
+        executor = self.a_grid(side=TradeType.SELL)
+        await self.poll(executor)
+        await self.fill_all("OID-SELL-1", "110")
+        await self.poll(executor)
+        await self.open("OID-BUY-2")
+        await self.update("OID-BUY-2", OrderState.CANCELED)
+        await self.poll(executor)
+        await self.fill_all("OID-BUY-3", "98")
+        await self.poll(executor)
+        self.fill_from_history("OID-BUY-2", Decimal("0.3"), price=Decimal("98"))
+        await self.fill_all("OID-SELL-4", "100")
+        self.price = Decimal("101")
+
+        await self.poll(executor)
+
+        # Sold for 210 and bought for 127.4, 0.7 ETH are still to be bought, and there were four fees.
+        self.assertEqual(Decimal("0.7"), executor.position_size_base)
+        self.assertAlmostEqual(Decimal("11.74"), executor.net_pnl_quote, places=9)
+        self.assertAlmostEqual(Decimal("337.4"), executor.filled_amount_quote, places=9)
+
     async def test_what_a_live_take_profit_order_has_sold_is_not_in_the_position(self):
         executor = await self.a_filled_level()
         await self.poll(executor)

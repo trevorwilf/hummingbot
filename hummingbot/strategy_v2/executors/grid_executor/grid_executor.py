@@ -91,7 +91,10 @@ class GridExecutor(ExecutorBase):
         # what realized_buy_size_quote leaves out because of that.
         self._base_fees_quote: Dict[str, Decimal] = {}
         self._realized_base_fees_quote = Decimal("0")
-        self._position_base_fees_quote = Decimal("0")  # the same for position_size_quote
+        # What the current position has cost, and what that leaves out for the same reason. The cost is not always
+        # position_size_quote: a round that has closed too much is in it at the price of its own open order.
+        self._position_cost_quote = Decimal("0")
+        self._position_base_fees_quote = Decimal("0")
 
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
         self._barriers_suspended_warning_ts: float = 0.0
@@ -505,14 +508,18 @@ class GridExecutor(ExecutorBase):
 
     def _open_price(self, tracked: TrackedOrder) -> Decimal:
         """
-        The average price of what this open order has filled: each fill at its own price, and a part whose fill has not
-        been reported yet (see _filled_base) at the price of the order.
+        The average price of what this open order has added to the position: each fill at its own price, and a part
+        whose fill has not been reported yet (see _filled_base) at the price of the order. What the exchange has kept
+        of a fill (see _fee_in_base) is left out at the price of that fill, because it is one of the fees.
         """
         order = self._with_event_fills(tracked)
-        filled, executed = self._filled_base(order), order.executed_amount_base
-        if filled <= executed:
+        filled, executed, kept = self._filled_base(order), order.executed_amount_base, self._fee_in_base(order)
+        if (filled <= executed and kept == Decimal("0")) or filled <= kept:
             return order.average_executed_price
-        return (order.average_executed_price * executed + order.price * (filled - executed)) / filled
+        cost = order.average_executed_price * executed - self._fee_in_base(order, in_quote=True)
+        if filled > executed:
+            cost += order.price * (filled - executed)
+        return cost / (filled - kept)
 
     def _add_fill_to_completed_round(self, event: OrderFilledEvent):
         """A fill of an order of a completed round counts in the stored record of the order as well."""
@@ -556,13 +563,18 @@ class GridExecutor(ExecutorBase):
         orders = [*level.ended_close_orders, level.active_close_order]
         return sum((self._filled_base(order) for order in orders if order), Decimal("0"))
 
+    @property
+    def _position_levels(self) -> List[GridLevel]:
+        """The levels whose orders are in the current position. What a completed one has left is in _open_rests."""
+        return self.levels_by_state[GridLevelStates.OPEN_ORDER_PLACED] + self.levels_by_state[
+            GridLevelStates.OPEN_ORDER_FILLED] + self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED]
+
     def _position_orders(self) -> Tuple[List[TrackedOrder], List[TrackedOrder]]:
         """
         The orders that opened the current position, and those that closed a part of it, each with what it has filled.
         That is in the account while the order is still live, so it counts then as well.
         """
-        levels = self.levels_by_state[GridLevelStates.OPEN_ORDER_PLACED] + self.levels_by_state[
-            GridLevelStates.OPEN_ORDER_FILLED] + self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED]
+        levels = self._position_levels
         opened = [level.active_open_order for level in levels if level.active_open_order] + self._ended_open_orders
         closed = [order for level in levels for order in [*level.ended_close_orders, level.active_close_order] if order]
         closed += self._ended_close_orders + ([self._close_order] if self._close_order else [])
@@ -583,6 +595,29 @@ class GridExecutor(ExecutorBase):
             else:
                 closed_base -= rest
         return opened_base, closed_base
+
+    def _position_parts(self) -> List[Tuple[Decimal, Decimal, Decimal, Decimal]]:
+        """
+        Everything that opened a part of the current position: its price, what it has filled, what its own level or
+        round has not closed of that, and the share of its fees that belongs to this rest. The rest is below zero if
+        more was closed than opened. The fees of a completed round are realized, also if a part of it is still open.
+        The market order that closes the position closes a bit of every part, so it is not subtracted here.
+        """
+        orders = [(level.active_open_order, self._closed_base(level)) for level in self._position_levels
+                  if level.active_open_order]
+        orders += [(order, Decimal("0")) for order in self._ended_open_orders]
+        parts = []
+        for order, closed in orders:
+            filled = self._filled_base(order)
+            if filled <= Decimal("0"):
+                continue
+            opened = filled - self._fee_in_base(order)
+            rest = opened - closed
+            fees = self._known_fees_quote([self._with_event_fills(order)]) * rest / opened \
+                if rest > Decimal("0") else Decimal("0")
+            parts.append((self._open_price(order), filled, rest, fees))
+        parts += [(self._open_price(order), abs(rest), rest, Decimal("0")) for order, rest in self._open_rests()]
+        return parts
 
     async def control_shutdown_process(self):
         """
@@ -1104,31 +1139,37 @@ class GridExecutor(ExecutorBase):
         :return: The unrealized pnl in quote asset.
         """
         opened, _ = self._position_orders()
-        # The fees of a completed round are realized, also if a part of it is still open. If the rounds have only closed
-        # too much, the size of the position is below zero.
-        rests = [(self._open_price(order), rest) for order, rest in self._open_rests()]
-        parts = [(self._open_price(order), self._filled_base(order)) for order in opened]
-        parts += [(price, rest) for price, rest in rests if rest > Decimal("0")]
-        parts = parts or rests
+        parts = self._position_parts()
         side_multiplier = 1 if self.config.side == TradeType.BUY else -1
         if not parts:
             self._reset_position_metrics()
         else:
-            self.position_break_even_price = sum(price * base for price, base in parts) / sum(
-                base for _, base in parts)
+            # The barriers judge what is still to be closed, at the price that it has cost. What a level has closed
+            # already has no weight in that, and neither has a round that has closed too much. If the rounds have only
+            # closed too much, the size of the position is below zero.
+            held = [(price, rest) for price, _, rest, _ in parts if rest > Decimal("0")]
+            weights = held or [(price, filled) for price, filled, _, _ in parts]
+            weights_quote = sum(price * base for price, base in weights)
+            self.position_break_even_price = weights_quote / sum(base for _, base in weights)
             opened_base, closed_base = self._position_amounts()
             self.position_size_base = opened_base - closed_base
             self.position_size_quote = self.position_size_base * self.position_break_even_price
+            # A round that has closed too much counts here at its own price, because the realized profit has it at that
+            # price too (see update_realized_pnl_metrics). What the market close order has closed leaves at the average.
+            market_closed = sum(rest for _, _, rest, _ in parts) - self.position_size_base
+            self._position_cost_quote = sum(price * rest for price, _, rest, _ in parts) - (
+                market_closed * self.position_break_even_price)
             # What the exchange has kept is not in the position, but it was traded (see filled_amount_quote).
-            self._position_base_fees_quote = self.position_break_even_price * sum(
-                (self._fee_in_base(order) for order in opened), Decimal("0"))
+            self._position_base_fees_quote = sum(
+                (self._fee_in_base(order, in_quote=True) for order in opened), Decimal("0"))
             self.position_fees_quote = self._known_fees_quote(opened)
             price_pnl_pct = side_multiplier * (
                 (self.mid_price - self.position_break_even_price) / self.position_break_even_price)
-            self.position_pnl_quote = price_pnl_pct * self.position_size_quote - self.position_fees_quote
-            # The fees are those of all that was opened. If little of it is left, they would reach the stop loss alone.
-            self.position_pnl_pct = price_pnl_pct - self.position_fees_quote / (
-                opened_base * self.position_break_even_price) if self.position_size_quote > 0 else Decimal("0")
+            self.position_pnl_quote = side_multiplier * (
+                self.position_size_base * self.mid_price - self._position_cost_quote) - self.position_fees_quote
+            # Only the fees of what is left count here. Those of all that was opened could reach the stop loss alone.
+            self.position_pnl_pct = price_pnl_pct - sum(
+                fees for _, _, _, fees in parts) / weights_quote if self.position_size_quote > 0 else Decimal("0")
             self.close_liquidity_placed = sum([level.amount_quote for level in self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED] if level.active_close_order and level.active_close_order.executed_amount_base == Decimal("0")])
         if len(self.levels_by_state[GridLevelStates.OPEN_ORDER_PLACED]) > 0:
             self.open_liquidity_placed = sum([level.amount_quote for level in self.levels_by_state[GridLevelStates.OPEN_ORDER_PLACED] if level.active_open_order and level.active_open_order.executed_amount_base == Decimal("0")])
@@ -1139,6 +1180,7 @@ class GridExecutor(ExecutorBase):
         """There is no open position."""
         self.position_size_base = Decimal("0")
         self.position_size_quote = Decimal("0")
+        self._position_cost_quote = Decimal("0")
         self._position_base_fees_quote = Decimal("0")
         self.position_fees_quote = Decimal("0")
         self.position_pnl_quote = Decimal("0")
@@ -1235,7 +1277,7 @@ class GridExecutor(ExecutorBase):
             return sum((Decimal(str(order["executed_amount_quote"])) for order in self._held_position_orders),
                        Decimal("0"))
         matched_volume = self.realized_buy_size_quote + self._realized_base_fees_quote + self.realized_sell_size_quote
-        return self.position_size_quote + self._position_base_fees_quote - self._round_rests_quote + matched_volume
+        return self._position_cost_quote + self._position_base_fees_quote - self._round_rests_quote + matched_volume
 
     def get_net_pnl_pct(self) -> Decimal:
         """

@@ -973,7 +973,10 @@ too much, and it does not make the reported volume smaller, neither at the end n
 
 The position of a grid, and with it the stop loss and the trailing stop, now has the price at which its open orders have
 filled. Before, it had the price of the order, which differs if the exchange has filled it at a better one. A part whose fill has
-not been reported yet still has the price of the order.
+not been reported yet still has the price of the order. Only what is left of each level counts in that price and in the fees that
+the barriers see, and what the exchange has kept of a fill is a fee at the price of that fill. A round that has closed too much is
+in the profit and in the volume at the price of its own open order. The barriers leave it out: they judge what is still to be
+closed.
 
 ## HB-7, after the switch: open findings in executors the ladders do not use
 
