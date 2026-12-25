@@ -9383,12 +9383,17 @@ class RangeInventoryLadderController(ControllerBase):
             managed budget next cycle (cancel cycle N -> recreate cycle N+1 via the per-side defer).
         Returns whether any stop was emitted. Skips entirely on a non-ready cycle so a market-data
         blip never cancels the book against stale/empty processed_data.
+
+        While the connector settles after a reconnect, a refresh that has nothing to cancel stays
+        owed: its rebuild may only be waiting for that, and the price and the balances by which it
+        looks needless now can be others once it can be placed.
         """
         if (not self.processed_data
                 or not self.processed_data.get("market_data_ready", True)
                 or not self.processed_data.get("initialization_ready", True)):
             return False
 
+        settling = self._is_balance_settling() is True
         stopped = False
         for side, dirty_attr, reason_attr in (
             (TradeType.BUY, "_buy_side_dirty", "_buy_dirty_reason"),
@@ -9416,6 +9421,8 @@ class RangeInventoryLadderController(ControllerBase):
                 continue
 
             if self._side_refresh_converged(side):
+                if settling:
+                    continue
                 # The resting book already equals what a rebuild would place -> nothing to do.
                 setattr(self, dirty_attr, False)
                 setattr(self, reason_attr, "")
@@ -9461,6 +9468,8 @@ class RangeInventoryLadderController(ControllerBase):
                 reference_price = self._d(self.processed_data.get("reference_price", "0"), "0")
                 budget_notional = budget if side == TradeType.BUY else budget * reference_price
                 if budget_notional >= Decimal(self.config.min_order_quote):
+                    if settling:
+                        continue
                     setattr(self, dirty_attr, False)
                     setattr(self, reason_attr, "")
                     p = self.processed_data

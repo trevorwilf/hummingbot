@@ -1,10 +1,11 @@
 """HB-8.2: what the ladder makes of an open order that is nearly filled, and of a connector that settles after a lost
 connection or is not ready at all.
 
-Every ladder here has 300 USDT, all of it for its three buy levels.
+Unless a test says otherwise, a ladder has 300 USDT, all of it for its three buy levels.
 """
 import asyncio
 from pathlib import Path
+from test.hummingbot.strategy_v2.controllers.test_range_inventory_ladder_out_of_range_exit import _set_prices
 from test.hummingbot.strategy_v2.controllers.test_range_inventory_ladder_preflight_retry import (
     D,
     _Harness,
@@ -18,31 +19,36 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 
 LEVELS = {"buy_321", "buy_318", "buy_315"}
+SELL_LEVELS = {"sell_350", "sell_355", "sell_360"}
 HEAL = "range_ladder_intended_vs_live_heal"  # the event of an attempt to place what is missing
 
 
 class _ReconnectTestCase(_Harness):
 
-    def a_ladder(self, **config):
+    def a_ladder(self, quote=300, base=0, **config):
         """Its first rebuild is due."""
         self._state_path = Path(self._tmp.name) / "state.json"
-        self.balances = {"XMR": [D(0), D(0)], "USDT": [D(300), D(300)]}
+        self.balances = {"XMR": [D(base), D(base)], "USDT": [D(quote), D(quote)]}
         self.mdp = _make_mdp(balances=self.balances, connector_style="nonkyc")
         self.connector = self.mdp.get_connector.return_value
         self.ctrl = self._build(self.mdp, **config)
-        self._init_state(self.ctrl, owned_quote=300, owned_base=0, seed_value=300)
+        self._init_state(self.ctrl, owned_quote=quote, owned_base=base, seed_value=quote + 335 * base)
         self._prime(self.ctrl, self.mdp, 1000.0)
         self.ctrl._mark_side_dirty("buy", "initial_placement")
+        self.ctrl._mark_side_dirty("sell", "initial_placement")
 
     def run_cycle(self, t):
+        """All that the ladder does at this time. Only the orders of its buy levels can hold money here."""
         held = sum((e.config.amount * e.config.price for e in self.ctrl.executors_info if e.is_active), D(0))
         self.balances["USDT"][1] = self.balances["USDT"][0] - held
         return self._full(self.ctrl, self.mdp, t)
 
     def cycle(self, t):
-        """What the ladder buys at this time: by level, the configuration of the executor."""
-        return {action.executor_config.level_id: action.executor_config for action in self._creates(self.run_cycle(t))
-                if action.executor_config.side == TradeType.BUY}
+        """What the ladder issues at this time: by level, the configuration of the executor."""
+        configs = [action.executor_config for action in self._creates(self.run_cycle(t))]
+        issued = {config.level_id: config for config in configs}
+        self.assertEqual(sorted(issued), sorted(config.level_id for config in configs))  # no level twice
+        return issued
 
     def place_all_but_one(self, t=2000.0):
         """The first rebuild, of which one level gets no executor. Returns that one."""
@@ -109,14 +115,27 @@ class TestAnInterruption(_ReconnectTestCase):
     """The record of a rebuild expires after 900 seconds."""
 
     def test_nothing_is_placed_until_the_connector_has_settled(self):
-        self.a_ladder()
+        self.a_ladder(base=1)  # which is for its three sell levels
         self.connector.is_balance_settling = True
         for t in (2000.0, 2001.0, 3200.0):
             self.assertEqual({}, self.cycle(t))
             self.assertEqual("initial_placement", self.ctrl._buy_dirty_reason)
+            self.assertEqual("initial_placement", self.ctrl._sell_dirty_reason)
 
         self.connector.is_balance_settling = False
-        self.assertEqual(LEVELS, set(self.cycle(3201.0)))
+        self.assertEqual(LEVELS | SELL_LEVELS, set(self.cycle(3201.0)))
+
+    def test_the_exit_above_the_range_waits_too(self):
+        # It is one order for the whole base, and does not go by the dirty flags.
+        self.a_ladder(quote=0, base=1, out_of_range_action="market_exit")
+        _set_prices(self.mdp, mid=370, bid=369.9, ask=370.1)
+        self.connector.is_balance_settling = True
+        for t in (2000.0, 2040.0):  # the price counts as above the range after 30 seconds
+            self.assertEqual({}, self.cycle(t))
+        self.assertEqual("above_sell_range", self.ctrl.processed_data["price_regime"])
+
+        self.connector.is_balance_settling = False
+        self.assertEqual({"sell_oob"}, set(self.cycle(2041.0)))
 
     def test_what_is_missing_is_placed_once_the_connector_has_settled(self):
         self.a_ladder(reconcile_max_attempts=1)
@@ -169,3 +188,48 @@ class TestAnInterruption(_ReconnectTestCase):
         self.assertEqual({}, self.cycle(2003.0))
         self.connector.is_balance_settling = False
         self.assertEqual(LEVELS, set(self.cycle(2004.0)))
+
+    def test_a_rebuild_stays_owed_while_the_price_is_below_every_level(self):
+        self.a_ladder()
+        self.place_all_but_one()
+        self.connector.is_balance_settling = True
+        self.ctrl._mark_side_dirty("buy", "global_timer")
+        self.assertEqual(2, len(self._stops(self.run_cycle(2001.0))))
+        _terminate(self.ctrl.executors_info, 2002.0)
+
+        _set_prices(self.mdp, mid=315.1, bid=315, ask=315.2)  # no level is passive, and no order rests
+        self.assertEqual({}, self.cycle(2003.0))
+        self.assertEqual("global_timer", self.ctrl._buy_dirty_reason)
+
+        _set_prices(self.mdp, mid=335, bid=334.9, ask=335.1)
+        self.connector.is_balance_settling = False
+        self.assertEqual(LEVELS, set(self.cycle(2004.0)))
+
+    def test_a_refresh_of_resting_orders_stays_owed_while_the_price_is_below_every_level(self):
+        self.a_ladder()
+        self.place_all_but_one()
+        self.connector.is_balance_settling = True
+        self.ctrl._mark_side_dirty("buy", "global_timer")
+        _set_prices(self.mdp, mid=315.1, bid=315, ask=315.2)
+        self.assertEqual([], self.run_cycle(2001.0))  # there is nothing to put in the place of the two orders
+        self.assertEqual("global_timer", self.ctrl._buy_dirty_reason)
+
+        _set_prices(self.mdp, mid=335, bid=334.9, ask=335.1)
+        self.connector.is_balance_settling = False
+        self.assertEqual(2, len(self._stops(self.run_cycle(2002.0))))
+
+    def test_what_a_sale_has_brought_is_placed_once_the_balance_shows_it(self):
+        self.a_ladder()
+        self.ctrl.executors_info = [
+            _resting(level_id, config.side, config.price, config.amount, f"e-{level_id}")
+            for level_id, config in self.cycle(2000.0).items()]
+        self.connector.is_balance_settling = True
+        self.ctrl._state["owned_quote"] = "600"
+        self.ctrl._mark_side_dirty("buy", "sell_fill")
+        self.assertEqual([], self.run_cycle(2001.0))  # with the old balance the orders are as they should be
+        self.assertEqual("sell_fill", self.ctrl._buy_dirty_reason)
+
+        self.balances["USDT"][0] = D(600)
+        self.connector.is_balance_settling = False
+        self.assertEqual({f"e-{level_id}" for level_id in LEVELS},
+                         {action.executor_id for action in self._stops(self.run_cycle(2002.0))})

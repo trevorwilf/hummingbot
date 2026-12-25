@@ -761,11 +761,15 @@ class StrategyV2Base(StrategyPyBase):
             self.cancel_order(market_trading_pair_tuple=market_pair, order_id=order_id)
             return
 
+        if order_id in self._cancel_requests:  # also after the minute in which the order tracker knows of it
+            return
         tracked_cancels = self.order_tracker.in_flight_cancels  # without the orders that have ended
-        self._failed_cancels = {key: ended for key, ended in self._failed_cancels.items() if key in tracked_cancels}
+        # Not the time of the clock: at a stop the clock no longer runs for the strategy
+        now = time.monotonic()
+        self._failed_cancels = {key: ended for key, ended in self._failed_cancels.items()
+                                if key in tracked_cancels or now - ended < self.cancel_retry_pause}
         if order_id in self._failed_cancels:
-            # Not the time of the clock: at a stop the clock no longer runs for the strategy
-            if time.monotonic() - self._failed_cancels[order_id] < self.cancel_retry_pause:
+            if now - self._failed_cancels[order_id] < self.cancel_retry_pause:
                 return
             del self._failed_cancels[order_id]
             if order_id in connector.in_flight_orders:
@@ -783,8 +787,6 @@ class StrategyV2Base(StrategyPyBase):
         Takes note of a cancellation that ended without success. One that found no such order on the exchange does not
         count: the connector gives the order up after a few of these, so they stay a minute apart.
         """
-        if self._cancel_requests.get(order_id) is not request:
-            return
         del self._cancel_requests[order_id]
         if (not request.cancelled() and request.exception() is None and request.result() is None
                 and self._not_found_count(connector, order_id) <= misses):
