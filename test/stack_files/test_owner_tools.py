@@ -2473,7 +2473,7 @@ class TestWatchFirstCycles(ToolTest):
             "summary: STOP - a restart: no", "result: pass",
         ], lines[2:])
         self.assertEqual(
-            [f"hbot/bot-1/{kind}" for kind in ("performance", "events", "log", "status_updates")], broker.topics)
+            [f"hbot/+/{kind}" for kind in ("performance", "events", "log", "status_updates")], broker.topics)
         self.assertEqual(before, database.read_bytes())
 
     def test_a_lost_connection_to_the_message_broker_is_no_pass(self):
@@ -2547,6 +2547,34 @@ class TestWatchFirstCycles(ToolTest):
                     ["summary: that run has sent events of its orders: no", "result: fail"],
                     [line for line in lines[2:] if line not in right_lines])
 
+    def test_the_name_of_the_deployment_is_enough(self):
+        """The API adds a date, a time and a random part to it, which nobody knows before the bot runs."""
+        for instance, name, is_it in (
+            ("bot-1", "bot-1", True),
+            ("bot-1-20261225-042420-034401-899906", "bot-1", True),
+            ("bot-1-20261225-042420", "bot-1", True),
+            ("bot-1-20261225-042420-034401-899906", "bot-1-20261225-042420-034401-899906", True),
+            ("bot-10-20261225-042420-034401-899906", "bot-1", False),
+            ("bot-1-xmr-20261225-042420-034401-899906", "bot-1", False),
+            ("another-bot-1", "bot-1", False),
+            ("botx1", "bot.1", False),
+        ):
+            with self.subTest(instance=instance, name=name):
+                self.assertEqual(is_it, watch_first_cycles.is_named(instance, name))
+
+    def test_only_the_first_bot_of_that_name_is_followed(self):
+        database = self.database()
+        full_name = "bot-1-20261225-042420-034401-899906"
+        report, too_little = ladder_report(), ladder_report(accounting_degraded="True")
+        code, lines, _ = self.watch([
+            ("hbot/bot-2/performance", {CONTROLLER_ID: too_little}),
+            (f"hbot/{full_name}/performance", {CONTROLLER_ID: report}),
+            ("hbot/bot-1-20261225-050000-000001-abcdef/performance", {CONTROLLER_ID: too_little}),
+            (f"hbot/{full_name}/performance", {CONTROLLER_ID: report}),
+        ], database)
+        self.assertIn("summary: reports: 2", lines)
+        self.assertEqual([], [line for line in lines if line.startswith("STOP")])
+
     def test_the_bot_can_only_be_started_after_the_tool_listens(self):
         # The line that says so comes after all four subscriptions.
         steps, say = [], watch_first_cycles.say
@@ -2564,7 +2592,7 @@ class TestWatchFirstCycles(ToolTest):
             code, lines, _ = self.watch([("hbot/bot-1/performance", {CONTROLLER_ID: ladder_report()})], database)
         self.assertEqual(0, code, lines)
         self.assertEqual([
-            *(f"hbot/bot-1/{kind}" for kind in ("performance", "events", "log", "status_updates")),
+            *(f"hbot/+/{kind}" for kind in ("performance", "events", "log", "status_updates")),
             "listening, the bot can be started now", "first report"], steps[:6])
 
     def test_the_database_fires_rules(self):

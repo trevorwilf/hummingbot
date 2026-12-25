@@ -8,6 +8,10 @@ come from the environment. Start it first, and the bot only after its line "list
 order that the exchange refuses at once is only in the events (`mqtt_events` of the bot's client configuration, which is
 on by default), and nobody repeats an event.
 
+NAME is the `instance_name` of the deployment. The API adds the date, the time and a random part to it, and nobody knows
+those before the bot runs. So the tool follows the first bot that sends something under that name, with or without such
+an addition, and no other one. The whole name of a bot works too.
+
 The five stop rules. One that has fired stays fired, and is printed once:
 
 - an order without an owner: a ladder reports orders of its pair that no executor has, or the database has an order of
@@ -324,8 +328,14 @@ def read_database(file, began_ms):
     return newest_run, runs, ownerless, rejected
 
 
+def is_named(instance, name):
+    """Whether this is the bot that was deployed under the name. The API makes NAME-20261224-201530-123456-a1b2c3 of it."""
+    return instance == name or re.fullmatch(re.escape(name) + r"-\d{8}-\d{6}(-[0-9a-z]+)*", instance) is not None
+
+
 async def _listen(rules, bot):
     """Hand every message of the bot to the rules, and connect again when the connection is lost."""
+    followed = None
     while True:
         with contextlib.suppress(aiomqtt.MqttError):
             async with aiomqtt.Client(
@@ -333,10 +343,14 @@ async def _listen(rules, bot):
                 username=os.environ.get("BROKER_USERNAME") or None, password=os.environ.get("BROKER_PASSWORD") or None,
             ) as client:
                 for kind in ("performance", "events", "log", "status_updates"):
-                    await client.subscribe(f"hbot/{bot}/{kind}")
+                    await client.subscribe(f"hbot/+/{kind}")
                 rules.connection(True)
                 async for message in client.messages:
-                    rules.receive(str(message.topic).rsplit("/", 1)[1], message.payload, time.monotonic())
+                    _, instance, kind = str(message.topic).split("/", 2)
+                    if followed is None and is_named(instance, bot):
+                        followed = instance
+                    if instance == followed:
+                        rules.receive(kind, message.payload, time.monotonic())
         rules.connection(False)
         await asyncio.sleep(RECONNECT_SECONDS)
 
@@ -409,7 +423,7 @@ def _minutes(text):
 
 def main(given=None):
     parser = tool_output.arguments("Watch the first cycles of a bot. It only reports, it stops nothing.")
-    parser.add_argument("--bot", required=True, type=_bot_name, metavar="NAME", help="the name of the bot's instance")
+    parser.add_argument("--bot", required=True, type=_bot_name, metavar="NAME", help="the instance_name that the bot is deployed with")
     parser.add_argument("--minutes", type=_minutes, default=30, help="how long to watch, 1 to 240 (default: 30)")
     add_argument(parser)
     options = parser.parse_args(given)
