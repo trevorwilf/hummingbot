@@ -1814,6 +1814,8 @@ class RangeInventoryLadderController(ControllerBase):
         self._earlier_orders: Dict[str, Dict[str, Any]] = {}
         self._earlier_in_flight_orders: Dict[str, Any] = {}
         self._order_tracker = None  # of the connector
+        # Those that the connector does not know, but that have ended by the database (see _has_recorded_end).
+        self._recorded_ends: Set[str] = set()
         # The connector reports their fills to this. It has only a weak reference (see stop_awaiting_late_fills).
         self._earlier_fill_forwarder = SourceInfoEventForwarder(self._did_fill_earlier_order)
         self._earlier_fill_source = None  # the connector, as long as it does so
@@ -2039,9 +2041,12 @@ class RangeInventoryLadderController(ControllerBase):
 
         # State-path anchoring: the relative Path("data") default resolved to an absolute
         # path once at first use (logged so an unexpected CWD is visible post-mortem), and
-        # a once-per-process flag for the <state>.owner contention-marker check.
+        # a flag for the <state>.owner contention-marker check. It is set once the marker is
+        # written. The other two keep the warnings to one each if that takes more than one try.
         self._state_path_abs: Optional[Path] = None
         self._state_owner_checked: bool = False
+        self._state_contention_reported: bool = False
+        self._state_owner_failure_logged: bool = False
 
         # Refresh-wave records (refresh budget fix 1 + deferred-create re-propose fix 4).
         # Per side: None, or a dict with
@@ -2990,9 +2995,9 @@ class RangeInventoryLadderController(ControllerBase):
         }
 
     def read_earlier_orders(self) -> List[Tuple[Dict[str, Any], bool]]:
-        """The orders that an earlier run has left open, and whether the connector still follows them."""
+        """The orders that an earlier run has left open, and whether they can still be open."""
         self._find_earlier_orders()
-        return [(self._with_new_fills(entry), self._is_still_tracked(entry["order_id"]))
+        return [(self._with_new_fills(entry), self._can_still_be_open(entry["order_id"]))
                 for entry in self._earlier_orders.values()]
 
     def _ensure_state_owner_marker(self):
@@ -3000,19 +3005,28 @@ class RangeInventoryLadderController(ControllerBase):
         A marker already written by a DIFFERENT controller id means two controllers are
         pointed at ONE state file and are corrupting each other's ledger -- warn loudly and
         emit range_ladder_state_file_contention, but do NOT block (warn-only by design).
-        Exception-safe: marker problems never block a state save."""
+        Exception-safe: marker problems never block a state save. A marker that could not be
+        read or written is tried again with the next write of the state."""
         if self._state_owner_checked:
             return
-        self._state_owner_checked = True
         try:
             marker = Path(f"{self.state_path}.owner")
-            if marker.exists():
+            try:
+                content = marker.read_bytes()
+            except FileNotFoundError:
+                content = None
+            # Any other error of the disk ends this try. The marker may name another owner, so it must
+            # not be replaced unread. One that can be read but makes no sense names nobody.
+            if content is not None:
                 try:
-                    existing = json.loads(marker.read_text(encoding="utf-8"))
-                except Exception:
+                    existing = json.loads(content.decode("utf-8"))
+                except ValueError:
+                    existing = {}
+                if not isinstance(existing, dict):
                     existing = {}
                 existing_id = existing.get("controller_id")
-                if existing_id and existing_id != self.config.id:
+                if existing_id and existing_id != self.config.id and not self._state_contention_reported:
+                    self._state_contention_reported = True
                     self.logger().warning(
                         f"{self.config.id}: STATE FILE CONTENTION -- {self.state_path_abs} is marked "
                         f"as owned by controller '{existing_id}' (pid={existing.get('pid')}, "
@@ -3027,43 +3041,50 @@ class RangeInventoryLadderController(ControllerBase):
                         marker_pid=existing.get("pid"),
                         marker_started_at=existing.get("started_at"),
                     )
-            marker.write_text(
-                json.dumps(
-                    {
-                        "controller_id": self.config.id,
-                        "pid": os.getpid(),
-                        "started_at": self.market_data_provider.time(),
-                    },
-                    sort_keys=True,
-                ),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
+            self._write_json_atomically(marker, {
+                "controller_id": self.config.id,
+                "pid": os.getpid(),
+                "started_at": self.market_data_provider.time(),
+            })
+            self._state_owner_checked = True
+        except Exception as e:
+            if not self._state_owner_failure_logged:
+                self._state_owner_failure_logged = True
+                self.logger().warning(
+                    f"{self.config.id}: the owner file of the state {self.state_path_abs} could not be read "
+                    f"or written ({e!r}). Until it is, nobody notices if another controller uses the same state "
+                    f"file. Every write of the state tries it again."
+                )
 
     def _write_state_to_disk(self, state: Dict) -> None:
-        """Atomically persist the GIVEN state dict (temp file + flush + fsync + os.replace, plus
-        a best-effort parent-dir fsync). Raises on any IO failure so the caller decides how to
-        react. It operates on the PASSED dict -- not self._state -- so _commit_state can persist a
-        CANDIDATE state BEFORE it becomes self._state (the CDX-M01 commit discipline)."""
+        """Atomically persist the GIVEN state dict (see _write_json_atomically). Raises on any IO
+        failure so the caller decides how to react. It operates on the PASSED dict -- not
+        self._state -- so _commit_state can persist a CANDIDATE state BEFORE it becomes self._state
+        (the CDX-M01 commit discipline)."""
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_state_owner_marker()
-        fd, tmp_path = tempfile.mkstemp(dir=str(self.state_path.parent), suffix=".tmp")
+        self._write_json_atomically(self.state_path, state)
+
+    @staticmethod
+    def _write_json_atomically(path: Path, content: Dict) -> None:
+        """Temp file + flush + fsync + os.replace, plus a best-effort parent-dir fsync. Raises on any
+        IO failure, and leaves the file that was there as it is then."""
+        fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(state, f, indent=2, sort_keys=True)
+                json.dump(content, f, indent=2, sort_keys=True)
                 # Flush + fsync BEFORE the atomic replace: without it, a host power loss can
                 # leave a torn/zero-length state file, and the quarantine path would then
                 # re-initialize from the current wallet -- silently resetting seed_value_quote
                 # and the ledger baseline.
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, str(self.state_path))
+            os.replace(tmp_path, str(path))
             # Also fsync the parent directory so the rename itself is durable (POSIX). On
             # platforms where directories cannot be opened/fsynced (e.g. Windows), this is a
             # silent no-op -- the file-content fsync above is the load-bearing part.
             try:
-                dir_fd = os.open(str(self.state_path.parent), os.O_RDONLY)
+                dir_fd = os.open(str(path.parent), os.O_RDONLY)
                 try:
                     os.fsync(dir_fd)
                 finally:
@@ -4629,12 +4650,12 @@ class RangeInventoryLadderController(ControllerBase):
     def _orders_left_open(self, progress: Any) -> List[Dict[str, Any]]:
         """The orders that the stop of the bot could not resolve, each with what `progress` (see
         booked_fill_progress) has of its executor. An order that an earlier stop has left open is still
-        one of them as long as the connector follows it. `progress` has its executor only if the order
+        one of them until something shows how it has ended. `progress` has its executor only if the order
         has filled since."""
         progress = progress if isinstance(progress, dict) else {}
         orders = list(self.unresolved_orders)
         orders.extend(self._with_new_fills(entry) for entry in self._earlier_orders.values()
-                      if self._is_still_tracked(entry["order_id"]))
+                      if self._can_still_be_open(entry["order_id"]))
         left_open = []
         for order in orders:
             booked = progress.get(order["executor_id"]) or {}
@@ -4642,10 +4663,34 @@ class RangeInventoryLadderController(ControllerBase):
                                           for key in ("base", "quote", "fees")}})
         return left_open
 
-    def _is_still_tracked(self, order_id: str) -> bool:
-        """Whether the connector still follows an order from before this run: it takes over the open and
-        the lost ones when it starts. If the connector cannot say so, nobody has resolved the order."""
-        return self._order_tracker is None or order_id in self._order_tracker.all_updatable_orders
+    def _can_still_be_open(self, order_id: str) -> bool:
+        """Whether nobody has resolved an order from before this run. The connector takes over the open and
+        the lost ones when it starts, and lets go of an order when it has ended. If the connector cannot say
+        which orders it follows, or never had this one, only the database can show that it has ended."""
+        if self._order_tracker is None or order_id in self._order_tracker.all_updatable_orders:
+            return True
+        return order_id not in self._earlier_in_flight_orders and not self._has_recorded_end(order_id)
+
+    def _has_recorded_end(self, order_id: str) -> bool:
+        """Whether the database says how the order has ended. If it cannot be read, nobody knows that."""
+        if order_id in self._recorded_ends:
+            return True
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        try:
+            end = MarketsRecorder._shared_instance.get_recorded_end(order_id)
+        except Exception:  # there is no recorder, or its database does not answer
+            self.logger().debug(f"{self.config.id}: the end of order {order_id} cannot be looked up", exc_info=True)
+            return False
+        if end is None:
+            return False
+        self._recorded_ends.add(order_id)
+        self.logger().warning(
+            f"{self.config.id}: order {order_id} could still be open when the bot was stopped last. The connector "
+            f"does not know it, and by the database it has ended ({end}), so it is not named any more. If it has "
+            f"filled after that stop, the ledger does not have it, and the trade is in the database only."
+        )
+        return True
 
     def _executors_of_earlier_orders(self, progress: Dict[str, Dict[str, str]]) -> List[SimpleNamespace]:
         """The orders of an earlier run that have filled since it ended, each in the form of the executor

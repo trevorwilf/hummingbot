@@ -4,7 +4,16 @@ import argparse
 import asyncio
 import logging
 import os
+import signal
+import sys
+import threading
+import time
 from typing import Coroutine, List
+
+if __name__ == "__main__":
+    # As the first process of a container, the bot would ignore SIGTERM without a handler, and start to trade after it.
+    # The imports below take some seconds. Until the application listens for the signal there is nothing to shut down.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
 import path_util  # noqa: F401
 
@@ -24,6 +33,9 @@ from hummingbot.client.ui.style import load_style
 from hummingbot.core.event.events import HummingbotUIEvent
 from hummingbot.core.management.console import start_management_console
 from hummingbot.core.utils.async_utils import safe_gather
+
+# How long the process waits for its threads after the event loop has ended, in seconds
+PROCESS_END_TIMEOUT = 3.0
 
 
 def _parse_bool(value):
@@ -78,6 +90,7 @@ async def quick_start(args: argparse.Namespace, secrets_manager: BaseSecretsMana
                                      headless=args.headless, mqtt_autostart=args.headless)
     if hb is None:
         return
+    hb.listen_for_stop_signal()  # in headless mode the strategy starts before the application runs
 
     # Load and start strategy if provided
     if args.v2_conf is not None or args.config_file_name is not None:
@@ -87,14 +100,29 @@ async def quick_start(args: argparse.Namespace, secrets_manager: BaseSecretsMana
             v2_conf=args.v2_conf,
             headless=bool(args.headless),
         )
-        if not success:
+        # A signal ends a start that still waits. That is no failure: the application waits for the shutdown and ends.
+        if not success and not hb.stop_requested.is_set():
             logging.getLogger().error("Failed to load strategy. Exiting.")
             raise SystemExit(1)
 
-    await wait_for_gateway_ready(hb)
+    await wait_for_gateway_or_signal(hb)
 
     # Run the application
     await run_application(hb, args, client_config_map)
+
+
+async def wait_for_gateway_or_signal(hb: HummingbotApplication):
+    """The gateway can take minutes to be ready, and the bot must not wait for it any more once it has to stop."""
+    gateway = asyncio.ensure_future(wait_for_gateway_ready(hb))
+    signal_received = asyncio.ensure_future(hb.stop_requested.wait())
+    await asyncio.wait({gateway, signal_received}, return_when=asyncio.FIRST_COMPLETED)
+    signal_received.cancel()
+    if hb.stop_requested.is_set():
+        # The application waits for the shutdown. An error of the gateway at the same moment must not keep it from that.
+        gateway.cancel()
+        await asyncio.gather(gateway, return_exceptions=True)
+    else:
+        gateway.result()  # raises the error of a gateway that does not get ready
 
 
 async def run_application(hb: HummingbotApplication, args: argparse.Namespace, client_config_map):
@@ -124,7 +152,24 @@ async def run_application(hb: HummingbotApplication, args: argparse.Namespace, c
         await safe_gather(*tasks)
 
 
+def end_process_soon(exit_code: int):
+    """
+    At its end, Python waits for every thread that is not a daemon, and for the thread pools too. The thread of an MQTT
+    command waits for an answer of the event loop, and a name lookup waits for the network. After the end of the loop
+    the first never ends, and the second can take minutes. Docker would kill the bot then, and the stop would count as
+    failed, although everything is closed and recorded. So the process ends after some seconds without these threads.
+    """
+    def end_process():
+        time.sleep(PROCESS_END_TIMEOUT)
+        os._exit(exit_code)
+
+    threading.Thread(target=end_process, name="end-process", daemon=True).start()
+
+
 def main():
+    # The same as above, for whoever imports this. It has to come before the login, which can wait for a password.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
     args = CmdlineParser().parse_args()
 
     # Parse environment variables from Dockerfile.
@@ -158,7 +203,15 @@ def main():
         ev_loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
         asyncio.set_event_loop(ev_loop)
 
-    ev_loop.run_until_complete(quick_start(args, secrets_manager))
+    exit_code = 1
+    try:
+        ev_loop.run_until_complete(quick_start(args, secrets_manager))
+        exit_code = 0
+    except SystemExit as e:
+        exit_code = 1 if e.code else 0
+        raise
+    finally:
+        end_process_soon(exit_code)
 
 
 if __name__ == "__main__":

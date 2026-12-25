@@ -1,27 +1,53 @@
 import asyncio
+import os
 import time
 from decimal import Decimal
 from pathlib import Path
+from test.hummingbot.core.test_trading_core_stop import ConnectorThatSavesItsOrders, ConnectorWithRealUserStream
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 from pydantic import Field
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from hummingbot.client.config.client_config_map import ClientConfigMap
+from hummingbot.client.config.client_config_map import ClientConfigMap, MarketDataCollectionConfigMap
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from hummingbot.connector.connector_metrics_collector import DummyMetricsCollector, MetricsCollector
 from hummingbot.connector.exchange_base import ExchangeBase
+from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.clock import Clock
 from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import MarketDict
+from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.core.rate_oracle.sources.failover_rate_source import DEFAULT_FAILOVER_PRIORITY, FailoverRateSource
 from hummingbot.core.trading_core import StrategyType, TradingCore
 from hummingbot.exceptions import InvalidScriptModule
+from hummingbot.model.market_state import MarketState
+from hummingbot.model.sql_connection_manager import SQLConnectionManager, SQLConnectionType
 from hummingbot.model.trade_fill import TradeFill
 from hummingbot.strategy.strategy_base import StrategyBase
+from hummingbot.strategy.strategy_py_base import StrategyPyBase
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base, StrategyV2ConfigBase
+
+
+class ConnectorThatGoesOn(ConnectorWithRealUserStream):
+    """The recorder saves its orders and gives them back, as with a real connector."""
+    tracking_states = ConnectorThatSavesItsOrders.tracking_states
+    restore_tracking_states = ConnectorThatSavesItsOrders.restore_tracking_states
+
+
+class StrategyThatLooksAtItsOrders(StrategyPyBase):
+    """It notes the open orders that its connector knows at each tick."""
+
+    def __init__(self, connector, orders_at_each_tick):
+        super().__init__()
+        self.connector = connector
+        self.orders_at_each_tick = orders_at_each_tick
+
+    def tick(self, timestamp):
+        self.orders_at_each_tick.append(tuple(self.connector.in_flight_orders))
 
 
 class MockStrategy(StrategyBase):
@@ -831,6 +857,68 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
 
             # Verify metrics initialization was called for connector not in _metrics_collectors
             mock_init_metrics.assert_called_with(self.mock_connector, "binance")
+
+    def a_recorder_of_a_bot_that_goes_on(self, connector):
+        """The bot before has saved the open order of the connector. The database is a real one, in memory."""
+        with patch("hummingbot.model.sql_connection_manager.create_engine",
+                   return_value=create_engine("sqlite:///:memory:")):
+            database = SQLConnectionManager(self.client_config_adapter, SQLConnectionType.TRADE_FILLS, db_name="start")
+        self.addCleanup(database.engine.dispose)
+        with database.get_new_session() as session, session.begin():
+            session.add(MarketState(
+                config_file_path="first.yml", market=connector.display_name, timestamp=1,
+                saved_state=connector.tracking_states))
+        connector.tracker._in_flight_orders.clear()
+        shared_instance = patch.object(MarketsRecorder, "_shared_instance", None)
+        shared_instance.start()
+        self.addCleanup(shared_instance.stop)
+        with patch.dict(os.environ, RESUMED_FROM_SCRIPT_CONFIG="first.yml"):
+            recorder = MarketsRecorder(
+                database, [connector], "second.yml", "a_strategy",
+                MarketDataCollectionConfigMap(market_data_collection_enabled=False))
+        recorder.start()
+        return recorder
+
+    async def test_no_strategy_trades_without_the_orders_that_it_takes_over(self):
+        """The database refuses to save them once. The clock, the connector and the recorder are real ones."""
+        self.client_config_adapter.tick_size = 0.1
+        self.trading_core._gateway_monitor = None
+        self.trading_core.LATE_FILLS_TIMEOUT = 0.1
+
+        for next_command in ("start", "stop"):
+            with self.subTest(next_command=next_command):
+                connector = ConnectorThatGoesOn(Mock())
+                self.trading_core.connector_manager.connectors["nonkyc"] = connector
+                self.trading_core.markets_recorder = self.a_recorder_of_a_bot_that_goes_on(connector)
+                orders_at_each_tick = []
+
+                async def make_the_strategy():
+                    self.trading_core.strategy = StrategyThatLooksAtItsOrders(connector, orders_at_each_tick)
+
+                with patch.object(self.trading_core, "detect_strategy_type", return_value=StrategyType.V2), \
+                        patch.object(self.trading_core, "_initialize_v2_strategy", make_the_strategy), \
+                        patch.object(self.trading_core, "_initialize_metrics_for_connector"), \
+                        patch("hummingbot.core.trading_core.RateOracle"), \
+                        patch("hummingbot.core.connector_manager.RateOracle"):
+                    with patch.object(Session, "commit", side_effect=OSError("the disk is full")):
+                        self.assertFalse(await self.trading_core.start_strategy("a_strategy", None, "second.yml"))
+                    await asyncio.sleep(0.4)
+                    self.assertEqual([], orders_at_each_tick)
+                    # It would report fills, and the recorder would save with them that it has no orders
+                    self.assertIs(NetworkStatus.STOPPED, connector.network_status)
+
+                    if next_command == "start":
+                        self.assertTrue(await self.trading_core.start_strategy("a_strategy", None, "second.yml"))
+                        for _ in range(100):
+                            if orders_at_each_tick:
+                                break
+                            await asyncio.sleep(0.05)
+                        self.assertEqual({("OID1",)}, set(orders_at_each_tick))
+
+                    self.assertTrue(
+                        await self.trading_core.shutdown(skip_order_cancellation=True),
+                        self.trading_core.stop_record.error_texts)
+                self.assertEqual({}, self.trading_core.connectors)
 
     async def test_shutdown_with_metrics_collectors_cleanup(self):
         """Test shutdown with metrics collectors cleanup"""

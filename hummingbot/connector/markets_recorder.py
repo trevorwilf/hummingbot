@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import pandas as pd
 from pydantic import ValidationError
+from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
 
@@ -132,9 +133,12 @@ class MarketsRecorder:
         self._lifecycle_writer: Optional[LifecycleWriter] = None
         # What could not be written about an order, by what it is: the event, and the call that writes it
         self._missed_records: Dict[str, Tuple[Any, Callable[[], None]]] = {}
+        # The script config of the bot that this one goes on from, or None. See restore_market_states.
+        resumed_from = os.environ.get("RESUMED_FROM_SCRIPT_CONFIG")
+        self._resumed_from: Optional[str] = resumed_from if resumed_from not in ("", config_file_path) else None
         # Internal collection of trade fills in connector will be used for remote/local history reconciliation
         for market in self._markets:
-            trade_fills = self.get_trades_for_config(self._config_file_path, 2000)
+            trade_fills = self._trades_to_hand_back(market)
             market.add_trade_fills_from_market_recorder({TradeFillOrderDetails(tf.market,
                                                                                tf.exchange_trade_id,
                                                                                tf.symbol) for tf in trade_fills})
@@ -291,7 +295,7 @@ class MarketsRecorder:
             self._markets.append(market)
 
             # Add trade fills from recorder
-            trade_fills = self.get_trades_for_config(self._config_file_path, 2000)
+            trade_fills = self._trades_to_hand_back(market)
             market.add_trade_fills_from_market_recorder({TradeFillOrderDetails(tf.market,
                                                                                tf.exchange_trade_id,
                                                                                tf.symbol) for tf in trade_fills
@@ -490,14 +494,19 @@ class MarketsRecorder:
         """
         Returns the client order ID of each exchange order ID that a fill can still arrive for. A connector records a
         fill that it has missed only if it knows the order. These are the orders that changed last, because an old order
-        can have been cancelled a moment ago, and the orders that have not ended, however long ago they changed.
+        can have been cancelled a moment ago, and the orders that have not ended, however long ago they changed. A bot
+        that goes on from another one also gets the orders of that one, and those that it has taken over.
         """
         ended = [event.name for event in self._LIFECYCLE_EVENT_MAP]
         order_ids: Dict[str, str] = {}
         with self._sql_manager.get_new_session() as session:
+            is_ours = Order.config_file_path == self._config_file_path
+            if self._resumed_from is not None:
+                is_ours = or_(is_ours, Order.config_file_path == self._resumed_from,
+                              Order.id.in_(self._saved_order_ids(market, session)))
             changed_last: Query = (session
                                    .query(Order.exchange_order_id, Order.id)
-                                   .filter(Order.config_file_path == self._config_file_path,
+                                   .filter(is_ours,
                                            Order.market == market.display_name,
                                            Order.exchange_order_id.isnot(None),
                                            Order.exchange_order_id != self._UNKNOWN_EXCHANGE_ORDER_ID)
@@ -506,6 +515,30 @@ class MarketsRecorder:
                 for exchange_order_id, order_id in query.limit(number_of_rows).all():
                     order_ids.setdefault(exchange_order_id, order_id)
         return order_ids
+
+    def get_recorded_end(self, order_id: str) -> Optional[str]:
+        """
+        Returns the event that has ended an order, or None if none is recorded. A failure does not count: a connector
+        also gives up an order as failed that the exchange did not find for a while, and that one can still be open.
+        """
+        ends = {event.name for event in self._LIFECYCLE_EVENT_MAP} - {MarketEvent.OrderFailure.name}
+        with self._sql_manager.get_new_session() as session:
+            last_status = session.query(Order.last_status).filter(Order.id == order_id).scalar()
+        return last_status if last_status in ends else None
+
+    def _trades_to_hand_back(self, market: ConnectorBase) -> List[TradeFill]:
+        """Returns the trades that a connector must not report again: the newest ones of the bot, and if it goes on from
+        another one, the newest ones of that one and all of the orders that it has taken over."""
+        trades = self.get_trades_for_config(self._config_file_path, 2000)
+        if self._resumed_from is not None:
+            trades += self.get_trades_for_config(self._resumed_from, 2000)
+            with self._sql_manager.get_new_session() as session:
+                trades += (session
+                           .query(TradeFill)
+                           .filter(TradeFill.market == market.display_name,
+                                   TradeFill.order_id.in_(self._saved_order_ids(market, session)))
+                           .all())
+        return trades
 
     def get_trades_for_config(self, config_file_path: str, number_of_rows: Optional[int] = None) -> List[TradeFill]:
         with self._sql_manager.get_new_session() as session:
@@ -577,11 +610,43 @@ class MarketsRecorder:
             return None
 
     def restore_market_states(self, config_file_path: str, market: ConnectorBase):
+        """
+        Gives a connector the orders back that were saved for it. If nothing is saved under the name of this bot, and
+        RESUMED_FROM_SCRIPT_CONFIG names the bot that it goes on from, the connector takes over the orders of that one.
+        """
         with self._sql_manager.get_new_session() as session:
             market_states: Optional[MarketState] = self.get_market_states(config_file_path, market, session=session)
+            if market_states is None and self._resumed_from is not None:
+                market_states = self._take_over_market_states(config_file_path, market, session)
 
             if market_states is not None:
                 market.restore_tracking_states(market_states.saved_state)
+
+    def _take_over_market_states(
+            self, config_file_path: str, market: ConnectorBase, session: Session) -> Optional[MarketState]:
+        """Saves what the bot before has saved under the name of this one too, so that a restart finds it there. The row
+        of the bot before stays as it is."""
+        earlier_states = self.get_market_states(self._resumed_from, market, session=session)
+        if earlier_states is None:
+            self.logger().warning(
+                f"This bot goes on from {self._resumed_from}, but nothing is saved under that name for "
+                f"{market.display_name}. If that bot has left orders open there, this one does not know them.")
+            return None
+        market_states = MarketState(config_file_path=config_file_path,
+                                    market=market.display_name,
+                                    timestamp=self.db_timestamp,
+                                    saved_state=earlier_states.saved_state)
+        session.add(market_states)
+        session.commit()
+        self.logger().info(f"The orders that {self._resumed_from} has saved for {market.display_name} are taken over.")
+        return market_states
+
+    def _saved_order_ids(self, market: ConnectorBase, session: Session) -> List[str]:
+        """The orders that are saved for a connector, or that it will take over. An order keeps the name of the bot that
+        has placed it, and the bot before can have taken it over itself."""
+        market_states = (self.get_market_states(self._config_file_path, market, session=session)
+                         or self.get_market_states(self._resumed_from, market, session=session))
+        return list(market_states.saved_state or {}) if market_states is not None else []
 
     def get_market_states(self,
                           config_file_path: str,

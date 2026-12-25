@@ -167,6 +167,76 @@ class TestStateOwnerMarker(_Harness):
         ctrl._save_state()
         self.assertEqual([], self._events(ctrl, "range_ladder_state_file_contention"))
 
+    def _marker_cannot_be_put_in_its_place(self):
+        replace = os.replace
+
+        def replace_all_but_the_marker(source, target, **kwargs):
+            if str(target).endswith(".owner"):
+                raise OSError("the disk is full")
+            replace(source, target, **kwargs)
+
+        return patch("os.replace", replace_all_but_the_marker)
+
+    def _owner(self):
+        return json.loads(Path(f"{self.state_path}.owner").read_text(encoding="utf-8"))["controller_id"]
+
+    def test_marker_that_could_not_be_written_is_tried_again(self):
+        ctrl = self._build(cid="ctrl-a")
+        with self._marker_cannot_be_put_in_its_place(), self.assertLogs(ctrl.logger(), "WARNING") as logs:
+            self._saved(ctrl)
+            self._saved(ctrl)
+        self.assertEqual(1, len([line for line in logs.output if "the owner file of the state" in line]))
+        # The state was saved all the same, and the attempts have left nothing else behind.
+        self.assertEqual([self.state_path], list(self.state_path.parent.iterdir()))
+
+        self._saved(ctrl)
+        self.assertEqual("ctrl-a", self._owner())
+        self.assertEqual(
+            ["state.json", "state.json.owner"], sorted(path.name for path in self.state_path.parent.iterdir()))
+
+    def test_contention_is_reported_once_while_the_marker_is_tried_again(self):
+        self._saved(self._build(cid="ctrl-a"))
+        intruder = self._build(cid="ctrl-b")
+        with self._marker_cannot_be_put_in_its_place(), self.assertLogs(intruder.logger(), "WARNING") as logs:
+            self._saved(intruder)
+            self._saved(intruder)
+            self.assertEqual("ctrl-a", self._owner())  # a failed attempt does not damage the one that is there
+        self._saved(intruder)
+        self.assertEqual("ctrl-b", self._owner())
+        self.assertEqual(1, len([line for line in logs.output if "STATE FILE CONTENTION" in line]))
+        self.assertEqual(1, len(self._events(intruder, "range_ladder_state_file_contention")))
+
+    def test_marker_that_cannot_be_read_is_not_replaced(self):
+        """It may name another owner, and then the warning would never come."""
+        self._saved(self._build(cid="ctrl-a"))
+        intruder = self._build(cid="ctrl-b")
+        open_file = Path.open  # what every way to read a file through its path uses
+
+        def open_all_but_the_marker(path, *args, **kwargs):
+            if path.name.endswith(".owner"):
+                raise OSError("input/output error")
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(Path, "open", open_all_but_the_marker), \
+                self.assertLogs(intruder.logger(), "WARNING") as logs:
+            self._saved(intruder)
+            self._saved(intruder)
+        self.assertEqual(1, len([line for line in logs.output if "the owner file of the state" in line]))
+        self.assertEqual("ctrl-a", self._owner())
+        self.assertEqual([], self._events(intruder, "range_ladder_state_file_contention"))
+
+        self._saved(intruder)
+        self.assertEqual("ctrl-b", self._owner())
+        self.assertEqual(1, len(self._events(intruder, "range_ladder_state_file_contention")))
+
+    def test_marker_that_makes_no_sense_is_replaced(self):
+        for content in (b"", b"{", b"\xff\xfe", b"[]", b"null"):
+            with self.subTest(content=content):
+                Path(f"{self.state_path}.owner").write_bytes(content)
+                ctrl = self._saved(self._build(cid="ctrl-a"))
+                self.assertEqual("ctrl-a", self._owner())
+                self.assertEqual([], self._events(ctrl, "range_ladder_state_file_contention"))
+
     def test_live_run_started_includes_state_file_abs(self):
         ctrl = self._build(cid="ctrl-a")
         ctrl._state = {
