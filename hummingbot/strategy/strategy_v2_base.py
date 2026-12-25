@@ -18,6 +18,7 @@ from hummingbot.client.config.config_data_types import BaseClientModel
 from hummingbot.client.ui.interface_utils import format_df_for_printout
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.connector_base import ConnectorBase
+from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.utils import split_hb_trading_pair
 from hummingbot.core.clock import Clock
@@ -240,6 +241,8 @@ class StrategyV2Base(StrategyPyBase):
     controller_stop_timeout: float = 5.0
     # How many seconds a stop waits for the trades of orders that have just ended. The order tracker waits as long.
     late_fills_timeout: float = 5.0
+    # How many seconds pass between a cancellation that ended without success and the next one of the same order
+    cancel_retry_pause: float = 2.0
     config_update_interval: int = 10
 
     @classmethod
@@ -337,6 +340,9 @@ class StrategyV2Base(StrategyPyBase):
         self._booked_reports: Dict[str, Tuple[List[ExecutorInfo], List[Dict[str, Any]], List[str], Any]] = {}
         self.mqtt_enabled = False
         self._pub: Optional[ETopicPublisher] = None
+        # The last cancellation of each order while it is under way, and when it ended if that was without success
+        self._cancel_requests: Dict[str, asyncio.Future] = {}
+        self._failed_cancels: Dict[str, float] = {}
 
         self.actions_queue = asyncio.Queue()
         self.listen_to_executor_actions_task: asyncio.Task = asyncio.create_task(self.listen_to_executor_actions())
@@ -737,14 +743,56 @@ class StrategyV2Base(StrategyPyBase):
                trading_pair: str,
                order_id: str):
         """
-        A wrapper function to cancel_order.
+        Cancels an order. While a cancellation of it is under way, no second one is sent.
+
+        The order tracker lets the next one through only after a minute, because cancel_order does not learn how the
+        last one ended. Here it is known for every connector that cancels like ExchangePyBase, so an executor that
+        asks again gets through after a short pause if the last one ended without success and the order is still open.
+        For the others, which for example only queue the request, everything goes through cancel_order.
 
         :param connector_name: The name of the connector
         :param trading_pair: The market trading pair
         :param order_id: The identifier assigned by the client of the order to be cancelled
         """
         market_pair = self._market_trading_pair_tuple(connector_name, trading_pair)
-        self.cancel_order(market_trading_pair_tuple=market_pair, order_id=order_id)
+        connector = market_pair.market
+        if any(getattr(getattr(connector, name, None), "__func__", None) is not getattr(ExchangePyBase, name)
+               for name in ("cancel", "_execute_cancel", "_execute_order_cancel")):
+            self.cancel_order(market_trading_pair_tuple=market_pair, order_id=order_id)
+            return
+
+        tracked_cancels = self.order_tracker.in_flight_cancels  # without the orders that have ended
+        self._failed_cancels = {key: ended for key, ended in self._failed_cancels.items() if key in tracked_cancels}
+        if order_id in self._failed_cancels:
+            # Not the time of the clock: at a stop the clock no longer runs for the strategy
+            if time.monotonic() - self._failed_cancels[order_id] < self.cancel_retry_pause:
+                return
+            del self._failed_cancels[order_id]
+            if order_id in connector.in_flight_orders:
+                del tracked_cancels[order_id]
+        # From here on the same as cancel_order and ExchangePyBase.cancel, except that the request is kept
+        if self.order_tracker.check_and_track_cancel(order_id):
+            self.log_with_clock(logging.INFO, f"({trading_pair}) Canceling the limit order {order_id}.")
+            misses = self._not_found_count(connector, order_id)
+            request = safe_ensure_future(connector._execute_cancel(trading_pair, order_id))
+            self._cancel_requests[order_id] = request
+            request.add_done_callback(lambda ended: self._did_end_cancel(connector, order_id, ended, misses))
+
+    def _did_end_cancel(self, connector: ExchangePyBase, order_id: str, request: asyncio.Future, misses: int):
+        """
+        Takes note of a cancellation that ended without success. One that found no such order on the exchange does not
+        count: the connector gives the order up after a few of these, so they stay a minute apart.
+        """
+        if self._cancel_requests.get(order_id) is not request:
+            return
+        del self._cancel_requests[order_id]
+        if (not request.cancelled() and request.exception() is None and request.result() is None
+                and self._not_found_count(connector, order_id) <= misses):
+            self._failed_cancels[order_id] = time.monotonic()
+
+    @staticmethod
+    def _not_found_count(connector: ExchangePyBase, order_id: str) -> int:
+        return connector._order_tracker._order_not_found_records.get(order_id, 0)
 
     def get_active_orders(self, connector_name: str) -> List[LimitOrder]:
         """
