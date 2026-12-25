@@ -5,6 +5,7 @@ import os
 import shutil
 import tempfile
 import time
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
@@ -1814,8 +1815,15 @@ class RangeInventoryLadderController(ControllerBase):
         self._earlier_orders: Dict[str, Dict[str, Any]] = {}
         self._earlier_in_flight_orders: Dict[str, Any] = {}
         self._order_tracker = None  # of the connector
+        # Those that the connector does not know, as the database has them, and whether its amounts are exact.
+        self._recorded_orders: Dict[str, InFlightOrder] = {}
+        self._are_records_exact = False
+        # Those that could not be read from the database, by order ID, with the reason (see _find_recorded_order).
+        self._unread_orders: Dict[str, str] = {}
         # Those that the connector does not know, but that have ended by the database (see _has_recorded_end).
         self._recorded_ends: Set[str] = set()
+        # The state in memory names orders of a run that was killed, and the file does not have them yet.
+        self._has_unsaved_entries = False
         # The connector reports their fills to this. It has only a weak reference (see stop_awaiting_late_fills).
         self._earlier_fill_forwarder = SourceInfoEventForwarder(self._did_fill_earlier_order)
         self._earlier_fill_source = None  # the connector, as long as it does so
@@ -2866,19 +2874,172 @@ class RangeInventoryLadderController(ControllerBase):
         )
         self._take_over_orders_left_open()
         self._report_orders_left_open()
+        self._take_over_orders_of_a_killed_run()
 
     def _report_orders_left_open(self) -> None:
-        """Name the orders that the last stop of the bot could not resolve, with what was booked of
-        them. The state keeps them until the bot stops again. Nothing is booked or queried here."""
+        """Name the orders that an earlier run could not resolve, with what was booked of them. The state
+        keeps them until the bot stops again. Nothing is booked or queried here."""
         orders = self._state.get("unresolved_orders")
         if not orders:
             return
         self.logger().warning(
-            f"{self.config.id}: these orders could still be open when the bot was stopped last. What they "
+            f"{self.config.id}: these orders could still be open when an earlier run of the bot ended. What they "
             f"have filled after that is not in the ledger. It is booked when the bot stops, as far as the "
-            f"connector still follows the orders: {orders!r}"
+            f"connector or the database has it: {orders!r}"
         )
         self._emit_structured("range_ladder_orders_left_open", orders=orders)
+
+    def _take_over_orders_of_a_killed_run(self) -> None:
+        """A run that was killed leaves orders that no stop has put into the state. The connector takes them over all
+        the same. Those that are ours get an entry like the ones of a stop, so that the next stop books what they have
+        filled. They are ours if their row in the database names this ladder and an executor that this run does not
+        have. An order whose creation was not answered yet has no row, but it gets one with the names that it has itself
+        (see get_origin_of_order). This has to see the state as that run has left it: the first booking pass drops the
+        progress of its executors, and writes the entries in the same commit."""
+        if not self._state.get("initialized"):
+            return  # there is no ledger yet, and it will be made from the wallet
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        self._find_order_tracker()
+        own_executors = [executor.id for executor in self.executors_info]
+        set_aside = [entry.get("order_id") for entry in self._state.get("unreadable_orders") or []
+                     if isinstance(entry, dict)]
+        entries, unattributed = [], []
+        for order_id, order in self._earlier_in_flight_orders.items():
+            if (order.trading_pair != self.config.trading_pair or order_id in self._earlier_orders
+                    or order_id in set_aside):
+                continue
+            try:
+                origin = MarketsRecorder._shared_instance.get_origin_of_order(order)
+            except Exception:  # there is no recorder, or its database does not answer
+                self.logger().error(
+                    f"{self.config.id}: it cannot be looked up whose order {order_id} is", exc_info=True)
+                origin = None
+            if origin is None or origin.controller_id is None or origin.executor_id is None:
+                if order.controller_id in (None, self.config.id):
+                    unattributed.append(order_id)
+            elif origin.controller_id == self.config.id and origin.executor_id not in own_executors:
+                entries.append(self._entry_of_order(order, origin))
+                self._earlier_orders[order_id] = entries[-1]
+        if unattributed:
+            self.logger().warning(
+                f"{self.config.id}: the connector has taken over these orders on {self.config.trading_pair} from an "
+                f"earlier run, and the database does not say which controller has placed them. If they are of this "
+                f"ladder, what they have filled since is not in the ledger, and it will not be booked: {unattributed!r}"
+            )
+        if entries:
+            self._state = {**self._state, "unresolved_orders": list(self._earlier_orders.values())}
+            self._has_unsaved_entries = True
+            self.logger().warning(
+                f"{self.config.id}: an earlier run has ended without a stop and has left these orders. What they have "
+                f"filled, and the ledger does not have, is booked when the bot stops. An order without a list of "
+                f"trades is only named, because it cannot be told how much of it is in the ledger: {entries!r}"
+            )
+        if entries or unattributed:
+            self._emit_structured(
+                "range_ladder_orders_of_a_killed_run", orders=entries, unattributed_order_ids=unattributed)
+
+    def _entry_of_order(self, order: InFlightOrder, origin) -> Dict[str, Any]:
+        """What a stop would have written of an order of a run that was killed (see OrderOrigin). If it cannot be
+        told which of its trades the ledger has, there are no trade_ids, as in an entry of an earlier fund, and
+        is_booking_unknown says why. can_lack_trades is about the whole executor (see _can_lack_trades). A build that
+        does not know these names reads the entry all the same."""
+        booked = (self._state.get("booked_fill_progress") or {}).get(origin.executor_id)
+        trade_ids = self._trades_in_the_ledger(order, origin, booked)
+        fills = [fill for trade_id, fill in order.order_fills.items() if trade_ids is None or trade_id in trade_ids]
+        return {
+            "connector": self.config.connector_name,
+            "order_id": order.client_order_id,
+            "executor_id": origin.executor_id,
+            "filled_base": str(sum((fill.fill_base_amount for fill in fills), Decimal("0"))),
+            "filled_quote": str(sum((fill.fill_quote_amount for fill in fills), Decimal("0"))),
+            **({"is_booking_unknown": True} if trade_ids is None else {"trade_ids": trade_ids}),
+            **({"can_lack_trades": True} if self._can_lack_trades(origin, booked, trade_ids) else {}),
+            **{f"booked_{key}": str((booked or {}).get(key, "0")) for key in ("base", "quote", "fees")},
+        }
+
+    def _has_another_entry(self, executor_id: str) -> bool:
+        return any(entry["executor_id"] == executor_id for entry in self._earlier_orders.values())
+
+    def _can_lack_trades(self, origin, booked: Optional[Dict[str, str]], trade_ids: Optional[List[str]]) -> bool:
+        """Whether the ledger can lack trades of the orders that the executor had before this one. The stop has to say
+        so even if this order itself never fills. That is so if its progress does not add up. It is also so if nothing
+        was booked of the executor, but the database has trades of those orders. An executor that was archived had all
+        of its trades booked before that, so nothing is wrong if only its progress is gone."""
+        if booked is None:
+            return trade_ids is not None and bool(origin.other_fills)
+        return trade_ids is None and not self._has_another_entry(origin.executor_id)
+
+    def _trades_in_the_ledger(self, order: InFlightOrder, origin,
+                              booked: Optional[Dict[str, str]]) -> Optional[List[str]]:
+        """Which trades of an order of a run that was killed are booked, or None if that cannot be told. `booked` is
+        the progress of its executor: the sum of the trades that were booked, in the order in which they came. So the
+        ledger has the first trades of the order that add up to it, and the sum has to come out even.
+
+        If the executor had other orders before, the progress need not be a sum of trades: while the bot runs, it is
+        the largest amount that any of the orders had, in base, in quote and in fees, each for itself. Then all three
+        have to come out even together with the trades of those orders, which only the database has.
+
+        All of these numbers are exact, so even means equal. A difference that is small beside the whole can be a
+        trade."""
+        if self._has_another_entry(origin.executor_id):
+            return None  # the final booking adds the fills of one order to the progress of an executor
+        if booked is None:
+            # Either nothing was booked, or the progress was dropped: that of an executor that was archived, and that
+            # of all executors by a later run. A later run can also have made a new fund from the wallet.
+            has_traded = bool(origin.other_fills) or any(
+                trade_id not in origin.later_trade_ids for trade_id in order.order_fills)
+            if (origin.is_executor_stored and has_traded) or not self._is_state_older_than(origin.next_run_started):
+                return None
+            return []
+        if origin.other_fills and not self._has_exact_records():
+            return None  # what the columns cut off can be a whole step of this market
+        booked_base, booked_quote, booked_fees = (self._d(booked.get(key)) for key in ("base", "quote", "fees"))
+        base = sum((amount for amount, _, _ in origin.other_fills), Decimal("0"))
+        quote = sum((amount for _, amount, _ in origin.other_fills), Decimal("0"))
+        trade_ids = []
+        for trade_id, fill in order.order_fills.items():
+            if base >= booked_base:
+                break
+            if trade_id in origin.later_trade_ids:
+                return None
+            trade_ids.append(trade_id)
+            base += fill.fill_base_amount
+            quote += fill.fill_quote_amount
+        if base != booked_base or quote != booked_quote:
+            return None
+        if origin.other_fills:
+            fees = [fee for _, _, fee in origin.other_fills]
+            fees.extend(order.order_fills[trade_id].fee for trade_id in trade_ids)
+            if self._sum_of_charges(fees, order.quote_asset) != booked_fees:
+                return None
+        return trade_ids
+
+    @staticmethod
+    def _sum_of_charges(fees, asset: str) -> Optional[Decimal]:
+        """What the exchange has charged in this asset, or None if a fee cannot be read or is not a plain amount of it.
+        Such a fee was converted when the ladder booked it, and nobody can tell afterwards at which rate."""
+        total = Decimal("0")
+        for fee in fees:
+            if fee is None or fee.percent != 0:
+                return None
+            for charge in fee.flat_fees:
+                if charge.token == asset:
+                    total += charge.amount
+                elif charge.amount != 0:
+                    return None
+        return total
+
+    def _is_state_older_than(self, run_started: Optional[float]) -> bool:
+        """Whether the run that has written the state last began before the given one. Its owner file says so."""
+        if run_started is None:
+            return True
+        try:
+            marker = json.loads(Path(f"{self.state_path}.owner").read_text(encoding="utf-8"))
+            return float(marker["started_at"]) < run_started
+        except Exception:
+            self.logger().debug(f"{self.config.id}: the owner file of the state cannot be read", exc_info=True)
+            return False
 
     def _take_over_orders_left_open(self) -> None:
         """Keep the orders at hand that the state names. The entries stay as they are during this run: what
@@ -2939,8 +3100,12 @@ class RangeInventoryLadderController(ControllerBase):
         order = self._earlier_in_flight_orders.get(event.order_id)
         fill = order.order_fills.get(event.exchange_trade_id) if order is not None else None
         if fill is not None:
-            self.fee_of_earlier_fill(order, fill, to_quote=True)
-            self.fee_of_earlier_fill(order, fill, to_quote=False)
+            from hummingbot.strategy_v2.executors.executor_base import ExecutorBase  # it needs the strategy
+
+            for to_quote in (True, False):
+                key = (order.client_order_id, fill.trade_id, to_quote)
+                if key not in self._earlier_fees:
+                    self._earlier_fees[key] = ExecutorBase._convert_fee(order, fill, to_quote)
 
     def fee_of_earlier_fill(self, order: InFlightOrder, fill: TradeUpdate, to_quote: bool) -> Tuple[Decimal, bool]:
         """What is known of the fee in the quote or the base asset, and whether that is all of it, by the rule of
@@ -2948,10 +3113,35 @@ class RangeInventoryLadderController(ControllerBase):
         had no rate then stays unavailable."""
         key = (order.client_order_id, fill.trade_id, to_quote)
         if key not in self._earlier_fees:
-            from hummingbot.strategy_v2.executors.executor_base import ExecutorBase  # it needs the strategy
-
-            self._earlier_fees[key] = ExecutorBase._convert_fee(order, fill, to_quote)
+            self._earlier_fees[key] = self._fee_by_the_record(order, fill, to_quote)
         return self._earlier_fees[key]
+
+    def _fee_by_the_record(self, order: InFlightOrder, fill: TradeUpdate, to_quote: bool) -> Tuple[Decimal, bool]:
+        """The same for a fill that was reported before this ladder listened, for example in the run that was killed.
+        A charge in a third asset needs a rate, and only the recorder has converted it with the one of that moment. If
+        the recorder could not, or its record cannot be read, only the other charges are known."""
+        from hummingbot.strategy_v2.executors.executor_base import ExecutorBase  # it needs the strategy
+
+        charges = getattr(fill.fee, "flat_fees", None) or []
+        own_charges = [charge for charge in charges
+                       if charge.token in (order.base_asset, order.quote_asset) or charge.amount == 0]
+        if len(own_charges) == len(charges):
+            return ExecutorBase._convert_fee(order, fill, to_quote)
+        recorded_fee = self._recorded_fees(order.client_order_id).get(fill.trade_id)
+        if recorded_fee is not None and fill.fill_price > 0:
+            return recorded_fee if to_quote else recorded_fee / fill.fill_price, True
+        own_part = fill._replace(fee=replace(fill.fee, flat_fees=own_charges))
+        return ExecutorBase._convert_fee(order, own_part, to_quote)[0], False
+
+    def _recorded_fees(self, order_id: str) -> Dict[str, Optional[Decimal]]:
+        """The fees of an order in quote, as the recorder has converted them when it wrote its trades."""
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        try:
+            return MarketsRecorder._shared_instance.get_recorded_fees(order_id)
+        except Exception:  # there is no recorder, or its database does not answer
+            self.logger().debug(f"{self.config.id}: the fees of order {order_id} cannot be looked up", exc_info=True)
+            return {}
 
     def get_earlier_orders(self) -> List[Tuple[str, InFlightOrder]]:
         """A fund that was seeded again does not have what they fill (see _without_trade_ids), but their executors
@@ -2962,7 +3152,8 @@ class RangeInventoryLadderController(ControllerBase):
 
     def _find_earlier_orders(self) -> None:
         """Get the connector's own orders. They stay readable when the connector has let go of them, or is
-        gone itself at the end of a stop."""
+        gone itself at the end of a stop. An order that it does not know can have ended in a run that was killed
+        after that. The database has its trades, also one that the connector finds only now."""
         if self._earlier_orders:
             self._find_order_tracker()
         if self._order_tracker is None:
@@ -2972,18 +3163,82 @@ class RangeInventoryLadderController(ControllerBase):
                 order = self._order_tracker.all_fillable_orders.get(order_id)
                 if order is not None:
                     self._earlier_in_flight_orders[order_id] = order
+                else:
+                    self._find_recorded_order(order_id)
+
+    def _find_recorded_order(self, order_id: str) -> None:
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        try:
+            order = MarketsRecorder._shared_instance.get_recorded_order(order_id)
+        except Exception as e:  # there is no recorder, its database does not answer, or a record cannot be read
+            self.logger().debug(f"{self.config.id}: order {order_id} cannot be looked up", exc_info=True)
+            self._unread_orders[order_id] = repr(e)
+            return
+        self._unread_orders.pop(order_id, None)
+        if order is not None:
+            self._recorded_orders[order_id] = order
+
+    def _is_recorded_exactly(self, entry: Dict[str, Any], order: InFlightOrder) -> bool:
+        """The database has six decimals of a price and of an amount. An order can only be booked from there if no
+        price and no amount of its market has more, and if the trades that the entry names add up to what it says."""
+        known = sum((fill.fill_base_amount for trade_id, fill in order.order_fills.items()
+                     if trade_id in entry["trade_ids"]), Decimal("0"))
+        return known == self._d(entry["filled_base"]) and self._has_exact_records()
+
+    def _has_exact_records(self) -> bool:
+        """Whether no price and no amount of this market has more than the six decimals of the database."""
+        if not self._are_records_exact:
+            try:
+                connector = self.market_data_provider.get_connector(self.config.connector_name)
+                rule = connector.trading_rules[self.config.trading_pair]
+                self._are_records_exact = all(
+                    step > 0 and step % Decimal("0.000001") == 0
+                    for step in (rule.min_price_increment, rule.min_base_amount_increment))
+            except Exception:
+                self.logger().debug(f"{self.config.id}: the trading rule cannot be read", exc_info=True)
+        return self._are_records_exact
+
+    def _order_of(self, entry: Dict[str, Any]) -> Optional[InFlightOrder]:
+        order_id = entry["order_id"]
+        return self._earlier_in_flight_orders.get(order_id) or self._recorded_orders.get(order_id)
 
     def _new_fills(self, entry: Dict[str, Any]) -> Dict[str, Any]:
         """What an order of an earlier run has filled since that run ended, by trade ID. An entry without
-        trade IDs is only named (see _maybe_reseed_fund)."""
-        order = self._earlier_in_flight_orders.get(entry["order_id"])
+        trade IDs is only named (see _maybe_reseed_fund and _trades_in_the_ledger)."""
+        order = self._order_of(entry)
         known = entry.get("trade_ids")
         if order is None or known is None:
             return {}
-        return {trade_id: fill for trade_id, fill in order.order_fills.items() if trade_id not in known}
+        fills = {trade_id: fill for trade_id, fill in order.order_fills.items() if trade_id not in known}
+        is_from_database = entry["order_id"] not in self._earlier_in_flight_orders
+        if fills and is_from_database and not self._is_recorded_exactly(entry, order):
+            return {}
+        return fills
+
+    def _orders_that_cannot_be_booked(self) -> List[str]:
+        """The orders that have filled something of which it cannot be told whether the ledger has it, or how much
+        it was. Those of an earlier fund are not among them: it is known that the ledger does not have it. Those that
+        have ended, but whose trades cannot be read, are: nobody knows whether there is something to book."""
+        order_ids = []
+        for entry in self._earlier_orders.values():
+            order_id, order = entry["order_id"], self._order_of(entry)
+            if order is None:
+                if order_id in self._unread_orders and self._has_recorded_end(order_id):
+                    order_ids.append(order_id)
+                continue
+            if "trade_ids" not in entry and not entry.get("is_booking_unknown") or self._new_fills(entry):
+                continue
+            if any(trade_id not in entry.get("trade_ids", []) for trade_id in order.order_fills):
+                order_ids.append(order_id)
+        return order_ids
 
     def _with_new_fills(self, entry: Dict[str, Any]) -> Dict[str, Any]:
         """The entry with everything that the order is known to have filled by now."""
+        order = self._order_of(entry)
+        if order is not None and entry.get("is_booking_unknown"):
+            return {**entry, "filled_base": str(order.executed_amount_base),
+                    "filled_quote": str(order.executed_amount_quote)}
         fills = self._new_fills(entry)
         if not fills:
             return entry
@@ -4666,10 +4921,12 @@ class RangeInventoryLadderController(ControllerBase):
     def _can_still_be_open(self, order_id: str) -> bool:
         """Whether nobody has resolved an order from before this run. The connector takes over the open and
         the lost ones when it starts, and lets go of an order when it has ended. If the connector cannot say
-        which orders it follows, or never had this one, only the database can show that it has ended."""
+        which orders it follows, or never had this one, only the database can show that it has ended. If its trades
+        cannot be read there, the state has to go on naming it, because nothing else says that they are not booked."""
         if self._order_tracker is None or order_id in self._order_tracker.all_updatable_orders:
             return True
-        return order_id not in self._earlier_in_flight_orders and not self._has_recorded_end(order_id)
+        return order_id not in self._earlier_in_flight_orders and (
+            not self._has_recorded_end(order_id) or order_id in self._unread_orders)
 
     def _has_recorded_end(self, order_id: str) -> bool:
         """Whether the database says how the order has ended. If it cannot be read, nobody knows that."""
@@ -4685,10 +4942,17 @@ class RangeInventoryLadderController(ControllerBase):
         if end is None:
             return False
         self._recorded_ends.add(order_id)
+        if order_id in self._unread_orders:
+            self.logger().error(
+                f"{self.config.id}: order {order_id} could still be open when an earlier run of the bot ended. The "
+                f"connector does not know it, and by the database it has ended ({end}), but the trades that the "
+                f"database has of it cannot be read ({self._unread_orders[order_id]}). They are not booked, and the "
+                f"state goes on naming the order.")
+            return True
         self.logger().warning(
-            f"{self.config.id}: order {order_id} could still be open when the bot was stopped last. The connector "
-            f"does not know it, and by the database it has ended ({end}), so it is not named any more. If it has "
-            f"filled after that stop, the ledger does not have it, and the trade is in the database only."
+            f"{self.config.id}: order {order_id} could still be open when an earlier run of the bot ended. The "
+            f"connector does not know it, and by the database it has ended ({end}), so it is not named any more. The "
+            f"ledger gets the trades that the database has of it."
         )
         return True
 
@@ -4704,7 +4968,7 @@ class RangeInventoryLadderController(ControllerBase):
             if not fills:
                 continue
             executor_id, order_id = entry["executor_id"], entry["order_id"]
-            order = self._earlier_in_flight_orders[order_id]
+            order = self._order_of(entry)
             price = self._safe_order_decimal(order, "price") or Decimal("0")
             base = quote = fees = Decimal("0")
             is_fee_available = True
@@ -5091,7 +5355,7 @@ class RangeInventoryLadderController(ControllerBase):
         is_last_try = is_final and self._accounting_degraded
 
         if (changed or pruned_ids or reseed_priming or offset_dirty or uncommitted_lost
-                or is_left_open_new or is_fee_new or is_last_try):
+                or is_left_open_new or is_fee_new or is_last_try or self._has_unsaved_entries):
             # Keep the legacy cumulative marker unchanged for retirement of durable progress.
             # Only an observed, uncommitted delta establishes a quantifiable loss. Persist that
             # addition in the same commit as the prune so it survives restart exactly once.
@@ -5133,6 +5397,7 @@ class RangeInventoryLadderController(ControllerBase):
                     self._uncommitted_fill_actuals[eid] = dict(progress[eid])
                 return
             # The baseline (priming) or the booked deltas are now durable.
+            self._has_unsaved_entries = False
             self._used_cuts = cuts.used
             self._booked_earlier_trades.update(trade for executor in earlier_executors for trade in executor.trades)
             if reseed_priming:
@@ -5312,6 +5577,17 @@ class RangeInventoryLadderController(ControllerBase):
                     failures.append(load_failure)
             if self._state.get("initialized"):
                 self._book_and_save(is_final, failures)
+                not_booked = self._orders_that_cannot_be_booked() if is_final else []
+                if not_booked:
+                    failures.append(f"it cannot be told how much of these orders is in the ledger, so what they have "
+                                    f"filled is not booked: {', '.join(not_booked)}")
+                    self.logger().error(f"{self.config.id}: {failures[-1]}")
+                uneven = [order_id for order_id, entry in self._earlier_orders.items()
+                          if entry.get("can_lack_trades") and order_id not in not_booked] if is_final else []
+                if uneven:
+                    failures.append(f"the ledger can lack trades of the orders that the executors of these orders had "
+                                    f"before, because the sums do not come out even: {', '.join(uneven)}")
+                    self.logger().error(f"{self.config.id}: {failures[-1]}")
         except Exception as e:
             self.logger().error(
                 f"{self.config.id}: stop-path final booking pass failed", exc_info=True
@@ -5529,8 +5805,10 @@ class RangeInventoryLadderController(ControllerBase):
         bought. The state goes on naming the order, but the final booking does not book its fills."""
         if not self._earlier_orders:
             return {}
-        return {"unresolved_orders": [{key: value for key, value in entry.items() if key != "trade_ids"}
-                                      for entry in self._earlier_orders.values()]}
+        return {"unresolved_orders": [
+            {key: value for key, value in entry.items()
+             if key not in ("trade_ids", "is_booking_unknown", "can_lack_trades")}
+            for entry in self._earlier_orders.values()]}
 
     def _maybe_reseed_fund(self, reference_price: Decimal):
         """v13 Part C: guarded, one-shot managed-fund re-seed from the CURRENT wallet.

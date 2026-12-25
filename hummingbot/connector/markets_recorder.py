@@ -12,11 +12,11 @@ from dataclasses import replace
 from decimal import Decimal
 from functools import partial
 from shutil import move
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 
 import pandas as pd
 from pydantic import ValidationError
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
 
@@ -24,8 +24,8 @@ from hummingbot import data_path
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.utils import TradeFillOrderDetails
-from hummingbot.core.data_type.common import PriceType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder
+from hummingbot.core.data_type.common import OrderType, PriceType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.event.event_forwarder import SourceInfoEventForwarder
 from hummingbot.core.event.events import (
@@ -75,6 +75,23 @@ class _FeeRateSource:
 
     def __str__(self) -> str:
         return str(RateOracle.get_instance())
+
+
+class OrderOrigin(NamedTuple):
+    """Whose an order is by the database, and what a controller needs to tell how much of it is in its books."""
+    controller_id: Optional[str]
+    executor_id: Optional[str]
+    # The trades that the other orders of this executor had in the run that has placed them, each with its amount in base
+    # and in quote, and with its fee, or None if that cannot be read. The columns cut an amount and a price to six
+    # decimals. The fee has all of them.
+    other_fills: Tuple[Tuple[Decimal, Decimal, Optional[TradeFeeBase]], ...]
+    # The trades of this order that were recorded in a later run than that
+    later_trade_ids: Set[str]
+    # An executor is stored when it is archived, and when the bot stops. One whose run was killed is not.
+    is_executor_stored: bool
+    # When the first run after that of the order began, in seconds. None if this run is the first one after it, and 0 if
+    # the database does not say which run has placed the order.
+    next_run_started: Optional[float]
 
 
 class MarketsRecorder:
@@ -525,6 +542,91 @@ class MarketsRecorder:
         with self._sql_manager.get_new_session() as session:
             last_status = session.query(Order.last_status).filter(Order.id == order_id).scalar()
         return last_status if last_status in ends else None
+
+    def get_origin_of_order(self, order: InFlightOrder) -> Optional[OrderOrigin]:
+        """
+        Returns where an order comes from that a connector has taken over, or None if it has no row. A run can be killed
+        before the exchange has answered the creation of an order. That one gets its row when the exchange names it, with
+        the origin that the order itself has, so until then it is taken from there.
+        """
+        order_id = order.client_order_id
+        with self._sql_manager.get_new_session() as session:
+            record = session.get(Order, order_id)
+            if record is None and not order.is_pending_create:
+                return None
+            source = order if record is None else record
+            controller_id, executor_id = source.controller_id, source.executor_id
+            if controller_id is None or executor_id is None:
+                return OrderOrigin(controller_id, executor_id, (), set(), False, 0.0)
+            # The run that has placed it. The row has the one that has recorded the creation, and that can be a later one.
+            run_id = order.bot_run_id or source.bot_run_id
+            other_fills, later_trade_ids = [], set()
+            trades = session.query(
+                TradeFill.order_id, TradeFill.exchange_trade_id, TradeFill.amount, TradeFill.price,
+                TradeFill.trade_fee, TradeFill.bot_run_id
+            ).join(Order, TradeFill.order_id == Order.id).filter(Order.executor_id == executor_id)
+            for trade_order_id, trade_id, amount, price, fee, bot_run_id in trades:
+                # A trade without a run counts as one of the run that has placed the order
+                is_later = bot_run_id is not None and bot_run_id != run_id
+                if trade_order_id != order_id and not is_later:
+                    other_fills.append((amount, amount * price, self._read_fee(fee)))
+                elif trade_order_id == order_id and is_later:
+                    later_trade_ids.add(trade_id)
+            executor = session.query(Executors.id).filter(Executors.id == executor_id).first()
+            run = session.get(BotRun, run_id) if run_id is not None else None
+            next_run_started = 0.0
+            if run is not None:
+                known_runs = {run.id, self._bot_run_id} - {None}  # a NULL in the list would exclude every row
+                started_ts_ms = session.query(func.min(BotRun.started_ts_ms)).filter(
+                    BotRun.id.notin_(known_runs), BotRun.started_ts_ms >= run.started_ts_ms).scalar()
+                next_run_started = None if started_ts_ms is None else started_ts_ms / 1e3
+            return OrderOrigin(controller_id, executor_id, tuple(other_fills), later_trade_ids,
+                               executor is not None, next_run_started)
+
+    @staticmethod
+    def _read_fee(fee: Any) -> Optional[TradeFeeBase]:
+        """The fee in the row of a trade, or None if it cannot be read. The other trades can be used all the same."""
+        try:
+            return TradeFeeBase.from_json(fee)
+        except Exception:
+            return None
+
+    def get_recorded_fees(self, order_id: str) -> Dict[str, Optional[Decimal]]:
+        """Returns the fee in quote of each trade of an order, by trade ID, as it was converted when the trade was
+        reported. None if it was not available then."""
+        with self._sql_manager.get_new_session() as session:
+            trades = session.query(TradeFill.exchange_trade_id, TradeFill.trade_fee_in_quote).filter(
+                TradeFill.order_id == order_id)
+            return {trade_id: fee for trade_id, fee in trades}
+
+    def get_recorded_order(self, order_id: str) -> Optional[InFlightOrder]:
+        """
+        Returns an order with its trades from the database, for one that the connector does not know any more, or None if
+        it is not recorded. Its state is not set. The columns cut a price and an amount to six decimals.
+        """
+        with self._sql_manager.get_new_session() as session:
+            record = session.get(Order, order_id)
+            if record is None:
+                return None
+            fills = session.query(TradeFill).filter(
+                TradeFill.order_id == order_id).order_by(TradeFill.timestamp).all()
+            trade_type = record.trade_type or next((fill.trade_type for fill in fills), None)
+            if trade_type is None:  # the row of an older build, and nothing has filled
+                return None
+            order = InFlightOrder(
+                client_order_id=order_id, exchange_order_id=record.exchange_order_id, trading_pair=record.symbol,
+                order_type=OrderType[record.order_type], trade_type=TradeType[trade_type], amount=record.amount,
+                price=record.price, creation_timestamp=record.creation_timestamp / 1e3)
+            order.controller_id = record.controller_id
+            order.executor_id = record.executor_id
+            order.level_id = record.level_id
+            for fill in fills:
+                order.update_with_trade_update(TradeUpdate(
+                    trade_id=fill.exchange_trade_id, client_order_id=order_id, exchange_order_id=fill.exchange_order_id,
+                    trading_pair=fill.symbol, fill_timestamp=(fill.exchange_timestamp_ms or fill.timestamp) / 1e3,
+                    fill_price=fill.price, fill_base_amount=fill.amount, fill_quote_amount=fill.price * fill.amount,
+                    fee=TradeFeeBase.from_json(fill.trade_fee)))
+            return order
 
     def _trades_to_hand_back(self, market: ConnectorBase) -> List[TradeFill]:
         """Returns the trades that a connector must not report again: the newest ones of the bot, and if it goes on from
