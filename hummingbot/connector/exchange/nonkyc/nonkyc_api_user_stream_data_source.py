@@ -136,16 +136,16 @@ class NonkycAPIUserStreamDataSource(UserStreamTrackerDataSource):
                     # account (including the operator's manual ones). Feed it to the
                     # connector's read-only external-holds accounting — never adopt, track
                     # or cancel those orders. After a reconnect it also shows whether an order
-                    # of this bot has ended before the stream was subscribed again.
-                    snapshot = data.get("result")
-                    if isinstance(snapshot, list):
-                        try:
-                            await self._connector.process_subscription_snapshot(snapshot)
-                        except Exception:
-                            self.logger().debug(
-                                "Failed to use the open orders of the subscribeReports snapshot",
-                                exc_info=True,
-                            )
+                    # of this bot has ended before the stream was subscribed again. The connector
+                    # hears of every subscription, also of one without such a list: it allows no
+                    # new order before.
+                    try:
+                        await self._connector.process_subscription_snapshot(data.get("result"))
+                    except Exception:
+                        self.logger().warning(
+                            "Failed to use the open orders of the subscribeReports snapshot",
+                            exc_info=True,
+                        )
                     return
                 raise IOError("WebSocket closed before subscribeReports was acknowledged")
         except asyncio.TimeoutError:
@@ -236,7 +236,8 @@ class NonkycAPIUserStreamDataSource(UserStreamTrackerDataSource):
             # Reset balance WS confirmation state so the watchdog can
             # re-evaluate after reconnect
             self._connector._reset_balance_ws_state()
-            # Ask for the balances and the active orders at once. New orders are blocked until both are settled.
+            # Ask for the balances and the active orders at once. New orders are blocked until both are settled and the
+            # stream is subscribed again.
             self._connector._settle_after_reconnect()
         except Exception as e:
             self.logger().warning(f"Post-reconnect cleanup failed: {repr(e)}")

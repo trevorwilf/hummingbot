@@ -273,6 +273,10 @@ class NonkycExchange(ExchangePyBase):
         self._reconnect_number: int = 0
         self._balances_settled_after_reconnect: bool = True
         self._orders_reconciled_after_reconnect: bool = True
+        # Not set from an interruption of the user stream until it is subscribed again. New orders wait for that too.
+        self._stream_subscribed: asyncio.Event = asyncio.Event()
+        self._stream_subscribed.set()
+        self._last_subscription_error: float = 0.0  # when the log had the last error about a missing subscription
         self._balance_requests_before_reconnect: int = 0
         self._settling_task: Optional[asyncio.Task] = None
         self._settling_problems: Dict[str, str] = {}  # why the last attempt has failed, for the balances and the orders
@@ -342,42 +346,53 @@ class NonkycExchange(ExchangePyBase):
     def _settle_after_reconnect(self):
         """
         To be called when the user stream was interrupted. Messages can be missing from then on, so the balances and the
-        orders are asked for. New orders stay blocked until both are settled, however long that takes. Cancelling is not
-        blocked.
+        orders are asked for. New orders stay blocked until both are settled and the stream is subscribed again, however
+        long that takes. Cancelling is not blocked.
 
         Every interruption starts both parts over, because nobody knows what was missed since the one before. Without a
         connection the stream reports one every few seconds. The pause between failed attempts goes on growing then.
         process_subscription_snapshot starts them over too, if something has happened before the new subscription.
         """
-        was_settled = self._is_settled_after_reconnect
+        were_both_settled = self._are_balances_and_orders_settled
         self._reconnect_number += 1
         self._balance_requests_before_reconnect = self._balance_requests
         self._balances_settled_after_reconnect = False
         self._orders_reconciled_after_reconnect = False
+        self._stream_subscribed.clear()
         self._enter_balance_settling()
-        if was_settled or self._settling_task is None or self._settling_task.done():
+        if were_both_settled or self._settling_task is None or self._settling_task.done():
             self._start_settling()
 
     @property
-    def _is_settled_after_reconnect(self) -> bool:
+    def _are_balances_and_orders_settled(self) -> bool:
         return self._balances_settled_after_reconnect and self._orders_reconciled_after_reconnect
+
+    @property
+    def _is_settled_after_reconnect(self) -> bool:
+        """Before the new subscription an order can end after it was asked for, and no message tells it. So the answers
+        alone are not enough."""
+        return self._are_balances_and_orders_settled and self._stream_subscribed.is_set()
 
     def _start_settling(self):
         self._stop_settling()
         if not self._is_network_stopped:  # otherwise start_network does it
-            self._settling_task = safe_ensure_future(self._settle_until_both_are_known())
+            self._settling_task = safe_ensure_future(self._settle_until_all_is_known())
 
     def _stop_settling(self):
         if self._settling_task is not None:
             self._settling_task.cancel()
             self._settling_task = None
 
-    async def _settle_until_both_are_known(self):
+    async def _settle_until_all_is_known(self):
         """Asks for the balances and the orders until both are settled for the last reconnect. Only the part that is
-        missing is asked for again."""
+        missing is asked for again. Then it waits for the new subscription of the stream and sends nothing: the data
+        source of the stream connects again by itself."""
         pause = self._SETTLE_FIRST_PAUSE
         may_go_on_at_once = True
         while not self._is_settled_after_reconnect:
+            if self._are_balances_and_orders_settled:
+                await self._wait_for_the_subscription()
+                continue
             reconnect = self._reconnect_number
             self._settling_problems = {}
             attempts = []
@@ -386,26 +401,41 @@ class NonkycExchange(ExchangePyBase):
             if not self._orders_reconciled_after_reconnect:
                 attempts.append(self._reconcile_active_orders_after_reconnect())
             await safe_gather(*attempts)
-            if self._is_settled_after_reconnect:
-                return
+            if self._are_balances_and_orders_settled:
+                continue
             if may_go_on_at_once and not self._settling_problems and reconnect != self._reconnect_number:
                 # Nothing has failed, but the stream was interrupted again meanwhile. Only the first time: a stream that
                 # is interrupted during every attempt gets the pauses and the error below like any other failure.
                 may_go_on_at_once = False
                 continue
-            elapsed = time.time() - self._balance_settle_start
-            if elapsed >= self._SETTLE_ERROR_AFTER:
-                missing_parts = [part for part, is_settled in (
-                    ("balances", self._balances_settled_after_reconnect),
-                    ("orders", self._orders_reconciled_after_reconnect)) if not is_settled]
-                no_answer = "there is no usable answer from after the last interruption"
-                problems = "; ".join(
-                    f"{part}: {self._settling_problems.get(part, no_answer)}" for part in missing_parts)
-                self.logger().error(
-                    f"No new order has been allowed for {elapsed:.0f} seconds. The user stream was interrupted, and it "
-                    f"is still not known what was missed ({problems}). The next attempt is in {pause:.0f} seconds.")
+            if time.time() - self._balance_settle_start >= self._SETTLE_ERROR_AFTER:
+                self._report_long_settling(f"The next attempt is in {pause:.0f} seconds.")
             await self._sleep(pause)
             pause = min(2 * pause, self._SETTLE_MAX_PAUSE)
+
+    async def _wait_for_the_subscription(self):
+        """Returns once the stream is subscribed, or once the log has the error that this takes long. Every failed
+        connection starts this anew, so the time of the last error is kept outside."""
+        next_error = max(self._balance_settle_start + self._SETTLE_ERROR_AFTER,
+                         self._last_subscription_error + self._SETTLE_MAX_PAUSE)
+        try:
+            async with timeout(max(next_error - time.time(), 0)):
+                await self._stream_subscribed.wait()
+        except asyncio.TimeoutError:
+            if not self._stream_subscribed.is_set():
+                self._last_subscription_error = time.time()
+                self._report_long_settling("The stream connects again by itself.")
+
+    def _report_long_settling(self, what_is_next: str):
+        no_answer = "there is no usable answer from after the last interruption"
+        problems = [f"{part}: {self._settling_problems.get(part, no_answer)}" for part, is_settled in (
+            ("balances", self._balances_settled_after_reconnect),
+            ("orders", self._orders_reconciled_after_reconnect)) if not is_settled]
+        if not self._stream_subscribed.is_set():
+            problems.append("user stream: it is not subscribed again")
+        self.logger().error(
+            f"No new order has been allowed for {time.time() - self._balance_settle_start:.0f} seconds. The user stream "
+            f"was interrupted, and it is still not known what was missed ({'; '.join(problems)}). {what_is_next}")
 
     async def _refresh_balances_after_reconnect(self):
         """One attempt to settle the balances. _update_balances says whether its answer can be used for that."""
@@ -453,11 +483,12 @@ class NonkycExchange(ExchangePyBase):
                     "Balance settling: REST snapshot is still incomplete; keeping order creation paused"
                 )
                 return
-            # Wait for both balances AND active orders reconciliation
+            # Wait for both balances AND active orders reconciliation, and for the new subscription
             if not self._is_settled_after_reconnect:
                 self.logger().debug(
                     f"Balance settling: balances refreshed: {self._balances_settled_after_reconnect}, orders "
-                    f"reconciled: {self._orders_reconciled_after_reconnect}")
+                    f"reconciled: {self._orders_reconciled_after_reconnect}, user stream subscribed: "
+                    f"{self._stream_subscribed.is_set()}")
                 return
             elapsed = time.time() - self._balance_settle_start
             self._balance_settling = False
@@ -570,7 +601,7 @@ class NonkycExchange(ExchangePyBase):
         sent and whose exchange id is not known yet.
 
         The orders count as reconciled only if the list was complete and readable and there is a usable answer about
-        each of those orders, and once the tracker has processed it. Otherwise _settle_until_both_are_known tries again.
+        each of those orders, and once the tracker has processed it. Otherwise _settle_until_all_is_known tries again.
         """
         reconnect = self._reconnect_number
         problems = []
@@ -616,10 +647,6 @@ class NonkycExchange(ExchangePyBase):
                         )
                 # Replace (not update) so an orphan that resolves and later reappears warns again.
                 self._warned_orphan_ids = set(orphans)
-                # Refresh the read-only external-holds accounting from this reconciliation snapshot.
-                problem = await self._use_open_orders(exchange_orders)
-                if problem is not None:
-                    problems.append(problem)
                 if missing:
                     missing_ids = {order.client_order_id: order.exchange_order_id for order in missing}
                     self.logger().warning(
@@ -632,6 +659,13 @@ class NonkycExchange(ExchangePyBase):
                             problem = await self._reconcile_missing_order(order)
                             if problem is not None:
                                 problems.append(problem)
+                if reconnect == self._reconnect_number:
+                    # Refresh the read-only external-holds accounting from this reconciliation snapshot. After the
+                    # questions about single orders: an entry without a client order id can be one of them, and only the
+                    # answer tells its exchange id. It would count as an order of somebody else before.
+                    problem = await self._use_open_orders(exchange_orders)
+                    if problem is not None:
+                        problems.append(problem)
 
                 self._emit_structured_event("post_reconnect_order_reconciliation", {
                     "exchange_active": len(exchange_order_ids),
@@ -677,37 +711,49 @@ class NonkycExchange(ExchangePyBase):
 
     def _sent_orders_not_among(self, open_orders: List[Any]) -> List[InFlightOrder]:
         """The active orders of this bot that a list of open orders shows neither by the exchange id nor by the client
-        order id. An order without an exchange id counts only if it was sent, which its hold says."""
-        listed_ids = set()
+        order id. An order without an exchange id counts only if it was sent, which its hold says. The two kinds of ids
+        are kept apart: the client order id of somebody else on the account can be any text, also the exchange id of an
+        order of this bot."""
+        listed_ids, listed_client_ids = set(), set()
         for entry in open_orders:
-            for field in ("id", "userProvidedId"):
+            for field, ids in (("id", listed_ids), ("userProvidedId", listed_client_ids)):
                 try:
-                    listed_ids.add(self._read_id(entry, field))
+                    ids.add(self._read_id(entry, field))
                 except (KeyError, TypeError, ValueError):
                     pass
+        listed_ids.difference_update(self._NO_EXCHANGE_ORDER_ID)
         return [order for client_id, order in self._order_tracker.active_orders.items()
-                if client_id not in listed_ids and order.exchange_order_id not in listed_ids
+                if client_id not in listed_client_ids and order.exchange_order_id not in listed_ids
                 and (order.exchange_order_id is not None or client_id in self._all_creation_holds)]
 
-    async def process_subscription_snapshot(self, open_orders: List[Any]):
+    async def process_subscription_snapshot(self, open_orders: Any):
         """
-        To be called with the list of open orders that comes with every subscription of the user stream.
+        To be called with the list of open orders that comes with every subscription of the user stream. From here on
+        the stream tells what happens, so new orders are allowed again if everything else is settled.
 
         After an interruption the balances and the orders are asked for before the stream is subscribed again. What
         happens between those answers and the subscription is in neither of them, and no message tells it. But an order
         that has ended by then is not in this list. So if one of this bot is missing, both parts are settled once more,
-        now with the stream running. If none is, this sends nothing.
+        now with the stream running. If none is, this sends nothing. An answer that is no list shows none of them.
         """
-        missing = self._sent_orders_not_among(open_orders)
-        if self._reconnect_number > 0 and missing:  # the first subscription after the start follows no interruption
-            missing_ids = [order.client_order_id for order in missing]
-            self.logger().warning(
-                f"The new subscription of the user stream does not list {missing_ids}. The balances and the orders are "
-                f"asked for again.")
-            self._settle_after_reconnect()
-        problem = await self._use_open_orders(open_orders)
+        is_list = isinstance(open_orders, list)
+        missing = self._sent_orders_not_among(open_orders if is_list else [])
+        if self._reconnect_number > 0:  # the first subscription after the start follows no interruption
+            if missing:
+                missing_ids = [order.client_order_id for order in missing]
+                self.logger().warning(
+                    f"The new subscription of the user stream does not list {missing_ids}. The balances and the orders "
+                    f"are asked for again.")
+                self._settle_after_reconnect()
+            elif self._balance_snapshot_incomplete:
+                # The last balance answer is later than the one that has settled the balances. They are asked for again.
+                self._balances_settled_after_reconnect = False
+        self._stream_subscribed.set()
+        problem = (await self._use_open_orders(open_orders) if is_list
+                   else f"the answer is not a list but {type(open_orders).__name__}")
         if problem is not None:
             self.logger().warning(f"The open orders that came with the subscription: {problem}")
+        self._exit_balance_settling()
 
     async def _use_open_orders(self, open_orders: List[Any]) -> Optional[str]:
         """
@@ -733,6 +779,8 @@ class NonkycExchange(ExchangePyBase):
         """Raises if an entry of a list of open orders does not say which order it is and what that holds. A market that
         the connector does not know is no error: an order in it holds nothing that a pair of this bot needs."""
         cls._read_id(entry, "id")
+        if entry["userProvidedId"] not in (None, ""):  # an order that somebody has placed by hand need not have one
+            cls._read_id(entry, "userProvidedId")
         market = entry.get("market")
         cls._read_text(market if not entry.get("symbol") and isinstance(market, dict) else entry, "symbol")
         side = cls._read_text(entry, "side").lower()
@@ -755,7 +803,8 @@ class NonkycExchange(ExchangePyBase):
         post-reconnect reconciliation response, or the subscribeReports ack `result`).
 
         For each ACTIVE order not tracked locally (matched by neither exchange id nor
-        client/userProvidedId — the latter covers UNKNOWN-sentinel orders):
+        client/userProvidedId — the latter covers UNKNOWN-sentinel orders). One of this bot that has
+        ended since the list was made is none of them either:
           BUY:  quote hold = price × (quantity − executedQuantity)
           SELL: base hold  = remaining quantity
         The dict is REPLACED wholesale so holds of orders that resolved since the last
@@ -763,7 +812,7 @@ class NonkycExchange(ExchangePyBase):
         if not isinstance(orders, list):
             return
         await self._note_reported_executions(orders)
-        tracked = self._order_tracker.active_orders
+        tracked = self._order_tracker.all_orders
         tracked_exchange_ids = {o.exchange_order_id for o in tracked.values() if o.exchange_order_id}
         tracked_client_ids = set(tracked.keys())
         holds: Dict[str, Dict[str, Decimal]] = {}
@@ -1246,7 +1295,8 @@ class NonkycExchange(ExchangePyBase):
             raise Exception(
                 f"Order creation blocked: balance settling in progress (elapsed={elapsed:.1f}s, balances "
                 f"settled: {self._balances_settled_after_reconnect}, orders settled: "
-                f"{self._orders_reconciled_after_reconnect}). Waiting for REST balance sync after reconnect.")
+                f"{self._orders_reconciled_after_reconnect}, user stream subscribed: "
+                f"{self._stream_subscribed.is_set()}). Waiting for REST balance sync after reconnect.")
         # Taken off the balance before the order is sent, and not only once it is answered: another order would count on
         # the same funds meanwhile. Calculated once, because the rates of the account can change until the answer comes.
         order_id = order.client_order_id
@@ -3194,7 +3244,8 @@ class NonkycExchange(ExchangePyBase):
             self._missing_nonzero_balance_assets = set(missing_nonzero_assets)
             if not self._orders_reconciled_after_reconnect:
                 # An earlier answer can have settled the balances. With that, nobody would ask for them again once the
-                # orders are settled too, although new orders stay blocked.
+                # orders are settled too, although new orders stay blocked. If only the subscription of the stream is
+                # missing, process_subscription_snapshot does the same.
                 self._balances_settled_after_reconnect = False
             if not self._balance_settling:
                 self._balance_settling = True

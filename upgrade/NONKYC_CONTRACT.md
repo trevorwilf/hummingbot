@@ -98,8 +98,9 @@ Login errors: 10001, 1004, 1002, 1034, 1029 (too many attempts), 503.
 - The form of `tradeTime` in a trade report: a number of milliseconds, of seconds, or a text. The connector does not use it. It
   takes `updatedAt` of the report as the time of the fill, as before.
 - Behaviour of the user websocket stream after a server-side disconnect: whether missed events are replayed. The connector does
-  not count on it (HB-5.4): it asks for the balances and the active orders, and allows no new order until it has both. If the
-  list of open orders that comes with the new subscription is without an order of the bot, it asks for both once more.
+  not count on it (HB-5.4): it asks for the balances and the active orders, and allows no new order until it has both and the
+  stream is subscribed again. If the list of open orders that comes with the new subscription is without an order of the bot,
+  it asks for both once more.
 - Whether fees are always charged in the quote asset on these pairs. The 500 rows of 2026-12-24 had no alternate
   fee asset, which is no proof.
 
