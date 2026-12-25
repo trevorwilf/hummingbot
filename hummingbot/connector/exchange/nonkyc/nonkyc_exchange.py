@@ -379,7 +379,7 @@ class NonkycExchange(ExchangePyBase):
 
     def _start_settling(self):
         self._stop_settling()
-        if not self._is_network_stopped:  # otherwise start_network does it
+        if not self._is_network_stopped:  # otherwise the next start does it, see _note_network_start
             self._settling_task = safe_ensure_future(self._settle_until_all_is_known())
 
     def _stop_settling(self):
@@ -461,9 +461,22 @@ class NonkycExchange(ExchangePyBase):
 
     async def start_network(self):
         await super().start_network()  # it stops the network first
+        self._note_network_start()
+
+    def _note_network_start(self):
         self._is_network_stopped = False
         if not self._is_settled_after_reconnect:
             self._start_settling()
+
+    def _create_user_stream_tracker_task(self):
+        return safe_ensure_future(self._run_user_stream())
+
+    async def _run_user_stream(self):
+        """The Hummingbot API calls stop_network and then starts the parts of the connector one by one, the user stream
+        among them. It never calls start_network, so the start of the stream says that the network runs."""
+        if self._is_network_stopped:  # not after start_network: that is through before this task has its first turn
+            self._note_network_start()
+        await self._user_stream_tracker.start()
 
     async def stop_network(self):
         # The end of the user stream counts as an interruption, but nothing is asked for while the network is stopped.
