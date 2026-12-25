@@ -261,6 +261,7 @@ class ExecutorOrchestrator:
     }
     # Their configuration names two markets, and a held position has one.
     _EXECUTORS_ON_TWO_MARKETS = (ArbitrageExecutor, XEMMExecutor)
+    _CONFIGS_ON_TWO_MARKETS = (ArbitrageExecutorConfig, XEMMExecutorConfig)
     # An executor that cannot be stored is tried again on every tick, but logged no more often than this.
     _NOT_STORED_LOG_INTERVAL_S = 300.0
     # The reports are made on every tick. That a rate is missing for them is logged no more often than this.
@@ -318,7 +319,11 @@ class ExecutorOrchestrator:
         # by controller ID and quote asset (see _report_in)
         self._total_assets: Dict[str, str] = {}
         self._cached_in_other_assets: Dict[str, Dict[str, PerformanceReport]] = {}
-        # When it was last logged that a rate for these totals is missing, by controller ID and pair
+        # The controllers that have or had an executor on two markets, and those of them with a stored trade whose
+        # profit is not known, because there was no rate between its two quote assets
+        self._controllers_on_two_markets: Set[str] = set()
+        self._controllers_with_unknown_profit: Set[str] = set()
+        # When it was last logged that the totals of a controller are incomplete, by controller ID and pair
         self._missing_rate_log_ts: Dict[Tuple[Optional[str], str], float] = {}
         self._initialize_cached_performance()
 
@@ -377,6 +382,10 @@ class ExecutorOrchestrator:
         if controller_id not in self.cached_performance:
             self.cached_performance[controller_id] = PerformanceReport()
         report = self.cached_performance[controller_id]
+        if isinstance(executor_info.config, self._CONFIGS_ON_TWO_MARKETS):
+            self._controllers_on_two_markets.add(controller_id)
+            if executor_info.custom_info.get("net_pnl_quote", Decimal("0")) is None:  # see report_of
+                self._controllers_with_unknown_profit.add(controller_id)
         amounts = self._report_in(self._quote_asset_of(executor_info), controller_id, report,
                                   self._cached_in_other_assets.setdefault(controller_id, {}))
         # Only add to realized PnL if not a position hold (consistent with generate_performance_report).
@@ -397,7 +406,7 @@ class ExecutorOrchestrator:
     def _quote_asset_of(report) -> Optional[str]:
         """
         The quote asset of the amounts in the report of an executor or a position, or None if it does not name one. For
-        an executor on two markets it is that of its first market (see _report_of).
+        an executor on two markets it is that of its first market (see report_of).
         """
         market = getattr(report, "config", report)
         if isinstance(market, ArbitrageExecutorConfig):
@@ -413,8 +422,8 @@ class ExecutorOrchestrator:
         Where an amount in this quote asset is added up: in the report of the controller if its totals are in the same
         asset, and otherwise in a report for the other one, until _add_other_assets brings the two together.
 
-        The totals are in the quote asset of the first market in the configuration of the controller. If that names none,
-        it is the asset that comes first. It stays the same for the whole run.
+        The totals are in the quote asset of the first market in the configuration of the controller. If that names
+        none, it is the asset that comes first. It stays the same for the whole run.
         """
         if quote_asset is None:
             return report
@@ -435,13 +444,18 @@ class ExecutorOrchestrator:
         """
         Add what a controller has in other quote assets to its report, at the rate of now. What has no rate is left out,
         and the log says so, as for a position without a price.
+
+        This is for controllers with executors on two markets. If each executor of a controller has one market, its
+        amounts are added as they are: the first market in its configuration can be one that it only looks at.
         """
         for quote_asset, other in in_other_assets.items():
             amounts = {name: getattr(other, name) for name in (
                 "realized_pnl_quote", "unrealized_pnl_quote", "volume_traded", "cum_fees_quote")}
             if not any(amounts.values()):
                 continue
-            rate = self._get_rate(quote_asset, self._total_assets[controller_id], controller_id)
+            rate = Decimal("1")
+            if controller_id in self._controllers_on_two_markets:
+                rate = self._get_rate(quote_asset, self._total_assets[controller_id], controller_id)
             if rate is not None:
                 for name, amount in amounts.items():
                     setattr(report, name, getattr(report, name) + amount * rate)
@@ -453,19 +467,35 @@ class ExecutorOrchestrator:
         pair = f"{quote_asset}-{total_asset}"
         rate = RateOracle.get_instance().get_pair_rate(pair)
         if rate is None:
-            now = self.strategy.current_timestamp
-            logged_at = self._missing_rate_log_ts.get((controller_id, pair), float("-inf"))
-            if not now - logged_at < self._MISSING_RATE_LOG_INTERVAL_S:
-                self._missing_rate_log_ts[(controller_id, pair)] = now
-                self.logger().warning(
-                    f"There is no rate for {pair}. The volume, fees and profit of controller "
-                    f"{controller_id} are incomplete: what it has traded for {quote_asset} is left out of its totals in "
-                    f"{total_asset}.")
+            self._warn_about_totals(
+                controller_id, pair,
+                f"There is no rate for {pair}. The volume, fees and profit of controller {controller_id} are "
+                f"incomplete: what it has traded for {quote_asset} is left out of its totals in {total_asset}.")
         return rate
 
-    def _report_of(self, executor) -> ExecutorInfo:
+    def _warn_about_totals(self, controller_id: Optional[str], subject: str, message: str):
+        """Log that the totals of a controller are incomplete, but not with every report."""
+        now = self.strategy.current_timestamp
+        logged_at = self._missing_rate_log_ts.get((controller_id, subject), float("-inf"))
+        if not now - logged_at < self._MISSING_RATE_LOG_INTERVAL_S:
+            self._missing_rate_log_ts[(controller_id, subject)] = now
+            self.logger().warning(message)
+
+    @staticmethod
+    def _has_completed_trade(executor) -> bool:
         """
-        The report of an executor, as it is stored and counted.
+        Whether an executor on two markets has a profit to report, by the rule of its own get_net_pnl_quote. The number
+        does not say so: amounts in two quote assets can add up to zero.
+        """
+        if isinstance(executor, ArbitrageExecutor):
+            return executor.close_type == CloseType.COMPLETED
+        return bool(executor.is_closed and executor.maker_order and executor.taker_order
+                    and executor._is_done(executor.maker_order, executor.maker_connector)
+                    and executor._is_done(executor.taker_order, executor.taker_connector))
+
+    def report_of(self, executor) -> ExecutorInfo:
+        """
+        The report of an executor, as it is stored and counted, and as its controller gets it at the stop.
 
         One on two markets adds the quote amounts of both as they are, and does not say what it has traded. Here its
         report is in the quote asset of its first market (see _orders_by_market), and that of a held one says what its
@@ -480,6 +510,9 @@ class ExecutorOrchestrator:
         total_asset, other_asset = (trading_pair.split("-")[-1] for _, trading_pair, _ in markets)
         if total_asset == other_asset and not is_held:
             return report
+        if isinstance(executor, XEMMExecutor) and not is_held:
+            # As in its own report: a maker order that has failed was not hedged, so it is no part of the trade
+            markets[0] = (*markets[0][:2], executor._maker_orders)
 
         amounts = []
         for connector_name, _, orders in markets:
@@ -491,27 +524,31 @@ class ExecutorOrchestrator:
                             all(is_whole_fee for _, is_whole_fee in known_fees)))
         (volume, fees, is_whole), (other_volume, other_fees, is_other_whole) = amounts
         rate = self._get_rate(other_asset, total_asset, report.controller_id) if other_volume else Decimal("1")
-        if rate is not None:
-            volume += other_volume * rate
-            fees += other_fees * rate
+        known_rate = Decimal("0") if rate is None else rate
+        other_volume, other_fees = other_volume * known_rate, other_fees * known_rate
+        fees += other_fees
 
         totals = {}
         if is_held:
-            totals["filled_amount_quote"] = volume
-        if is_held or report.cum_fees_quote:
+            totals["filled_amount_quote"] = volume + other_volume
+        if report.is_done or isinstance(executor, ArbitrageExecutor):  # XEMM reports its fees only once it has ended
             totals["cum_fees_quote"] = fees
         custom_info = {name: amount if rate is not None else None for name, amount in totals.items()}
         if "cum_fees_quote" in custom_info and not (is_whole and is_other_whole):
             custom_info["cum_fees_quote"] = None
-        if report.net_pnl_quote and total_asset != other_asset:
-            # The executor has added the other amount at a rate of 1. Without a rate the profit is not known.
+        if total_asset != other_asset:
+            # The executor has added the amounts of both as they are, so its own profit has no unit. That of a held one
+            # is in its positions. Without a rate the profit is not known, and the fees of the other market are missing,
+            # also if the trade was stopped halfway.
             profit = Decimal("0")
-            if rate is None:
+            if rate is None and not is_held:
                 custom_info["net_pnl_quote"] = None
-            else:
-                profit = report.net_pnl_quote + report.cum_fees_quote + other_volume * (rate - 1) - fees
+            elif not is_held and self._has_completed_trade(executor):
+                # The first market is the purchase, except for an XEMM executor whose maker order sells
+                sells_first = isinstance(executor, XEMMExecutor) and executor.maker_order_side == TradeType.SELL
+                profit = (volume - other_volume if sells_first else other_volume - volume) - fees
             totals["net_pnl_quote"] = profit
-            totals["net_pnl_pct"] = report.net_pnl_pct * profit / report.net_pnl_quote
+            totals["net_pnl_pct"] = profit / executor.config.order_amount
         return report.model_copy(update={**totals, "custom_info": {**report.custom_info, **custom_info}})
 
     def _store_report(self, executor, report: ExecutorInfo):
@@ -1254,7 +1291,7 @@ class ExecutorOrchestrator:
             for executor in executors_list:
                 try:
                     # Store the executor in the database
-                    executor_info = self._report_of(executor)
+                    executor_info = self.report_of(executor)
                     self._store_report(executor, executor_info)
                     self._update_cached_performance(controller_id, executor_info)
                 except Exception:
@@ -1925,7 +1962,7 @@ class ExecutorOrchestrator:
             self._log_not_stored(executor_id, "the positions could not be updated", error)
             return
         try:
-            _ei = self._report_of(executor)
+            _ei = self.report_of(executor)
             self._store_report(executor, _ei)
         except Exception as e:
             self._log_not_stored(executor_id, "it could not be written", e)
@@ -1964,7 +2001,7 @@ class ExecutorOrchestrator:
         """
         report = {}
         for controller_id, executors_list in self.active_executors.items():
-            report[controller_id] = [self._report_of(executor) for executor in executors_list if executor]
+            report[controller_id] = [self.report_of(executor) for executor in executors_list if executor]
         return report
 
     def get_positions_report(self) -> Dict[str, List[PositionSummary]]:
@@ -2029,7 +2066,9 @@ class ExecutorOrchestrator:
         positions = self.positions_held.get(controller_id, [])
 
         for executor in active_executors:
-            executor_info = self._report_of(executor)
+            if isinstance(executor, self._EXECUTORS_ON_TWO_MARKETS):
+                self._controllers_on_two_markets.add(controller_id)
+            executor_info = self.report_of(executor)
             amounts = self._report_in(self._quote_asset_of(executor_info), controller_id, report, in_other_assets)
             if not executor_info.is_done:
                 amounts.unrealized_pnl_quote += executor_info.net_pnl_quote
@@ -2073,6 +2112,11 @@ class ExecutorOrchestrator:
             amounts.cum_fees_quote += position_summary.cum_fees_quote
             positions_summary.append(position_summary)
         self._add_other_assets(controller_id, report, in_other_assets)
+        if controller_id in self._controllers_with_unknown_profit:
+            self._warn_about_totals(
+                controller_id, "stored trades",
+                f"The fees and profit of controller {controller_id} are incomplete: when a trade of it was stored, "
+                f"there was no rate between its two quote assets. Only what was known then is in the totals.")
 
         # Set the positions summary (don't use dynamic attribute)
         report.positions_summary = positions_summary

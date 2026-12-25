@@ -344,10 +344,10 @@ class StrategyV2Base(StrategyPyBase):
         # connector name and order ID
         self._cancel_requests: Dict[Tuple[str, str], asyncio.Future] = {}
         self._failed_cancels: Dict[Tuple[str, str], float] = {}
-        # The connector that the order tracker's note of a cancellation is about, by order ID, and the notes about an
-        # order with the same ID on another one (see _show_tracker_the_cancel_of)
+        # The connector that the order tracker's note of a cancellation is about, by order ID. If orders on several
+        # connectors have the same ID, also the note about each of them (see _show_tracker_the_cancel_of)
         self._cancelled_at: Dict[str, str] = {}
-        self._other_cancels: Dict[Tuple[str, str], float] = {}
+        self._shared_cancels: Dict[Tuple[str, str], float] = {}
 
         self.actions_queue = asyncio.Queue()
         self.listen_to_executor_actions_task: asyncio.Task = asyncio.create_task(self.listen_to_executor_actions())
@@ -665,7 +665,7 @@ class StrategyV2Base(StrategyPyBase):
             try:
                 executor._attach_missed_orders()  # it also takes note of a fill that came after the executor ended
                 unresolved_orders.extend(self._orders_left_open(executor))
-                executors_info.append(executor.executor_info)
+                executors_info.append(self.executor_orchestrator.report_of(executor))  # the same as in its row
             except Exception as e:
                 self.logger().error(
                     f"What executor {executor.config.id} of controller {controller_id} has filled cannot be read.",
@@ -767,6 +767,7 @@ class StrategyV2Base(StrategyPyBase):
         if any(getattr(getattr(connector, name, None), "__func__", None) is not getattr(ExchangePyBase, name)
                for name in ("cancel", "_execute_cancel", "_execute_order_cancel")):
             self.cancel_order(market_trading_pair_tuple=market_pair, order_id=order_id)
+            self._keep_the_cancel_of(connector_name, order_id)
             return
 
         order_key = (connector_name, order_id)
@@ -776,7 +777,7 @@ class StrategyV2Base(StrategyPyBase):
         # Not the time of the clock: at a stop the clock no longer runs for the strategy
         now = time.monotonic()
         self._failed_cancels = {key: ended for key, ended in self._failed_cancels.items()
-                                if key[1] in tracked_cancels or key in self._other_cancels
+                                if key[1] in tracked_cancels or key in self._shared_cancels
                                 or now - ended < self.cancel_retry_pause}
         if order_key in self._failed_cancels:
             if now - self._failed_cancels[order_key] < self.cancel_retry_pause:
@@ -786,6 +787,7 @@ class StrategyV2Base(StrategyPyBase):
                 del tracked_cancels[order_id]
         # From here on the same as cancel_order and ExchangePyBase.cancel, except that the request is kept
         if self.order_tracker.check_and_track_cancel(order_id):
+            self._keep_the_cancel_of(connector_name, order_id)
             self.log_with_clock(logging.INFO, f"({trading_pair}) Canceling the limit order {order_id}.")
             misses = self._not_found_count(connector, order_id)
             request = safe_ensure_future(connector._execute_cancel(trading_pair, order_id))
@@ -797,15 +799,26 @@ class StrategyV2Base(StrategyPyBase):
         The order tracker knows a cancellation only by the order ID. Before it is asked about an order, take its note
         about an order with the same ID on another exchange away, and give back the one about this order. As long as
         an ID is used on one exchange only, this changes nothing.
+
+        The end of either order removes the note, whichever of them it is about, so there is a copy of each.
         """
         tracked_cancels = self.order_tracker.in_flight_cancels
+        expired_before = self.order_tracker.current_timestamp - self.order_tracker.CANCEL_EXPIRY_DURATION
+        self._shared_cancels = {
+            key: noted_at for key, noted_at in self._shared_cancels.items() if not noted_at < expired_before}
         self._cancelled_at = {key: name for key, name in self._cancelled_at.items() if key in tracked_cancels}
         noted_for = self._cancelled_at.get(order_id, connector_name)
         if noted_for != connector_name:
-            self._other_cancels[(noted_for, order_id)] = tracked_cancels.pop(order_id)
-        if (connector_name, order_id) in self._other_cancels:
-            tracked_cancels[order_id] = self._other_cancels.pop((connector_name, order_id))
+            self._shared_cancels[(noted_for, order_id)] = tracked_cancels.pop(order_id)
+        if (connector_name, order_id) in self._shared_cancels:
+            tracked_cancels[order_id] = self._shared_cancels[(connector_name, order_id)]
         self._cancelled_at[order_id] = connector_name
+
+    def _keep_the_cancel_of(self, connector_name: str, order_id: str):
+        """Copy the order tracker's note about an order, if there are copies for its ID, so if two exchanges use it."""
+        noted_at = self.order_tracker.in_flight_cancels.get(order_id)
+        if noted_at is not None and any(key == order_id for _, key in self._shared_cancels):
+            self._shared_cancels[(connector_name, order_id)] = noted_at
 
     def _did_end_cancel(
             self, connector: ExchangePyBase, order_key: Tuple[str, str], request: asyncio.Future, misses: int):

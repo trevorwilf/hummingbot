@@ -958,7 +958,7 @@ New tests are in `connector/exchange/nonkyc/test_nonkyc_ladder_after_a_crash.py`
 ### Changed by HB-7.3, stopping, storing and reporting executors on two markets (0 cleared)
 
 - `strategy_v2/executors/lp_executor/test_filled_amount_is_volume.py`: its helper `a_report_over` makes an orchestrator
-  without the constructor, so it sets the two new attributes for amounts in another quote asset as well. No test changed.
+  without the constructor, so it sets the new attributes for amounts in another quote asset as well. No test changed.
 - `strategy_v2/executors/test_executor_lifecycle_safety.py`: in
   `test_an_executor_of_any_type_that_cannot_be_written_is_tried_again`, the mocks of XEMM and arbitrage get two markets and
   empty lists of orders, because their row is made from these now. What the test checks is unchanged.
@@ -968,19 +968,35 @@ New tests are in `strategy_v2/executors/order_executor/test_cancel_retry.py` (th
 `test/hummingbot/`. What they settle:
 
 - `StrategyV2Base.cancel` keeps its notes by connector and order ID. The order tracker of the strategy knows only the ID, so
-  its note about the order of the other exchange is put aside while it is asked, and given back afterwards.
+  its note about the order of the other exchange is put aside while it is asked, and given back afterwards. If one of the two
+  orders ends, the order tracker drops the note whichever it is about, so the strategy has a copy of each for the same minute.
 - A held XEMM or arbitrage executor reports and stores the volume and the fees that its positions have. The orchestrator does
-  that in `_report_of`, because the executors themselves belong to another batch.
+  that in `report_of`, because the executors themselves belong to another batch. The last report that a controller gets when
+  the bot stops comes from there too, so it is the same as the row.
 - The totals of a controller are in the quote asset of the first market in its configuration. If that names none, it is the
   first quote asset that is counted. What was traded in another one is converted at the rate of the report. Without a rate it
   is left out, a warning says that the totals are incomplete, and the record of the executor has `None` for such a total in
   `custom_info`. That is the way of a fee without a rate, because the fields of a report must be numbers.
-- The profit and the fees of a finished XEMM or arbitrage trade with two quote assets are converted in the same place.
+- Only the totals of a controller that has or had an XEMM or arbitrage executor are converted. For every other one the amounts
+  are added as they are, without a rate, as before. The first market in the configuration of `hedge_asset`, for example, is
+  not the one in which it trades.
+- The profit and the fees of a finished XEMM or arbitrage trade with two quote assets are converted in the same place. The
+  profit is what the exchanges report for the sale, less what they report for the purchase and the fees, whichever of the two
+  the maker order was. Whether the trade has finished is read from its orders, and not from the profit that the executor
+  itself reports, which can be zero by chance. A fee keeps the rate of its fill.
 
 Known weaknesses, left as they are:
 
 - A fill that is reported after XEMM or arbitrage has ended, while a stop still waits for other executors, reaches its position,
   but its fee is converted when the orchestrator holds it. The executor no longer listens then.
+- A trade that is stored while there is no rate between its two quote assets stays without a profit and without the fees of its
+  second market, also if there is a rate later. Its row has `None` for them in `custom_info`, and a warning says every 30
+  seconds, also after a restart, that the totals of the controller are incomplete. The same holds for one that a controller has
+  stopped halfway without holding it.
+- If the row of a held XEMM or arbitrage executor cannot be written at a stop, but its positions are, the next start does not know
+  that the controller trades on two markets. Its totals are added as they are until it creates its first executor.
+- The order tracker of the strategy also drops its note if the other order with the same ID ends before a cancellation of it was
+  asked for. The next request for the first order then goes out before the minute is over, as before.
 - A row that an earlier build stored for a finished trade with two quote assets keeps its mixed profit. It cannot be told apart.
 - The line GLOBAL TOTAL of the status adds the totals of all controllers as they are, also if their quote assets differ.
 
@@ -1000,6 +1016,11 @@ executors are not to be run with real money.** The order executor and the ladder
 - CDX-P2-V005 (HB-3.2, high). Grid excludes nearly filled canceled exits from shutdown exposure. A canceled grid take-profit that is numerically close to its size can hide a real residual. For an entry of 1,000,000 and a canceled exit executing 999,999.9995 with a step of 0.0001, is_filled marks the level COMPLETE. The round cannot be archived because five steps remain, but position sizing excludes COMPLETE levels. Shutdown consequently sees zero opened and closed and stops without holding the difference.
 - HB-3.2b, the six rules for XEMM when a price is missing and for the orders it cancels, moved here as a whole. Its text is in the
   operator's batch folder `hb3d`.
+- Found in HB-7.3. An XEMM executor whose maker order sells reports its profit with the wrong sign if both markets have the same
+  quote asset. `XEMMExecutor.get_net_pnl_quote` takes the maker amount from the taker amount for either side, so a sale for 102
+  and a purchase for 100 are a loss of 2 before fees, in the report, the row and the totals of the controller.
+  `test_net_pnl_short` in `test_xemm_executor.py` expects exactly that. HB-7.3 has to leave the reports of trades with one quote
+  asset as they are, and has the right sign for two different ones only.
 
 ## Full list
 

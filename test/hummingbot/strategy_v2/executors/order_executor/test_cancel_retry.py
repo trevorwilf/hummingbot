@@ -11,6 +11,7 @@ from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_fill_recovery import 
 from test.hummingbot.strategy_v2.executors.order_executor.test_terminal_exposure import a_config
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.arbitrage_executor.arbitrage_executor import ArbitrageExecutor
 from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
@@ -205,3 +206,54 @@ class TestRepeatingACancellation(_CancellingTestCase):
         self.strategy.order_tracker._set_current_timestamp(NOW + 61)
         await self.cancel_on_both()
         self.assertEqual([2, 2], [queue.await_count for queue in queues])
+
+    async def test_the_end_of_one_order_does_not_repeat_the_cancellation_of_the_other(self):
+        # The order tracker removes its note when an order with this ID ends, and does not ask on which exchange.
+        self.an_order_on_two_exchanges()
+        for connector in self.connectors.values():
+            connector._execute_order_cancel = AsyncMock(return_value=None)
+        await self.cancel_on_both()
+
+        await self.connectors["nonkyc"]._order_tracker._process_order_update(OrderUpdate(
+            trading_pair=PAIR, update_timestamp=NOW, new_state=OrderState.CANCELED, client_order_id="c-1",
+            exchange_order_id="EX-1"))
+        self.assertNotIn("c-1", self.strategy.order_tracker.in_flight_cancels)
+        queue = self.connectors["other"]._execute_order_cancel
+        for _ in range(3):
+            self.strategy.cancel("other", PAIR, "c-1")
+            await self.finish_the_requests()
+        queue.assert_awaited_once()
+
+        self.strategy.order_tracker._set_current_timestamp(NOW + 61)
+        self.strategy.cancel("other", PAIR, "c-1")
+        await self.finish_the_requests()
+        self.assertEqual(2, queue.await_count)
+
+    async def test_a_repeated_cancellation_that_counts_as_a_miss_has_its_own_minute(self):
+        # The first exchange was asked ten seconds before the second one, so its note expires first. After that the note
+        # about the first request to the second exchange came back in place of the one about the repeated request.
+        self.an_order_on_two_exchanges()
+        self.exchanges[1].cancel_answers["EX-1"] = NOT_FOUND
+
+        async def cancel(connector_name, seconds):
+            self.seconds += 5.0
+            self.strategy.order_tracker._set_current_timestamp(NOW + seconds)
+            self.strategy.cancel(connector_name, PAIR, "c-1")
+            await self.finish_the_requests()
+
+        await cancel("nonkyc", 0)
+        await cancel("other", 10)
+        self.assert_requests(1, 1)
+
+        def count_a_miss(_):
+            self.connectors["other"]._order_tracker._order_not_found_records["c-1"] += 1
+
+        self.exchanges[1].on_cancel = count_a_miss
+        await cancel("other", 61)
+        self.assert_requests(1, 2)
+        for seconds in (65, 71, 120):
+            await cancel("other", seconds)
+        self.assert_requests(1, 2)
+
+        await cancel("other", 122)
+        self.assert_requests(1, 3)
