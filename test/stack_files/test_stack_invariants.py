@@ -334,6 +334,31 @@ class TestApiInitShellIsValid(unittest.TestCase):
                     Path(script_path).unlink(missing_ok=True)
 
 
+@unittest.skipIf(BASH is None, "no working bash available to execute the seeding")
+class TestSeedingLeavesTheFilesOfTheBotsAlone(unittest.TestCase):
+    """A new API image would once have replaced the tested v2_with_controllers.py of the bots by its own copy."""
+
+    def test_only_an_empty_folder_is_seeded(self):
+        for stack in STACKS:
+            script = command_text(service_of(stack, API_INIT_SERVICE)).replace("$$", "$")
+            for name, folder in (("CTRL", "controllers"), ("SCRIPTS", "scripts")):
+                block = re.search(rf"^{name}_DST=.*?^fi$", script, re.M | re.S).group(0)
+                for state, seeded in (("missing", True), ("empty", True), ("used", False)):
+                    with self.subTest(stack=stack.name, folder=folder, state=state), \
+                            tempfile.TemporaryDirectory() as base:
+                        target = Path(base) / "api" / "data" / "bots" / folder
+                        if state != "missing":
+                            target.mkdir(parents=True)
+                        if state == "used":
+                            (target / "v2_with_controllers.py").write_text("the tested one")
+                        shell = "\n".join([
+                            "set -eu", f'BASE="{Path(base).as_posix()}"', f"{name}_SRC=/image", "API_VERSION=new",
+                            'version_aware_seed() { echo "SEEDED $1"; }', block])
+                        result = subprocess.run([BASH, "-c", shell], capture_output=True, text=True, encoding="utf-8")
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        self.assertEqual(seeded, "SEEDED /image" in result.stdout, result.stdout)
+
+
 @unittest.skipIf(BASH is None, "no working bash available to execute provenance block")
 class TestProvenanceBlockBehaviour(unittest.TestCase):
     """Execute the real provenance shell against a fake image tree.

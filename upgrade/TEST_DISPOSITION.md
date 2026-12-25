@@ -401,8 +401,6 @@ From the review of both programs together (2026-12-24). The rest of its points i
 - A bot that is deployed without a resume, with the same controller id and pair as an earlier one, takes over the position row of that one, with its profit and loss. The deployment of the ladders always resumes, or uses a new id.
 - `watch_first_cycles.py` reads the whole database: if a second bot starts in the same database during the watch, it reports a restart, and it can count the failed or ownerless order of the other bot. Watch one bot at a time. With an SQLite
   file of its own for each bot, the file has to be there before the watch begins, so the first events can be missed; the owner's bots use PostgreSQL.
-- The API has no template for the settings of the range ladder (`GET /controllers/market_making/range_inventory_ladder/config/template` is 404), because the ladder imports `controllers._shared` and the API has the folder under another name. It is so today too. A ladder is
-  set up with its file. For HB-7.
 - The Docker policy shows the API nothing of the image and the Compose project of the containers of the stack. So `GET /system/info` can name the VPN container instead of the API, or no version. Nothing decides by it, and the policy refuses an
   upgrade of the API by itself anyway.
 - HB-10.1, found by its last verification: if a fee is charged in a third asset without a known rate, the ladder has booked its estimate, and the process is killed before a stop, then neither the state nor the record of the next stop says

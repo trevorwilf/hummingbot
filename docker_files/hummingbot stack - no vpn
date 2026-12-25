@@ -152,7 +152,12 @@ services:
           fi
         done
         CTRL_DST="$$BASE/api/data/bots/controllers"
-        if [ -n "$$CTRL_SRC" ]; then
+        # Only an empty folder is filled. The bots run what lies there, and it has to be what their image was built and
+        # tested with: sync_controllers.sh puts it there. The copies in the API image are others, and a new API image
+        # would write them over it.
+        if [ -n "$$(ls -A "$$CTRL_DST" 2>/dev/null)" ]; then
+          echo "[api-init] Controllers are there already — left alone."
+        elif [ -n "$$CTRL_SRC" ]; then
           echo "[api-init] Seeding controllers: $$CTRL_SRC -> $$CTRL_DST"
           version_aware_seed "$$CTRL_SRC" "$$CTRL_DST" "api-ctrl-$$API_VERSION"
         else
@@ -170,7 +175,9 @@ services:
           fi
         done
         SCRIPTS_DST="$$BASE/api/data/bots/scripts"
-        if [ -n "$$SCRIPTS_SRC" ]; then
+        if [ -n "$$(ls -A "$$SCRIPTS_DST" 2>/dev/null)" ]; then  # the same holds for the scripts of the bots
+          echo "[api-init] Scripts are there already — left alone."
+        elif [ -n "$$SCRIPTS_SRC" ]; then
           echo "[api-init] Seeding scripts: $$SCRIPTS_SRC -> $$SCRIPTS_DST"
           version_aware_seed "$$SCRIPTS_SRC" "$$SCRIPTS_DST" "api-scripts-$$API_VERSION"
         else
