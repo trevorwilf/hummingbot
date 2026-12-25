@@ -530,6 +530,43 @@ class TestBuild(unittest.TestCase):
         self.assertEqual([saved], list(stand_ins.folder.glob("bot image.tar*")))
         self.assertEqual([], list(saved.iterdir()))
 
+    def test_a_failure_removes_only_what_this_run_wrote(self):
+        # A file with the name that the script once used for its unfinished image can be the owner's.
+        for reason, docker in (
+            ("the image cannot be written", 'if [ "$1" = save ]; then echo "a part"; exit 1; fi'),
+            ("everything works", ""),
+        ):
+            with self.subTest(reason=reason):
+                stand_ins = StandIns(self, docker=docker)
+                (stand_ins.folder / "bot image.tar.part").write_bytes(b"mine")
+                result = build_image(stand_ins, "--save", (stand_ins.folder / "bot image.tar").as_posix())
+                self.assertEqual(not docker, result.returncode == 0, result.stderr)
+                self.assertEqual(b"mine", (stand_ins.folder / "bot image.tar.part").read_bytes())
+                self.assertEqual([], list(stand_ins.folder.glob(".hummingbot-nonkyc-save*")))
+
+    def test_a_file_that_appears_during_the_build_is_not_overwritten(self):
+        for name in ("bot image.tar", "bot image.tar.sha256"):
+            with self.subTest(name=name):
+                stand_ins = StandIns(self, docker=f'if [ "$1" = save ]; then printf mine > "@FOLDER@/{name}"; fi')
+                result = build_image(stand_ins, "--save", (stand_ins.folder / "bot image.tar").as_posix())
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("not overwritten", result.stderr)
+                self.assertIn(f"The image {IMAGE} is built and checked", result.stderr)
+                self.assertEqual([name], [path.name for path in stand_ins.folder.glob("bot image.tar*")])
+                self.assertEqual(b"mine", (stand_ins.folder / name).read_bytes())
+
+    def test_the_name_in_the_checksum_file_needs_no_other_program(self):
+        # The failure of a program inside the arguments of printf went unnoticed, and the line then had no name.
+        stand_ins = StandIns(self)
+        stand_ins.tool("basename", '#!/bin/bash\necho "cannot start" >&2\nexit 1\n')
+        saved = stand_ins.folder / "bot image.tar"
+        result = build_image(stand_ins, "--save", saved.as_posix())
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(
+            f"{sha256(saved.read_bytes())}  bot image.tar\n",
+            (stand_ins.folder / "bot image.tar.sha256").read_text(encoding="utf-8"),
+        )
+
     def test_a_file_that_exists_is_not_overwritten(self):
         for name in ("bot image.tar", "bot image.tar.sha256"):
             with self.subTest(name=name):
@@ -611,6 +648,32 @@ class TestEnginePackage(unittest.TestCase):
         self.assertIn("not overwritten", result.stderr)
         self.assertEqual({WHEEL: b"an older wheel"}, self._out(stand_ins))
         self.assertEqual([], stand_ins.docker_commands())
+
+    def test_a_result_file_that_the_first_look_did_not_find_is_not_overwritten(self):
+        # The first look uses a pattern. It finds nothing in a folder that cannot be listed, or that comes later.
+        for name in (WHEEL, f"{WHEEL}.sha256", f"{WHEEL}.commit"):
+            with self.subTest(name=name):
+                stand_ins = StandIns(self, docker=f'if [ "$1" = run ]; then printf mine > "@FOLDER@/out/{name}"; fi')
+                stand_ins.wheel()
+                result = build_engine_package(stand_ins)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("not overwritten", result.stderr)
+                self.assertEqual({name: b"mine"}, self._out(stand_ins))
+
+    def test_a_failure_while_the_package_is_put_in_place_leaves_nothing(self):
+        # The stand-in fails for the last of the three files. The two before it are taken back.
+        stand_ins = StandIns(self)
+        stand_ins.wheel()
+        stand_ins.tool(
+            "mv", '#!/bin/bash\nfor last; do :; done\n'
+            'case "$last" in *.whl) echo "input/output error" >&2; exit 1 ;; esac\nexec /bin/mv "$@"\n'
+        )
+        write_tree(stand_ins.folder / "out", {f"{WHEEL}.part": b"mine"})
+        result = build_engine_package(stand_ins)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("The package could not be written", result.stderr)
+        self.assertEqual({f"{WHEEL}.part": b"mine"}, self._out(stand_ins))
+        self.assertEqual([f"{WHEEL}.part"], [path.name for path in (stand_ins.folder / "out").iterdir()])
 
     def test_a_failure_leaves_no_package(self):
         other = WHEEL.replace("a1b2c3d4e", "fffffffff")

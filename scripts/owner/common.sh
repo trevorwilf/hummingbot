@@ -41,6 +41,25 @@ check_base_digest() {
 
 sha256_of() { sha256sum < "$1" | awk '{print $1}'; }
 
+# Moves finished files from the folder $1, where only this run wrote, into the folder $2: the names $3 and
+# so on, in this order. It never replaces anything. If a name is taken or a move fails, it takes back what
+# it has moved and fails.
+put_in_place() {
+  local from="$1" to="$2" name placed=()
+  shift 2
+  for name in "$@"; do
+    if [ -e "$to/$name" ] || [ -L "$to/$name" ]; then
+      warn "This file exists already and is not overwritten: $to/$name"
+    # With -n, mv says nothing about a file that it left where it was. With -T it does not move into a folder.
+    elif mv -n -T "$from/$name" "$to/$name" && [ ! -e "$from/$name" ]; then
+      placed+=("$to/$name")
+      continue
+    fi
+    [ "${#placed[@]}" -eq 0 ] || rm -f "${placed[@]}"
+    return 1
+  done
+}
+
 # Is this file the archive that was accepted? $1 is the archive, $2 its SHA-256, $3 the commit.
 check_archive() {
   local archive="$1" expected="${2,,}" commit="$3" actual stored
