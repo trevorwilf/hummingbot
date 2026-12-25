@@ -25,9 +25,11 @@ from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS
 from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
 from hummingbot.core.clock import Clock, ClockMode
 from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.event.event_forwarder import EventForwarder
 from hummingbot.core.event.events import MarketEvent
 from hummingbot.core.trading_core import TradingCore
+from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.trade_fill import TradeFill
 from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
 
@@ -38,6 +40,12 @@ NAMES_THE_ORDER = ({"success": True, "id": "EX-1"}, {"id": "EX-1"}, {"id": "c-1"
 DOES_NOT_NAME_IT = (
     {"success": True, "id": "EX-9"}, {"id": "c-9"}, {}, {"success": True}, {"id": None}, {"id": ""}, {"id": ["EX-1"]},
     None, "", "OK", 5, [], ["EX-1"], [{"id": "EX-1"}], error_answer(20002), NOT_FOUND)
+# These name it, but the id can be just the one that was sent.
+REFUSES_IT = (
+    {"success": False, "id": "EX-1"}, {"success": "false", "id": "EX-1"}, {"success": None, "id": "EX-1"},
+    {"id": "EX-1", **error_answer(20002)}, {"success": True, "id": "c-1", **error_answer("20002")},
+    {"id": "EX-1", "error": "Order not found"}, {"id": "EX-1", "code": 20002})
+PROVES_NOTHING = DOES_NOT_NAME_IT + REFUSES_IT
 
 
 class _FakeSharedAccount(_FakeNonkycWithCreations):
@@ -77,6 +85,13 @@ class _CancellingTestCase(_UnknownOrdersTestCase):
         self.exchange = _FakeSharedAccount()
         self.start_connector()
 
+    def start_connector(self, saved_states=None):
+        super().start_connector(saved_states)
+        self.event_order = []  # the names of the fills and the ends of all orders, as the connector has reported them
+        self.event_order_listener = EventForwarder(lambda event: self.event_order.append(type(event).__name__))
+        for event_tag in (MarketEvent.OrderFilled, MarketEvent.OrderCancelled, MarketEvent.BuyOrderCompleted):
+            self.ex.add_listener(event_tag, self.event_order_listener)
+
     def track_with_status(self, number, status, executed="0"):
         """The order "c-number" with the exchange id "EX-number", and what the exchange says about it."""
         self.set_order_status(status, executed, client_id=f"c-{number}", exchange_id=f"EX-{number}")
@@ -111,7 +126,7 @@ class _CancellingTestCase(_UnknownOrdersTestCase):
 class TestTheAnswerToACancellation(_CancellingTestCase):
 
     async def test_no_answer_ends_an_order_that_is_still_active(self):
-        for answer in NAMES_THE_ORDER + DOES_NOT_NAME_IT:
+        for answer in NAMES_THE_ORDER + PROVES_NOTHING:
             with self.subTest(answer=answer):
                 self.start_over()
                 self.track_with_status(1, "Active")
@@ -127,7 +142,7 @@ class TestTheAnswerToACancellation(_CancellingTestCase):
                 self.assertEqual(["EX-1"], self.exchange.cancels)
 
     async def test_the_status_ends_the_order_with_its_fills(self):
-        for answer in NAMES_THE_ORDER + DOES_NOT_NAME_IT:
+        for answer in NAMES_THE_ORDER + PROVES_NOTHING:
             with self.subTest(answer=answer):
                 self.start_over()
                 order = self.track_with_status(1, "Cancelled", executed="3")
@@ -139,11 +154,12 @@ class TestTheAnswerToACancellation(_CancellingTestCase):
                 self.assert_recorded_once(["t-1"])
                 self.assertEqual(Decimal("3"), order.executed_amount_base)
                 self.assert_cancelled_once("c-1")
+                self.assertEqual(["OrderFilledEvent", "OrderCancelledEvent"], self.event_order)
                 self.assertEqual(["EX-1"], self.exchange.order_requests)
 
     async def test_only_an_answer_that_names_the_order_says_that_it_exists(self):
         # The status request has not found the order twice. The third time in a row would end it.
-        for answers, misses in ((NAMES_THE_ORDER, 0), (DOES_NOT_NAME_IT, 2)):
+        for answers, misses in ((NAMES_THE_ORDER, 0), (PROVES_NOTHING, 2)):
             for answer in answers:
                 with self.subTest(answer=answer):
                     self.start_over()
@@ -159,7 +175,7 @@ class TestTheAnswerToACancellation(_CancellingTestCase):
                     self.assertEqual(misses, self.misses())
 
     async def test_the_log_says_that_an_answer_does_not_name_the_order(self):
-        for answer, warnings in ((NAMES_THE_ORDER[0], 0), (DOES_NOT_NAME_IT[0], 1), ([], 1)):
+        for answer, warnings in ((NAMES_THE_ORDER[0], 0), (DOES_NOT_NAME_IT[0], 1), ([], 1), (REFUSES_IT[0], 1)):
             with self.subTest(answer=answer):
                 self.start_over()
                 self.track_with_status(1, "Active")
@@ -246,6 +262,7 @@ class TestTheAnswerToACancellation(_CancellingTestCase):
                 self.assert_recorded_once(["t-1"])
                 self.assertEqual(Decimal("4"), order.executed_amount_base)
                 self.assert_cancelled_once("c-1")
+                self.assertEqual(["OrderFilledEvent", "OrderCancelledEvent"], self.event_order)
 
     async def test_the_stream_reports_the_end_first(self):
         self.track_with_status(1, "Active")
@@ -339,6 +356,31 @@ class TestCancelAll(_CancellingTestCase):
         self.assert_cancelled_once("c-1", "c-5")
         self.assertEqual(["c-3"], [event.order_id for event in self.completed.event_log])
         self.assertEqual({"c-2", "c-4", "c-6"}, set(self.ex.in_flight_orders))
+
+    async def test_an_order_that_is_nearly_or_completely_filled_is_not_left_out(self):
+        # InFlightOrder.is_done is true for both. Of the first one a whole quantity step is left, which still trades. Of
+        # the second one nothing is left, but the exchange has not said yet that it has ended.
+        for is_orphan_mode in (False, True):
+            for executed, status in (("199999.9999", "Cancelled"), ("200000", "Filled")):
+                with self.subTest(is_orphan_mode=is_orphan_mode, executed=executed):
+                    self.start_over()
+                    self.ex._cancel_exchange_orphans = is_orphan_mode
+                    order = self.track(amount="200000")
+                    self.exchange.trades.append(self.row("t-1", quantity=executed))
+                    self.set_order_status("Active", executed, amount="200000")
+                    await self.look()
+                    self.assert_kept()
+                    self.assertTrue(order.is_done)
+
+                    self.set_order_status(status, executed, amount="200000")
+                    self.assertEqual([("c-1", status == "Cancelled")], await self.cancel_all())
+
+                    self.assertEqual(([SYMBOL], []) if is_orphan_mode else ([], ["EX-1"]),
+                                     (self.exchange.symbol_cancels, self.exchange.cancels))
+                    self.assert_recorded_once(["t-1"])
+                    self.assertEqual({}, self.ex.in_flight_orders)
+                    end = "OrderCancelledEvent" if status == "Cancelled" else "BuyOrderCompletedEvent"
+                    self.assertEqual(["OrderFilledEvent", end], self.event_order)
 
     async def test_the_time_runs_out(self):
         for mode in ("default", "a market that fails", "a list that fails"):
@@ -445,6 +487,7 @@ class TestTheOrphanMode(_CancellingTestCase):
                 self.assertEqual(["EX-1", "EX-2"], sorted(self.exchange.order_requests))
                 self.assert_recorded_once(["t-1"])
                 self.assert_cancelled_once("c-1")
+                self.assertEqual(["OrderFilledEvent", "OrderCancelledEvent"], self.event_order)
                 self.assert_waits("c-2")
 
     async def test_a_market_that_is_not_cancelled(self):
@@ -528,12 +571,22 @@ class TestTheListOfActiveOrders(_CancellingTestCase):
 class TestOrderTypes(_CancellingTestCase):
 
     async def create_of_type(self, order_type, trade_type, price=Decimal("NaN")):
-        self.exchange.creation_answers.append({"id": "EX-1", "createdAt": int(self.now * 1e3)})
+        """Creates an order for 10.12345 at a time when the order book has a price. A quantity step is 0.0001."""
         with patch.object(self.ex, "get_price", return_value=Decimal("10")):
-            await self.ex._create_order(
-                trade_type=trade_type, order_id="c-1", trading_pair=PAIR, amount=Decimal("10"), order_type=order_type,
-                price=price)
+            await self.create_with_the_order_book(order_type, trade_type, price)
+
+    async def create_with_the_order_book(self, order_type, trade_type, price=Decimal("NaN")):
+        self.exchange.creation_answers.append({"id": "EX-1", "createdAt": int(self.now * 1e3)})
+        await self.ex._create_order(
+            trade_type=trade_type, order_id="c-1", trading_pair=PAIR, amount=Decimal("10.12345"),
+            order_type=order_type, price=price)
         await self.let_the_tracker_finish()
+
+    def assert_sent_as_market_order(self, side):
+        self.assertEqual(
+            [{"symbol": SYMBOL, "side": side, "quantity": "10.1234", "type": "market", "userProvidedId": "c-1"}],
+            self.exchange.creations)
+        self.assert_kept()
 
     def assert_refused(self):
         self.assertEqual([], self.exchange.creations)
@@ -548,6 +601,22 @@ class TestOrderTypes(_CancellingTestCase):
     async def test_a_market_buy_is_refused(self):
         await self.create_of_type(OrderType.MARKET, TradeType.BUY)
         self.assert_refused()
+
+    async def test_a_market_buy_is_refused_also_if_there_is_no_price(self):
+        # The base class wants one before it sends an order, and raises if the order book is missing or empty.
+        for order_books in ({}, {PAIR: OrderBook()}):
+            with self.subTest(order_books=order_books):
+                self.start_over()
+                self.ex.order_book_tracker.order_books.update(order_books)
+                await self.create_with_the_order_book(OrderType.MARKET, TradeType.BUY)
+                self.assert_refused()
+
+    async def test_nothing_sends_a_market_buy(self):
+        with self.assertRaises(ValueError):
+            await self.ex._place_order(
+                order_id="c-1", trading_pair=PAIR, amount=Decimal("10"), trade_type=TradeType.BUY,
+                order_type=OrderType.MARKET, price=Decimal("NaN"))
+        self.assertEqual([], self.exchange.creations)
 
     async def test_a_post_only_order_is_refused(self):
         for trade_type in (TradeType.BUY, TradeType.SELL):
@@ -566,19 +635,11 @@ class TestOrderTypes(_CancellingTestCase):
 
         self.ex._allow_market_buys = True
         await self.create_of_type(OrderType.MARKET, TradeType.BUY)
-        self.assertEqual(
-            [("market", "buy", "c-1", False)],
-            [(creation["type"], creation["side"], creation["userProvidedId"], "price" in creation)
-             for creation in self.exchange.creations])
-        self.assert_kept()
+        self.assert_sent_as_market_order("buy")
 
     async def test_a_market_sell_is_sent(self):
         await self.create_of_type(OrderType.MARKET, TradeType.SELL)
-        self.assertEqual(
-            [("market", "sell", "c-1", False)],
-            [(creation["type"], creation["side"], creation["userProvidedId"], "price" in creation)
-             for creation in self.exchange.creations])
-        self.assert_kept()
+        self.assert_sent_as_market_order("sell")
 
 
 class TestTheStopOfTheBot(_CancellingTestCase):
@@ -632,7 +693,11 @@ class TestTheStopOfTheBot(_CancellingTestCase):
         self.assert_cancelled_once("c-1", "c-2")
         with self.sql.get_new_session() as session:
             fills = [(fill.order_id, fill.exchange_trade_id, fill.amount) for fill in session.query(TradeFill).all()]
+            statuses = [(row.order_id, row.status) for row in session.query(OrderStatus).order_by(OrderStatus.id)]
         self.assertEqual([("c-1", "t-1", Decimal("3"))], fills)
+        for client_id, expected in (("c-1", ["BuyOrderCreated", "OrderFilled", "OrderCancelled"]),
+                                    ("c-2", ["BuyOrderCreated", "OrderCancelled"])):
+            self.assertEqual(expected, [status for order_id, status in statuses if order_id == client_id])
 
     async def test_an_order_that_stays_open(self):
         self.core.CANCEL_CONFIRMATION_TIMEOUT = 0.1

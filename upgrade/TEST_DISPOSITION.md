@@ -220,12 +220,12 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 - What HB-5.3 settled for cancelling and for order types, in `nonkyc_exchange.py`:
   - No answer to a cancel finishes an order. Whatever the answer is (one that names the order, one with another ID or none, an empty one, a list, or code 20002), the order is asked for with its trades. It is finished as cancelled only if the exchange calls it cancelled and its fills are recorded. Otherwise the cancel reports no success, the order stays open, and the status poll asks again at once. An order that turns out to have filled ends as filled.
-  - An answer that names the order, by its exchange ID or its client order ID, proves that the exchange has it, so the count of the misses starts over. Any other answer proves nothing, and the log has a warning.
+  - An answer that names the order, by its exchange ID or its client order ID, proves that the exchange has it, so the count of the misses starts over. Any other answer proves nothing, and the log has a warning. That includes a refusal that names the order (an error, or a `success` that is not true): the ID in it can be just the one that was sent.
   - If the cancel request fails or times out, nobody knows whether the exchange has got it. Only the status poll is asked for then.
-  - `cancel_all` returns one result for each order that the bot tracked when it was called, and true only if its cancellation is confirmed. A cancellation that the stream or a poll has confirmed meanwhile counts too. If the time runs out, what was confirmed before stays true.
+  - `cancel_all` returns one result for each order that the bot tracked when it was called, and true only if its cancellation is confirmed. A cancellation that the stream or a poll has confirmed meanwhile counts too. If the time runs out, what was confirmed before stays true. The state of an order decides whether it is one of them. Before, one of which less than a billionth was left counted as done and was left out, although of a large order that can be a quantity that still trades. An order whose fills are complete, but which the exchange has not called filled yet, gets a cancel too now. The question after it ends the order as filled, and its result is false.
   - Only orders that the bot tracks are cancelled, one by one. `POST /cancelallorders` cancels a whole market, also the orders of others on the account. One function sends it, and that raises a `PermissionError` unless the orphan mode is on (`cancel_exchange_orphans`). `cancel_all_orders_on_exchange` is refused in the same way. In the orphan mode the answer for a market confirms no order, so each order of the bot is asked for afterwards. One whose market could not be cancelled gets a cancel of its own.
   - The list of active orders is read by one function (`_read_active_orders`), with a `limit` of 3000. It says whether the list may be incomplete, and raises an error if the answer is no list. The search for a missing order does not rely on an incomplete list. `cancel_all` in the orphan mode and the reconciliation after a reconnect log a warning then.
-  - A market buy is refused before it is sent, because the unit of its quantity is not verified. The argument `allow_market_buys` of the connector allows it, and is off by default. It is no field of the connector configuration: the build that runs today refuses to read a configuration with a field it does not know. A market sell works as before, and post-only orders are still rejected.
+  - A market buy is refused before it is sent, because the unit of its quantity is not verified. That happens before anything asks for a price, so it fails at once also if the order book is empty or missing. The argument `allow_market_buys` of the connector allows it, and is off by default. It is no field of the connector configuration: the build that runs today refuses to read a configuration with a field it does not know. A market sell works as before, and post-only orders are still rejected.
 
 ### Known weaknesses of the NonKYC connector, left as they are
 
@@ -259,6 +259,7 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 - A message that shows missing fills in the middle of a polling cycle can wait for the next one, up to two minutes.
 - The first start with a state that has no watermark yet, saved by the build that runs today, asks the database once for each trade of a finished order that is in neither the last 5000 trade IDs nor the newest 2000 fills of the recorder. With a long history this first poll takes longer. Every later start has the watermark.
 - With market buys refused, nothing closes a short position by a market order. A position executor that sold first and reaches its stop loss, its time limit or a take profit at the market price gets a failure that it does not repeat, and the position is held. The ladders on NonKYC place limit orders only.
+- A market sell, or a market buy that is allowed, while the order book is empty or missing: `ExchangePyBase._create_order` tracks the order first and then needs a price to compare its value with the minimum. That raises, so the order is not sent, but it stays open without a failure until three misses have ended it, about ten minutes later. That was so before HB-5.3, for every connector, and the file does not belong to this batch. A market buy that is refused does not get that far.
 - The configuration field `cancel_exchange_orphans` of the connector has never reached it: only the fields that are marked as part of the API key are handed to the constructor. So the orphan mode is on only for code that passes the argument. That is the safe side, and the code that hands over the fields does not belong to HB-5.3.
 - A stop of the bot asks a connector to cancel only if the bot tracks open orders there. So also in the orphan mode a stop without such an order leaves orphaned orders open.
 - The connector sends at most 50 creations and cancels in 10 seconds. With more than about 100 open orders, not every cancel can be sent in the 20 seconds that a stop has. The rest is reported as failed and stays in the record of the stop.
@@ -732,9 +733,11 @@ by default. All keep their name and class, and say so in a docstring:
 
 - `test_nonkyc_phase5d.py`: `test_cancel_all_batch_cancels_per_symbol`, `test_cancel_all_detects_orphans`,
   `test_cancel_all_multiple_symbols` and `test_cancel_all_partial_failure`. The imitated exchange answers the question about each
-  order now. In the last one the order whose market failed has a result too, which is false.
+  order now. In the last one the order whose market failed has a result too, which is false, and it is the only one that gets a
+  cancel of its own.
 - `test_nonkyc_phase7c.py`: `test_market_order_excludes_price` allows market buys, and `test_cancel_all_for_symbol_detects_error_in_200`
-  and `test_cancel_all_for_symbol_success` turn the orphan mode on.
+  and `test_cancel_all_for_symbol_success` turn the orphan mode on. So does `test_cancel_all_timeout_marks_all_as_failed`, which
+  never got to the requests for whole markets without it. It checks now that they are sent and hang.
 - `test_nonkyc_expert_review_fixes.py`: the three tests of `TestCancelAllOrdersFanOut` turn the orphan mode on. So does
   `test_7a_cancel_all_orders_on_exchange_wraps_dict` in `test_nonkyc_live_api.py`, which the gate does not run.
 - `test_nonkyc_unknown_orders.py`: `test_a_market_buy_holds_what_its_fills_have_cost`, a test of HB-5.2c, allows market buys.

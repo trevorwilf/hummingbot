@@ -790,6 +790,40 @@ class NonkycExchange(ExchangePyBase):
         has_only_trade_fee = "tradeFee" in trade_data and trade_data.get("fee") in (None, "", 0)
         return quote_asset, cls._read_number(trade_data, "tradeFee" if has_only_trade_fee else "fee")
 
+    def _check_market_buy(self, order_type: OrderType, trade_type: TradeType):
+        """Raises if this is a market buy and they are not allowed."""
+        if order_type is OrderType.MARKET and trade_type is TradeType.BUY and not self._allow_market_buys:
+            # The words of the base class for an order type that is not supported. The position executor does not try
+            # again then.
+            raise ValueError(
+                f"A purchase with {order_type} is not in the list of supported order types: nobody has verified whether "
+                f"NonKYC takes its quantity in the base or in the quote asset. It was not sent, see allow_market_buys.")
+
+    async def _create_order(self,
+                            trade_type: TradeType,
+                            order_id: str,
+                            trading_pair: str,
+                            amount: Decimal,
+                            order_type: OrderType,
+                            price: Optional[Decimal] = None,
+                            **kwargs):
+        """Refuses a market buy before the base class asks for a price, which it compares with the minimum value of an
+        order. If the order book is empty or missing that raises, and the order would stay open without having been
+        sent."""
+        try:
+            self._check_market_buy(order_type, trade_type)
+        except ValueError as refusal:
+            self.start_tracking_order(
+                order_id=order_id, exchange_order_id=None, trading_pair=trading_pair, trade_type=trade_type,
+                price=price, amount=amount, order_type=order_type, **kwargs)
+            self._on_order_failure(
+                order_id=order_id, trading_pair=trading_pair, amount=amount, trade_type=trade_type,
+                order_type=order_type, price=price, exception=refusal, **kwargs)
+            return
+        await super()._create_order(
+            trade_type=trade_type, order_id=order_id, trading_pair=trading_pair, amount=amount, order_type=order_type,
+            price=price, **kwargs)
+
     # NOTE: The connector reports accurate available/held balances. However, position
     # executors that create exit orders (take-profit/stop-loss) must size them from
     # connector-reported *spendable free* balance, not the nominal filled quantity.
@@ -806,12 +840,7 @@ class NonkycExchange(ExchangePyBase):
         Creates the order. Raises if it was not sent or if the exchange has rejected it. If nobody can say whether the
         exchange has it, the order is kept with the exchange id "UNKNOWN" and looked up by its client order id.
         """
-        if order_type is OrderType.MARKET and trade_type is TradeType.BUY and not self._allow_market_buys:
-            # The words of the base class for an order type that is not supported. The position executor does not try
-            # again then.
-            raise ValueError(
-                f"A purchase with {order_type} is not in the list of supported order types: nobody has verified whether "
-                f"NonKYC takes its quantity in the base or in the quote asset. It was not sent, see allow_market_buys.")
+        self._check_market_buy(order_type, trade_type)  # here too, because this is the only place that sends an order
         amount_str = f"{amount:f}"
         type_str = NonkycExchange.nonkyc_order_type(order_type)
         side_str = CONSTANTS.SIDE_BUY if trade_type is TradeType.BUY else CONSTANTS.SIDE_SELL
@@ -1281,17 +1310,21 @@ class NonkycExchange(ExchangePyBase):
             self._misses.pop(order_id, None)  # the exchange has the order
         else:
             self.logger().warning(
-                f"The answer to the cancellation of order {order_id} does not name it: {str(cancel_result)[:200]}. Its "
-                f"status is asked for.")
+                f"The answer to the cancellation of order {order_id} refuses it or does not name it: "
+                f"{str(cancel_result)[:200]}. Its status is asked for.")
         return await self._is_cancelled_on_exchange(tracked_order)
 
     @classmethod
     def _names_cancelled_order(cls, answer: Any, order: InFlightOrder) -> bool:
-        """True if the answer to a cancellation names this order, by its exchange id or its client order id."""
+        """True if the answer to a cancellation names this order, by its exchange id or its client order id. A refusal
+        does not count: an id in it can be just the one that was sent, also if the exchange does not know the order."""
         try:
-            return cls._read_id(answer, "id") in (order.exchange_order_id, order.client_order_id)
+            is_named = cls._read_id(answer, "id") in (order.exchange_order_id, order.client_order_id)
         except (KeyError, TypeError, ValueError):
             return False
+        is_refusal = (answer.get("success", True) is not True or bool(answer.get("error"))
+                      or web_utils.read_error_code(answer) is not None)
+        return is_named and not is_refusal
 
     async def _is_cancelled_on_exchange(self, order: InFlightOrder) -> bool:
         """
@@ -1340,8 +1373,9 @@ class NonkycExchange(ExchangePyBase):
         :return: list of CancellationResult for each tracked order. It is a success only if the exchange calls the order
             cancelled and its fills are recorded.
         """
-        # Collect locally tracked incomplete orders for result reporting
-        tracked_orders = {o.client_order_id: o for o in self.in_flight_orders.values() if not o.is_done}
+        # Collect locally tracked incomplete orders for result reporting. Their state decides and not is_done: that is true
+        # as soon as less than a billionth is left, which of a large order can be a quantity that still trades.
+        tracked_orders = {o.client_order_id: o for o in self.in_flight_orders.values() if o.is_open}
 
         # Default safe mode: only cancel orders this bot instance is tracking
         if not self._cancel_exchange_orphans:

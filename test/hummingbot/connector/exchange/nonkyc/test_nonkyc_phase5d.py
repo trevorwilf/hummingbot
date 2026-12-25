@@ -215,11 +215,17 @@ class TestPhase5DCrashRecovery(unittest.TestCase):
         mock_api.post(regex_cancel, body=json.dumps(
             {"error": {"code": 500, "message": "Internal Server Error", "description": "Something broke"}}
         ))
+        single_cancel_url = web_utils.private_rest_url(CONSTANTS.CANCEL_ORDER_PATH_URL)
+        mock_api.post(single_cancel_url, status=500, body="Internal Server Error")
 
         results = self.async_run(self.exchange.cancel_all(timeout_seconds=10))
 
         self.assertEqual(len(results), 2)
         self.assertEqual({"HBOT-001": True, "HBOT-002": False}, {r.order_id: r.success for r in results})
+        # Only the order whose symbol failed gets a cancellation of its own
+        single_cancels = [json.loads(call.kwargs["data"]) for (method, url), calls in mock_api.requests.items()
+                          if method == "POST" and str(url) == single_cancel_url for call in calls]
+        self.assertEqual([{"id": "ex-002"}], single_cancels)
 
     # -- Test 7: cancel_all falls back when /account/orders fails --
 
