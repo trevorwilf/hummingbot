@@ -16,6 +16,8 @@ class ConnectCommandTest(IsolatedAsyncioWrapperTestCase):
     @patch("hummingbot.core.gateway.gateway_http_client.GatewayHttpClient.start_monitor")
     @patch("hummingbot.client.hummingbot_application.HummingbotApplication.mqtt_start")
     async def asyncSetUp(self, mock_mqtt_start, mock_gateway_start, mock_trading_pair_fetcher):
+        # It is one for the whole process. A task of an earlier test can still wait for it, in a loop that is closed.
+        Security._decryption_done = asyncio.Event()
         await read_system_configs_from_yml()
         self.client_config_map = ClientConfigAdapter(ClientConfigMap())
         self.app = HummingbotApplication(client_config_map=self.client_config_map)
