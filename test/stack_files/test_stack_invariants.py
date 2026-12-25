@@ -635,6 +635,21 @@ class TestLoginBypassIsOff(unittest.TestCase):
                         self.assertNotEqual(required, entries_for(variable, [*entries, added]))
 
 
+class TestNoKnownPassword(unittest.TestCase):
+    """A password that is missing in the settings stops the stack. It used to become "admin" or "hbot" without a word."""
+
+    def test_no_password_of_the_vpn_stack_has_a_fallback(self):
+        text = VPN_STACK.read_text(encoding="utf-8")
+        with_a_fallback = re.findall(r"(?<!\$)\$\{(\w*(?:PASSWORD|TOKEN|SECRET|_KEY))(?::?-)([^}]+)\}", text)
+        self.assertEqual([], with_a_fallback)
+
+    def test_the_stack_does_not_start_without_them(self):
+        text = VPN_STACK.read_text(encoding="utf-8")
+        for name in ("HBOT_API_PASSWORD", "CONFIG_PASSWORD", "MONGO_ROOT_PASSWORD", "JUPYTER_TOKEN"):
+            with self.subTest(name):
+                self.assertIn(f"${{{name}:?{name} is not set}}", text)
+
+
 class TestImages(unittest.TestCase):
     def test_every_image_is_fixed_or_comes_from_a_required_variable(self):
         for stack in STACKS:

@@ -361,6 +361,15 @@ failed, together with something else:
 - The database refuses the position of that order until the stop is over (R3-004): the stored position stays behind, and the stop record does not say so. The database's own error is in the log.
 - A fee in a third asset without a conversion route, with a wallet adjustment on top (R3-003): a known part of the fee can be taken twice. NonKYC charges its fees in the quote asset.
 
+### Known weaknesses where the bot, the API and the stack meet, left as they are
+
+From the review of both programs together (2026-12-24). The rest of its points is fixed in HB-9 and API-4.
+
+- A bot that is deployed without a resume, with the same controller id and pair as an earlier one, takes over the position row of that one, with its profit and loss. The deployment of the ladders always resumes, or uses a new id.
+- Order events that a bot wants to send before it reaches the message broker for the first time are lost if that takes longer than 30 seconds. The books and the database do not depend on them.
+- `hummingbot-password-init` writes its file into its own container on a new, empty share, and would copy the verifier of the bot into the profile of the API if that one had none. The owner's share has both files.
+- An engine package whose commit begins with a zero and has only digits in its first nine places has another name than the API's script expects. Take the next commit then.
+
 ### Known weaknesses of stopping a bot, left as they are
 
 - HB-8.1, left open after its review (all medium, they concern only the reason or the id in a record, never the orders themselves): a cancellation that the exchange acknowledged can still get the reason "failed" if its answer named an

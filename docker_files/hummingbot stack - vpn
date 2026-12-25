@@ -401,7 +401,7 @@ services:
         echo "=== password init complete ==="
     environment:
       - TZ=Europe/Tirane
-      - CONFIG_PASSWORD=${HBOT_API_PASSWORD:-admin}
+      - CONFIG_PASSWORD=${HBOT_API_PASSWORD:?HBOT_API_PASSWORD is not set}
     volumes:
       - /mnt/sharedrive/apps/hummingbot:/humming_dir
     restart: "no"
@@ -538,10 +538,10 @@ services:
       - COMPOSE_PROJECT_NAME=hummingbot_stack_1
       - TZ=Europe/Tirane
       - USERNAME=${HBOT_API_USERNAME:-admin}
-      - PASSWORD=${HBOT_API_PASSWORD:-admin}
+      - PASSWORD=${HBOT_API_PASSWORD:?HBOT_API_PASSWORD is not set}
       - HBOT_API_USERNAME=${HBOT_API_USERNAME:-admin}
-      - HBOT_API_PASSWORD=${HBOT_API_PASSWORD:-admin}
-      - HBOT_API_CONFIG_PASSWORD=${CONFIG_PASSWORD:-admin}
+      - HBOT_API_PASSWORD=${HBOT_API_PASSWORD:?HBOT_API_PASSWORD is not set}
+      - HBOT_API_CONFIG_PASSWORD=${CONFIG_PASSWORD:?CONFIG_PASSWORD is not set}
       # Owner's rule: the login bypass is forced off on the NAS. This is a literal on
       # purpose, so no variable can switch it on.
       - HBOT_API_DEBUG_MODE=false
@@ -594,7 +594,7 @@ services:
       - TZ=Europe/Tirane
       - HUMMINGBOT_API_URL=http://127.0.0.1:8000
       - HUMMINGBOT_USERNAME=${HBOT_API_USERNAME:-admin}
-      - HUMMINGBOT_PASSWORD=${HBOT_API_PASSWORD:-admin}
+      - HUMMINGBOT_PASSWORD=${HBOT_API_PASSWORD:?HBOT_API_PASSWORD is not set}
     volumes:
       - /mnt/sharedrive/apps/hummingbot/controllers/mcp:/root/.hummingbot_mcp
     entrypoint: ["sh", "-c"]
@@ -636,7 +636,7 @@ services:
       - BACKEND_API_HOST=127.0.0.1
       - BACKEND_API_PORT=8000
       - BACKEND_API_USERNAME=${HBOT_API_USERNAME:-admin}
-      - BACKEND_API_PASSWORD=${HBOT_API_PASSWORD:-admin}
+      - BACKEND_API_PASSWORD=${HBOT_API_PASSWORD:?HBOT_API_PASSWORD is not set}
     volumes:
       - /mnt/sharedrive/apps/hummingbot/dashboard/credentials.yml:/home/dashboard/credentials.yml
     healthcheck:
@@ -681,7 +681,7 @@ services:
       - BACKEND_API_HOST=127.0.0.1
       - BACKEND_API_PORT=8000
       - BACKEND_API_USERNAME=${HBOT_API_USERNAME:-admin}
-      - BACKEND_API_PASSWORD=${HBOT_API_PASSWORD:-admin}
+      - BACKEND_API_PASSWORD=${HBOT_API_PASSWORD:?HBOT_API_PASSWORD is not set}
       - PURSE_ENV_LABEL=ANONYMOUS / NONKYC
       - PURSE_ENV_ACCENT=#22c55e
       - PURSE_REFRESH_SECONDS=60
@@ -807,13 +807,13 @@ services:
         condition: service_healthy
     environment:
       - TZ=Europe/Tirane
-      - JUPYTER_TOKEN=${JUPYTER_TOKEN:-hbot}
+      - JUPYTER_TOKEN=${JUPYTER_TOKEN:?JUPYTER_TOKEN is not set}
       # Stack connection strings (available as env vars in notebooks)
       - POSTGRES_URL=postgresql://hbot:${POSTGRES_PASSWORD}@127.0.0.1:5432/hummingbot_api
-      - MONGO_URI=mongodb://admin:${MONGO_ROOT_PASSWORD:-admin}@127.0.0.1:27017/quants_lab?authSource=admin
+      - MONGO_URI=mongodb://admin:${MONGO_ROOT_PASSWORD:?MONGO_ROOT_PASSWORD is not set}@127.0.0.1:27017/quants_lab?authSource=admin
       - HBOT_API_URL=http://127.0.0.1:8000
       - HBOT_API_USERNAME=${HBOT_API_USERNAME:-admin}
-      - HBOT_API_PASSWORD=${HBOT_API_PASSWORD:-admin}
+      - HBOT_API_PASSWORD=${HBOT_API_PASSWORD:?HBOT_API_PASSWORD is not set}
       - NONKYC_API_KEY=${NONKYC_API_KEY:-}
       - NONKYC_API_SECRET=${NONKYC_API_SECRET:-}
       - MEXC_API_KEY=${MEXC_API_KEY:-}
@@ -871,7 +871,7 @@ services:
     environment:
       - TZ=Europe/Tirane
       - MONGO_INITDB_ROOT_USERNAME=admin
-      - MONGO_INITDB_ROOT_PASSWORD=${MONGO_ROOT_PASSWORD:-admin}
+      - MONGO_INITDB_ROOT_PASSWORD=${MONGO_ROOT_PASSWORD:?MONGO_ROOT_PASSWORD is not set}
       - MONGO_INITDB_DATABASE=quants_lab
     volumes:
       - /mnt/sharedrive/apps/hummingbot/mongodb/data:/data/db
@@ -900,7 +900,7 @@ services:
         condition: service_healthy
     environment:
       - TZ=Europe/Tirane
-      - MONGO_URI=mongodb://admin:${MONGO_ROOT_PASSWORD:-admin}@127.0.0.1:27017/quants_lab?authSource=admin
+      - MONGO_URI=mongodb://admin:${MONGO_ROOT_PASSWORD:?MONGO_ROOT_PASSWORD is not set}@127.0.0.1:27017/quants_lab?authSource=admin
       - MONGO_DATABASE=quants_lab
       - INGEST_INTERVAL_HOURS=${INGEST_INTERVAL_HOURS:-6}
       - CANDLE_LOG_FILE=/app/logs/candle_ingest.log
