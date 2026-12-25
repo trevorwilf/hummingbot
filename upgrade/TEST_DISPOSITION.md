@@ -242,6 +242,13 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 
 ### Known weaknesses of the NonKYC connector, left as they are
 
+- HB-6.3, closed by the operator after its sixth fix round (45 of 46 points verified). What is left in the tools for the switch:
+  - `compare_fills.py`: when `--since` lies inside a part of the journal, a missing booking can pass if an older fill of the same order that is only found by the lifetime lookup has the same fee. Choose `--since` before the start of the
+    last journal part, then the whole part is added up.
+  - `compare_fills.py` does not compare the exchange time of a row, and does not look for a second row of the same trade under another order. The unique index of the table prevents the second one for orders of one bot.
+  - `funded_test.py`: an answer that lists the same trade twice, while the sum still fits, makes the tool sell the gross amount. Read the plan that it shows before the sale.
+  - `check_ladder_state.py` knows nothing of orders that were placed by hand: the surplus that it predicts still has the amounts that those hold.
+
 - **HB-5.2c, closed by the operator after its fourth fix round** (last review: R4-001 and R4-002; all 24 earlier points are verified). Both are about the available balance within a moment: the first answer to the balance
   subscription arrives after an order has been sent, filled and settled; or a balance row is skipped for one pending order while another is filled at a higher fee than was reserved. The available amount is then too high
   until the next balance message or poll. The exchange refuses an order that the account cannot pay (20001).
