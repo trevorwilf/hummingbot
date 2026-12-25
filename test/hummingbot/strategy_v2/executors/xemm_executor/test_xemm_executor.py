@@ -190,7 +190,13 @@ class TestXEMMExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         )
         await self.executor.control_task()
         self.assertEqual(self.executor._status, RunnableStatus.RUNNING)
-        self.assertEqual(self.executor.maker_order, None)
+        self.assert_only_the_cancel_was_asked_for()
+
+    def assert_only_the_cancel_was_asked_for(self):
+        """The order can fill until the exchange has cancelled it. The executor used to forget it at once."""
+        self.strategy.cancel.assert_called_once_with("binance", "ETH-USDT", "OID-BUY-1")
+        self.assertEqual(self.executor.maker_order.order_id, "OID-BUY-1")
+        self.strategy.buy.assert_not_called()
 
     @patch.object(XEMMExecutor, "get_resulting_price_for_amount")
     @patch.object(XEMMExecutor, "get_tx_cost_in_asset")
@@ -213,7 +219,7 @@ class TestXEMMExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         )
         await self.executor.control_task()
         self.assertEqual(self.executor._status, RunnableStatus.RUNNING)
-        self.assertEqual(self.executor.maker_order, None)
+        self.assert_only_the_cancel_was_asked_for()
 
     async def test_control_task_shut_down_process(self):
         self.executor.maker_order = Mock(spec=TrackedOrder)

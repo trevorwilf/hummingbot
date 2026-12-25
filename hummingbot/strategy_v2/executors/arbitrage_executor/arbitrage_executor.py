@@ -3,8 +3,10 @@ import logging
 from decimal import Decimal
 from typing import Dict, List, Set, Tuple, Union
 
+from hummingbot.connector.gateway.gateway_base import GatewayBase
 from hummingbot.connector.utils import split_hb_trading_pair
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.event.events import (
     BuyOrderCreatedEvent,
     MarketOrderFailureEvent,
@@ -189,6 +191,10 @@ class ArbitrageExecutor(ExecutorBase):
                 continue
             self._attach_order(leg, connector_name=connector_name)
             if self._is_leg_filled(orders, self.order_amount, connector_name):
+                if not self._has_all_fills(leg, connector_name):
+                    self._repeat_warning(
+                        f"Executor {self.config.id}: {connector_name} calls order {leg.order_id} filled, but not all "
+                        f"of its trades are known. Waiting for them until the bot stops.")
                 continue
             if self._is_finished(leg, connector_name) and leg.order.is_failure:
                 self._replace_failed_order(leg, connector_name)
@@ -197,21 +203,36 @@ class ArbitrageExecutor(ExecutorBase):
                     f"Executor {self.config.id}: {connector_name} has lost order {leg.order_id}, which can still fill. "
                     f"Keeping it, without a replacement, until the connector says what became of it or the bot stops.")
 
+    def _has_all_fills(self, tracked: TrackedOrder, connector_name: str) -> bool:
+        """
+        Whether the trades of a finished order are known. The exchange can call it filled before it reports them. A
+        swap through Gateway is a single trade, and what it moves can be a little less than what was asked for.
+        """
+        if self._order_tracker_of(connector_name) is None or tracked.order is None \
+                or tracked.order.current_state not in (OrderState.FILLED, OrderState.COMPLETED):
+            return True
+        if isinstance(self.connectors[connector_name], GatewayBase):
+            return self._executed_base(tracked, connector_name) > Decimal("0")
+        return self._is_order_complete(tracked, connector_name)
+
     def _end_past_retry_limit(self):
         """
         FAILED means that nothing has filled and nothing can fill any more. Otherwise the executor places no more
-        orders, and stays until the bot stops: a position on two markets cannot be handed over as a held one.
+        orders, and stays until the bot stops: a position on two markets cannot be handed over as a held one. An order
+        that the exchange calls filled has filled, also while none of its trades is known.
         """
         can_fill = any(orders[-1].order_id is not None
                        and (connector_name, orders[-1].order_id) not in self._failed_order_ids
-                       and not self._is_finished(orders[-1], connector_name) for orders, connector_name in self._legs)
+                       and not (self._is_finished(orders[-1], connector_name)
+                                and self._has_all_fills(orders[-1], connector_name))
+                       for orders, connector_name in self._legs)
         bought, sold = (self._executed_amount(orders, connector_name) for orders, connector_name in self._legs)
         if can_fill or bought > Decimal("0") or sold > Decimal("0"):
             self._repeat_warning(
                 f"Executor {self.config.id}: max retries ({self._max_retries}) exceeded, but it has bought {bought} on "
                 f"{self.buying_market.connector_name} and sold {sold} on {self.selling_market.connector_name}"
-                f"{', and an order can still fill' if can_fill else ''}. It places no more orders. Check the position "
-                f"on both exchanges.")
+                f"{', and an order can still fill or report a fill' if can_fill else ''}. It places no more orders. "
+                f"Check the position on both exchanges.")
         else:
             self.close_type = CloseType.FAILED
             self.stop()
@@ -224,7 +245,9 @@ class ArbitrageExecutor(ExecutorBase):
         self.stop()
 
     def check_order_status(self):
-        if all(self._is_leg_filled(orders, self.order_amount, connector_name) for orders, connector_name in self._legs):
+        # The final record is made at the stop, so it has to wait for the trades of both legs.
+        if all(self._is_leg_filled(orders, self.order_amount, connector_name)
+               and self._has_all_fills(orders[-1], connector_name) for orders, connector_name in self._legs):
             self.close_type = CloseType.COMPLETED
             self.stop()
 
