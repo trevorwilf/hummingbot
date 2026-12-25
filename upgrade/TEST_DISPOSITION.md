@@ -1067,7 +1067,7 @@ New tests are in `strategy_v2/executors/xemm_executor/test_xemm_costs_and_cancel
 `strategy_v2/executors/arbitrage_executor/test_arbitrage_confirmed_fills.py`, below `test/hummingbot/` too.
 
 
-### Changed after the two reviews of the merged HB-7 (0 cleared)
+### Changed after the three reviews of the merged HB-7 (0 cleared)
 
 `test_net_pnl_short` is named above. New tests are in the four files of HB-7.1 to HB-7.3. What they settle:
 
@@ -1080,6 +1080,24 @@ New tests are in `strategy_v2/executors/xemm_executor/test_xemm_costs_and_cancel
 - The fee of an earlier maker order of XEMM stays in the report if the two markets have different quote assets.
 - If a controller has several pairs on one connector, the first one in its configuration names the asset of its totals. Only fields with "pair" in their name are asked for it.
 - The profit of XEMM and arbitrage is made of the quote amounts that the exchange reports, also with one quote asset.
+
+Known weaknesses that the last of three reviews has named, left as they are (2026-12-25). None concerns a ladder or an order
+executor on NonKYC. **Before XEMM, or a market purchase on Coinbase, is used with real money, the first three have to be closed.**
+
+- XEMM's hedge is a market order without a price, as in Hummingbot itself, so each connector finds one in its own way:
+  - Coinbase and Gate.io spend the amount at the last price level that the order reaches, and not at the average. If the order
+    takes several levels, they buy a little too much, and XEMM does not say so, because it cannot check such a leg.
+  - `ExchangePyBase` checks the smallest order value of a purchase at the bid, and not at the ask. If the value is between the
+    two, every attempt is refused, and the trade stays without a hedge. If the bid side of the order book is empty, the order
+    can stay tracked without ever having been sent.
+  - Lighter allows 5% from the middle of the order book. With a wider spread the exchange refuses the hedge.
+- Coinbase: if the status is asked for while the request for a new order is still under way, the connector calls the order failed.
+  The executor then places it again, and both can fill. Before, a market purchase without a price could not be sent at all.
+- Foxbit: a trade without a price in the answer ends that request, and the trades after it are read with the next one.
+- A grid with `deduct_base_fees` that is held: a fee in a wrapped asset (WBTC) that trades above the asset itself (BTC) leaves a very
+  small rebate that was not paid.
+- A TWAP plan whose whole amount is spent waits for a price before it ends. With one side of the order book empty, that takes until
+  the side is back.
 
 ## HB-7, after the switch: closed
 
