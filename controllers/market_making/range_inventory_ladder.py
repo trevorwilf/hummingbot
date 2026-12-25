@@ -16,7 +16,7 @@ from pydantic_core.core_schema import ValidationInfo
 from controllers._shared.purse_ledger import PurseError, PurseLedger, purse_path_for_state
 from hummingbot.connector.utils import split_hb_trading_pair
 from hummingbot.core.data_type.common import MarketDict, OrderType, PriceType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.event.event_forwarder import SourceInfoEventForwarder
 from hummingbot.core.event.events import MarketEvent, OrderFilledEvent
 from hummingbot.logger.structured_event_logger import get_structured_logger
@@ -2048,12 +2048,15 @@ class RangeInventoryLadderController(ControllerBase):
         #   released       Decimal -- sum of the cancelled executors' reservations at cancel
         #                  time (quote for buys, base for sells); fixed for the wave's life.
         #   cancelled_ids  set     -- executor ids cancelled by this wave.
-        #   started_ts     float   -- wave start (cancel emission), for the TTL backstop.
+        #   started_ts     float   -- wave start (cancel emission), for the TTL backstop. Moved on
+        #                  by the length of every interruption (see _note_wave_time).
         #   issued_ts      float|None -- when the rebuild's creates were last emitted.
         #   issued_count   int     -- how many creates the last emission carried.
         #   attempts       int     -- re-propose attempts after the orchestrator dropped them.
         #   last_log       tuple|None -- latch for the INFO budget log (log on change only).
         self._refresh_wave: Dict[str, Optional[dict]] = {"buy": None, "sell": None}
+        # When _note_wave_time was called last.
+        self._wave_time_noted_ts: Optional[float] = None
         # Wallet/ledger credits applied by the CURRENT cycle's budget computation (read by
         # _side_rebuild_budget_* so the planner never double-counts the wave's reservations).
         self._wave_ledger_credit_quote: Decimal = Decimal("0")
@@ -5937,6 +5940,25 @@ class RangeInventoryLadderController(ControllerBase):
         except Exception:
             return None
 
+    def _has_order_ended(self, order) -> bool:
+        """Whether nothing more of a connector order can fill. Its tracked state decides, and not
+        InFlightOrder.is_done: that is also true for an open order of which a tradable remainder
+        is left, if that is small beside the whole (199999.9999 of 200000). An open order has
+        only ended if what is missing is less than the smallest quantity step, or a difference
+        from about the 15th digit on. An executor ends then too, and the tracker may follow later."""
+        state = getattr(order, "current_state", None)
+        if not isinstance(state, OrderState):
+            return bool(getattr(order, "is_done", False))
+        if state in (OrderState.CANCELED, OrderState.FILLED, OrderState.COMPLETED, OrderState.FAILED):
+            return True
+        missing = order.amount - order.executed_amount_base
+        if missing <= Decimal("0"):
+            return True
+        if order.executed_amount_base <= Decimal("0"):
+            return False
+        step = self._rule_decimal(self._exchange_trading_rule(), "min_base_amount_increment")
+        return missing < max(step, order.amount * Decimal("1e-15"))
+
     def _same_pair_unowned_connector_orders(self) -> List[Any]:
         """Return open same-pair connector orders not claimed by a live executor.
 
@@ -5961,7 +5983,7 @@ class RangeInventoryLadderController(ControllerBase):
         for order in in_flight_orders.values():
             if getattr(order, "trading_pair", None) != self.config.trading_pair:
                 continue
-            if getattr(order, "is_done", False):
+            if self._has_order_ended(order):
                 continue
             client_order_id = getattr(order, "client_order_id", None)
             if client_order_id in owned_client_ids:
@@ -6053,7 +6075,7 @@ class RangeInventoryLadderController(ControllerBase):
         except ValueError:
             live_price = configured_price
 
-        if getattr(order, "is_done", False):
+        if self._has_order_ended(order):
             return live_price, Decimal("0"), Decimal("0"), "in_flight_done"
 
         try:
@@ -6370,6 +6392,22 @@ class RangeInventoryLadderController(ControllerBase):
             released_after_trim=str(record["released"]),
         )
 
+    async def control_task(self):
+        if not self.market_data_provider.ready:  # then there is no cycle, and no wave gets older
+            self._note_wave_time(self.market_data_provider.time(), is_interrupted=True)
+        await super().control_task()
+
+    def _note_wave_time(self, now: float, is_interrupted: bool):
+        """The time in which the connector settles after a lost connection, or is not ready at
+        all, does not count towards the TTL of a wave: nothing can be placed in it. This is
+        called in every round of the control loop, so that only that time is left out."""
+        if is_interrupted and self._wave_time_noted_ts is not None:
+            interruption = max(0.0, now - self._wave_time_noted_ts)
+            for record in self._refresh_wave.values():
+                if record is not None:
+                    record["started_ts"] = min(now, record["started_ts"] + interruption)
+        self._wave_time_noted_ts = now
+
     def _reconcile_refresh_waves(self, now: float, allow_repropose: bool):
         """Wave lifecycle + intended-vs-live reconciliation (preflight-retry fix).
 
@@ -6386,7 +6424,12 @@ class RangeInventoryLadderController(ControllerBase):
         Also fires the one-shot post-cancel balance refresh once a wave's cancels finish
         closing. Called with allow_repropose=False from update_processed_data (bookkeeping
         before budgets) and True from determine_executor_actions (may re-mark a side dirty
-        and queue dust stops for the same tick's stop/create pass)."""
+        and queue dust stops for the same tick's stop/create pass).
+
+        While the connector settles after a reconnect, no order can be placed. A wave then
+        neither gets older nor uses up a heal attempt."""
+        settling = self._is_balance_settling()
+        self._note_wave_time(now, is_interrupted=settling)
         for side_name, side in (("buy", TradeType.BUY), ("sell", TradeType.SELL)):
             record = self._refresh_wave.get(side_name)
             if record is None:
@@ -6494,7 +6537,7 @@ class RangeInventoryLadderController(ControllerBase):
                 self._refresh_wave[side_name] = None
                 continue
 
-            if not allow_repropose:
+            if not allow_repropose or settling:
                 continue
             dirty = self._buy_side_dirty if side_name == "buy" else self._sell_side_dirty
             if dirty:
@@ -7989,10 +8032,9 @@ class RangeInventoryLadderController(ControllerBase):
 
         # Fix 4: BEFORE the stop/create pass, resolve refresh waves and re-propose rebuilds
         # whose creates the orchestrator dropped (may re-mark a side dirty for this tick).
-        self._reconcile_refresh_waves(
-            self.market_data_provider.time(),
-            allow_repropose=bool(self.config.event_refresh_enabled),
-        )
+        event_mode = bool(self.config.event_refresh_enabled)
+        now = self.market_data_provider.time()
+        self._reconcile_refresh_waves(now, allow_repropose=event_mode)
 
         actions: List[ExecutorAction] = []
         stop_actions = self.stop_actions_proposal()
@@ -9224,6 +9266,14 @@ class RangeInventoryLadderController(ControllerBase):
             )
             return []
 
+        # After a lost connection the connector refuses every order until its balances and orders
+        # are up to date again, although it can already be ready. Whatever was issued now would be
+        # refused, and its executors would use up their retries. The dirty flags and the wave
+        # records stay as they are, so what is owed is placed as soon as the connector has settled.
+        if self._is_balance_settling() is True:
+            self._emit_structured("range_ladder_create_blocked_balance_settling")
+            return []
+
         if self._config_rebuild_pending and self._active_order_executors():
             self._emit_structured(
                 "range_ladder_rebuild_waiting_for_cancels",
@@ -9333,12 +9383,17 @@ class RangeInventoryLadderController(ControllerBase):
             managed budget next cycle (cancel cycle N -> recreate cycle N+1 via the per-side defer).
         Returns whether any stop was emitted. Skips entirely on a non-ready cycle so a market-data
         blip never cancels the book against stale/empty processed_data.
+
+        While the connector settles after a reconnect, a refresh that has nothing to cancel stays
+        owed: its rebuild may only be waiting for that, and the price and the balances by which it
+        looks needless now can be others once it can be placed.
         """
         if (not self.processed_data
                 or not self.processed_data.get("market_data_ready", True)
                 or not self.processed_data.get("initialization_ready", True)):
             return False
 
+        settling = self._is_balance_settling() is True
         stopped = False
         for side, dirty_attr, reason_attr in (
             (TradeType.BUY, "_buy_side_dirty", "_buy_dirty_reason"),
@@ -9366,6 +9421,8 @@ class RangeInventoryLadderController(ControllerBase):
                 continue
 
             if self._side_refresh_converged(side):
+                if settling:
+                    continue
                 # The resting book already equals what a rebuild would place -> nothing to do.
                 setattr(self, dirty_attr, False)
                 setattr(self, reason_attr, "")
@@ -9411,6 +9468,8 @@ class RangeInventoryLadderController(ControllerBase):
                 reference_price = self._d(self.processed_data.get("reference_price", "0"), "0")
                 budget_notional = budget if side == TradeType.BUY else budget * reference_price
                 if budget_notional >= Decimal(self.config.min_order_quote):
+                    if settling:
+                        continue
                     setattr(self, dirty_attr, False)
                     setattr(self, reason_attr, "")
                     p = self.processed_data
