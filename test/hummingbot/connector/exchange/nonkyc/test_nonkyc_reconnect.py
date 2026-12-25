@@ -9,7 +9,7 @@ import itertools
 from collections import deque
 from decimal import Decimal
 from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_cancelling import _CancellingTestCase, _FakeSharedAccount
-from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_unknown_orders import error_answer, http_error
+from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_unknown_orders import UNKNOWN, error_answer, http_error
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -323,6 +323,85 @@ class TestOneReconnect(_ReconnectTestCase):
         self.assertEqual(Decimal("599.85"), self.ex.get_available_balance("USDT"))
         self.assertEqual(Decimal("700"), self.ex.get_balance("USDT"))
         await self.assert_open()
+
+
+class TestTheWarningAboutOrdersOfOthers(_ReconnectTestCase):
+    """HB-8.1: the bot asks its owner to cancel by hand what it does not track. That must never be an order of its own.
+    """
+
+    async def assert_warned_of(self, *exchange_ids):
+        """Settles after an interruption. Only these orders are in the warning. Without one there is no warning."""
+        with self.assertLogs(self.ex.logger(), level="INFO") as logs:
+            await self.interrupt()
+        self.assertEqual([], self.pauses)
+        warnings = [record.getMessage() for record in logs.records if "not tracked locally" in record.getMessage()]
+        self.assertEqual(1 if exchange_ids else 0, len(warnings), warnings)
+        for exchange_id in exchange_ids:
+            self.assertIn(f"'{exchange_id}'", warnings[0])
+        self.assertNotIn("'EX-1'", "".join(warnings))
+        self.assertEqual(set(exchange_ids), self.ex._warned_orphan_ids)
+
+    async def test_an_order_whose_creation_is_not_answered_yet(self):
+        # The list names it by its client order id, or its exchange id is only in the answer to the question about it.
+        for client_id, others in itertools.product(("c-1", None), ([], ["EX-9"])):
+            with self.subTest(client_id=client_id, others=others):
+                self.start_over()
+                confirmation = asyncio.get_running_loop().create_future()
+                creation = asyncio.ensure_future(self.create(confirmation))
+                await self.let_the_tracker_finish()
+                self.set_order_status("Active", "0")
+                self.exchange.active_orders = [
+                    self.entry(client_id), *(self.entry("", exchange_id) for exchange_id in others)]
+
+                await self.assert_warned_of(*others)
+
+                self.assertEqual([] if client_id else ["c-1"], self.exchange.order_requests)
+                confirmation.set_result({"id": "EX-1", "createdAt": 1})
+                await creation
+                self.assert_kept()
+
+    async def test_an_order_whose_exchange_id_is_unknown(self):
+        self.track(exchange_id=UNKNOWN, amount="10")
+        self.exchange.active_orders = [self.entry(), self.entry("", "EX-9")]
+        await self.assert_warned_of("EX-9")
+
+    async def test_an_order_that_has_ended_since_the_list_was_made(self):
+        self.track_with_status(1, "Active")
+        late_list = self.hold_back(ACTIVE_ORDERS)
+        await self.interrupt()
+        await self.receive(self.report("Cancelled", "0"))
+        self.assert_cancelled_once("c-1")
+
+        with self.assertLogs(self.ex.logger(), level="INFO") as logs:
+            late_list.set_result([self.entry()])
+            await self.let_the_tracker_finish()
+
+        self.assertFalse(any("not tracked locally" in line for line in logs.output))
+        await self.assert_open()
+
+    async def test_an_order_that_is_confirmed_while_another_one_is_asked_for(self):
+        # The entry does not say that it is an order of this bot, and the question about it has no usable answer. The
+        # creation is answered in the meantime, so the bot knows the order just before the warning.
+        confirmation = asyncio.get_running_loop().create_future()
+        creation = asyncio.ensure_future(self.create(confirmation))
+        await self.let_the_tracker_finish()
+        self.exchange.active_orders = [self.entry("")]
+        may_answer = asyncio.Event()
+        self.exchange.before_order_answer = may_answer.wait
+        with self.assertLogs(self.ex.logger(), level="INFO") as logs:
+            await self.interrupt()
+            confirmation.set_result({"id": "EX-1", "createdAt": 1})
+            await creation
+            may_answer.set()
+            await self.let_the_tracker_finish()
+        self.assertEqual((["c-1"], [2]), (self.exchange.order_requests, self.pauses))  # so the attempt is over
+        self.assertFalse(any("not tracked locally" in line for line in logs.output))
+        self.assertEqual("EX-1", self.ex.in_flight_orders["c-1"].exchange_order_id)
+
+    async def test_somebody_else_has_the_exchange_id_of_an_order_as_client_order_id(self):
+        self.track_with_status(1, "Active")
+        self.exchange.active_orders = [self.entry(), self.entry("EX-1", "EX-9")]
+        await self.assert_warned_of("EX-9")
 
 
 class TestFailures(_ReconnectTestCase):

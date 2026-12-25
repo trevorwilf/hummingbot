@@ -90,6 +90,9 @@ class MarketsRecorder:
         MarketEvent.SellOrderCompleted: "completed",
         MarketEvent.OrderExpired: "expired",
     }
+    # What a connector gives as the exchange order id of an order when the answer to its creation did not say it. It names
+    # no order, and more than one can have it. A row of an older build can contain it.
+    _UNKNOWN_EXCHANGE_ORDER_ID = "UNKNOWN"
     _MAX_BIGINT = 2 ** 63 - 1
     # The largest trade_fee_in_quote each table can hold: TradeFill stores a 64-bit count of millionths,
     # RangePositionUpdate stores a float.
@@ -473,7 +476,7 @@ class MarketsRecorder:
             filters = [Order.config_file_path == config_file_path,
                        Order.market == market.display_name]
             if with_exchange_order_id_present:
-                filters.append(Order.exchange_order_id.isnot(None))
+                filters.append(Order.exchange_order_id != self._UNKNOWN_EXCHANGE_ORDER_ID)  # nor is it NULL then
             query: Query = (session
                             .query(Order)
                             .filter(*filters)
@@ -496,7 +499,8 @@ class MarketsRecorder:
                                    .query(Order.exchange_order_id, Order.id)
                                    .filter(Order.config_file_path == self._config_file_path,
                                            Order.market == market.display_name,
-                                           Order.exchange_order_id.isnot(None))
+                                           Order.exchange_order_id.isnot(None),
+                                           Order.exchange_order_id != self._UNKNOWN_EXCHANGE_ORDER_ID)
                                    .order_by(Order.last_update_timestamp.desc()))
             for query in (changed_last, changed_last.filter(Order.last_status.notin_(ended))):
                 for exchange_order_id, order_id in query.limit(number_of_rows).all():
@@ -590,21 +594,33 @@ class MarketsRecorder:
         market_states: Optional[MarketState] = query.one_or_none()
         return market_states
 
-    @staticmethod
-    def _exchange_order_id_for_event(market: ConnectorBase, evt) -> Optional[str]:
+    @classmethod
+    def _known_exchange_order_id(cls, exchange_order_id: Any) -> Optional[str]:
+        """Returns the ID, or None if it does not say which order it is."""
+        is_known = (isinstance(exchange_order_id, str)
+                    and exchange_order_id not in ("", cls._UNKNOWN_EXCHANGE_ORDER_ID))
+        return exchange_order_id if is_known else None
+
+    def _fill_in_exchange_order_id(self, market: ConnectorBase, order_record: Order, exchange_order_id: Optional[str]):
+        """Completes the row of an order whose exchange order ID was not known yet. A known one is never replaced."""
+        if exchange_order_id and self._known_exchange_order_id(order_record.exchange_order_id) is None:
+            order_record.exchange_order_id = exchange_order_id
+            market.add_exchange_order_ids_from_market_recorder({exchange_order_id: order_record.id})
+
+    @classmethod
+    def _exchange_order_id_for_event(cls, market: ConnectorBase, evt) -> Optional[str]:
         """Resolve identity from this event or its exact client order, never by pair."""
-        exchange_order_id = getattr(evt, "exchange_order_id", None)
-        if isinstance(exchange_order_id, str) and exchange_order_id:
+        exchange_order_id = cls._known_exchange_order_id(getattr(evt, "exchange_order_id", None))
+        if exchange_order_id is not None:
             return exchange_order_id
         try:
             tracker = market._order_tracker
             tracked = tracker.all_orders.get(evt.order_id)
             if tracked is None:
                 tracked = tracker._lost_orders.get(evt.order_id)
-            exchange_order_id = tracked.exchange_order_id if tracked is not None else None
+            return cls._known_exchange_order_id(tracked.exchange_order_id if tracked is not None else None)
         except AttributeError:
             return None
-        return exchange_order_id if isinstance(exchange_order_id, str) and exchange_order_id else None
 
     @staticmethod
     def _convert_fee(trade_fee: TradeFeeBase,
@@ -732,7 +748,9 @@ class MarketsRecorder:
         event_data = {}
         with self._sql_manager.get_new_session() as session:
             with session.begin():
-                if session.get(Order, evt.order_id) is not None:
+                recorded_order: Optional[Order] = session.get(Order, evt.order_id)
+                if recorded_order is not None:
+                    self._fill_in_exchange_order_id(market, recorded_order, exchange_order_id)
                     # It can never be written a second time, so it must not be kept for another try
                     self.logger().warning(f"The {self._creation_of(market, evt.order_id)} is already recorded.")
                     return
@@ -859,9 +877,7 @@ class MarketsRecorder:
                         if order_record.last_status not in terminal_statuses:
                             order_record.last_status = event_type.name
                         order_record.last_update_timestamp = max(order_record.last_update_timestamp, timestamp)
-                        if not order_record.exchange_order_id and exchange_order_id:
-                            order_record.exchange_order_id = exchange_order_id
-                            market.add_exchange_order_ids_from_market_recorder({exchange_order_id: order_id})
+                        self._fill_in_exchange_order_id(market, order_record, exchange_order_id)
 
                     # Order status and trade fill record should be added even if the order record is not found, because it's
                     # possible for fill event to come in before the order created event for market orders.
@@ -1110,9 +1126,7 @@ class MarketsRecorder:
                 if order_record is not None:
                     order_record.last_status = event_type.name
                     order_record.last_update_timestamp = timestamp
-                    if not order_record.exchange_order_id and exchange_order_id:
-                        order_record.exchange_order_id = exchange_order_id
-                        market.add_exchange_order_ids_from_market_recorder({exchange_order_id: order_id})
+                    self._fill_in_exchange_order_id(market, order_record, exchange_order_id)
                     order_status: OrderStatus = OrderStatus(order_id=order_id,
                                                             timestamp=timestamp,
                                                             status=event_type.name,
@@ -1132,7 +1146,7 @@ class MarketsRecorder:
                                 connector=market.display_name,
                                 trading_pair=order_record.symbol,
                                 client_order_id=order_id,
-                                exchange_order_id=order_record.exchange_order_id,
+                                exchange_order_id=self._known_exchange_order_id(order_record.exchange_order_id),
                                 trade_type=order_record.trade_type,
                                 controller_id=order_record.controller_id,
                                 executor_id=order_record.executor_id,

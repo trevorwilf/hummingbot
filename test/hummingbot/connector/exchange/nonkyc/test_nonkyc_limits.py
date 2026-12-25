@@ -3,6 +3,8 @@
 After HTTP 429 the requests wait as long as `Retry-After` says. After code 1034 the API key is blocked: for five minutes
 nothing is sent but cancellations, and one request per minute for the status of an order. A creation, the network check
 and the request for the time of the exchange never wait: they are not sent in either pause.
+
+HB-8.1: a creation that has waited for the rate limit is not sent if the user stream was lost meanwhile.
 """
 import asyncio
 import json
@@ -30,6 +32,8 @@ from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
 from hummingbot.connector.time_synchronizer import TimeSynchronizer
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.event.event_logger import EventLogger
+from hummingbot.core.event.events import MarketEvent
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
 
@@ -250,6 +254,21 @@ class TestRequestGate(IsolatedAsyncioWrapperTestCase):
             self.assertTrue(await self.passes(path), path)
         for path in (INFO, SERVER_TIME, TICKERS):
             self.assertTrue(await self.passes(path, is_auth_required=False), path)
+        self.assertEqual([], self.sleeps)
+
+    async def test_only_a_creation_is_refused_while_the_connector_allows_no_new_order(self):
+        is_creation_stopped = True
+        self.gate = web_utils.RequestGate(clock=lambda: self.now, is_creation_stopped=lambda: is_creation_stopped)
+
+        self.assertFalse(await self.passes(CREATE))
+        for path in (CANCEL, CONSTANTS.CANCEL_ALL_ORDERS_PATH_URL, BALANCES, ONE_ORDER,
+                     CONSTANTS.ACCOUNT_ORDERS_PATH_URL, CONSTANTS.ACCOUNT_TRADES_PATH_URL):
+            self.assertTrue(await self.passes(path), path)
+        for path in (INFO, SERVER_TIME, TICKERS):
+            self.assertTrue(await self.passes(path, is_auth_required=False), path)
+
+        is_creation_stopped = False
+        self.assertTrue(await self.passes(CREATE))
         self.assertEqual([], self.sleeps)
 
     async def test_a_public_request_waits_until_the_key_is_free(self):
@@ -493,20 +512,55 @@ class TestTheGateIsInPlace(IsolatedAsyncioWrapperTestCase):
         self.assertEqual({"success": True, "id": "EX-1"}, answer)
         self.assertEqual(1, len(logs.output))
 
-    async def assert_creation(self, is_refused, read_error=None, **answer):
-        """Creates an order for 100 USDT. The exchange gives this answer, and its text cannot be read if there is a
-        `read_error`."""
+    def prepare_a_creation(self):
+        """Returns a creation of an order for 100 USDT, which is not sent before it is awaited."""
         self.start_connector()
         self.ex._set_current_timestamp(NOW)
         self.ex._trading_rules[PAIR] = TradingRule(
             PAIR, min_price_increment=Decimal("0.01"), min_base_amount_increment=Decimal("0.0001"))
         self.ex._account_available_balances["USDT"] = Decimal("1000")
+        return self.ex._create_order(
+            trade_type=TradeType.BUY, order_id="c-1", trading_pair=PAIR, amount=Decimal("10"),
+            order_type=OrderType.LIMIT, price=Decimal("10"))
+
+    async def test_a_creation_that_waits_for_the_rate_limit_while_the_stream_is_lost(self):
+        # HB-8.1: new orders were still allowed when it began to wait. Other requests go on.
+        creation = self.prepare_a_creation()
+        ex = self.ex
+        failed = EventLogger()
+        ex.add_listener(MarketEvent.OrderFailure, failed)
+        ex._is_network_stopped = True  # so the interruption itself asks for nothing
+        with aioresponses() as mock_api:
+            mock_api.post(web_utils.private_rest_url(CREATE), payload={"id": "EX-1", "createdAt": 1})
+            mock_api.post(web_utils.private_rest_url(CANCEL), payload={"success": True, "id": "EX-2"})
+            mock_api.get(web_utils.private_rest_url(BALANCES), payload=[])
+
+            async with ex._throttler._lock:  # the throttler lets no request through
+                requests = [asyncio.ensure_future(request) for request in (
+                    creation, ex._api_post(path_url=CANCEL, data={"id": "EX-2"}, is_auth_required=True),
+                    ex._api_get(path_url=BALANCES, is_auth_required=True))]
+                await _UnknownOrdersTestCase.let_the_tracker_finish()
+                self.assertIn("c-1", ex._creations_in_progress)
+                self.assertLessEqual(ex._account_available_balances["USDT"], Decimal("900"))
+                self.assertEqual(0, self.count_requests(mock_api))
+                ex._settle_after_reconnect()
+            await asyncio.gather(*requests)
+            await _UnknownOrdersTestCase.let_the_tracker_finish()
+
+            self.assertEqual({CANCEL, BALANCES}, {f"/{url.name}" for _, url in mock_api.requests})
+        self.assertEqual(["c-1"], [event.order_id for event in failed.event_log])
+        self.assertEqual(({}, {}, {}), (ex.in_flight_orders, ex._creations_in_progress, ex._creation_holds))
+        self.assertEqual(Decimal("1000"), ex._account_available_balances["USDT"])
+        self.assertEqual(1, ex._error_counters["order_reject_other"])
+
+    async def assert_creation(self, is_refused, read_error=None, **answer):
+        """Creates an order for 100 USDT. The exchange gives this answer, and its text cannot be read if there is a
+        `read_error`."""
+        creation = self.prepare_a_creation()
         text = aiohttp.ClientResponse.text if read_error is None else AsyncMock(side_effect=read_error)
         with aioresponses() as mock_api, patch.object(aiohttp.ClientResponse, "text", text):
             mock_api.post(web_utils.private_rest_url(CREATE), **answer)
-            await self.ex._create_order(
-                trade_type=TradeType.BUY, order_id="c-1", trading_pair=PAIR, amount=Decimal("10"),
-                order_type=OrderType.LIMIT, price=Decimal("10"))
+            await creation
             await _UnknownOrdersTestCase.let_the_tracker_finish()
             self.assertEqual(1, self.count_requests(mock_api))
         available = self.ex._account_available_balances["USDT"]

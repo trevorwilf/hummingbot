@@ -1129,7 +1129,7 @@ class TradingCore:
                 results = await asyncio.wait_for(
                     connector.cancel_all(self.KILL_TIMEOUT), self.KILL_TIMEOUT + self.CANCEL_CONFIRMATION_TIMEOUT)
                 asked.update(result.order_id for result in results)
-                accepted.update(result.order_id for result in results if result.success)
+                accepted.update(result.order_id for result in results if result.success or result.accepted)
             record.note(step)
         except Exception as e:
             self.logger().error(f"{step} has failed: {e!r}", exc_info=True)

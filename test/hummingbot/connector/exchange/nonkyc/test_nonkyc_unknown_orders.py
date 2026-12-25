@@ -26,6 +26,7 @@ from sqlalchemy.exc import OperationalError
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS, nonkyc_web_utils as web_utils
 from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
+from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -1286,6 +1287,23 @@ class TestTheRecordOfAnUnknownCreation(_UnknownOrdersTestCase):
                     self.assert_kept()
                     self.assertEqual(1, len(self.created.event_log))
                     self.assert_record("BuyOrderCreated", "OrderFilled", trade_ids=["t-1"])
+
+    async def test_the_placeholder_for_an_unknown_id_is_not_recorded(self):
+        # HB-8.1: the recorder has a constant of its own for it, because it does not import the connector.
+        self.assertEqual(UNKNOWN, MarketsRecorder._UNKNOWN_EXCHANGE_ORDER_ID)
+        order = await self.create(asyncio.TimeoutError())
+        self.assertEqual(UNKNOWN, order.exchange_order_id)
+        with self.sql.get_new_session() as session:
+            self.assertIsNone(session.query(Order).one().exchange_order_id)
+            self.assertIsNone(session.query(OrderStatus).one().exchange_order_id)
+        self.assertNotIn(UNKNOWN, self.ex._exchange_order_ids)
+
+        self.exchange.trades.append(self.row("t-1", quantity="4"))
+        self.set_order_status("Cancelled", "4")
+        await self.look()
+
+        self.assert_record("BuyOrderCreated", "OrderFilled", "OrderCancelled", trade_ids=["t-1"])
+        self.assertEqual("c-1", self.ex._exchange_order_ids["EX-1"])
 
     async def test_a_suspended_order_is_not_created_a_second_time_after_a_restart(self):
         await self.create({"id": "EX-1", "createdAt": 1})
