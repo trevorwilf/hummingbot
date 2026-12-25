@@ -4,8 +4,9 @@
 
 It listens to the reports, the events and the log lines that the bot sends to the message broker by itself, and reads
 the database every 15 seconds and once more at the end. BROKER_HOST, BROKER_PORT, BROKER_USERNAME and BROKER_PASSWORD
-come from the environment. Start it before the bot: an order that the exchange refuses at once is only in the events
-(`mqtt_events` of the bot's client configuration, which is on by default), and nobody repeats an event.
+come from the environment. Start it first, and the bot only after its line "listening, the bot can be started now": an
+order that the exchange refuses at once is only in the events (`mqtt_events` of the bot's client configuration, which is
+on by default), and nobody repeats an event.
 
 The five stop rules. One that has fired stays fired, and is printed once:
 
@@ -26,6 +27,8 @@ the bot goes on reporting, but repeats the last cycle. Nothing was watched then.
 or the new cycles of a ladder that was ready stay away for a minute, or for the last 15 seconds, if a ladder is not
 ready at the end, or if there was none. It is also "fail" if the database was never read after the first report, and if
 this tool or the bot has lost its connection to the message broker, even for a moment: an event can be missing then.
+And it is "fail" if the newest run in the database did not begin after that line. Then the bot was started too early, or
+the database is not the one of this bot, for example an old copy.
 """
 
 import asyncio
@@ -86,6 +89,8 @@ class StopRules:
         self.was_disconnected = False
         self.was_database_read = False  # after the first report
         self.database_failed = False
+        self.saw_the_beginning = False  # of the newest run in the database
+        self._listening_since = None  # the time in ms, by the same clock as in the database
         self._is_connected = True  # this tool
         self._was_online = False  # the bot
         self._is_silent = False
@@ -119,8 +124,11 @@ class StopRules:
             self._print(f"STOP - {rule}")
 
     def connection(self, is_there):
-        """Whether this tool is connected to the message broker."""
-        if is_there and not self._is_connected:
+        """Whether this tool is connected to the message broker, and gets the messages of the bot."""
+        if is_there and self._listening_since is None:
+            self._listening_since = int(time.time() * 1000)
+            self._print("listening, the bot can be started now")
+        elif is_there and not self._is_connected:
             self._print("connected to the message broker again")
         elif self._is_connected and not is_there:
             self.was_disconnected = True
@@ -144,6 +152,8 @@ class StopRules:
             self.unreadable += 1
 
     def _report(self, message, now):
+        # What was missing until now was missing too long, also if nobody has looked in the meantime.
+        self.look_for_silence(now)
         if not self.reports:
             self._print("first report")
         elif self._is_silent:
@@ -251,6 +261,8 @@ class StopRules:
         if not has_reported:
             return
         self.was_database_read = True
+        self.saw_the_beginning = (
+            newest_run is not None and self._listening_since is not None and newest_run >= self._listening_since)
         if self._run is None:
             self._run = newest_run or 0
         if (newest_run or 0) > self._run:
@@ -405,10 +417,11 @@ def main(given=None):
     say("summary: a connection to the message broker was lost", rules.was_disconnected)
     was_database_seen = rules.was_database_read and not rules.database_failed
     say("summary: the database could always be read after the first report", was_database_seen)
+    say("summary: the newest run in the database began while this tool was listening", rules.saw_the_beginning)
     for rule in STOP_RULES:
         say(f"summary: STOP - {rule}", rule in rules.fired)
     return bool(
-        was_complete and rules.ladders and not rules.ladders_not_ready and was_database_seen
+        was_complete and rules.ladders and not rules.ladders_not_ready and was_database_seen and rules.saw_the_beginning
         and not (rules.fired or rules.unreadable or rules.was_silent or rules.was_a_ladder_idle
                  or rules.was_disconnected))
 

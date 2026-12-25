@@ -11,8 +11,9 @@ It needs NONKYC_API_KEY and NONKYC_API_SECRET in the environment. The limits do 
 - Each of the two orders always has the same client id. So the exchange knows whether the test was already made. If it
   has an order that the spend file does not name, because the file is gone or an old one, nothing is sent.
 - An order that does not fill within two minutes is cancelled, by its own client id, which no other order has. That does
-  not need an answer about the order, so it is also done if the exchange cannot show it. The tool never cancels by
-  symbol, or by an id that it was told.
+  not need an answer about the order, so it is also done if the exchange cannot show it. After the exchange has
+  confirmed it, the tool only looks, unless the order is still shown as open. The tool never cancels by symbol, or by an
+  id that it was told.
 - An order has only ended if the exchange says so without a contradiction: it is the order in the spend file, it is not
   active, its status is a final one, its trades add up to what it has filled, and each of them says what fee was paid in
   which asset. Otherwise the tool goes on as with an open order. It asks again, cancels it when its time is over, and
@@ -67,6 +68,7 @@ ENDS = dict(zip(
 FILL_SECONDS = 120  # how long an order may take to fill
 END_SECONDS = 60  # how long it may take to learn that a cancelled order has ended
 POLL_SECONDS = 3
+MOST_REFUSALS = 3  # how often the exchange may refuse a cancellation of an order that it does not show as open
 SETTLE_SECONDS = 5  # until the bought amount can be sold
 
 
@@ -188,24 +190,34 @@ class FundedTest:
         `seconds`."""
         client_id = CLIENT_IDS[order.name]
         cancel_from = time.monotonic() + (0 if self._was_interrupted else seconds)
-        was_cancel_sent = False
+        was_cancel_sent = was_cancel_confirmed = False
+        refusals = 0  # of the cancellation
         while True:
-            is_unknown = False
+            is_unknown = is_open = False
             try:
                 self._keep_a_pause(cancel_from + END_SECONDS)
                 with contextlib.suppress(NoAnswerError, RefusedError):  # the next look can have an answer
                     answer = self._account.order(client_id)
                     is_unknown = answer is None
-                    end = None if is_unknown else _end_of(order, answer)
-                    if end is not None:
-                        break
-                # The order can be open although the look had no answer. If the exchange says that it does not know the
-                # order, one try is enough: it can block a key that keeps sending wrong requests.
-                if time.monotonic() >= cancel_from and not (is_unknown and was_cancel_sent):
+                    if not is_unknown:
+                        end = _end_of(order, answer)
+                        if end is not None:
+                            break
+                        is_open = answer["isActive"] and _state_of(answer) not in ENDS
+                # The order can be open although the look had no answer. But the exchange can block a key that keeps
+                # sending wrong requests. So unless it shows the order as open, it is not asked again after it has
+                # confirmed the cancellation, has refused it some times, or does not know the order.
+                is_enough = (
+                    was_cancel_confirmed or refusals >= MOST_REFUSALS or (is_unknown and was_cancel_sent))
+                if time.monotonic() >= cancel_from and (is_open or not is_enough):
                     self._keep_a_pause(cancel_from + END_SECONDS)
                     was_cancel_sent = True
-                    with contextlib.suppress(NoAnswerError, RefusedError):  # the next look tells what became of it
-                        self._account.cancel_order(client_id)
+                    try:  # the next look tells what became of it
+                        was_cancel_confirmed = self._account.cancel_order(client_id)
+                    except RefusedError as error:
+                        refusals += error.says_request_was_wrong
+                    except NoAnswerError:
+                        pass
                 if time.monotonic() >= cancel_from + END_SECONDS:
                     say(f"{order.name}: this tool asked for its cancellation", was_cancel_sent)
                     raise ToolError(
@@ -249,11 +261,15 @@ class FundedTest:
             say(f"{name}: fee that was paid in the base asset", _fee_in_base(order, answer))
 
 
+def _state_of(answer):
+    return CONSTANTS.ORDER_STATE.get(text_of(answer, "status"))
+
+
 def _end_of(order, answer):
     """The final state of the order, one of ENDS. None if the answer does not show without a contradiction that it has
     ended: the order can still be open then."""
     try:
-        state = CONSTANTS.ORDER_STATE.get(text_of(answer, "status"))
+        state = _state_of(answer)
         filled = number_of(answer, "executedQuantity")
         for trade in answer["trades"]:  # what was paid decides how much can be sold
             number_of(trade, "price")

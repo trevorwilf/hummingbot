@@ -6,7 +6,9 @@
 All three are copies. The configuration has to be the one of this ladder, because the state is compared with its id, its
 exchange and its pair. The tool copies the state and the journal once more, into a temporary folder, and lets the code
 of the ladder load them there. It never starts the controller, writes nothing next to the files it was given, and
-refuses a state file that the ladder itself could be using.
+refuses a state file or a journal that the ladder itself could be using: one in a folder data, one next to its .owner
+file, and the one that the configuration names. If the configuration names a whole path, run the tool where that path is
+the same as for the bot.
 
 --quote-difference and --base-difference ask how the ladder reacts at its start to a wallet that does not fit its books.
 -0.3 means that the wallet has 0.3 less than the ladder's books say it owns. 0.3 means that it has 0.3 more than the
@@ -47,17 +49,36 @@ JOURNAL_LOADS, JOURNAL_NEW, JOURNAL_MISSING, JOURNAL_BAD = fixed_texts(
     "it cannot be loaded, the ladder would place no new orders")
 
 
-def _refuse_a_file_in_place(file):
+def _load_config(data, **changes):
+    try:
+        return RangeInventoryLadderConfig(**{**yaml.safe_load(data), **changes})
+    except Exception:  # its text repeats the values of the configuration
+        raise ToolError("the configuration cannot be loaded") from None
+
+
+def _is_same_file(one, other):
+    try:
+        return one.samefile(other)  # also under another name
+    except OSError:  # one of them does not exist
+        return one.resolve() == other.resolve()
+
+
+def _refuse_a_file_in_place(file, config):
     """The ladder keeps its files in a folder with the name data, or in folders below it. Its configuration can also
     name any other file for the state, with any ending. Next to a state file that it uses, the ladder writes a file with
-    the same name and .owner. The journal has none of its own, but its name is made from the name of the state file."""
+    the same name and .owner, but only when it saves the state for the first time, and it goes on if that fails. So the
+    files that the configuration names are refused as well. The journal has no .owner file, but its name is made from
+    the name of the state file."""
     real = file.resolve()
     try:
         states = [marker.with_suffix("") for marker in real.parent.iterdir() if marker.suffix == ".owner"]
     except OSError:
         raise ToolError("the folder of one of the files cannot be read") from None
     in_use = {name for state in states for name in (state.name, purse_path_for_state(state).name)}
-    if "data" in real.parent.parts or real.name in in_use:
+    # The same path as in RangeInventoryLadderController.state_path. A whole path takes the place of data.
+    configured = Path("data") / (config.state_file_name or f"range_inventory_ladder_{config.id}.json")
+    if "data" in real.parent.parts or real.name in in_use or any(
+            _is_same_file(real, used) for used in (configured, purse_path_for_state(configured))):
         raise ToolError("this can be the file that the ladder uses, copy it to another folder and name the copy")
 
 
@@ -87,13 +108,8 @@ def _reason(name, error):
 def _load(config_data, state_data, journal_data):
     """Load the copies as the ladder does at its start, in the current folder. Returns the controller, why the ladder
     would set the state aside, and what would become of the journal."""
-    try:
-        config = RangeInventoryLadderConfig(**{
-            **yaml.safe_load(config_data), "allow_absolute_state_file_name": False, "state_file_name": "state.json",
-            "diagnostic_log_enabled": False,
-        })
-    except Exception:  # its text repeats the values of the configuration
-        raise ToolError("the configuration cannot be loaded") from None
+    config = _load_config(
+        config_data, allow_absolute_state_file_name=False, state_file_name="state.json", diagnostic_log_enabled=False)
     controller = RangeInventoryLadderController(
         config, market_data_provider=SimpleNamespace(time=time.time), actions_queue=None)
     controller.state_path.parent.mkdir()
@@ -172,11 +188,12 @@ def main(given=None):
     if (base and price is None) or (price is not None and price <= 0):
         raise ToolError("--base-difference needs the --price of the base asset")
 
+    config_data = _read(options.config)
+    config = _load_config(config_data)
     copies = [file for file in (options.state, options.journal) if file is not None]
     for file in copies:
-        _refuse_a_file_in_place(file)
+        _refuse_a_file_in_place(file, config)
     before = [_read(file) for file in copies]
-    config_data = _read(options.config)
 
     old_folder = os.getcwd()
     with tempfile.TemporaryDirectory(prefix="hbx-state-") as folder:

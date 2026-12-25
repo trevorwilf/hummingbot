@@ -754,7 +754,8 @@ that the bot is connected, which `watch_first_cycles.py` reads, are made by the 
 `test_owner_scripts.py` belong to the three points that HB-6.2 had left open.
 
 What no test here can prove: that the real exchange, the real message broker and the PostgreSQL of the NAS answer like the
-stand-ins.
+stand-ins. `watch_first_cycles.py` only passes for a run of the bot that began after its line "listening, the bot can be
+started now", so in the window it is started before the bot.
 
 ### Changed by the brief's HB-6.4, tests that stand alone and the new package versions
 

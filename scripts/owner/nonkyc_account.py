@@ -59,6 +59,12 @@ class RefusedError(ToolError):
         return not self.names_an_order and (self.status == 401 or (
             self.status // 100 in (2, 4) and self.code in CONSTANTS.CREATION_REFUSAL_ERROR_CODES))
 
+    @property
+    def says_request_was_wrong(self):
+        """The exchange can block a key that keeps sending such requests. HTTP 5xx and 429 only say that it was the
+        wrong moment."""
+        return self.status < 500 and self.status != 429
+
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *_):
@@ -152,10 +158,11 @@ class NonkycAccount:
         self._signed("POST", CONSTANTS.CREATE_ORDER_PATH_URL, body=body)
 
     def cancel_order(self, client_id):
-        """Asks for the end of this one order. Only another look at it tells whether it was cancelled or has filled. The
-        exchange also takes its own id of the order. But that comes from an answer, and a wrong one would name the order
-        of somebody else. The tools never cancel by symbol."""
-        self._signed("POST", CONSTANTS.CANCEL_ORDER_PATH_URL, body={"id": client_id})
+        """Asks for the end of this one order. Returns whether the exchange has confirmed that. Only another look at the
+        order tells how much of it has filled. The exchange also takes its own id of the order. But that comes from an
+        answer, and a wrong one would name the order of somebody else. The tools never cancel by symbol."""
+        answer = self._signed("POST", CONSTANTS.CANCEL_ORDER_PATH_URL, body={"id": client_id})
+        return isinstance(answer, dict) and answer.get("success") is True
 
     # -- Transport ----------------------------------------------------------------
 
@@ -211,7 +218,7 @@ def _rows(answer):
 
 def text_of(row, name):
     value = row.get(name)
-    if not isinstance(value, (str, int)) or isinstance(value, bool) or value == "":
+    if not isinstance(value, (str, int)) or isinstance(value, bool) or not str(value).strip():
         raise NoAnswerError()
     return str(value)
 
@@ -229,15 +236,19 @@ def number_of(row, name):
 
 def alternate_fee_asset_of(trade):
     """The asset that the fee of a trade was paid in, if it is not the quote asset. None if it is. If there is such an
-    asset, `alternateFee` is the amount and `fee` does not count. Every trade has the two fields. If one is missing, or
-    if there is an amount without an asset or the other way round, it is not known what was paid. That is not zero."""
+    asset, `alternateFee` is the amount and `fee` does not count. Every trade has the two fields. If one is missing, if
+    the asset is no name (the same rule as in the connector), or if there is an amount without an asset or the other way
+    round, it is not known what was paid. That is not zero."""
     if "alternateFeeAsset" not in trade or "alternateFee" not in trade:
         raise NoAnswerError()
-    has_asset = trade["alternateFeeAsset"] not in (None, "")
+    asset = trade["alternateFeeAsset"]
+    has_asset = asset not in (None, "")
+    if has_asset and not (isinstance(asset, str) and asset.strip()):
+        raise NoAnswerError()
     has_amount = trade["alternateFee"] not in (None, "") and number_of(trade, "alternateFee") > 0
     if has_asset != has_amount:
         raise NoAnswerError()
-    return text_of(trade, "alternateFeeAsset") if has_asset else None
+    return asset.strip() if has_asset else None
 
 
 def pair_of(row):
