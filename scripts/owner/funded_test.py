@@ -10,11 +10,13 @@ It needs NONKYC_API_KEY and NONKYC_API_SECRET in the environment. The limits do 
   would pass a limit, nothing is sent.
 - Each of the two orders always has the same client id. So the exchange knows whether the test was already made. If it
   has an order that the spend file does not name, because the file is gone or an old one, nothing is sent.
-- An order that does not fill within two minutes is cancelled, by its own client id, which no other order has. The tool
-  never cancels by symbol, or by an id that it was told.
+- An order that does not fill within two minutes is cancelled, by its own client id, which no other order has. That does
+  not need an answer about the order, so it is also done if the exchange cannot show it. The tool never cancels by
+  symbol, or by an id that it was told.
 - An order has only ended if the exchange says so without a contradiction: it is the order in the spend file, it is not
-  active, its status is a final one, and its trades add up to what it has filled. Otherwise the tool goes on as with an
-  open order. It asks again, cancels it when its time is over, and sells nothing.
+  active, its status is a final one, its trades add up to what it has filled, and each of them says what fee was paid in
+  which asset. Otherwise the tool goes on as with an open order. It asks again, cancels it when its time is over, and
+  sells nothing.
 
 If the tool is stopped, or loses its connection, start it again with the same spend file. It first ends the order that
 is still open, and then goes on with the next one. What it bought and could not sell stays on the account. If the buy
@@ -22,6 +24,7 @@ paid its fee in coins, as many are kept back for the fee of the sale. A sale tha
 is a "fail", because it used some that the account had before.
 """
 
+import contextlib
 import json
 import os
 import sys
@@ -183,30 +186,28 @@ class FundedTest:
     def wait_for_its_end(self, order, seconds):
         """Return what the exchange has of the order when it has ended. It is cancelled if that takes longer than
         `seconds`."""
+        client_id = CLIENT_IDS[order.name]
         cancel_from = time.monotonic() + (0 if self._was_interrupted else seconds)
-        is_unknown = was_cancel_sent = False
+        was_cancel_sent = False
         while True:
+            is_unknown = False
             try:
-                pause = self._account.seconds_paused
-                if pause:
-                    if time.monotonic() + pause >= cancel_from + END_SECONDS:
-                        raise ToolError(
-                            "the exchange asks for a long pause. The order can still be open. "
-                            "Start the tool again later")
-                    time.sleep(pause)
-                try:
-                    answer = self._account.order(CLIENT_IDS[order.name])
+                self._keep_a_pause(cancel_from + END_SECONDS)
+                with contextlib.suppress(NoAnswerError, RefusedError):  # the next look can have an answer
+                    answer = self._account.order(client_id)
                     is_unknown = answer is None
-                    if answer is not None:
-                        end = _end_of(order, answer)
-                        if end is not None:
-                            break
-                        if time.monotonic() >= cancel_from:
-                            was_cancel_sent = True
-                            self._account.cancel_order(CLIENT_IDS[order.name])
-                except (NoAnswerError, RefusedError):
-                    pass  # the next look tells what became of it
+                    end = None if is_unknown else _end_of(order, answer)
+                    if end is not None:
+                        break
+                # The order can be open although the look had no answer. If the exchange says that it does not know the
+                # order, one try is enough: it can block a key that keeps sending wrong requests.
+                if time.monotonic() >= cancel_from and not (is_unknown and was_cancel_sent):
+                    self._keep_a_pause(cancel_from + END_SECONDS)
+                    was_cancel_sent = True
+                    with contextlib.suppress(NoAnswerError, RefusedError):  # the next look tells what became of it
+                        self._account.cancel_order(client_id)
                 if time.monotonic() >= cancel_from + END_SECONDS:
+                    say(f"{order.name}: this tool asked for its cancellation", was_cancel_sent)
                     raise ToolError(
                         "the exchange does not know the order. If it was sent a few minutes ago, start the tool again"
                         if is_unknown else
@@ -221,6 +222,15 @@ class FundedTest:
         if self._was_interrupted:
             raise ToolError("the tool was interrupted. Its order has ended. Start it again to go on")
         return answer
+
+    def _keep_a_pause(self, end):
+        """Wait as long as the exchange has asked for. Every request about an open order comes after this."""
+        pause = self._account.seconds_paused
+        if pause:
+            if time.monotonic() + pause >= end:
+                raise ToolError(
+                    "the exchange asks for a long pause. The order can still be open. Start the tool again later")
+            time.sleep(pause)
 
     @staticmethod
     def _report(order, answer, end, was_cancel_sent):
@@ -245,6 +255,10 @@ def _end_of(order, answer):
     try:
         state = CONSTANTS.ORDER_STATE.get(text_of(answer, "status"))
         filled = number_of(answer, "executedQuantity")
+        for trade in answer["trades"]:  # what was paid decides how much can be sold
+            number_of(trade, "price")
+            if alternate_fee_asset_of(trade) is None:
+                number_of(trade, "fee")
         has_ended = (
             not answer["isActive"]
             and state in ENDS

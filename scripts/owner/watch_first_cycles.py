@@ -15,14 +15,17 @@ The five stop rules. One that has fired stays fired, and is printed once:
   that the connector itself held back for a moment, after a lost connection, does not count;
 - a balance that does not add up: for 150 seconds the ladders together own more than the wallet has, by more than 1 USD,
   or a ladder has lowered its books to the wallet, or could not load its state or save its books. A ladder that is not
-  ready is left out of the sum, the others are compared without it;
+  ready, or stands still, is left out of the sum, and the others are compared without it;
 - an error that repeats: the same error in the log for the third time, numbers and ids aside;
 - a restart: the run of a ladder begins again, the database has a newer run of a bot, or two runs began during the
   watch. So a bot that ended before its first report is noticed too.
 
 One line for each change, a summary at the end. Reports that stay away are no stop rule, and neither is a ladder that is
-not ready, because it has no price or could not begin. But nothing was watched then. So the result is "fail" if the
-reports or a ladder that was ready stay away for a minute, if a ladder is not ready at the end, or if there was none.
+not ready, because it has no price or could not begin, or one that stands still: without a connection to the exchange
+the bot goes on reporting, but repeats the last cycle. Nothing was watched then. So the result is "fail" if the reports
+or the new cycles of a ladder that was ready stay away for a minute, or for the last 15 seconds, if a ladder is not
+ready at the end, or if there was none. It is also "fail" if the database was never read after the first report, and if
+this tool or the bot has lost its connection to the message broker, even for a moment: an event can be missing then.
 """
 
 import asyncio
@@ -64,6 +67,7 @@ BALANCE_TOLERANCE_USD = Decimal(1)
 BALANCE_SECONDS = 150  # a fill reaches the books and the wallet at different times; a ladder itself waits 120 seconds
 ERROR_REPEATS = 3
 SILENCE_SECONDS = 60
+LAST_SECONDS = 15  # the same at the end, when nobody waits for the minute to be over; a report comes every second
 DATABASE_SECONDS = 15
 DATABASE_WAIT = 10  # seconds that one look at the database may take
 TICK_SECONDS = 1
@@ -79,13 +83,18 @@ class StopRules:
         self.unreadable = 0
         self.was_silent = False
         self.was_a_ladder_idle = False
+        self.was_disconnected = False
+        self.was_database_read = False  # after the first report
         self.database_failed = False
+        self._is_connected = True  # this tool
+        self._was_online = False  # the bot
         self._is_silent = False
         self._last_report = now
         self._ladders = {}  # the newest report with which each ladder was ready, by its id
-        self._last_ready = {}  # when each ladder was ready, or was first seen
+        self._last_ready = {}  # when each ladder has finished a cycle and was ready, or was first seen
+        self._cycles = {}  # which cycle that was: the time that the ladder has been running, as it says it
         self._not_ready = set()  # the ladders whose newest report says so
-        self._idle = set()  # those that have not been ready for a minute
+        self._idle = set()  # those that have not finished such a cycle for a minute
         self._elapsed = {}
         self._too_little_since = {}
         self._lowered = {}  # how often each ladder had lowered its books when it was first seen
@@ -109,14 +118,26 @@ class StopRules:
             self.fired.append(rule)
             self._print(f"STOP - {rule}")
 
+    def connection(self, is_there):
+        """Whether this tool is connected to the message broker."""
+        if is_there and not self._is_connected:
+            self._print("connected to the message broker again")
+        elif self._is_connected and not is_there:
+            self.was_disconnected = True
+            self._print("no connection to the message broker, events can be missing")
+        self._is_connected = is_there
+
     def receive(self, kind, payload, now):
-        """A message of the bot: a "performance" report, one of the "events" or a "log" line."""
+        """A message of the bot: a "performance" report, one of the "events", a "log" line, or one of the
+        "status_updates"."""
         try:
             message = json.loads(payload)
             if kind == "log":
                 self._log(message)
             elif kind == "events":
                 self._event(message)
+            elif kind == "status_updates":
+                self._status(message)
             else:
                 self._report(message, now)
         except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
@@ -159,6 +180,10 @@ class StopRules:
         if not info or info["market_data_ready"] != "True" or info["initialization_ready"] != "True":
             self._not_ready.add(controller_id)
             return
+        cycle = info["session_elapsed_s"]
+        if cycle == self._cycles.get(controller_id):
+            return  # the bot has sent its last cycle once more
+        self._cycles[controller_id] = cycle
         self._ladders[controller_id] = info
         self._last_ready[controller_id] = now
         self._not_ready.discard(controller_id)
@@ -168,13 +193,14 @@ class StopRules:
 
     def _compare_with_the_wallet(self, now):
         """Compare what the ladders that are ready own. The others would only add to it, so a shortage that is seen
-        without them is real. But it is not over because a ladder that was part of the sum is not ready any more."""
+        without them is real. But it is not over because a ladder that was part of the sum is not ready any more, or
+        stands still: what it says about the wallet is old then."""
         owned, wallet, price, undecided = defaultdict(Decimal), {}, {}, set()
         for controller_id, info in self._ladders.items():
             base, quote = info["trading_pair"].split("-")
             for asset, kind, its_price in ((base, "base", Decimal(info["reference_price"])), (quote, "quote", 1)):
                 key = (info["connector"], asset)
-                if controller_id in self._not_ready:
+                if controller_id in self._not_ready or controller_id in self._idle:
                     undecided.add(key)
                     continue
                 owned[key] += Decimal(info[f"managed_{kind}_total"])
@@ -191,6 +217,15 @@ class StopRules:
         if message["type"] == "OrderFailure":
             if not str(message["data"].get("error_message")).startswith(HELD_BACK):
                 self._fire(REJECTED)
+
+    def _status(self, message):
+        # The bot says "online" each time that it has connected. If it does so again, or after a report, the connection
+        # was lost, and what the bot sent in that moment with it.
+        if (message["type"], message["msg"]) == ("availability", "online"):
+            if self._was_online or self.reports:
+                self.was_disconnected = True
+                self._print("the bot has connected to the message broker again, events can be missing")
+            self._was_online = True
 
     def _log(self, message):
         if message["level_name"] in ("ERROR", "CRITICAL"):
@@ -215,6 +250,7 @@ class StopRules:
             self._fire(RESTART)
         if not has_reported:
             return
+        self.was_database_read = True
         if self._run is None:
             self._run = newest_run or 0
         if (newest_run or 0) > self._run:
@@ -224,20 +260,20 @@ class StopRules:
         if rejected:
             self._fire(REJECTED)
 
-    def look_for_silence(self, now):
-        """Name what has been missing for a minute. Before the first report, and before a ladder was ready for the first
+    def look_for_silence(self, now, seconds=SILENCE_SECONDS):
+        """Name what has been missing for so long. Before the first report, and before a ladder was ready for the first
         time, the bot can still be starting. The summary only counts what stopped after that."""
-        if now - self._last_report >= SILENCE_SECONDS:
+        if now - self._last_report >= seconds:
             if not self._is_silent:
                 self._is_silent = True
                 self.was_silent = self.reports > 0
-                self._print("no reports for a minute")
+                self._print("the reports stay away")
             return
         for controller_id, last_ready in self._last_ready.items():
-            if now - last_ready >= SILENCE_SECONDS and controller_id not in self._idle:
+            if now - last_ready >= seconds and controller_id not in self._idle:
                 self._idle.add(controller_id)
                 self.was_a_ladder_idle = self.was_a_ladder_idle or controller_id in self._ladders
-                self._print("a ladder has not been ready for a minute")
+                self._print("a ladder is not ready, or stands still")
 
 
 def read_database(file, began_ms):
@@ -261,17 +297,17 @@ def read_database(file, began_ms):
 async def _listen(rules, bot):
     """Hand every message of the bot to the rules, and connect again when the connection is lost."""
     while True:
-        try:
+        with contextlib.suppress(aiomqtt.MqttError):
             async with aiomqtt.Client(
                 hostname=os.environ.get("BROKER_HOST", "127.0.0.1"), port=int(os.environ.get("BROKER_PORT", "1883")),
                 username=os.environ.get("BROKER_USERNAME") or None, password=os.environ.get("BROKER_PASSWORD") or None,
             ) as client:
-                for kind in ("performance", "events", "log"):
+                for kind in ("performance", "events", "log", "status_updates"):
                     await client.subscribe(f"hbot/{bot}/{kind}")
+                rules.connection(True)
                 async for message in client.messages:
                     rules.receive(str(message.topic).rsplit("/", 1)[1], message.payload, time.monotonic())
-        except aiomqtt.MqttError:
-            pass
+        rules.connection(False)
         await asyncio.sleep(RECONNECT_SECONDS)
 
 
@@ -316,7 +352,7 @@ async def _watch(rules, bot, seconds, database, began_ms):
             is_over = time.monotonic() >= end
             if listener.done():
                 listener.result()  # it only ends with an error
-            rules.look_for_silence(time.monotonic())
+            rules.look_for_silence(time.monotonic(), LAST_SECONDS if is_over else SILENCE_SECONDS)
             # The first report brings a look of its own: it tells which run is the one that is watched. The last look is
             # at the end, or nobody would see what the database got since the one before.
             has_first_report = rules.reports > 0 and not had_reports
@@ -366,13 +402,15 @@ def main(given=None):
     say("summary: ladders that are not ready at the end", rules.ladders_not_ready)
     say("summary: a ladder that was ready stayed away for a time", rules.was_a_ladder_idle)
     say("summary: reports stayed away for a time", rules.was_silent)
-    say("summary: the database could always be read after the first report", not rules.database_failed)
+    say("summary: a connection to the message broker was lost", rules.was_disconnected)
+    was_database_seen = rules.was_database_read and not rules.database_failed
+    say("summary: the database could always be read after the first report", was_database_seen)
     for rule in STOP_RULES:
         say(f"summary: STOP - {rule}", rule in rules.fired)
     return bool(
-        was_complete and rules.ladders and not rules.ladders_not_ready
+        was_complete and rules.ladders and not rules.ladders_not_ready and was_database_seen
         and not (rules.fired or rules.unreadable or rules.was_silent or rules.was_a_ladder_idle
-                 or rules.database_failed))
+                 or rules.was_disconnected))
 
 
 if __name__ == "__main__":

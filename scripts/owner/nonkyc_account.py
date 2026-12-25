@@ -229,8 +229,15 @@ def number_of(row, name):
 
 def alternate_fee_asset_of(trade):
     """The asset that the fee of a trade was paid in, if it is not the quote asset. None if it is. If there is such an
-    asset, `alternateFee` is the amount and `fee` does not count."""
-    return None if trade.get("alternateFeeAsset") in (None, "") else text_of(trade, "alternateFeeAsset")
+    asset, `alternateFee` is the amount and `fee` does not count. Every trade has the two fields. If one is missing, or
+    if there is an amount without an asset or the other way round, it is not known what was paid. That is not zero."""
+    if "alternateFeeAsset" not in trade or "alternateFee" not in trade:
+        raise NoAnswerError()
+    has_asset = trade["alternateFeeAsset"] not in (None, "")
+    has_amount = trade["alternateFee"] not in (None, "") and number_of(trade, "alternateFee") > 0
+    if has_asset != has_amount:
+        raise NoAnswerError()
+    return text_of(trade, "alternateFeeAsset") if has_asset else None
 
 
 def pair_of(row):
