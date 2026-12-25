@@ -445,8 +445,8 @@ class ExecutorOrchestrator:
         Add what a controller has in other quote assets to its report, at the rate of now. What has no rate is left out,
         and the log says so, as for a position without a price.
 
-        This is for controllers with executors on two markets. If each executor of a controller has one market, its
-        amounts are added as they are: the first market in its configuration can be one that it only looks at.
+        This is for controllers with executors on two markets, or with positions in several quote assets. If neither is
+        so, its amounts are added as they are: the first market in its configuration can be one that it only looks at.
         """
         for quote_asset, other in in_other_assets.items():
             amounts = {name: getattr(other, name) for name in (
@@ -2111,6 +2111,8 @@ class ExecutorOrchestrator:
             amounts.unrealized_pnl_quote += position_summary.unrealized_pnl_quote
             amounts.cum_fees_quote += position_summary.cum_fees_quote
             positions_summary.append(position_summary)
+        if len({self._quote_asset_of(position_summary) for position_summary in positions_summary}) > 1:
+            self._controllers_on_two_markets.add(controller_id)  # its first executor may be still to come
         self._add_other_assets(controller_id, report, in_other_assets)
         if controller_id in self._controllers_with_unknown_profit:
             self._warn_about_totals(

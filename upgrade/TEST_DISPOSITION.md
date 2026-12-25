@@ -975,7 +975,7 @@ New tests are in `strategy_v2/executors/order_executor/test_cancel_retry.py` (th
   first quote asset that is counted. What was traded in another one is converted at the rate of the report. Without a rate it
   is left out, a warning says that the totals are incomplete, and the record of the executor has `None` for such a total in
   `custom_info`. That is the way of a fee without a rate, because the fields of a report must be numbers.
-- Only the totals of a controller that has or had an XEMM or arbitrage executor are converted. For every other one the amounts
+- Only the totals of a controller that has or had an XEMM or arbitrage executor, or that has positions in several quote assets, are converted. For every other one the amounts
   are added as they are, without a rate, as before. The first market in the configuration of `hedge_asset`, for example, is
   not the one in which it trades.
 - The profit and the fees of a finished XEMM or arbitrage trade with two quote assets are converted in the same place. The
@@ -997,6 +997,7 @@ Known weaknesses, left as they are:
   asked for. The next request for the first order then goes out before the minute is over, as before.
 - A row that an earlier build stored for a finished trade with two quote assets keeps its mixed profit. It cannot be told apart.
 - The line GLOBAL TOTAL of the status adds the totals of all controllers as they are, also if their quote assets differ.
+- The last report that a controller gets at a stop is made anew, at the rate of that moment. If the rate between two quote assets has changed since the row was written, the two differ by that. The row and the positions are what counts.
 
 
 ## HB-7, after the switch: open findings in executors the ladders do not use

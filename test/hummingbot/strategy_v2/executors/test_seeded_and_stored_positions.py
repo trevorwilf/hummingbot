@@ -866,6 +866,15 @@ class TestABotLevelStopOfOtherExecutors(OtherExecutorsAccountingTestCase):
             self.assert_counted(volume="3050", fees="3", profit="147")  # 100 USDT and 0.001 BTC, less the fees
             await self.restart()
 
+    async def test_converts_positions_in_two_quote_assets_before_the_first_executor(self):
+        """Positions from the configuration, or from an earlier run whose executors are not known, are there first."""
+        self.set_rates(BTC_USDT="50000")
+        await self.buy_for_usdt_and_sell_for_btc()
+        await self.stop_and_start()
+        self.orchestrator._controllers_on_two_markets.clear()
+
+        self.assert_counted(volume="3050", fees="3", profit="147")
+
     async def test_the_totals_are_in_the_quote_asset_of_the_first_market_of_the_controller(self):
         self.set_rates(USDT_BTC="0.00002", BTC_USDT="50000")
         self.strategy.controllers["main"].config.update_markets = (
