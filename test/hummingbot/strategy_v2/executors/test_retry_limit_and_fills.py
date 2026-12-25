@@ -935,6 +935,113 @@ class TestGrid(OtherExecutorsTestCase):
         self.assertAlmostEqual(Decimal("11.74"), executor.net_pnl_quote, places=9)
         self.assertAlmostEqual(Decimal("337.4"), executor.filled_amount_quote, places=9)
 
+    async def a_take_profit_order_before_the_last_fill_is_reported(self) -> GridExecutor:
+        """1 ETH was bought and is for sale. Of the purchase 0.4 ETH are reported, with a fee in USDT."""
+        self.tracker.TRADE_FILLS_WAIT_TIMEOUT = 0.01
+        executor = self.a_grid(deduct_base_fees=True)
+        await self.poll(executor)
+        await self.open("OID-BUY-1")
+        self.fill("OID-BUY-1", "0.4")
+        await self.update("OID-BUY-1", OrderState.FILLED)
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="1")
+        await self.open("OID-SELL-2")
+        await self.poll(executor)
+        self.strategy.cancel.assert_not_called()
+        return executor
+
+    async def test_a_take_profit_order_is_replaced_if_a_late_fee_was_taken_from_the_bought_amount(self):
+        """The exchange has kept 0.04 ETH of the other 0.6, so an order for 1 ETH would sell what is not of the grid."""
+        executor = await self.a_take_profit_order_before_the_last_fill_is_reported()
+        ExecutorOnAConnectorTestCase.fill(self, "OID-BUY-1", Decimal("0.6"), trade="LAST", fee_token="ETH")
+
+        await self.poll(executor, 3)
+
+        self.strategy.cancel.assert_called_with(
+            connector_name="binance", trading_pair="ETH-USDT", order_id="OID-SELL-2")
+        self.assert_placed(OID_SELL_2="1")  # it can still fill, so nothing takes its place yet
+        self.fill("OID-SELL-2", "0.3")
+        await self.update("OID-SELL-2", OrderState.CANCELED)
+        self.strategy.cancel.reset_mock()
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="0.66")
+        await self.open("OID-SELL-3")
+        await self.poll(executor)
+        self.strategy.cancel.assert_not_called()
+
+        await self.complete("OID-SELL-3")
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="0.66", OID_BUY_4="1")
+        self.assertEqual(Decimal("0"), executor.position_size_base)
+        self.assertAlmostEqual(Decimal("196"), executor.filled_amount_quote, places=9)
+
+    async def test_a_late_fee_below_the_quantity_step_leaves_the_take_profit_order_alone(self):
+        executor = await self.a_take_profit_order_before_the_last_fill_is_reported()
+        ExecutorOnAConnectorTestCase.fill(
+            self, "OID-BUY-1", Decimal("0.6"), trade="LAST", flat_fees=[TokenAmount("ETH", Decimal("0.00005"))])
+
+        await self.poll(executor, 3)
+
+        self.strategy.cancel.assert_not_called()
+        self.assert_placed(OID_SELL_2="1")
+
+    async def test_a_level_that_has_sold_too_much_before_its_round_is_complete(self):
+        """A cancelled order for 1 ETH turns out to have sold 0.3 when its successor has sold 0.9."""
+        executor = await self.a_filled_level()
+        await self.poll(executor)
+        await self.open("OID-SELL-2")
+        await self.update("OID-SELL-2", OrderState.CANCELED)
+        await self.poll(executor)
+        await self.open("OID-SELL-3")
+        self.fill("OID-SELL-3", "0.9")
+        self.fill("OID-SELL-2", "0.3", trade="LATE")
+
+        await self.poll(executor)
+
+        self.assertEqual(Decimal("-0.2"), executor.position_size_base)
+        self.assertEqual(Decimal("0"), executor.executor_info.filled_amount_quote)
+        # The last 0.1 of the successor would make it worse.
+        self.strategy.cancel.assert_called_once_with(
+            connector_name="binance", trading_pair="ETH-USDT", order_id="OID-SELL-3")
+        await self.update("OID-SELL-3", OrderState.CANCELED)
+        await self.poll(executor)
+        # Nothing is left to sell, so the round is complete, and the level is free again.
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="1", OID_BUY_4="1")
+        self.assertEqual(Decimal("-0.2"), executor.position_size_base)
+        self.assertAlmostEqual(Decimal("220"), executor.filled_amount_quote, places=9)
+
+        await self.open("OID-BUY-4")
+        executor.early_stop()
+        await self.update("OID-BUY-4", OrderState.CANCELED)
+        await self.poll(executor)
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[
+            ("OID-BUY-1", "1"), ("OID-SELL-2", "0.3"), ("OID-SELL-3", "0.9")])
+        self.assert_held_totals(executor, volume="220", fees="0.12")
+
+    async def test_a_market_close_order_that_has_sold_too_much_leaves_the_volume_above_zero(self):
+        """It has sold 0.9 of 1 ETH when a fill of 0.3 of the cancelled take profit order is reported."""
+        executor = await self.a_filled_level()
+        await self.poll(executor)
+        await self.open("OID-SELL-2")
+        executor.early_stop()
+        await self.update("OID-SELL-2", OrderState.CANCELED)
+        await self.poll(executor)
+        await self.open("OID-SELL-3")
+        self.fill("OID-SELL-3", "0.9")
+        self.fill("OID-SELL-2", "0.3", trade="LATE")
+
+        await self.poll(executor)
+
+        self.assert_is_waiting(executor)
+        self.assertEqual(Decimal("-0.2"), executor.position_size_base)
+        self.assertEqual(Decimal("0"), executor.executor_info.filled_amount_quote)
+        await self.complete("OID-SELL-3")
+        await self.poll(executor)
+        self.assert_placed(OID_SELL_2="1", OID_SELL_3="1")
+        self.assert_ended(executor, CloseType.POSITION_HOLD, held=[
+            ("OID-BUY-1", "1"), ("OID-SELL-2", "0.3"), ("OID-SELL-3", "1")])
+        self.assert_held_totals(executor, volume="230", fees="0.16")
+
     async def test_what_a_live_take_profit_order_has_sold_is_not_in_the_position(self):
         executor = await self.a_filled_level()
         await self.poll(executor)

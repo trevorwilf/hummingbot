@@ -66,6 +66,7 @@ class GridExecutor(ExecutorBase):
         self._completed_rounds: List[List[TrackedOrder]] = []
         self._round_rests: Dict[str, Tuple[TrackedOrder, Decimal]] = {}
         self._round_rests_quote = Decimal("0")
+        self._open_round_rests_quote = Decimal("0")  # only those that are above zero
         self._filled_orders = []
         self._failed_orders = []
         self._canceled_orders = []
@@ -91,10 +92,9 @@ class GridExecutor(ExecutorBase):
         # what realized_buy_size_quote leaves out because of that.
         self._base_fees_quote: Dict[str, Decimal] = {}
         self._realized_base_fees_quote = Decimal("0")
-        # What the current position has cost, and what that leaves out for the same reason. The cost is not always
-        # position_size_quote: a round that has closed too much is in it at the price of its own open order.
-        self._position_cost_quote = Decimal("0")
-        self._position_base_fees_quote = Decimal("0")
+        # What the current position adds to the volume (see filled_amount_quote). It is never below zero, although the
+        # size of the position is if more was closed than opened.
+        self._position_volume_quote = Decimal("0")
 
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
         self._barriers_suspended_warning_ts: float = 0.0
@@ -428,23 +428,34 @@ class GridExecutor(ExecutorBase):
         self.levels_by_state = {state: [] for state in GridLevelStates}
         for level in self.grid_levels:
             level.update_state(self._is_order_filled)
-            if level.state == GridLevelStates.COMPLETE:
+            if level.state == GridLevelStates.COMPLETE or self._is_closed_by_ended_orders(level):
                 self._complete_round(level)
             self.levels_by_state[level.state].append(level)
+
+    def _is_closed_by_ended_orders(self, level: GridLevel) -> bool:
+        """
+        Whether the close orders of a level have closed all of it, or too much, although none of them was filled. That
+        is so when one was cancelled because it was for too much (see _closes_too_much).
+        """
+        if level.state != GridLevelStates.OPEN_ORDER_FILLED or not level.ended_close_orders:
+            return False
+        _, rest = self._rest_of_round([level.active_open_order, *level.ended_close_orders])
+        return rest <= Decimal("0")
 
     def _complete_round(self, level: GridLevel):
         """
         Store the orders of a level that has been closed, and make it available again. That waits for every fill of
         them. If more of the open order has filled since the close order was placed, the level needs another one.
         """
+        close_order = level.active_close_order  # None if it was closed by orders that have ended
         if not (level.open_order_ended or self._has_every_fill(level.active_open_order)) \
-                or not self._has_every_fill(level.active_close_order):
+                or (close_order and not self._has_every_fill(close_order)):
             return
-        if self._is_rest_tradable(level):
-            level.ended_close_orders.append(level.active_close_order)
+        if close_order and self._is_rest_tradable(level):
+            level.ended_close_orders.append(close_order)
             level.reset_close_order()
             return
-        orders = [level.active_open_order, *level.ended_close_orders, level.active_close_order]
+        orders = [level.active_open_order, *level.ended_close_orders, *([close_order] if close_order else [])]
         self._completed_rounds.append(orders)
         self._store_filled_orders(orders)
         self._update_round_rest(orders)
@@ -562,6 +573,20 @@ class GridExecutor(ExecutorBase):
         """What the close orders of a level have closed."""
         orders = [*level.ended_close_orders, level.active_close_order]
         return sum((self._filled_base(order) for order in orders if order), Decimal("0"))
+
+    def _base_to_close(self, level: GridLevel) -> Decimal:
+        """What the next close order of a level is for, or what the live one should be for."""
+        open_order = level.active_open_order
+        closed = sum((self._filled_base(order) for order in level.ended_close_orders), Decimal("0"))
+        return self._filled_base(open_order) - closed - self._fee_in_base(open_order)
+
+    def _closes_too_much(self, level: GridLevel) -> bool:
+        """
+        Whether the live close order of a level is for more than the level has, by a quantity step or more. That is so
+        if something was reported after it was placed: a fee that the exchange has taken from the open order, or a
+        fill of an earlier close order. The order would close what does not belong to this level.
+        """
+        return not self._is_complete(level.active_close_order.order.amount, self._base_to_close(level))
 
     @property
     def _position_levels(self) -> List[GridLevel]:
@@ -750,8 +775,7 @@ class GridExecutor(ExecutorBase):
             take_profit_price = self.current_close_quote * (
                 1 + self.config.safe_extra_spread) if level.side == TradeType.BUY else self.current_close_quote * (
                 1 - self.config.safe_extra_spread)
-        open_order = level.active_open_order
-        amount = self._filled_base(open_order) - self._closed_base(level) - self._fee_in_base(open_order)
+        amount = self._base_to_close(level)
         if self.is_perpetual:
             return PerpetualOrderCandidate(
                 trading_pair=self.config.trading_pair,
@@ -852,22 +876,21 @@ class GridExecutor(ExecutorBase):
     def get_close_order_ids_to_cancel(self):
         """
         This method is responsible for controlling the close orders. It will check if the take profit is greater than the
-        current price and cancel the close order.
+        current price and cancel the close order. An order that is for more than its level has is cancelled as well. The
+        level keeps it until it has ended, and only then gets another one for what is left (see _end_order).
 
-        :return: None
+        :return: The IDs of the close orders to cancel.
         """
-        if self.config.activation_bounds:
-            close_orders_to_cancel = []
-            close_orders_placed = [level.active_close_order for level in
-                                   self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED]]
-            for order in close_orders_placed:
-                price = order.price
-                if price and order.is_open:
-                    distance_to_mid = abs(price - self.mid_price) / self.mid_price
-                    if distance_to_mid > self.config.activation_bounds:
-                        close_orders_to_cancel.append(order.order_id)
-            return close_orders_to_cancel
-        return []
+        close_orders_to_cancel = []
+        for level in self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED]:
+            order = level.active_close_order
+            if not order.is_open:
+                continue
+            is_too_far = bool(self.config.activation_bounds and order.price) and (
+                abs(order.price - self.mid_price) / self.mid_price > self.config.activation_bounds)
+            if is_too_far or self._closes_too_much(level):
+                close_orders_to_cancel.append(order.order_id)
+        return close_orders_to_cancel
 
     def _filter_levels_by_activation_bounds(self):
         not_active_levels = self.levels_by_state[GridLevelStates.NOT_ACTIVE]
@@ -1157,16 +1180,19 @@ class GridExecutor(ExecutorBase):
             # A round that has closed too much counts here at its own price, because the realized profit has it at that
             # price too (see update_realized_pnl_metrics). What the market close order has closed leaves at the average.
             market_closed = sum(rest for _, _, rest, _ in parts) - self.position_size_base
-            self._position_cost_quote = sum(price * rest for price, _, rest, _ in parts) - (
-                market_closed * self.position_break_even_price)
-            # What the exchange has kept is not in the position, but it was traded (see filled_amount_quote).
-            self._position_base_fees_quote = sum(
+            market_closed_quote = market_closed * self.position_break_even_price
+            cost_quote = sum(price * rest for price, _, rest, _ in parts) - market_closed_quote
+            # The volume has no sign. What was closed too much takes nothing from it, neither by a level or a round nor
+            # by the market close order. What the exchange has kept is not in the position, but it was traded.
+            self._position_volume_quote = max(
+                sum((price * rest for price, rest in held), Decimal("0")) - market_closed_quote, Decimal("0"))
+            self._position_volume_quote += sum(
                 (self._fee_in_base(order, in_quote=True) for order in opened), Decimal("0"))
             self.position_fees_quote = self._known_fees_quote(opened)
             price_pnl_pct = side_multiplier * (
                 (self.mid_price - self.position_break_even_price) / self.position_break_even_price)
             self.position_pnl_quote = side_multiplier * (
-                self.position_size_base * self.mid_price - self._position_cost_quote) - self.position_fees_quote
+                self.position_size_base * self.mid_price - cost_quote) - self.position_fees_quote
             # Only the fees of what is left count here. Those of all that was opened could reach the stop loss alone.
             self.position_pnl_pct = price_pnl_pct - sum(
                 fees for _, _, _, fees in parts) / weights_quote if self.position_size_quote > 0 else Decimal("0")
@@ -1180,8 +1206,7 @@ class GridExecutor(ExecutorBase):
         """There is no open position."""
         self.position_size_base = Decimal("0")
         self.position_size_quote = Decimal("0")
-        self._position_cost_quote = Decimal("0")
-        self._position_base_fees_quote = Decimal("0")
+        self._position_volume_quote = Decimal("0")
         self.position_fees_quote = Decimal("0")
         self.position_pnl_quote = Decimal("0")
         self.position_pnl_pct = Decimal("0")
@@ -1197,8 +1222,9 @@ class GridExecutor(ExecutorBase):
         Calculate the realized pnl in quote asset, excluding held positions. The stored orders have the cost of what a
         completed round has left open. That is not realized yet, and is in the size of the position too.
         """
-        self._round_rests_quote = sum(
-            (self._open_price(order) * rest for order, rest in self._round_rests.values()), Decimal("0"))
+        rests_quote = [self._open_price(order) * rest for order, rest in self._round_rests.values()]
+        self._round_rests_quote = sum(rests_quote, Decimal("0"))
+        self._open_round_rests_quote = sum((rest for rest in rests_quote if rest > Decimal("0")), Decimal("0"))
         if len(self._filled_orders) == 0:
             self._reset_metrics()
             return
@@ -1269,7 +1295,8 @@ class GridExecutor(ExecutorBase):
     @property
     def filled_amount_quote(self) -> Decimal:
         """
-        Calculate the total amount in quote asset. For a held position it is the volume it reports.
+        Calculate the total amount in quote asset. For a held position it is the volume it reports. What a completed
+        round has left open is in the volume of the position and in that of the round, so one of them leaves it out.
 
         :return: The total amount in quote asset.
         """
@@ -1277,7 +1304,7 @@ class GridExecutor(ExecutorBase):
             return sum((Decimal(str(order["executed_amount_quote"])) for order in self._held_position_orders),
                        Decimal("0"))
         matched_volume = self.realized_buy_size_quote + self._realized_base_fees_quote + self.realized_sell_size_quote
-        return self._position_cost_quote + self._position_base_fees_quote - self._round_rests_quote + matched_volume
+        return self._position_volume_quote - self._open_round_rests_quote + matched_volume
 
     def get_net_pnl_pct(self) -> Decimal:
         """

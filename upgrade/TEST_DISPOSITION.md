@@ -978,6 +978,11 @@ the barriers see, and what the exchange has kept of a fill is a fee at the price
 in the profit and in the volume at the price of its own open order. The barriers leave it out: they judge what is still to be
 closed.
 
+A take profit order can turn out to be for more than its level has: a fee that was taken from the bought amount, or a fill of
+an earlier take profit order, is reported after it was placed. The grid cancels it then, and places one for what is left once it
+has ended. If nothing is left, the round is complete and the level is used again. What was closed too much never makes the
+reported volume smaller, also before the round is complete and while the market order closes the grid.
+
 ## HB-7, after the switch: open findings in executors the ladders do not use
 
 The owner has not used the grid, DCA, TWAP, XEMM or arbitrage executors, but might in the future. These findings of the last
