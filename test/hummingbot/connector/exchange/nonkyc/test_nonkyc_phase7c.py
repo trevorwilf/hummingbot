@@ -310,7 +310,8 @@ class TestMarketOrderNoPrice(_Base):
         self.assertEqual("limit", captured["type"])
 
     def test_market_order_excludes_price(self):
-        """MARKET order must not include price."""
+        """MARKET order must not include price. HB-5.3: a market buy is sent only with allow_market_buys."""
+        self.exchange._allow_market_buys = True
         captured = {}
 
         async def mock_api_post(path_url, data, **kwargs):
@@ -571,6 +572,9 @@ class TestHttp200WithErrorBody(_Base):
     """7C-12: _cancel_all_for_symbol detects error in HTTP 200 response."""
 
     def test_cancel_all_for_symbol_detects_error_in_200(self):
+        """HB-5.3: a whole symbol is cancelled only in the orphan mode."""
+        self.exchange._cancel_exchange_orphans = True
+
         async def mock_post(path_url, data, **kwargs):
             return {"error": {"code": 400, "message": "Bad Request", "description": "Missing required input"}}
 
@@ -581,6 +585,9 @@ class TestHttp200WithErrorBody(_Base):
         self.assertIn("Missing required input", str(ctx.exception))
 
     def test_cancel_all_for_symbol_success(self):
+        """HB-5.3: a whole symbol is cancelled only in the orphan mode."""
+        self.exchange._cancel_exchange_orphans = True
+
         async def mock_post(path_url, data, **kwargs):
             return [{"id": "123", "status": "cancelled"}]
 

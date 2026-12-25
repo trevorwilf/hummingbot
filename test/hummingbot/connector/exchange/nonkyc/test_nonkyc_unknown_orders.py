@@ -598,7 +598,8 @@ class TestTheHoldOfAnUnknownCreation(_UnknownOrdersTestCase):
         self.assert_available("899.8")
 
     async def test_a_market_buy_holds_what_its_fills_have_cost(self):
-        # It has no price, so nothing is held when it is sent.
+        # It has no price, so nothing is held when it is sent. That it is sent at all needs the setting.
+        self.ex._allow_market_buys = True
         self.ex.start_tracking_order(
             order_id="c-1", exchange_order_id=None, trading_pair=PAIR, order_type=OrderType.MARKET,
             trade_type=TradeType.BUY, price=Decimal("NaN"), amount=Decimal("10"))

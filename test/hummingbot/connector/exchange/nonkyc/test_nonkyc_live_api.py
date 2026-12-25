@@ -2822,13 +2822,13 @@ def test_7a_trading_rules_new_fields():
 
 
 def test_7a_cancel_all_orders_on_exchange_wraps_dict():
-    """7A-5: cancel_all_orders_on_exchange wraps dict response in list."""
+    """7A-5: cancel_all_orders_on_exchange wraps dict response in list. HB-5.3: it is refused without the orphan mode."""
     from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
     from bidict import bidict
 
     _ensure_event_loop()
     exchange = NonkycExchange(nonkyc_api_key="test", nonkyc_api_secret="test",
-                              trading_pairs=["BTC-USDT"], trading_required=False)
+                              trading_pairs=["BTC-USDT"], trading_required=False, cancel_exchange_orphans=True)
     exchange._set_trading_pair_symbol_map(bidict({"BTC/USDT": "BTC-USDT"}))
 
     async def mock_api_post(**kwargs):

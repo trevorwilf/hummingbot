@@ -44,7 +44,17 @@ Rate oracle source: `hummingbot/core/rate_oracle/sources/nonkyc_rate_source.py`
 - **LIMIT_MAKER is NOT supported** -- NonKYC has no native post-only/maker-only order type.
   Attempting LIMIT_MAKER raises `ValueError`. Use `OrderType.LIMIT` instead, but note that
   limit orders on NonKYC may cross the spread and take liquidity.
+- **A market buy is refused** before anything is sent: nobody has verified whether NonKYC takes its quantity in the
+  base or in the quote asset. The constructor argument `allow_market_buys=True` permits it. It is not in the
+  connector config, because a build without the field could not read that file any more. Market sells work.
 - Maker/taker classification uses the `triggeredBy` field from trade history
+
+### Cancelling
+- After every cancellation the order itself is asked for (`/getorderwithtrades`), whatever the answer to the
+  cancellation says. The order ends as cancelled only once the exchange calls it cancelled and its fills are recorded.
+  Until then it stays open, and the status poll asks again
+- `cancel_all()` returns one result for each tracked order, and `success` only for a confirmed cancellation
+- The list of active orders is read with a limit of 3000. A list as long as that may be incomplete, and the log says so
 
 ### Private WebSocket Methods
 - `subscribeReports` -- order lifecycle events
@@ -77,13 +87,16 @@ Both are in the description of the API that NonKYC published on 2026-12-04.
 3. **Single domain**: `DEFAULT_DOMAIN` is a compatibility placeholder, not used in URLs
 4. **Cancel by symbol required**: `/cancelallorders` requires a `symbol` parameter.
    When `cancel_all_orders_on_exchange(None)` is called, it fans out across all pairs with active orders.
-5. **No native stop-loss/take-profit**: Only `limit` and `market` order types
+   It cancels the orders of everybody on the account, so it is refused unless `cancel_exchange_orphans` is on (see 7).
+5. **No native stop-loss/take-profit**: Only `limit` and `market` order types. An executor that closes a short
+   position with a market order needs a market buy, which is refused by default
 6. **Order book recovery**: On sequence gap detection, the connector forces a WebSocket disconnect
    to trigger clean reconnect via `listen_for_subscriptions()`. Stream generation tracking ensures
    stale diffs from the old connection are discarded. Message queues are drained on interruption.
 7. **Shared-account safety**: By default, `cancel_all()` only cancels orders tracked by this bot instance.
-   Set `cancel_exchange_orphans: true` in config to also detect and cancel orphaned orders from other
-   sessions sharing the same API key. Only enable with a dedicated API key.
+   With the constructor argument `cancel_exchange_orphans=True` it also detects and cancels orphaned orders from
+   other sessions sharing the same API key. Only enable with a dedicated API key. The field of the same name in
+   the connector config does not reach the constructor of a trading connector.
 
 ## Running Tests
 

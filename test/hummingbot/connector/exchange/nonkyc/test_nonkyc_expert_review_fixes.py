@@ -161,6 +161,7 @@ class TestCancelAllOrdersFanOut(unittest.TestCase):
             nonkyc_api_secret="test",
             trading_pairs=["BTC-USDT", "ETH-USDT"],
             trading_required=False,
+            cancel_exchange_orphans=True,  # HB-5.3: it is refused without the orphan mode
         )
         self.exchange._set_trading_pair_symbol_map(bidict({
             "BTC/USDT": "BTC-USDT",
@@ -168,7 +169,7 @@ class TestCancelAllOrdersFanOut(unittest.TestCase):
         }))
 
     def test_cancel_all_with_pair_sends_symbol(self):
-        """cancel_all with a specific pair should send the symbol."""
+        """cancel_all with a specific pair should send the symbol. HB-5.3: only in the orphan mode."""
         with patch.object(self.exchange, "_api_post", new_callable=AsyncMock, return_value=[]) as mock_post:
             result = self._run(self.exchange.cancel_all_orders_on_exchange("BTC-USDT"))
             mock_post.assert_called_once()
@@ -176,7 +177,7 @@ class TestCancelAllOrdersFanOut(unittest.TestCase):
             self.assertEqual(call_kwargs.kwargs["data"]["symbol"], "BTC/USDT")
 
     def test_cancel_all_none_fans_out(self):
-        """cancel_all with None should fan out across active order pairs."""
+        """cancel_all with None should fan out across active order pairs. HB-5.3: only in the orphan mode."""
         # Create mock active orders
         mock_order1 = MagicMock()
         mock_order1.trading_pair = "BTC-USDT"
@@ -196,7 +197,7 @@ class TestCancelAllOrdersFanOut(unittest.TestCase):
                 self.assertEqual({"BTC-USDT", "ETH-USDT"}, called_pairs)
 
     def test_cancel_all_error_response_detected(self):
-        """Error response inside HTTP 200 should be raised."""
+        """Error response inside HTTP 200 should be raised. HB-5.3: the request is sent only in the orphan mode."""
         error_response = {"error": "Invalid symbol"}
         with patch.object(self.exchange, "_api_post", new_callable=AsyncMock, return_value=error_response):
             with self.assertRaises(IOError) as ctx:
