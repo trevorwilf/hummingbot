@@ -560,12 +560,12 @@ class TestTheListOfActiveOrders(_CancellingTestCase):
                 with self.assertRaises(IOError):
                     await self.ex._read_active_orders()
 
-                # A reconnect does not wait for it for good.
+                # HB-5.4: after a reconnect it settles nothing. It is asked for again, see test_nonkyc_reconnect.
                 self.ex._orders_reconciled_after_reconnect = False
                 with self.assertLogs(self.ex.logger(), level="WARNING") as logs:
                     await self.ex._reconcile_active_orders_after_reconnect()
                 self.assertTrue(any("reconciliation failed" in line for line in logs.output))
-                self.assertTrue(self.ex._orders_reconciled_after_reconnect)
+                self.assertFalse(self.ex._orders_reconciled_after_reconnect)
 
 
 class TestOrderTypes(_CancellingTestCase):
@@ -710,3 +710,25 @@ class TestTheStopOfTheBot(_CancellingTestCase):
             [{"connector": "nonkyc", "order_id": "c-2", "reason": "failed"}], record.cancel_failures)
         self.assertEqual([{"connector": "nonkyc", "order_id": "c-2"}], record.in_flight_orders)
         self.assert_cancelled_once("c-1")
+
+    async def test_a_stop_while_it_is_not_known_what_an_interruption_has_missed(self):
+        # HB-5.4: the connector goes on asking until it knows, but not after it was stopped. The orders are cancelled.
+        self.track_with_status(1, "Cancelled")
+        self.exchange.list_answer = IOError("boom")
+        data_source = self.ex._user_stream_tracker.data_source
+        await data_source._on_user_stream_interruption(None)
+        await self.let_the_tracker_finish()
+        settling = self.ex._settling_task
+        self.assertFalse(settling.done())
+        self.assertTrue(self.ex.is_balance_settling)
+
+        record = await self.stop_the_bot()
+
+        self.assertEqual(([], []), (record.cancel_failures, record.in_flight_orders))
+        self.assert_cancelled_once("c-1")
+        self.assertTrue(settling.done())
+        requests = len(self.exchange.list_requests)
+        await data_source._on_user_stream_interruption(None)  # the stream can report its end last
+        await self.let_the_tracker_finish()
+        self.assertIsNone(self.ex._settling_task)
+        self.assertEqual(requests, len(self.exchange.list_requests))

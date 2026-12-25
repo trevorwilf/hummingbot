@@ -170,6 +170,12 @@ class NonkycExchange(ExchangePyBase):
     _UNKNOWN_STATUS_WARN_INTERVAL_S = 30.0
     # Seconds for a cancellation, and as many again for the question what became of the order.
     _CANCEL_REQUEST_TIMEOUT = 15.0
+    # After a reconnect: the seconds that one attempt to settle the balances or the orders can take, the first and the
+    # longest pause before the next attempt, and after how many seconds the log has an error.
+    _SETTLE_ATTEMPT_TIMEOUT = 30.0
+    _SETTLE_FIRST_PAUSE = 2.0
+    _SETTLE_MAX_PAUSE = 30.0
+    _SETTLE_ERROR_AFTER = 60.0
 
     web_utils = web_utils
 
@@ -262,17 +268,23 @@ class NonkycExchange(ExchangePyBase):
         self._error_counters_last_reset: float = time.time()
         self._balance_settling: bool = False
         self._balance_settle_start: float = 0.0
-        self._BALANCE_SETTLE_TIMEOUT: float = 15.0
+        # The number of the last reconnect. The balances and the orders are settled anew for each of them, and an answer
+        # to a request from before it settles nothing, see _settle_after_reconnect.
+        self._reconnect_number: int = 0
+        self._balances_settled_after_reconnect: bool = True
+        self._orders_reconciled_after_reconnect: bool = True
+        self._balance_requests_before_reconnect: int = 0
+        self._settling_task: Optional[asyncio.Task] = None
+        self._settling_problems: Dict[str, str] = {}  # why the last attempt has failed, for the balances and the orders
+        self._is_network_stopped: bool = False
         # NonKYC has returned successful but incomplete /balances snapshots in production
         # (for example, omitting a non-zero USDT row for one poll). Treating an omitted row as
         # zero can make shared-account controllers permanently write down their ledgers. Keep
         # an incomplete snapshot quarantined until REST explicitly reports every previously
-        # non-zero omitted asset again. Unlike ordinary reconnect settling, this condition must
-        # never fail open merely because the short reconnect timeout elapsed.
+        # non-zero omitted asset again. This condition must never fail open because of a timer.
         self._balance_snapshot_incomplete: bool = False
         self._missing_nonzero_balance_assets: set = set()
         self._last_incomplete_balance_warn: float = 0.0
-        self._orders_reconciled_after_reconnect: bool = True
         # Orphan exchange-order ids already warned about: a persistent orphan (e.g. an order
         # left by a previous session) otherwise re-warns at EVERY reconnect reconciliation.
         self._warned_orphan_ids: set = set()
@@ -326,11 +338,99 @@ class NonkycExchange(ExchangePyBase):
             self.logger().info(
                 "Balance WS state reset for new session — awaiting re-confirmation"
             )
+
+    def _settle_after_reconnect(self):
+        """
+        To be called when the user stream was interrupted. Messages can be missing from then on, so the balances and the
+        orders are asked for. New orders stay blocked until both are settled, however long that takes. Cancelling is not
+        blocked.
+
+        Every interruption starts both parts over, because nobody knows what was missed since the one before. Without a
+        connection the stream reports one every few seconds. The pause between failed attempts goes on growing then.
+        """
+        was_settled = self._is_settled_after_reconnect
+        self._reconnect_number += 1
+        self._balance_requests_before_reconnect = self._balance_requests
+        self._balances_settled_after_reconnect = False
+        self._orders_reconciled_after_reconnect = False
         self._enter_balance_settling()
+        if was_settled or self._settling_task is None or self._settling_task.done():
+            self._start_settling()
+
+    @property
+    def _is_settled_after_reconnect(self) -> bool:
+        return self._balances_settled_after_reconnect and self._orders_reconciled_after_reconnect
+
+    def _start_settling(self):
+        self._stop_settling()
+        if not self._is_network_stopped:  # otherwise start_network does it
+            self._settling_task = safe_ensure_future(self._settle_until_both_are_known())
+
+    def _stop_settling(self):
+        if self._settling_task is not None:
+            self._settling_task.cancel()
+            self._settling_task = None
+
+    async def _settle_until_both_are_known(self):
+        """Asks for the balances and the orders until both are settled for the last reconnect. Only the part that is
+        missing is asked for again."""
+        pause = self._SETTLE_FIRST_PAUSE
+        while not self._is_settled_after_reconnect:
+            reconnect = self._reconnect_number
+            self._settling_problems = {}
+            attempts = []
+            if not self._balances_settled_after_reconnect:
+                attempts.append(self._refresh_balances_after_reconnect())
+            if not self._orders_reconciled_after_reconnect:
+                attempts.append(self._reconcile_active_orders_after_reconnect())
+            await safe_gather(*attempts)
+            if self._is_settled_after_reconnect:
+                return
+            if not self._settling_problems and reconnect != self._reconnect_number:
+                continue  # nothing has failed, but the stream was interrupted again meanwhile
+            elapsed = time.time() - self._balance_settle_start
+            if elapsed >= self._SETTLE_ERROR_AFTER:
+                problems = "; ".join(f"{part}: {problem}" for part, problem in self._settling_problems.items())
+                self.logger().error(
+                    f"No new order has been allowed for {elapsed:.0f} seconds. The user stream was interrupted, and it "
+                    f"is still not known what was missed ({problems}). The next attempt is in {pause:.0f} seconds.")
+            await self._sleep(pause)
+            pause = min(2 * pause, self._SETTLE_MAX_PAUSE)
+
+    async def _refresh_balances_after_reconnect(self):
+        """One attempt to settle the balances. _update_balances says whether its answer can be used for that."""
+        reconnect = self._reconnect_number
+        problem = None
+        try:
+            async with timeout(self._SETTLE_ATTEMPT_TIMEOUT):
+                await self._update_balances()
+            if reconnect == self._reconnect_number:
+                problem = (f"the answer is without {sorted(self._missing_nonzero_balance_assets)}"
+                           if self._balance_snapshot_incomplete else
+                           "the balances were asked for before the last order was confirmed")
+        except Exception as error:
+            # Not its repr. That of aiohttp can have the headers of the request, and with them the API key.
+            problem = f"{type(error).__name__} {error}"
+        if problem is not None and not self._balances_settled_after_reconnect:
+            self._settling_problems["balances"] = problem
+            self.logger().warning(f"Post-reconnect balance refresh failed: {problem}")
+
+    async def start_network(self):
+        await super().start_network()  # it stops the network first
+        self._is_network_stopped = False
+        if not self._is_settled_after_reconnect:
+            self._start_settling()
+
+    async def stop_network(self):
+        # The end of the user stream counts as an interruption, but nothing is asked for while the network is stopped.
+        self._is_network_stopped = True
+        self._stop_settling()
+        await super().stop_network()
 
     def _enter_balance_settling(self):
-        self._balance_settling = True
-        self._balance_settle_start = time.time()
+        if not self._balance_settling:
+            self._balance_settling = True
+            self._balance_settle_start = time.time()
         self.logger().info("Balance settling: ACTIVE — order creation paused until REST balance sync")
         self._emit_structured_event("balance_settling_entered", {
             "reason": "ws_reconnect",
@@ -344,8 +444,10 @@ class NonkycExchange(ExchangePyBase):
                 )
                 return
             # Wait for both balances AND active orders reconciliation
-            if not self._orders_reconciled_after_reconnect:
-                self.logger().debug("Balance settling: balances refreshed but orders not yet reconciled")
+            if not self._is_settled_after_reconnect:
+                self.logger().debug(
+                    f"Balance settling: balances refreshed: {self._balances_settled_after_reconnect}, orders "
+                    f"reconciled: {self._orders_reconciled_after_reconnect}")
                 return
             elapsed = time.time() - self._balance_settle_start
             self._balance_settling = False
@@ -452,70 +554,111 @@ class NonkycExchange(ExchangePyBase):
             return None
 
     async def _reconcile_active_orders_after_reconnect(self):
-        """Fetch active orders from exchange after reconnect and reconcile with tracked orders."""
+        """
+        Fetch active orders from exchange after reconnect and reconcile with tracked orders. A tracked order that is not
+        among them is asked for, and what the exchange says of it goes to the order tracker.
+
+        The orders count as reconciled only if the list was complete and readable and there is a usable answer about
+        each of those orders. Otherwise _settle_until_both_are_known tries again.
+        """
+        reconnect = self._reconnect_number
+        problems = []
         try:
-            exchange_orders, is_complete = await self._read_active_orders()
-            if not is_complete:
-                self.logger().warning(
-                    f"Post-reconnect reconciliation: the exchange has listed {len(exchange_orders)} active orders, and "
-                    f"there may be more. Orders that are not tracked locally, and what they hold, may be missing here.")
-
-            exchange_order_ids = set()
-            for eo in exchange_orders:
-                eo_id = str(eo.get("id", ""))
-                if eo_id:
-                    exchange_order_ids.add(eo_id)
-
-            tracked = self._order_tracker.active_orders
-            tracked_exchange_ids = set()
-            for o in tracked.values():
-                if o.exchange_order_id:
-                    tracked_exchange_ids.add(o.exchange_order_id)
-
-            orphans = exchange_order_ids - tracked_exchange_ids
-            missing = tracked_exchange_ids - exchange_order_ids
-
-            if orphans:
-                new_orphans = orphans - self._warned_orphan_ids
-                if new_orphans:
+            async with timeout(self._SETTLE_ATTEMPT_TIMEOUT):
+                exchange_orders, is_complete = await self._read_active_orders()
+                if reconnect != self._reconnect_number:
+                    return  # the stream was interrupted again since, so another list is asked for
+                if not is_complete:
                     self.logger().warning(
-                        f"Post-reconnect reconciliation: {len(orphans)} exchange orders "
-                        f"not tracked locally (orphans): {orphans}. These hold balance on the "
-                        "exchange; cancel manually if they are not intentional."
-                    )
-                else:
-                    self.logger().debug(
-                        f"Post-reconnect reconciliation: {len(orphans)} known orphan(s) still "
-                        f"active on exchange: {orphans}"
-                    )
-            # Replace (not update) so an orphan that resolves and later reappears warns again.
-            self._warned_orphan_ids = set(orphans)
-            # Refresh the read-only external-holds accounting from this reconciliation snapshot.
-            await self._update_external_holds_from_order_snapshot(exchange_orders)
-            if missing:
-                self.logger().warning(
-                    f"Post-reconnect reconciliation: {len(missing)} tracked orders "
-                    f"not found on exchange (may have filled/cancelled during disconnect): {missing}"
-                )
-                for client_id, order in tracked.items():
-                    if order.exchange_order_id in missing:
-                        try:
-                            await self._request_order_status(order)
-                        except Exception as e:
-                            self.logger().debug(f"Status check for {client_id} failed: {repr(e)}")
+                        f"Post-reconnect reconciliation: the exchange has listed {len(exchange_orders)} active orders, "
+                        f"and there may be more. Orders that are not tracked locally, and what they hold, may be missing "
+                        f"here.")
+                    problems.append("the list of active orders may be incomplete")
 
-            self._emit_structured_event("post_reconnect_order_reconciliation", {
-                "exchange_active": len(exchange_order_ids),
-                "tracked_active": len(tracked_exchange_ids),
-                "orphans": len(orphans),
-                "missing_from_exchange": len(missing),
-            })
+                exchange_order_ids = set()
+                unreadable_entries = 0
+                for eo in exchange_orders:
+                    try:
+                        exchange_order_ids.add(self._read_id(eo, "id"))
+                    except (KeyError, TypeError, ValueError):
+                        unreadable_entries += 1
+                if unreadable_entries:
+                    problems.append(f"{unreadable_entries} entries of the list of active orders have no readable id")
+
+                tracked = dict(self._order_tracker.active_orders)  # an order can end while another one is asked for
+                tracked_exchange_ids = set()
+                for o in tracked.values():
+                    if o.exchange_order_id:
+                        tracked_exchange_ids.add(o.exchange_order_id)
+
+                orphans = exchange_order_ids - tracked_exchange_ids
+                missing = tracked_exchange_ids - exchange_order_ids
+
+                if orphans:
+                    new_orphans = orphans - self._warned_orphan_ids
+                    if new_orphans:
+                        self.logger().warning(
+                            f"Post-reconnect reconciliation: {len(orphans)} exchange orders "
+                            f"not tracked locally (orphans): {orphans}. These hold balance on the "
+                            "exchange; cancel manually if they are not intentional."
+                        )
+                    else:
+                        self.logger().debug(
+                            f"Post-reconnect reconciliation: {len(orphans)} known orphan(s) still "
+                            f"active on exchange: {orphans}"
+                        )
+                # Replace (not update) so an orphan that resolves and later reappears warns again.
+                self._warned_orphan_ids = set(orphans)
+                # Refresh the read-only external-holds accounting from this reconciliation snapshot.
+                await self._update_external_holds_from_order_snapshot(exchange_orders)
+                if missing:
+                    self.logger().warning(
+                        f"Post-reconnect reconciliation: {len(missing)} tracked orders "
+                        f"not found on exchange (may have filled/cancelled during disconnect): {missing}"
+                    )
+                    for client_id, order in tracked.items():
+                        if order.exchange_order_id in missing and client_id in self._order_tracker.active_orders:
+                            problem = await self._reconcile_missing_order(order)
+                            if problem is not None:
+                                problems.append(problem)
+
+                self._emit_structured_event("post_reconnect_order_reconciliation", {
+                    "exchange_active": len(exchange_order_ids),
+                    "tracked_active": len(tracked_exchange_ids),
+                    "orphans": len(orphans),
+                    "missing_from_exchange": len(missing),
+                })
         except Exception as e:
-            self.logger().warning(f"Post-reconnect order reconciliation failed: {repr(e)}")
-        finally:
+            problems.append(f"{type(e).__name__} {e}")  # not its repr, see _refresh_balances_after_reconnect
+        if problems:
+            self._settling_problems["orders"] = "; ".join(problems)
+            self.logger().warning(f"Post-reconnect order reconciliation failed: {self._settling_problems['orders']}")
+        elif reconnect == self._reconnect_number:
             self._orders_reconciled_after_reconnect = True
             # Now try to exit balance settling (balances may already be refreshed)
             self._exit_balance_settling()
+
+    async def _reconcile_missing_order(self, order: InFlightOrder) -> Optional[str]:
+        """
+        Asks for an order that is not among the active ones, records its trades, and passes its state on.
+
+        :return: what is still not known about it, None if the answer was usable. That includes "Order not found". It
+            ends no order (see _end_of_missing_order), and an order of unknown state does not hold up the others: it is
+            kept and asked for by the status poll, like without a reconnect.
+        """
+        try:
+            order_update = await self._request_order_status(order)
+        except Exception as error:
+            if self._is_order_not_found_during_status_update_error(status_update_exception=error):
+                self._ask_for_active_order_soon(order.client_order_id)
+                return None
+            return f"the status of order {order.client_order_id} cannot be read ({type(error).__name__} {error})"
+        self._order_tracker.process_order_update(order_update)
+        if self._are_fills_missing(order, OrderState.FAILED, {}):
+            return (f"the exchange has reported an executed quantity of "
+                    f"{self._reported_executions.get(order.client_order_id)} for order {order.client_order_id}, but its "
+                    f"recorded fills add up to {order.executed_amount_base}")
+        return None
 
     def external_order_holds(self, trading_pair: str) -> Dict[str, Decimal]:
         """Balance held by untracked (manual/external) active exchange orders for the pair.
@@ -1018,17 +1161,11 @@ class NonkycExchange(ExchangePyBase):
                     f"Order creation blocked: incomplete REST balance snapshot omitted previously "
                     f"non-zero asset(s) {missing_assets}. Waiting for a complete REST balance sync."
                 )
-            elif elapsed > self._BALANCE_SETTLE_TIMEOUT:
-                self.logger().warning(
-                    f"Balance settling: TIMEOUT after {elapsed:.1f}s — allowing order creation")
-                self._balance_settling = False
-                self._emit_structured_event("balance_settling_timeout", {
-                    "elapsed_s": round(elapsed, 1),
-                })
-            else:
-                raise Exception(
-                    f"Order creation blocked: balance settling in progress "
-                    f"(elapsed={elapsed:.1f}s). Waiting for REST balance sync after reconnect.")
+            # No timer ends this. Only the answers of the exchange do, see _settle_after_reconnect.
+            raise Exception(
+                f"Order creation blocked: balance settling in progress (elapsed={elapsed:.1f}s, balances "
+                f"settled: {self._balances_settled_after_reconnect}, orders settled: "
+                f"{self._orders_reconciled_after_reconnect}). Waiting for REST balance sync after reconnect.")
         # Taken off the balance before the order is sent, and not only once it is answered: another order would count on
         # the same funds meanwhile. Calculated once, because the rates of the account can change until the answer comes.
         order_id = order.client_order_id
@@ -2886,6 +3023,9 @@ class NonkycExchange(ExchangePyBase):
             is_auth_required=True)
         t_elapsed = (time.monotonic() - t_start) * 1000
         self._record_api_latency("balances", t_elapsed)
+        if not isinstance(balances, list):  # an empty object would look like an account without any asset
+            raise IOError(
+                f"the answer of {CONSTANTS.USER_BALANCES_PATH_URL} is not a list but {type(balances).__name__}")
         self.logger().debug(f"REST latency: balances -> {t_elapsed:.0f}ms ({len(balances)} assets)")
         if t_elapsed > 3000:
             self.logger().warning(f"REST SLOW: balance poll took {t_elapsed:.0f}ms")
@@ -3043,6 +3183,11 @@ class NonkycExchange(ExchangePyBase):
             return
 
         if not missing_nonzero_assets:
+            # An answer to a request from before the last reconnect does not know what was missed since. And if an order
+            # was confirmed after the request, the balance of its asset was not taken from the answer, see above.
+            if request > self._balance_requests_before_reconnect and all(
+                    request > self._outdated_balance_requests.get(asset_name, 0) for asset_name in remote_asset_names):
+                self._balances_settled_after_reconnect = True
             self._exit_balance_settling()
 
         asset_names_to_remove = missing_asset_names.difference(missing_nonzero_assets)

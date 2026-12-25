@@ -227,6 +227,14 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - The list of active orders is read by one function (`_read_active_orders`), with a `limit` of 3000. It says whether the list may be incomplete, and raises an error if the answer is no list. The search for a missing order does not rely on an incomplete list. `cancel_all` in the orphan mode and the reconciliation after a reconnect log a warning then.
   - A market buy is refused before it is sent, because the unit of its quantity is not verified. That happens before anything asks for a price, so it fails at once also if the order book is empty or missing. The argument `allow_market_buys` of the connector allows it, and is off by default. It is no field of the connector configuration: the build that runs today refuses to read a configuration with a field it does not know. A market sell works as before, and post-only orders are still rejected.
 
+- What HB-5.4 settled for the time after a reconnect, in `nonkyc_exchange.py` and `nonkyc_api_user_stream_data_source.py`:
+  - After every interruption of the user stream the balances and the active orders are asked for, once each. New orders stay blocked until both are settled, and only answers settle them. Before, new orders were let through after 15 seconds, whatever was known by then. Cancelling is never blocked.
+  - Every reconnect starts both parts over. An answer to a request from before the last interruption settles nothing, whether the connector asked because of an earlier reconnect or the status poll did. A balance answer that came for an earlier one still updates the balances, as every poll does; a late list of orders is dropped. A balance poll that was sent after the interruption settles the balances too.
+  - The balances are settled by a complete answer. One without an asset that was not zero before is incomplete and blocks new orders, as before. One that was asked for before an order was confirmed does not count either, because the balance of that asset is not taken from it.
+  - The orders are settled by a list that is complete and readable, and a usable answer about each tracked order that is missing in it. That answer records the fills of the order, and its state goes to the order tracker, so an order that filled or was cancelled during the interruption ends there with its events. Before, the answer was only written to the log. Missing fills, a list of 3000 entries and an entry without a readable ID keep new orders blocked. "Order not found" does not: such an order is kept, and the status poll asks for it, by the rules of HB-5.2.
+  - A part that fails is asked for again after 2, 4, 8, 16 and then every 30 seconds; the other one is not. One attempt takes 30 seconds at most. The log has a warning for each failure, and after a minute an error with what is missing. Without a connection the stream reports an interruption every few seconds. That sends no additional requests and does not shorten the pauses.
+  - While the network of the connector is stopped nothing is asked for. A start goes on with what is not settled.
+
 ### Known weaknesses of the NonKYC connector, left as they are
 
 - **HB-5.2c, closed by the operator after its fourth fix round** (last review: R4-001 and R4-002; all 24 earlier points are verified). Both are about the available balance within a moment: the first answer to the balance
@@ -254,7 +262,11 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
 - The total of an asset, not what is available of it, can be the one from before a fill if the balance was asked for before the fill and is answered after the stream has brought the new total. The next balance corrects it. That was so before HB-5.2c.
 - If the first two updates after a snapshot arrive in the wrong order, the later one is accepted as the first and the other one is dropped. The levels it names stay wrong until they change again or the next snapshot comes. Nothing in an update says that one is missing before it.
 - While the API key is blocked, fills arrive only by the stream, if it is still connected, and by the one status request per minute. The rest is read by the first polls afterwards. A cancel that the exchange has accepted reports no success then until the order has had its turn.
-- The reconciliation after a reconnect (`_reconcile_active_orders_after_reconnect`) prints the `repr` of a request error to the log. For an answer of the wrong content type that of aiohttp has the headers of the request, and with them the API key and the signature. HB-5.2 and HB-5.2c do not do so in their own lines and left this one alone; HB-5.4 changes the function.
+- After a reconnect new orders stay blocked for as long as the exchange gives no usable answer. An order executor whose orders are blocked uses up its retries meanwhile. After the first minute the log has an error with the reason for each failed attempt.
+- Two faults, an interruption and one of these: a trade row of an order that has ended meanwhile stays unreadable, or the account has 3000 active orders or more. New orders stay blocked then until that changes or the operator steps in. The error in the log names the reason.
+- The connector hears of an interruption that comes with an error only five seconds later, because the core class of all user streams waits first. An order can be sent in these seconds. That was so before HB-5.4, and the file does not belong to this batch.
+- What happens between the answers after an interruption and the new subscription is in neither of them. The list of open orders that comes with the subscription, the next status poll or the next message shows it.
+- After a reconnect an order that is still listed as active is not asked for, also if a part of it has filled meanwhile. The status poll records that fill, within two minutes. That was so before HB-5.4.
 - A stream message without `executedQuantity` cannot show that fills are missing if no earlier report or list of orders has shown it, so a cancelled order finishes. The bulk poll still records such a fill while the order is in the tracker's cache, which is 30 seconds, or if the recorder has given its ID to the connector. The answer to a cancel has no such gap any more: the order is asked for after it.
 - A message that shows missing fills in the middle of a polling cycle can wait for the next one, up to two minutes.
 - The first start with a state that has no watermark yet, saved by the build that runs today, asks the database once for each trade of a finished order that is in neither the last 5000 trade IDs nor the newest 2000 fills of the recorder. With a long history this first poll takes longer. Every later start has the watermark.
@@ -744,6 +756,19 @@ by default. All keep their name and class, and say so in a docstring:
 
 New tests: `test_nonkyc_cancelling.py`. `TestTheStopOfTheBot` there stops the bot with the real `TradingCore`, the real connector and
 the real recorder, and only the exchange is imitated.
+
+### Changed by the brief's HB-5.4, after a reconnect (0 cleared)
+
+No entry was left in the quarantine. These tests under `test/hummingbot/connector/exchange/nonkyc/` expected that time alone lets
+new orders through, or that a failed list of orders counts as settled:
+
+- `test_nonkyc_bugfixes.py::TestFixDBalanceSettling::test_balance_settling_timeout_allows_order`, a test from the fork, keeps its
+  name and class. It uses the real connector now and expects that no time opens it, and says so in a docstring.
+- `test_nonkyc_cancelling.py::TestTheListOfActiveOrders::test_an_answer_that_is_no_list`, a test of HB-5.3, expects that the
+  orders are not settled.
+
+New tests: `test_nonkyc_reconnect.py`, with the real connector and its real data source of the user stream. In
+`test_nonkyc_cancelling.py`, `test_a_stop_while_it_is_not_known_what_an_interruption_has_missed` stops the bot in that state.
 
 ## HB-7, after the switch: open findings in executors the ladders do not use
 
