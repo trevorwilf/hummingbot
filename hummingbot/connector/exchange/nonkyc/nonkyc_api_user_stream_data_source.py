@@ -135,14 +135,15 @@ class NonkycAPIUserStreamDataSource(UserStreamTrackerDataSource):
                     # Success ack: "result" holds a live snapshot of ALL open orders on the
                     # account (including the operator's manual ones). Feed it to the
                     # connector's read-only external-holds accounting — never adopt, track
-                    # or cancel those orders.
+                    # or cancel those orders. After a reconnect it also shows whether an order
+                    # of this bot has ended before the stream was subscribed again.
                     snapshot = data.get("result")
                     if isinstance(snapshot, list):
                         try:
-                            await self._connector._update_external_holds_from_order_snapshot(snapshot)
+                            await self._connector.process_subscription_snapshot(snapshot)
                         except Exception:
                             self.logger().debug(
-                                "Failed to update external order holds from subscribeReports snapshot",
+                                "Failed to use the open orders of the subscribeReports snapshot",
                                 exc_info=True,
                             )
                     return

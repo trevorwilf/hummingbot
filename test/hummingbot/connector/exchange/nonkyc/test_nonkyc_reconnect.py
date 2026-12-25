@@ -49,7 +49,9 @@ class _ReconnectTestCase(_CancellingTestCase):
     def start_connector(self, saved_states=None):
         super().start_connector(saved_states)
         del self.ex._update_balances  # here it is the real one
-        self.ex._balance_recheck_in_progress = True  # no second request two seconds after a large difference
+        # No second request two seconds after a large difference or an incomplete answer. TestTheConfirmationOfABalance has
+        # it, like the bot.
+        self.ex._balance_recheck_in_progress = True
         self.new_order_ids = (f"new-{number}" for number in itertools.count(1))
         self.pauses = []  # the seconds of every pause between two attempts
         self.end_of_pause = asyncio.Event()
@@ -66,6 +68,21 @@ class _ReconnectTestCase(_CancellingTestCase):
 
     async def interrupt(self):
         await self.ex._user_stream_tracker.data_source._on_user_stream_interruption(None)
+        await self.let_the_tracker_finish()
+
+    async def subscribe(self, *open_orders):
+        """The stream is connected again. The exchange confirms the subscription and lists the open orders."""
+        sent = []
+
+        async def send(request):
+            sent.append(request.payload)
+
+        async def messages():
+            yield SimpleNamespace(data={
+                "id": sent[-1]["id"], "jsonrpc": "2.0", "method": "subscribeReports", "result": list(open_orders)})
+
+        await self.ex._user_stream_tracker.data_source._subscribe_channels(
+            SimpleNamespace(send=send, iter_messages=messages))
         await self.let_the_tracker_finish()
 
     def hold_back(self, path):
@@ -102,6 +119,7 @@ class TestOneReconnect(_ReconnectTestCase):
         self.exchange.active_orders = [self.entry(), self.entry("c-2", "EX-2"), self.entry("", "EX-9")]
 
         await self.interrupt()
+        await self.subscribe(*self.exchange.active_orders)
 
         self.assertEqual(sorted([BALANCES, ACTIVE_ORDERS]), sorted(self.exchange.requests))
         self.assertEqual([], self.pauses)
@@ -154,15 +172,103 @@ class TestOneReconnect(_ReconnectTestCase):
                 await self.look(after=120)
                 self.assert_recorded_once(trade_ids)
 
+    async def test_the_end_of_an_order_is_known_before_new_ones_are_allowed(self):
+        # The balances come first here, so the answer about the order is what ends the wait.
+        self.track_with_status(1, "Filled", executed="10")
+        self.exchange.trades.append(self.row("t-1", quantity="10"))
+        known_then = []
+        emit = self.ex._emit_structured_event
+
+        def note(event_type, payload):
+            if event_type == "balance_settling_exited":
+                known_then.append((list(self.ex.in_flight_orders), list(self.event_order)))
+            emit(event_type, payload)
+
+        self.ex._emit_structured_event = note
+        orders = self.hold_back(ACTIVE_ORDERS)
+        await self.interrupt()
+        self.assertTrue(self.ex._balances_settled_after_reconnect)
+        self.assertEqual([], known_then)
+
+        orders.set_result(NORMAL)
+        await self.let_the_tracker_finish()
+
+        self.assertEqual([([], ["OrderFilledEvent", "BuyOrderCompletedEvent"])], known_then)
+        await self.assert_open()
+
     async def test_an_order_that_the_exchange_does_not_find(self):
-        # That ends no order, and it holds up no other one. The status poll goes on asking.
+        # That ends no order, and it does not say what the order has filled. So it settles nothing either.
         self.track(amount="10")
         self.ex._poll_notifier.clear()
 
         await self.interrupt()
 
         self.assert_waits()
-        self.assertEqual((["EX-1"], (1, 1), []), (self.exchange.order_requests, self.requests_sent(), self.pauses))
+        self.assertEqual((["EX-1"], (1, 1), [2]), (self.exchange.order_requests, self.requests_sent(), self.pauses))
+        await self.assert_blocked()
+
+        self.set_order_status("Filled", "10")
+        self.exchange.trades.append(self.row("t-1", quantity="10"))
+        await self.end_the_pause()
+        self.assert_recorded_once(["t-1"])
+        self.assertEqual(1, len(self.completed.event_log))
+        await self.assert_open()
+
+    async def test_an_order_that_the_exchange_never_finds(self):
+        # The status poll ends it after three misses, and that settles the orders too.
+        self.track(amount="10")
+        await self.interrupt()
+        for after in (300, 150, 150):
+            self.assertTrue(self.ex.is_balance_settling)
+            self.assert_kept()
+            await self.look(after=after)
+        self.assert_failed_once()
+
+        await self.end_the_pause()
+        await self.assert_open()
+
+    async def test_an_order_that_fills_before_its_creation_is_answered(self):
+        # Its exchange id is not known, so it is asked for by its client order id.
+        confirmation = asyncio.get_running_loop().create_future()
+        creation = asyncio.ensure_future(self.create(confirmation))
+        await self.let_the_tracker_finish()
+        self.set_order_status("Filled", "10")
+        self.exchange.trades.append(self.row("t-1", quantity="10"))
+
+        await self.interrupt()
+
+        self.assertEqual((["c-1"], (1, 1), []), (self.exchange.order_requests, self.requests_sent(), self.pauses))
+        self.assert_recorded_once(["t-1"])
+        self.assertEqual(1, len(self.completed.event_log))
+        await self.assert_open()
+
+        confirmation.set_result({"id": "EX-1", "createdAt": 1})
+        await creation
+        self.assertNotIn("c-1", self.ex.in_flight_orders)
+        self.assert_recorded_once(["t-1"])
+        self.assertEqual(1, len(self.completed.event_log))
+
+    async def test_an_order_that_the_exchange_does_not_have_yet(self):
+        confirmation = asyncio.get_running_loop().create_future()
+        creation = asyncio.ensure_future(self.create(confirmation))
+        await self.let_the_tracker_finish()
+
+        await self.interrupt()
+        self.assertEqual((["c-1"], [2]), (self.exchange.order_requests, self.pauses))
+        self.assertTrue(self.ex.is_balance_settling)
+
+        self.exchange.active_orders = [self.entry()]
+        confirmation.set_result({"id": "EX-1", "createdAt": 1})
+        await creation
+        await self.end_the_pause()
+        self.assertEqual((["c-1"], (1, 2)), (self.exchange.order_requests, self.requests_sent()))
+        self.assert_kept()
+        await self.assert_open()
+
+    async def test_an_order_that_was_never_sent_is_not_asked_for(self):
+        self.track(exchange_id=None, amount="10")
+        await self.interrupt()
+        self.assertEqual(([], []), (self.exchange.order_requests, self.pauses))
         await self.assert_open()
 
     async def test_cancelling_works_while_new_orders_are_blocked(self):
@@ -184,8 +290,10 @@ class TestOneReconnect(_ReconnectTestCase):
         confirmation = asyncio.get_running_loop().create_future()
         creation = asyncio.ensure_future(self.create(confirmation))
         await self.let_the_tracker_finish()
+        self.exchange.active_orders = [self.entry()]
         balances = self.hold_back(BALANCES)
         await self.interrupt()
+        self.assertEqual([], self.exchange.order_requests)  # the list names it by its client order id
         confirmation.set_result({"id": "EX-1", "createdAt": 1})
         await creation
         balances.set_result([{"asset": "USDT", "available": "700", "held": "0"}])
@@ -231,6 +339,102 @@ class TestFailures(_ReconnectTestCase):
         self.assertTrue(any("the answer is without ['USDT']" in line for line in logs.output))
         self.assertEqual(Decimal("1000"), self.ex.get_balance("USDT"))
         self.assertEqual((3, 1), self.requests_sent())
+
+    async def test_an_entry_of_the_balances_that_cannot_be_read(self):
+        # Nothing is taken from the answer, also not from the entries before it.
+        entry = {"asset": "USDT", "available": "0", "held": "0"}
+        for changes in ({"available": False}, {"held": True}, {"available": "NaN"}, {"held": "Infinity"},
+                        {"available": float("nan")}, {"available": ""}, {"available": "text"}, {"held": []},
+                        {"held": None}, {"asset": None}, {"asset": ""}, {"asset": 5}):
+            with self.subTest(changes=changes):
+                self.start_over()
+                self.exchange.next_answers_to[BALANCES].append(
+                    [{"asset": "XMR", "available": "5", "held": "0"}, {**entry, **changes}])
+
+                await self.interrupt()
+
+                self.assertEqual([2], self.pauses)
+                self.assertEqual(
+                    (Decimal("1000"), Decimal("1000"), Decimal("0")),
+                    (self.ex.get_balance("USDT"), self.ex.get_available_balance("USDT"), self.ex.get_balance("XMR")))
+                await self.assert_blocked()
+
+                await self.end_the_pause()
+                self.assertEqual((2, 1), self.requests_sent())
+                await self.assert_open()
+
+    async def test_a_very_large_balance_can_be_read(self):
+        # The database has a limit for the numbers of a fill. A balance has none.
+        self.exchange.balances["PEPE"] = ("20000000000000", "0")
+        await self.interrupt()
+        self.assertEqual(([], Decimal("20000000000000")), (self.pauses, self.ex.get_balance("PEPE")))
+        await self.assert_open()
+
+    async def test_a_later_balance_answer_that_is_incomplete(self):
+        # The balances are settled, and then the status poll gets an answer without USDT while the orders are not yet
+        # known. The balances have to be asked for again, also after the orders are.
+        orders = self.hold_back(ACTIVE_ORDERS)
+        await self.interrupt()
+        self.assertTrue(self.ex._balances_settled_after_reconnect)
+        self.exchange.next_answers_to[BALANCES].extend([[], []])
+        await self.ex._update_balances()
+
+        orders.set_result(NORMAL)
+        await self.let_the_tracker_finish()
+        self.assertEqual(((2, 1), [2]), (self.requests_sent(), self.pauses))
+        await self.assert_blocked()
+
+        self.ex._balance_settle_start -= 3600
+        with self.assertLogs(self.ex.logger(), level="ERROR") as logs:
+            await self.end_the_pause()
+        self.assertIn("(balances: the answer is without ['USDT'])", logs.records[0].getMessage())
+        self.assertEqual(((3, 1), [2, 4]), (self.requests_sent(), self.pauses))
+        await self.assert_blocked()
+
+        await self.end_the_pause()
+        self.assertEqual((4, 1), self.requests_sent())
+        await self.assert_open()
+
+    async def test_an_entry_of_the_orders_that_cannot_be_read(self):
+        # Such a list does not say what the orders of others hold. The last amounts stay until another one does.
+        manual = self.entry("", "EX-9")
+        damaged_entries = [{field: value for field, value in manual.items() if field != missing}
+                           for missing in ("side", "symbol", "price", "quantity", "executedQuantity")]
+        damaged_entries += [{**manual, **changes} for changes in (
+            {"side": None}, {"side": "both"}, {"symbol": None}, {"symbol": 5}, {"price": None}, {"price": "text"},
+            {"price": True}, {"quantity": None}, {"quantity": "NaN"}, {"executedQuantity": None},
+            {"executedQuantity": False})]
+        for damaged in damaged_entries:
+            with self.subTest(damaged=damaged):
+                self.start_over()
+                self.track_with_status(1, "Active")
+                self.ex._external_order_holds = {"XMR-USDT": {"quote": Decimal("5"), "base": Decimal("0")}}
+                self.exchange.active_orders = [self.entry(), manual]
+                self.exchange.next_answers_to[ACTIVE_ORDERS].append([self.entry(), damaged])
+
+                await self.interrupt()
+
+                self.assertEqual([2], self.pauses)
+                self.assertEqual(Decimal("5"), self.ex.external_order_holds("XMR-USDT")["quote"])
+                await self.assert_blocked()
+
+                await self.end_the_pause()
+                self.assertEqual(Decimal("100"), self.ex.external_order_holds("XMR-USDT")["quote"])
+                await self.subscribe(self.entry(), damaged)  # the list that comes with the subscription
+                self.assertEqual(Decimal("100"), self.ex.external_order_holds("XMR-USDT")["quote"])
+                self.assertEqual((1, 2), self.requests_sent())
+                await self.assert_open()
+
+    async def test_unusual_entries_of_the_orders_that_can_be_read(self):
+        # An order of somebody else must not block this bot because its market is not known here, or because a sale has
+        # no price: that holds only what it sells.
+        self.exchange.active_orders = [
+            {**self.entry("", "EX-8"), "symbol": "GONE/USDT"},
+            {**self.entry("", "EX-9"), "side": "Sell", "price": None}]
+        await self.interrupt()
+        self.assertEqual([], self.pauses)
+        self.assertEqual({"quote": Decimal("0"), "base": Decimal("10")}, self.ex.external_order_holds("XMR-USDT"))
+        await self.assert_open()
 
     async def test_a_failed_list_of_orders(self):
         for answer in (IOError("boom"), http_error(500, path=ACTIVE_ORDERS), asyncio.TimeoutError(), None, {}, "text",
@@ -434,6 +638,34 @@ class TestSeveralReconnects(_ReconnectTestCase):
             await self.end_the_pause()
         await self.assert_open()
 
+    async def test_interruptions_during_every_attempt(self):
+        # No request fails, but no answer is from after the last interruption. Only the first time the next attempt
+        # follows at once. After that it is a failure like any other, with pauses and with the error in the log.
+        lists = [self.hold_back(ACTIVE_ORDERS) for _ in range(5)]
+        await self.interrupt()
+        self.ex._balance_settle_start -= 3600
+        await self.interrupt()
+        lists[0].set_result(NORMAL)
+        await self.let_the_tracker_finish()
+        self.assertEqual(((2, 2), []), (self.requests_sent(), self.pauses))
+
+        for number, pauses in ((1, [2]), (2, [2, 4]), (3, [2, 4, 8])):
+            await self.interrupt()
+            with self.assertLogs(self.ex.logger(), level="ERROR") as logs:
+                lists[number].set_result(NORMAL)
+                await self.let_the_tracker_finish()
+            self.assertEqual(1, len(logs.records))
+            for part in ("balances", "orders"):
+                self.assertIn(f"{part}: there is no usable answer", logs.records[0].getMessage())
+            self.assertEqual(((number + 1, number + 1), pauses), (self.requests_sent(), self.pauses))
+            await self.assert_blocked()
+            await self.end_the_pause()
+
+        lists[4].set_result(NORMAL)
+        await self.let_the_tracker_finish()
+        self.assertEqual((5, 5), self.requests_sent())
+        await self.assert_open()
+
     async def test_an_interruption_soon_after_a_failure_that_is_over(self):
         # The status poll has settled the balances during the pause. The next interruption does not wait for its end.
         self.exchange.next_answers_to[BALANCES].append(IOError("boom"))
@@ -462,4 +694,141 @@ class TestSeveralReconnects(_ReconnectTestCase):
         await self.ex.start_network()
         await self.let_the_tracker_finish()
         self.assertEqual((2, 2), self.requests_sent())
+        await self.assert_open()
+
+
+class TestTheNewSubscription(_ReconnectTestCase):
+    """The balances and the orders are asked for before the stream is subscribed again. The list of open orders that comes
+    with the subscription shows whether an order has ended in between."""
+
+    async def test_an_order_that_ends_before_the_stream_is_subscribed_again(self):
+        for is_list_late in (False, True):
+            with self.subTest(is_list_late=is_list_late):
+                self.start_over()
+                for number in (1, 2):
+                    self.track_with_status(number, "Active")
+                both, only_the_second = [self.entry(), self.entry("c-2", "EX-2")], [self.entry("c-2", "EX-2")]
+                self.exchange.active_orders = both
+                late_list = self.hold_back(ACTIVE_ORDERS) if is_list_late else None
+                await self.interrupt()
+                self.assertEqual(is_list_late, self.ex.is_balance_settling)
+
+                self.set_order_status("Filled", "10")
+                self.exchange.trades.append(self.row("t-1", quantity="10"))
+                self.exchange.active_orders = only_the_second
+                new_list = self.hold_back(ACTIVE_ORDERS)
+                await self.subscribe(*only_the_second)
+                if is_list_late:
+                    late_list.set_result(both)  # from before the order has filled
+                    await self.let_the_tracker_finish()
+                self.assertEqual([], self.completed.event_log)
+                await self.assert_blocked()
+
+                new_list.set_result(NORMAL)
+                await self.let_the_tracker_finish()
+                self.assertEqual(
+                    ((2, 2), ["EX-1"], []), (self.requests_sent(), self.exchange.order_requests, self.pauses))
+                self.assert_recorded_once(["t-1"])
+                self.assertEqual(1, len(self.completed.event_log))
+                self.assertEqual(["c-2"], list(self.ex.in_flight_orders))
+                await self.assert_open()
+
+    async def test_the_first_subscription_after_the_start_asks_for_nothing(self):
+        self.track_with_status(1, "Filled", executed="10")
+        await self.subscribe()
+        self.assertEqual([], self.exchange.requests)
+        await self.assert_open()
+
+
+class TestTheConfirmationOfABalance(_ReconnectTestCase):
+    """The connector itself asks for the balances a second time, two seconds after an answer that is incomplete or far off.
+    The other tests of this file switch that off."""
+
+    def setUp(self):
+        super().setUp()
+        sleep = asyncio.sleep
+
+        async def sleep_or_wait_for_the_test(seconds, *args):
+            if seconds != 2.0:
+                return await sleep(seconds, *args)
+            self.confirmations += 1
+            await self.before_the_confirmation.wait()
+
+        patcher = patch(
+            "hummingbot.connector.exchange.nonkyc.nonkyc_exchange.asyncio.sleep", new=sleep_or_wait_for_the_test)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def start_connector(self, saved_states=None):
+        super().start_connector(saved_states)
+        self.ex._balance_recheck_in_progress = False
+        self.confirmations = 0
+        self.before_the_confirmation = asyncio.Event()
+
+    async def confirm(self):
+        self.before_the_confirmation.set()
+        await self.let_the_tracker_finish()
+
+    async def test_an_incomplete_answer(self):
+        for is_second_incomplete in (False, True):
+            with self.subTest(is_second_incomplete=is_second_incomplete):
+                self.start_over()
+                self.exchange.next_answers_to[BALANCES].extend([[], [] if is_second_incomplete else NORMAL])
+                await self.interrupt()
+                self.assertEqual(((1, 1), 1, []), (self.requests_sent(), self.confirmations, self.pauses))
+                await self.assert_blocked()
+
+                await self.confirm()
+                self.assertEqual((2, 1), self.requests_sent())
+                if is_second_incomplete:
+                    self.assertEqual([2], self.pauses)
+                    await self.assert_blocked()
+                    await self.end_the_pause()
+                    self.assertEqual((3, 1), self.requests_sent())
+                else:
+                    self.assertEqual([], self.pauses)
+                self.assertEqual(1, self.confirmations)
+                self.assertEqual(Decimal("1000"), self.ex.get_balance("USDT"))
+                await self.assert_open()
+
+    async def test_a_large_difference(self):
+        self.exchange.balances["USDT"] = ("500", "0")
+        await self.interrupt()
+        self.assertEqual(((1, 1), 1, []), (self.requests_sent(), self.confirmations, self.pauses))
+        await self.assert_blocked()
+
+        await self.confirm()
+        self.assertEqual(((2, 1), 1, []), (self.requests_sent(), self.confirmations, self.pauses))
+        self.assertEqual(Decimal("500"), self.ex.get_balance("USDT"))
+        await self.assert_open()
+
+    async def test_a_confirmation_that_was_sent_before_the_next_reconnect(self):
+        # Its answer comes after the second interruption, and it does not know what was missed then.
+        self.exchange.next_answers_to[BALANCES].append([])
+        confirmation, last = self.hold_back(BALANCES), self.hold_back(BALANCES)
+        await self.interrupt()
+        await self.confirm()
+        self.assertEqual((2, 1), self.requests_sent())
+        await self.interrupt()
+
+        confirmation.set_result(NORMAL)
+        await self.let_the_tracker_finish()
+        self.assertFalse(self.ex._balance_snapshot_incomplete)
+        self.assertEqual((3, 2), self.requests_sent())
+        await self.assert_blocked()
+
+        last.set_result(NORMAL)
+        await self.let_the_tracker_finish()
+        self.assertEqual(((3, 2), 1, []), (self.requests_sent(), self.confirmations, self.pauses))
+        await self.assert_open()
+
+    async def test_a_confirmation_that_is_sent_after_the_next_reconnect(self):
+        # It was planned before the second interruption, but its answer is from after it. Only the orders are missing.
+        self.exchange.next_answers_to[BALANCES].append([])
+        await self.interrupt()
+        await self.interrupt()
+        await self.assert_blocked()
+
+        await self.confirm()
+        self.assertEqual(((2, 2), 1, []), (self.requests_sent(), self.confirmations, self.pauses))
         await self.assert_open()
