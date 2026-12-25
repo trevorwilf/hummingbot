@@ -363,6 +363,10 @@ failed, together with something else:
 
 ### Known weaknesses of stopping a bot, left as they are
 
+- HB-8.1, left open after its review (all medium, they concern only the reason or the id in a record, never the orders themselves): a cancellation that the exchange acknowledged can still get the reason "failed" if its answer named an
+  exchange id that was not known yet and the status request right after it failed, or if the answer came after the six seconds of confirmation. In the explicit orphan mode an unreadable answer to the cancellation of a whole pair counts
+  as accepted. An `Order` row keeps an empty exchange id until the next event of that order, also when a report has named the id before.
+
 HB-4.2 was closed by the operator after its fourth fix round. What its last review still names:
 
 - Two commands at the same moment (P2-006, P2-V002): a start or a second stop that comes in through MQTT and is still queued when a stop ends can run after it. The owner works
