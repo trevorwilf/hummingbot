@@ -7,6 +7,8 @@ import ast
 import re
 import unittest
 
+import yaml
+
 from test.upgrade.test_dependency_lists import (
     REPO_ROOT,
     dependency_name,
@@ -59,6 +61,19 @@ class TestDependencyLimits(unittest.TestCase):
             {name: LIMITS[name] for name in LIMITED_IN_SETUP_PY},
             {name: in_setup.get(name) for name in LIMITS if name in in_setup},
         )
+
+    def test_bip_utils_comes_from_pypi(self):
+        # The conda package cannot be installed together with the cryptography above, and conda does not say so: it
+        # searches without an end.
+        text = (REPO_ROOT / "setup" / "environment.yml").read_text(encoding="utf-8")
+        entries = yaml.safe_load(text)["dependencies"]
+        from_conda = [dependency_name(entry) for entry in entries if isinstance(entry, str)]
+        from_pypi = [dependency_name(entry) for part in entries if isinstance(part, dict) for entry in part["pip"]]
+        self.assertNotIn("bip-utils", from_conda)
+        self.assertIn("bip-utils", from_pypi)
+
+    def test_web3_stays_on_the_tested_major_version(self):
+        self.assertEqual(">=7.16,<8", version_limits(self.in_environment)["web3"])
 
     def test_lighter_sdk_is_only_an_optional_extra(self):
         for requirements in (self.in_setup, self.in_environment):

@@ -27,10 +27,10 @@ dependencies:
   - aiounittest>=1.4.2
   - async-timeout>=4.0.2,<5
   - bidict>=0.22.1
-  - bip-utils
   - brotli-python>=1.2.0  # aiohttp>=3.13.3 calls Decompressor.process(data, max_length); Brotli<1.2.0 takes only one arg
   - cachetools>=5.3.1
   - cryptography>=48.0.1
+  - ed25519-blake2b  # for bip-utils, see the pip section
   - eth-account>=0.13.0
 #  - injective-py==1.12.*
   - libta-lib>=0.6.4
@@ -48,6 +48,7 @@ dependencies:
   - pyjwt>=2.3.0
   - pyopenssl>=26.5
   - pyperclip>=1.8.2
+  - py-sr25519-bindings  # for bip-utils, see the pip section
   - requests>=2.31.0
   - ruamel.yaml>=0.2.5
   - rust
@@ -63,7 +64,7 @@ dependencies:
   - typer>=0.9.0
   - ujson>=5.7.0
   - urllib3>=2.8.0,<3
-  - web3
+  - web3>=7.16,<8  # 8 is not tested yet
   - xrpl-py==4.4.0
   - yaml>=0.2.5
   - zlib>=1.2.13
@@ -72,6 +73,9 @@ dependencies:
     # the pip section so paho-mqtt 2.x is sourced consistently with setup.py's
     # install_requires.
     - aiomqtt>=2.0.0
+    # From PyPI, because the conda package needs coincurve<20 and that needs cffi<2, while cryptography>=48.0.1 needs
+    # cffi>=2 on Python 3.13. With the conda package the solver searches without an end.
+    - bip-utils>=2.13
     - injective-py==1.14.*
     - decibel-python-sdk==0.2.1
     - aptos-sdk>=0.8.0
