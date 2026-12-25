@@ -966,9 +966,14 @@ fees of a whole grid level were compared with the little that was left of it, wh
 The review of the phase has added these: a nearly filled order that the connector loses, which its tracker reports as
 completed; an order of TWAP or DCA that fails with a rest below the quantity step; what a live order of the grid has filled,
 which is in its position now; a grid entry that was rounded down to nothing; and the fee in the base asset that
-`deduct_base_fees` subtracts. That one is subtracted only if the option is set, and only for a grid that buys. It also counts
-as a percentage without an asset that a spot purchase has deducted from its returns. It can show that a round has closed too
-much, and it does not make the reported volume smaller.
+`deduct_base_fees` subtracts. That one is subtracted only if the option is set, and only for a grid that buys on a spot
+market: a perpetual market takes its fee from the collateral, also one in the base asset, so every contract is closed. It also
+counts as a percentage without an asset that a spot purchase has deducted from its returns. It can show that a round has closed
+too much, and it does not make the reported volume smaller, neither at the end nor while the grid runs.
+
+The position of a grid, and with it the stop loss and the trailing stop, now has the price at which its open orders have
+filled. Before, it had the price of the order, which differs if the exchange has filled it at a better one. A part whose fill has
+not been reported yet still has the price of the order.
 
 ## HB-7, after the switch: open findings in executors the ladders do not use
 

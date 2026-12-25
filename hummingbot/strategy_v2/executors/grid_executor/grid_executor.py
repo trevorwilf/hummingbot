@@ -91,6 +91,7 @@ class GridExecutor(ExecutorBase):
         # what realized_buy_size_quote leaves out because of that.
         self._base_fees_quote: Dict[str, Decimal] = {}
         self._realized_base_fees_quote = Decimal("0")
+        self._position_base_fees_quote = Decimal("0")  # the same for position_size_quote
 
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
         self._barriers_suspended_warning_ts: float = 0.0
@@ -481,18 +482,19 @@ class GridExecutor(ExecutorBase):
         """
         What the exchange has kept of this open order, because it has charged its fee in the base asset itself. That
         part of the order is gone, and cannot be closed. It counts only if the configuration says so, and only for a
-        grid that buys: a sale has sold all of its amount, whatever its fee was charged in. A fee in another asset has
-        taken nothing from the order, so it is left out and not converted.
+        grid that buys on a spot market: a sale has sold all of its amount, whatever its fee was charged in, and a
+        perpetual market takes the fee from the collateral, so the position has every contract that was traded. A fee
+        in another asset has taken nothing from the order, so it is left out and not converted.
 
         :param in_quote: Answer in the quote asset, at the price of each fill.
         """
         charged = Decimal("0")
         order = self._with_event_fills(tracked).order
-        if order is None or not self.config.deduct_base_fees or self.config.side != TradeType.BUY:
+        if order is None or not self.config.deduct_base_fees or self.config.side != TradeType.BUY or self.is_perpetual:
             return charged
         base = self.config.trading_pair.split("-")[0]
-        # On a spot market, a percentage that is deducted from what a purchase returns is one of the base asset.
-        returns_base = order.trade_type == TradeType.BUY and not self.is_perpetual
+        # A percentage that is deducted from what a purchase returns is one of the base asset.
+        returns_base = order.trade_type == TradeType.BUY
         for fill in order.order_fills.values():
             fee = sum((flat_fee.amount for flat_fee in fill.fee.flat_fees if flat_fee.token == base), Decimal("0"))
             if fill.fee.percent_token == base or (
@@ -500,6 +502,17 @@ class GridExecutor(ExecutorBase):
                 fee += fill.fee.percent * fill.fill_base_amount
             charged += fee * fill.fill_price if in_quote else fee
         return charged
+
+    def _open_price(self, tracked: TrackedOrder) -> Decimal:
+        """
+        The average price of what this open order has filled: each fill at its own price, and a part whose fill has not
+        been reported yet (see _filled_base) at the price of the order.
+        """
+        order = self._with_event_fills(tracked)
+        filled, executed = self._filled_base(order), order.executed_amount_base
+        if filled <= executed:
+            return order.average_executed_price
+        return (order.average_executed_price * executed + order.price * (filled - executed)) / filled
 
     def _add_fill_to_completed_round(self, event: OrderFilledEvent):
         """A fill of an order of a completed round counts in the stored record of the order as well."""
@@ -1093,8 +1106,8 @@ class GridExecutor(ExecutorBase):
         opened, _ = self._position_orders()
         # The fees of a completed round are realized, also if a part of it is still open. If the rounds have only closed
         # too much, the size of the position is below zero.
-        rests = [(order.price, rest) for order, rest in self._open_rests()]
-        parts = [(order.price, self._filled_base(order)) for order in opened]
+        rests = [(self._open_price(order), rest) for order, rest in self._open_rests()]
+        parts = [(self._open_price(order), self._filled_base(order)) for order in opened]
         parts += [(price, rest) for price, rest in rests if rest > Decimal("0")]
         parts = parts or rests
         side_multiplier = 1 if self.config.side == TradeType.BUY else -1
@@ -1106,6 +1119,9 @@ class GridExecutor(ExecutorBase):
             opened_base, closed_base = self._position_amounts()
             self.position_size_base = opened_base - closed_base
             self.position_size_quote = self.position_size_base * self.position_break_even_price
+            # What the exchange has kept is not in the position, but it was traded (see filled_amount_quote).
+            self._position_base_fees_quote = self.position_break_even_price * sum(
+                (self._fee_in_base(order) for order in opened), Decimal("0"))
             self.position_fees_quote = self._known_fees_quote(opened)
             price_pnl_pct = side_multiplier * (
                 (self.mid_price - self.position_break_even_price) / self.position_break_even_price)
@@ -1123,6 +1139,7 @@ class GridExecutor(ExecutorBase):
         """There is no open position."""
         self.position_size_base = Decimal("0")
         self.position_size_quote = Decimal("0")
+        self._position_base_fees_quote = Decimal("0")
         self.position_fees_quote = Decimal("0")
         self.position_pnl_quote = Decimal("0")
         self.position_pnl_pct = Decimal("0")
@@ -1138,7 +1155,8 @@ class GridExecutor(ExecutorBase):
         Calculate the realized pnl in quote asset, excluding held positions. The stored orders have the cost of what a
         completed round has left open. That is not realized yet, and is in the size of the position too.
         """
-        self._round_rests_quote = sum((order.price * rest for order, rest in self._round_rests.values()), Decimal("0"))
+        self._round_rests_quote = sum(
+            (self._open_price(order) * rest for order, rest in self._round_rests.values()), Decimal("0"))
         if len(self._filled_orders) == 0:
             self._reset_metrics()
             return
@@ -1217,7 +1235,7 @@ class GridExecutor(ExecutorBase):
             return sum((Decimal(str(order["executed_amount_quote"])) for order in self._held_position_orders),
                        Decimal("0"))
         matched_volume = self.realized_buy_size_quote + self._realized_base_fees_quote + self.realized_sell_size_quote
-        return self.position_size_quote - self._round_rests_quote + matched_volume
+        return self.position_size_quote + self._position_base_fees_quote - self._round_rests_quote + matched_volume
 
     def get_net_pnl_pct(self) -> Decimal:
         """
