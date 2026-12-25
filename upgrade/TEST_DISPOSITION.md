@@ -1027,6 +1027,13 @@ an earlier take profit order, is reported after it was placed. The grid cancels 
 has ended. If nothing is left, the round is complete and the level is used again. What was closed too much never makes the
 reported volume smaller, also before the round is complete and while the market order closes the grid.
 
+Known weaknesses of the grid, left as they are. Both are only in the reports while a grid is being closed at the market. The end is
+right: it looks at what was really opened and closed, and holds a difference.
+
+- If a late fill of an earlier take profit order completes the last level while the market order has closed a part already, the
+  position shows zero although a little too much was closed.
+- While the market order closes the rest of a stored round, the reported volume can be lower than before for a moment.
+
 ## HB-7, after the switch: open findings in executors the ladders do not use
 
 The owner has not used the grid, DCA, TWAP, XEMM or arbitrage executors, but might in the future. These findings of the last
