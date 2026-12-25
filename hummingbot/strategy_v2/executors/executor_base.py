@@ -3,7 +3,7 @@ import copy
 from dataclasses import replace
 from decimal import Decimal
 from functools import lru_cache
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from hummingbot.client.settings import AllConnectorSettings
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
@@ -93,6 +93,8 @@ class ExecutorBase(RunnableBase):
         # The known fee of each fill and whether that is all of it, by order ID, trade ID and whether
         # it is in the quote asset (see _known_fee).
         self._fees: Dict[Tuple[str, str, bool], Tuple[Decimal, bool]] = {}
+        # The orders that the connector has lost at some time, by connector and order ID (see _was_lost).
+        self._lost_orders_seen: Set[Tuple[Optional[str], str]] = set()
         self._last_warning_timestamp: Optional[float] = None
         # The stop of the bot sets this. A running executor then places no order any more, and waits to be stopped.
         self.is_paused: bool = False
@@ -492,9 +494,20 @@ class ExecutorBase(RunnableBase):
         joins the lost orders; at that moment only the number of misses tells.
         """
         tracker = self._order_tracker_of(connector_name)
-        return tracker is not None and (
+        is_lost = tracker is not None and (
             order_id in tracker.lost_orders or
             tracker._order_not_found_records.get(order_id, 0) > tracker.lost_order_count_limit)
+        if is_lost:
+            self._lost_orders_seen.add((connector_name, order_id))
+        return is_lost
+
+    def _was_lost(self, order_id: str, connector_name: Optional[str] = None) -> bool:
+        """
+        Whether the connector has lost the order, also if it has dropped it since. The tracker forgets a dropped order,
+        as it forgets one that was completed some time ago, so only the executor can tell the two apart. It knows of a
+        loss at once: the failure event that reports one asks _is_lost, which remembers it.
+        """
+        return self._is_lost(order_id, connector_name) or (connector_name, order_id) in self._lost_orders_seen
 
     def _is_finished(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> bool:
         """
@@ -529,21 +542,34 @@ class ExecutorBase(RunnableBase):
         if not self._is_finished(tracked, connector_name):
             return False
         executed = sum((self._executed_base(order, connector_name) for order in orders), Decimal("0"))
-        return (self._with_event_fills(tracked, connector_name).is_filled
-                or self._is_order_complete(tracked, connector_name)
+        return (self._is_order_filled(tracked, connector_name)
                 or self._is_complete(amount, executed, connector_name, tracked.order.trading_pair))
+
+    def _is_called_filled(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> bool:
+        """
+        Whether the exchange has called the order filled, also if a fill of it has not been reported. That does not
+        count for an order the connector has lost, not even once it has dropped it: an answer that was under way can
+        still set that state, but the order is settled at what is known to have filled.
+        """
+        if tracked.order is None or self._was_lost(tracked.order_id, connector_name):
+            return False
+        return tracked.order.current_state in (OrderState.FILLED, OrderState.COMPLETED)
+
+    def _is_order_filled(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> bool:
+        """
+        Whether the order needs no other one for a rest: the exchange has called it filled, or what is missing is
+        smaller than the quantity step. InFlightOrder.is_filled overlooks more than that in a large order.
+        """
+        return tracked.order is not None and (
+            self._is_called_filled(tracked, connector_name) or self._is_order_complete(tracked, connector_name))
 
     def _filled_base(self, tracked: TrackedOrder) -> Decimal:
         """
         What of the order no other order may open or close again. It is the whole order once the exchange calls it
-        filled, also if a fill of it has not been reported.
+        filled (see _is_called_filled).
         """
         executed = self._executed_base(tracked)
-        order = tracked.order
-        if order is not None and order.current_state in (OrderState.FILLED, OrderState.COMPLETED) \
-                and not self._is_lost(tracked.order_id):
-            return max(order.amount, executed)
-        return executed
+        return max(tracked.order.amount, executed) if self._is_called_filled(tracked) else executed
 
     def _is_order_complete(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> bool:
         return self._is_complete(tracked.order.amount, self._executed_base(tracked, connector_name),

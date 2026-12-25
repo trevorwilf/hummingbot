@@ -313,7 +313,7 @@ class DCAExecutor(ExecutorBase):
             return
         for tracked in self._current_orders:
             self._attach_order(tracked)
-            if self._is_finished(tracked) and tracked.order.is_failure and not tracked.is_filled:
+            if self._is_finished(tracked) and not tracked.order.is_cancelled and not self._is_order_filled(tracked):
                 self._end_failed_order(tracked)
         self._warn_about_unknown_orders()
 

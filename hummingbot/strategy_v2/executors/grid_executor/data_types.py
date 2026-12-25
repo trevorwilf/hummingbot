@@ -1,6 +1,6 @@
 from decimal import Decimal
 from enum import Enum
-from typing import List, Literal, Optional
+from typing import Callable, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -114,15 +114,18 @@ class GridLevel(BaseModel):
     state: GridLevelStates = GridLevelStates.NOT_ACTIVE
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    def update_state(self):
+    def update_state(self, is_filled: Callable[[TrackedOrder], bool] = lambda order: order.is_filled):
+        """
+        :param is_filled: How to tell that an order is filled. The executor knows more about that than the order.
+        """
         if self.active_open_order is None:
             self.state = GridLevelStates.NOT_ACTIVE
-        elif self.open_order_ended or self.active_open_order.is_filled:
+        elif self.open_order_ended or is_filled(self.active_open_order):
             self.state = GridLevelStates.OPEN_ORDER_FILLED
         else:
             self.state = GridLevelStates.OPEN_ORDER_PLACED
         if self.active_close_order is not None:
-            if self.active_close_order.is_filled:
+            if is_filled(self.active_close_order):
                 self.state = GridLevelStates.COMPLETE
             else:
                 self.state = GridLevelStates.CLOSE_ORDER_PLACED
