@@ -355,6 +355,7 @@ name them. The rest of the XEMM executor belongs to HB-3.2b.
 - All five: a fill that is reported after the executor has ended reaches no position. An order that the exchange calls filled, but whose trades were never reported, is not ordered again, and the held position has only the amounts that are known of it.
 - `grid_executor.py`, a rejected order: while the grid is running, a rejected order is placed again on the next tick and not counted as a retry. An exchange that refuses every order gets one per tick.
 - `grid_executor.py`, a small rest: a level whose rest is too small for an order of its own is not used again until the grid closes.
+- `grid_executor.py`, a take profit order that has sold a part of its level: that part has left the position, but its profit and its volume are in the reports of the running grid only once the round is complete or the grid has ended. Since HB-7.1 this is so while the order is live, and not only after it was cancelled.
 - `grid_executor.py`, `on_start`: if the balance check stops the grid, a barrier that is already reached sets it back to SHUTTING_DOWN. It then ends with the close type of the barrier instead of INSUFFICIENT_BALANCE.
 - `grid_executor.py` and `dca_executor.py`, a fee from the bought amount: the market order that closes the position is not reduced to the balance. If the exchange took its fee from the bought amount, it can reject that order. The retries run out then, and the position is held. The grid subtracts the fee if `deduct_base_fees` is set.
 - `controllers/generic/grid_strike.py` and `controllers/generic/multi_grid_strike.py`: their own checks take a limit price of zero for a BUY grid and reject it for a SELL grid. The executor accepts it for both sides.
@@ -961,6 +962,13 @@ executors apart from XEMM: an order that the connector has dropped while an answ
 order that ended some quantity steps before it was complete, the rest of a grid level whose round is not stored yet, fees in
 the base asset order by order, and what TWAP reserves for the orders it has submitted. One more is for a new finding: the
 fees of a whole grid level were compared with the little that was left of it, which could reach the stop loss alone.
+
+The review of the phase has added these: a nearly filled order that the connector loses, which its tracker reports as
+completed; an order of TWAP or DCA that fails with a rest below the quantity step; what a live order of the grid has filled,
+which is in its position now; a grid entry that was rounded down to nothing; and the fee in the base asset that
+`deduct_base_fees` subtracts. That one is subtracted only if the option is set, and only for a grid that buys. It also counts
+as a percentage without an asset that a spot purchase has deducted from its returns. It can show that a round has closed too
+much, and it does not make the reported volume smaller.
 
 ## HB-7, after the switch: open findings in executors the ladders do not use
 

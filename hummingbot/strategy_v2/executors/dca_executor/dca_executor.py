@@ -578,13 +578,14 @@ class DCAExecutor(ExecutorBase):
         """
         This method is responsible for processing the order failed event. Here we will add the InFlightOrder to the
         failed orders list. An order the connector has only lost sight of has not failed: it can still fill, so it is
-        kept and not replaced until the connector drops it (see _settle_orders).
+        kept and not replaced until the connector drops it (see _settle_orders). One that has filled up to a rest below
+        the quantity step counts as filled, and not as a failed attempt.
         """
         tracked = next((order for order in self._current_orders if order.order_id == event.order_id), None)
         if tracked is None:
             return
         self._attach_order(tracked, is_last_chance=True)
-        if not self._is_lost(event.order_id):
+        if not self._is_lost(event.order_id) and not self._is_order_filled(tracked):
             self._end_failed_order(tracked)
 
     def _end_failed_order(self, tracked: TrackedOrder):

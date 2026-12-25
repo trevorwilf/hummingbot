@@ -249,13 +249,14 @@ class TWAPExecutor(ExecutorBase):
         This method is responsible for processing the order failed event. Here we will check if the order id is one of
         the order plan and if it is we will move the order to the failed collection and retry with a new order. An
         order the connector has only lost sight of has not failed: it can still fill, so it is kept and not replaced
-        until the connector drops it (see _settle_orders).
+        until the connector drops it (see _settle_orders). One that has filled up to a rest below the quantity step
+        keeps its slot, because no order can be placed for that rest.
         """
         all_orders = self._order_plan.values()
         active_order = next((order for order in all_orders if order and order.order_id == event.order_id), None)
         if active_order:
             self._attach_order(active_order, is_last_chance=True)
-            if not self._is_lost(event.order_id):
+            if not self._is_lost(event.order_id) and not self._is_order_filled(active_order):
                 self._end_failed_order(active_order)
 
     def _end_failed_order(self, tracked: TrackedOrder):

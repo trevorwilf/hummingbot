@@ -105,8 +105,8 @@ class ExecutorBase(RunnableBase):
         self._create_buy_order_forwarder = SourceInfoEventForwarder(self.process_order_created_event)
         self._create_sell_order_forwarder = SourceInfoEventForwarder(self.process_order_created_event)
         self._fill_order_forwarder = SourceInfoEventForwarder(self.process_order_filled_event)
-        self._complete_buy_order_forwarder = SourceInfoEventForwarder(self.process_order_completed_event)
-        self._complete_sell_order_forwarder = SourceInfoEventForwarder(self.process_order_completed_event)
+        self._complete_buy_order_forwarder = SourceInfoEventForwarder(self._process_completion)
+        self._complete_sell_order_forwarder = SourceInfoEventForwarder(self._process_completion)
         self._cancel_order_forwarder = SourceInfoEventForwarder(self.process_order_canceled_event)
         self._failed_order_forwarder = SourceInfoEventForwarder(self.process_order_failed_event)
 
@@ -505,9 +505,25 @@ class ExecutorBase(RunnableBase):
         """
         Whether the connector has lost the order, also if it has dropped it since. The tracker forgets a dropped order,
         as it forgets one that was completed some time ago, so only the executor can tell the two apart. It knows of a
-        loss at once: the failure event that reports one asks _is_lost, which remembers it.
+        loss at once: whatever deals with the event that reports one asks _is_lost, which remembers it. That is the
+        failure event, or the completion event (see _process_completion).
         """
         return self._is_lost(order_id, connector_name) or (connector_name, order_id) in self._lost_orders_seen
+
+    def _process_completion(self, event_tag: int, market: ConnectorBase,
+                            event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
+        """
+        Pass a completion event on to the executor, and remember the order if the connector has just lost it. The
+        tracker reports a lost order as completed, and not as failed, if it is nearly filled. It can drop the order
+        before the next poll, and an executor need not look at the order when this event arrives.
+        """
+        self.process_order_completed_event(event_tag, market, event)
+        if getattr(self.config, "connector_name", None) is not None:
+            self._is_lost(event.order_id)
+            return
+        for connector_name in self.connectors:
+            if self._is_event_of(market, connector_name):
+                self._is_lost(event.order_id, connector_name)
 
     def _is_finished(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> bool:
         """
@@ -558,10 +574,13 @@ class ExecutorBase(RunnableBase):
     def _is_order_filled(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> bool:
         """
         Whether the order needs no other one for a rest: the exchange has called it filled, or what is missing is
-        smaller than the quantity step. InFlightOrder.is_filled overlooks more than that in a large order.
+        smaller than the quantity step. InFlightOrder.is_filled overlooks more than that in a large order. An order
+        that was rounded down to an amount of zero, and rejected, has nothing missing, but it has not filled either.
         """
         return tracked.order is not None and (
-            self._is_called_filled(tracked, connector_name) or self._is_order_complete(tracked, connector_name))
+            self._is_called_filled(tracked, connector_name)
+            or (self._executed_base(tracked, connector_name) > Decimal("0")
+                and self._is_order_complete(tracked, connector_name)))
 
     def _filled_base(self, tracked: TrackedOrder) -> Decimal:
         """
