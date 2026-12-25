@@ -388,6 +388,10 @@ failed, together with something else:
 From the review of both programs together (2026-12-24). The rest of its points is fixed in HB-9 and API-4.
 
 - A bot that is deployed without a resume, with the same controller id and pair as an earlier one, takes over the position row of that one, with its profit and loss. The deployment of the ladders always resumes, or uses a new id.
+- `watch_first_cycles.py` reads the whole database: if a second bot starts in the same database during the watch, it reports a restart, and it can count the failed or ownerless order of the other bot. Watch one bot at a time. With an SQLite
+  file of its own for each bot, the file has to be there before the watch begins, so the first events can be missed; the owner's bots use PostgreSQL.
+- The Docker policy shows the API nothing of the image and the Compose project of the containers of the stack. So `GET /system/info` can name the VPN container instead of the API, or no version. Nothing decides by it, and the policy refuses an
+  upgrade of the API by itself anyway.
 - Order events that a bot wants to send before it reaches the message broker for the first time are lost if that takes longer than 30 seconds. The books and the database do not depend on them.
 - `hummingbot-password-init` writes its file into its own container on a new, empty share, and would copy the verifier of the bot into the profile of the API if that one had none. The owner's share has both files.
 - An engine package whose commit begins with a zero and has only digits in its first nine places has another name than the API's script expects. Take the next commit then.

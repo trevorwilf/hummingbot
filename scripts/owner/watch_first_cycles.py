@@ -330,7 +330,7 @@ def read_database(file, began_ms):
 
 def is_named(instance, name):
     """Whether this is the bot that was deployed under the name. The API makes NAME-20261224-201530-123456-a1b2c3 of it."""
-    return instance == name or re.fullmatch(re.escape(name) + r"-\d{8}-\d{6}(-[0-9a-z]+)*", instance) is not None
+    return instance == name or re.fullmatch(re.escape(name) + r"-\d{8}-\d{6}(-\d{6}-[0-9a-f]{6})?", instance) is not None
 
 
 async def _listen(rules, bot):

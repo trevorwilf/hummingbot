@@ -3,6 +3,7 @@ rules are tested without Docker, without a mount and on every system."""
 import contextlib
 import ctypes
 import importlib.util
+import http.client
 import json
 import os
 import socketserver
@@ -17,6 +18,7 @@ IMAGE = "hummingbot-nonkyc:0123456789ab"
 NAME = "LADDER-20261224-201530-123456-a1b2c3"
 BOTS = "/nas/bots"
 PROJECT = "a_stack"
+LEASE = "9" * 32
 TARGETS = ("conf", "conf/connectors", "conf/scripts", "conf/controllers", "data", "logs")
 
 
@@ -80,7 +82,7 @@ def create_request(**changes):
 
 class DockerPolicyTest(unittest.TestCase):
     def setUp(self):
-        self.sent = []
+        self.sent, self.bots = [], []
         self.policy = object.__new__(policy_module.Policy)
         self.policy.bots, self.policy.aliases = PurePosixPath(BOTS), PurePosixPath("/nas/aliases")
         self.policy.state, self.policy.project = MagicMock(), PROJECT
@@ -99,9 +101,11 @@ class DockerPolicyTest(unittest.TestCase):
             return 201, {}, json.dumps({"Id": BOT}).encode()
         if path.startswith("/images/"):
             image_id = IMAGE_ID if path in (f"/images/{IMAGE}/json", f"/images/{IMAGE_ID}/json") else "sha256:" + "f" * 64
-            return 200, {}, json.dumps({"Id": image_id, "RepoDigests": []}).encode()
+            return 200, {}, json.dumps({"Id": image_id, "RepoDigests": ["hummingbot/hummingbot@" + image_id]}).encode()
         wanted = path.split("/")[2]
-        for container in CONTAINERS.values():
+        if wanted == "unclear":
+            return 500, {}, b"{}"
+        for container in [*CONTAINERS.values(), *self.bots]:
             if wanted in (container["Id"], container["Name"][1:]):
                 return 200, {}, json.dumps(container).encode()
         return 404, {}, b""
@@ -134,6 +138,7 @@ class DockerPolicyTest(unittest.TestCase):
         for case, request in {
             "an image that is not named": create_request(Image="hummingbot-nonkyc:ffffffffffff"),
             "another repository": create_request(Image="alpine:latest"),
+            "an image of the publisher that is not named": create_request(Image="hummingbot/hummingbot:latest"),
             "the network of the host": create_request(host={"NetworkMode": "host"}),
             "a network of its own": create_request(host={"NetworkMode": "bridge"}),
             "the network of another container": create_request(host={"NetworkMode": "container:" + API}),
@@ -145,6 +150,7 @@ class DockerPolicyTest(unittest.TestCase):
             "another variable": create_request(Env=[*env, "LD_PRELOAD=/x.so"]),
             "a predecessor with a path": create_request(Env=[*env, "RESUMED_FROM_SCRIPT_CONFIG=../x.yml"]),
             "a predecessor that is no file": create_request(Env=[*env, "RESUMED_FROM_SCRIPT_CONFIG="]),
+            "a predecessor in the folder above": create_request(Env=[*env, "RESUMED_FROM_SCRIPT_CONFIG=..yml"]),
             "no time to stop": create_request(StopTimeout=0),
             "too much time to stop": create_request(StopTimeout=61),
             "a time that is no number": create_request(StopTimeout="60"),
@@ -156,6 +162,71 @@ class DockerPolicyTest(unittest.TestCase):
                 with self.assertRaises(policy_module.Refused):
                     self.ask("POST", "/containers/create", request, name=NAME)
                 self.assertFalse([path for method, path, _ in self.sent if method == "POST"])
+
+    def test_every_name_of_a_file_that_the_api_allows_is_allowed(self):
+        for predecessor in ("_ladder.yml", "-ladder.yml", "a.yml", NAME + ".yml", "a" * 200 + ".yml"):
+            with self.subTest(predecessor):
+                variable = "RESUMED_FROM_SCRIPT_CONFIG=" + predecessor
+                self.assertIn(variable, self.created(create_request(Env=["CONFIG_PASSWORD=x", variable]))["Env"])
+
+    def test_a_long_name_of_a_bot_can_be_used_everywhere(self):
+        name = "L" * 150 + "-20261224-201530-123456-a1b2c3"
+        self.assertTrue(policy_module.BOT_NAME.fullmatch(name))
+        self.assertEqual(404, self.ask("GET", f"/containers/{name}/json")[0])
+
+    def test_docker_without_an_answer_is_not_an_absent_container(self):
+        """The API would go on from the data of a bot that still runs."""
+        for method, path in (("GET", "/containers/unclear/json"), ("DELETE", "/containers/unclear")):
+            with self.subTest(method), self.assertRaises(http.client.HTTPException):
+                self.ask(method, path)
+        self.assertEqual(404, self.ask("GET", "/containers/nobody/json")[0])
+
+    def test_the_folders_of_a_bot_are_kept_if_docker_does_not_answer_at_the_start(self):
+        given_up = []
+        self.policy.discard = lambda lease, binds: given_up.append(lease)
+        record = MagicMock(stem=LEASE)
+        record.name = LEASE + ".json"
+        self.policy.state.glob.return_value = [record]
+        for name, expected in (("unclear", []), ("nobody", [LEASE])):
+            record.read_bytes.return_value = json.dumps({"name": name, "binds": []}).encode()
+            with self.subTest(name):
+                with contextlib.suppress(http.client.HTTPException):
+                    self.policy.restore()
+                self.assertEqual(expected, given_up)
+
+    def _bot_with_pinned_folders(self, record_name=NAME):
+        """A bot as Docker shows it: its folders are the mounts that the policy has made for them."""
+        binds = [bind.split(":") for bind in create_request()["HostConfig"]["Binds"]]
+        self.bots.append({
+            "Id": BOT, "Name": "/" + NAME, "HostConfig": {"NetworkMode": "container:" + VPN},
+            "State": {"Status": "running", "Running": True},
+            "Config": {"Labels": labels(NAME, **{policy_module.MANAGED_LABEL: LEASE})},
+            "Mounts": [{"Source": f"/nas/aliases/{LEASE}/{n}", "Destination": bind[1]} for n, bind in enumerate(binds)]})
+        self.policy.state.__truediv__.return_value.read_bytes.return_value = json.dumps(
+            {"name": record_name, "binds": binds}).encode()
+        return [bind[0] for bind in binds]
+
+    def _folders_that_the_api_sees(self):
+        return [mount["Source"] for mount in json.loads(self.ask("GET", f"/containers/{NAME}/json")[2])["Mounts"]]
+
+    def test_the_api_sees_a_bot_on_its_own_folders(self):
+        """It compares them before it stops and archives a bot. With the mounts of the policy it would refuse."""
+        folders = self._bot_with_pinned_folders()
+        self.policy.is_same_folder = lambda source, mounted: True
+        self.assertEqual(folders, self._folders_that_the_api_sees())
+        self.assertIn(f"{BOTS}/instances/{NAME}/conf", folders)
+
+    def test_a_folder_that_was_replaced_is_not_shown_as_the_one_of_the_bot(self):
+        folders = self._bot_with_pinned_folders()
+        self.policy.is_same_folder = lambda source, mounted: not source.endswith("/conf")
+        self.assertEqual([f"/nas/aliases/{LEASE}/0", *folders[1:]], self._folders_that_the_api_sees())
+
+    def test_a_record_that_is_gone_or_of_another_bot_changes_nothing(self):
+        self._bot_with_pinned_folders(record_name="ANOTHER")
+        self.policy.is_same_folder = lambda source, mounted: True
+        self.assertTrue(all(folder.startswith("/nas/aliases/") for folder in self._folders_that_the_api_sees()))
+        self.policy.state.__truediv__.return_value.read_bytes.side_effect = FileNotFoundError
+        self.assertTrue(all(folder.startswith("/nas/aliases/") for folder in self._folders_that_the_api_sees()))
 
     def test_an_image_can_be_asked_for_by_its_id_if_it_is_named(self):
         for reference in (IMAGE, IMAGE_ID, IMAGE_ID.partition(":")[2]):

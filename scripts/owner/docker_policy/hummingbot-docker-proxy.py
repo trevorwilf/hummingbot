@@ -4,7 +4,7 @@
     python3 -I -B hummingbot-docker-proxy.py settings.json
 
 It lets the API see, create, start, stop and remove its own bots, and nothing else. A new bot gets only what is written
-here, whatever the API asks for: an image named in `local_images`, the network of the VPN container, its own folders, no
+here, whatever the API asks for: an image whose id is in `local_images`, the network of the VPN container, its own folders, no
 new privileges, and a log with a limit. Everything else is refused.
 """
 
@@ -28,11 +28,11 @@ PROJECT_LABEL = "com.docker.compose.project"
 SERVICE_LABEL = "com.docker.compose.service"
 MANAGED_LABEL = "io.hummingbot.socket-policy.lease"
 FULL_ID = re.compile(r"[0-9a-f]{64}")
-BOT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
+NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}"  # the API adds 30 characters to the name that a bot is deployed under
+BOT_NAME = re.compile(NAME)
 IMAGE_REF = re.compile(r"(?:docker\.io/)?hummingbot/hummingbot(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})?")
-# The name that build_hummingbot_nonkyc.sh gives an image. As with every other name, its id has to be in `local_images`.
+# The name that build_hummingbot_nonkyc.sh gives an image. A name alone allows nothing: the id has to be in `local_images`.
 BUILT_IMAGE = re.compile(r"hummingbot-nonkyc:[0-9a-f]{12}")
-IMAGE_DIGEST = re.compile(r"(?:docker\.io/)?hummingbot/hummingbot@sha256:[0-9a-f]{64}")
 TARGETS = {
     "/home/hummingbot/conf": ("instances", "{name}", "conf"),
     "/home/hummingbot/conf/connectors": ("instances", "{name}", "conf", "connectors"),
@@ -52,7 +52,7 @@ CREATE_FIELDS = {
 }
 CONTROL_FIELDS = {"Image", "Env", "Labels", "Volumes", "HostConfig", "Tty", "OpenStdin", "StopTimeout"}
 ALLOWED_ENV = {"CONFIG_PASSWORD", "HEADLESS_MODE", "SCRIPT_CONFIG", "RESUMED_FROM_SCRIPT_CONFIG"}
-CONFIG_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,200}\.yml")
+CONFIG_FILE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,250}\.yml")  # a single name, and all that the API allows
 NO_NEW_PRIVILEGES = (["no-new-privileges"], ["no-new-privileges:true"])
 LONGEST_STOP = 60  # seconds; Engine waits 75 for an answer
 LOCK = threading.RLock()
@@ -163,16 +163,18 @@ class Policy:
     def inspect(self, prefix, name):
         require(BOT_NAME.fullmatch(name))
         result = daemon("GET", prefix + "/containers/" + name + "/json")
-        if result[0] != 200:
+        if result[0] == 404:
             return None
+        if result[0] != 200:
+            # Not the same as no container: the API would go on from the data of a bot that still runs, and restore()
+            # would give up the folders of one that has stopped.
+            raise http.client.HTTPException("Docker did not say whether there is such a container")
         document = obj(result)
         require(FULL_ID.fullmatch(document.get("Id", "")))
         return document
 
     def image_ok(self, image):
-        return image.get("Id") in self.local_images or any(
-            isinstance(ref, str) and IMAGE_DIGEST.fullmatch(ref) for ref in image.get("RepoDigests") or []
-        )
+        return image.get("Id") in self.local_images
 
     def image(self, prefix, reference):
         if isinstance(reference, str) and FULL_ID.fullmatch(reference):
@@ -216,6 +218,31 @@ class Policy:
             mount_point.mkdir(mode=0o700, exist_ok=True)
             if not is_mount(mount_point):
                 bind_pinned(Path(source), mount_point)
+
+    def is_same_folder(self, source, mounted):
+        with directory_fd(Path(source)) as own, directory_fd(Path(mounted)) as pinned:
+            return os.path.samestat(os.fstat(own), os.fstat(pinned))
+
+    def with_own_folders(self, c):
+        """Docker names the mounts of this policy as the folders of a bot. The API knows the folders themselves, and only
+        stops and archives a bot that runs on its own. Where that cannot be shown, because the record is gone or the
+        folder was replaced, the answer stays as Docker gave it, and the API refuses."""
+        lease = (c["Config"].get("Labels") or {}).get(MANAGED_LABEL)
+        if not lease:
+            return c
+        try:
+            entry = json.loads((self.state/(lease+".json")).read_bytes())
+            if entry["name"] != c["Name"].removeprefix("/"):
+                return c
+            for idx, (source, destination, _) in enumerate(entry["binds"]):
+                pinned = str(self.mount_dir(lease, idx))
+                for mount in c.get("Mounts") or []:
+                    if (mount.get("Source") == pinned and mount.get("Destination") == destination
+                            and self.is_same_folder(source, pinned)):
+                        mount["Source"] = source
+        except (OSError, ValueError, KeyError, TypeError, Refused):
+            pass
+        return c
 
     def discard(self, lease, bindings):
         for idx in reversed(range(len(bindings))):
@@ -349,7 +376,7 @@ class Policy:
         if method=="POST" and path=="/containers/create":
             with LOCK:
                 return self.create(prefix,parameters,body)
-        m=re.fullmatch(r"/containers/([A-Za-z0-9][A-Za-z0-9_.-]{0,95})(?:/(json|start|stop))?",path)
+        m=re.fullmatch(r"/containers/("+NAME+r")(?:/(json|start|stop))?",path)
         require(m)
         name,action=m.groups()
         require((method=="GET" and action=="json") or (method=="POST" and action in ("start","stop")) or (method=="DELETE" and action is None))
@@ -376,7 +403,7 @@ class Policy:
         require(self.scoped(c))
         if method=="GET" and action=="json":
             require(not parameters or set(parameters)=={"size"})
-            return json_response(200,c)
+            return json_response(200,self.with_own_folders(c))
         if method=="POST" and action in ("start","stop"):
             require(body is None)
             with LOCK:
