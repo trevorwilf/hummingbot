@@ -265,8 +265,15 @@ HB-1.3 by the brief's HB-1.4; see "Cleared tests" below.
   - A strategy gets onto the clock only after the connectors have their saved orders. If these cannot be read or taken over, the start fails, and the clock that it has made is stopped before it runs. Before, the strategy went on trading after such a start had been reported as failed, without the orders that were open.
   - `RESUMED_FROM_SCRIPT_CONFIG` names the script config of the bot that this one goes on from. If nothing is saved under the own name for a connector, it gets what that bot has saved, and this is saved under the own name at once. The own state always comes first. The recorder hands the connector the trades and the exchange order IDs of both bots, and those of the orders that were taken over, whatever name their rows have. So a late fill is recorded once and with its order. If nothing is saved under the other name either, the log has a warning. Without the variable, or with the own name in it, everything is as before.
   - The row in `MarketState` of the bot before and its fills stay as they are. New fills have the name of the new bot. The row in `Order` of an order that was taken over keeps the name of the bot that has placed it, and its status goes on as it does after a restart.
-  - An entry of `unresolved_orders` that the connector does not know stays at the next stop, and the record of the stop names it, until the database says how the order has ended (cancelled, completed or expired). The log says then that the entry goes, and that a fill after the last stop is in the database only. A recorded failure is not enough: the connector also gives an order up as failed that the exchange did not find for a while.
+  - An entry of `unresolved_orders` that the connector does not know stays at the next stop, and the record of the stop names it, until the database says how the order has ended (cancelled, completed or expired). The log says then that the entry goes. Its trades in the database are booked with that stop (HB-10.1). A recorded failure is not enough: the connector also gives an order up as failed that the exchange did not find for a while.
   - The owner file of the ladder's state counts as checked only when it was written. It is written with a temporary file and a rename, like the state. A failure is logged once, and every write of the state tries it again. A file that is there and cannot be read is not replaced, because it may name another owner. The warning about another owner comes once.
+
+- What HB-10.1 settled for the books of the ladder after a crash:
+  - A run that is killed leaves orders that no stop has named. When the ladder of the next run reads its state, it makes an entry in `unresolved_orders` for each order on its pair that the connector has taken over, whose row in `Order` names this ladder and an executor that does not exist in this run. The entry has the form of those that a stop writes. It is written together with the first booking pass, which lets go of the progress of the old executors, so a second crash loses nothing. The next stop books what the order has filled and the ledger does not have, on the way of HB-4.3. When and how the ladder places orders is as before.
+  - The ledger has the first trades of the order that add up to the progress of its executor. If the sum does not come out even, nobody can tell what is booked. The same holds without a progress if a later run has written the state, or if the executor was archived after a trade, and for a second order of the same executor. The entry has `"trade_ids": null` then. The log names the order, the stop has the result `failed` with the order in its reason, and nothing of it is booked.
+  - An entry whose order the connector does not know, because it has ended in a run that was killed, gets its trades from the database. The columns have six decimals. So this is done only if the price step and the amount step of the market have no more, and if the trades that the entry names add up to its `filled_base`. Otherwise the stop has the result `failed` as well.
+  - An order whose row names no controller is named in the log when the ladder reads its state, and it is not booked. Each ladder on the pair names it, because it could be of any of them.
+  - `MarketsRecorder.get_origin_of_order` and `get_recorded_order` only read. No table has changed.
 
 ### Known weaknesses of the NonKYC connector, left as they are
 
@@ -422,10 +429,14 @@ HB-4.2 was closed by the operator after its fourth fix round. What its last revi
 
 HB-4.3 leaves these for the books of the ladder:
 
-- A trade that is reported after the connectors are gone is not in the books of that run. If its order was still open or lost at the stop, the record of the stop and the state of the ladder name the order. The next run books the trade when it stops, if the connector adds it to the order that it has taken over. If the connector finds the trade in the history but no longer has the order, or if the order had ended before the stop, the trade is in the database only.
+- A trade that is reported after the connectors are gone is not in the books of that run. If its order was still open or lost at the stop, the record of the stop and the state of the ladder name the order. The next run books the trade when it stops, from the order that the connector has taken over, or from the database if the connector no longer has the order (HB-10.1). If the order had ended before the stop, the trade is in the database only.
 - A stop that goes no further after the strategy has ended, for example a refused exit, leaves the connectors open. What fills then is booked by the next stop, and not before. If the process ends without one, it is not in the books.
-- An order of a run that did not stop but was killed is not in `unresolved_orders`. If the connector takes it over, the ladder reports it as an order without an executor and places no new one until it has ended, as before. What it fills is in the database but not in the books.
-- If the process is killed in the run after the one that left an order open, and the order had ended in that run, its last fills are not in the books. The state goes on naming the order until the bot stops, and after that too if its end is not in the database (HB-9.1).
+- What the orders of a killed run fill is booked by the next stop, and not before (HB-10.1). Until then the ladder reports an order that is still open as one without an executor and places no new one, as before.
+- An order that has filled completely, or was cancelled after a part of it had filled, in the last moment before the process is killed: the connector does not hand it over, because it has ended. If the ladder had no cycle after that trade (it has one every second), the trade is in the database only. The same holds for an order of a killed run that ends in the next run before the ladder has read its state, if that run is killed as well.
+- The row of an executor whose run was killed does not exist, and its position is not stored either. The stop books the fills of its orders in the ledger, and the log says at each of its steps that they are missing from the row and the position.
+- Two faults: the database does not answer when the ladder reads its state after a crash. The orders are only named in the log then, and what they fill is not booked, in the runs after that neither.
+- Two faults: the first run after a crash is one of the build before HB-10.1, and it writes the state. It lets go of the progress and names no order, so nobody can tell what is booked. The next run of this build only names the order, and its stop has the result `failed`.
+- A lost order whose executor was archived after a trade, because the connector had given the order up, gets an entry at the next start as well. Its trades up to then are booked as a rule, but the state does not say so any more. Every stop has the result `failed` and names the order until the exchange says how it has ended.
 - If the fund is seeded again (`reseed_fund_from_wallet_once`) while an order of an earlier run is open, the new fund has neither the money in that order nor what it buys. The state goes on naming the order, without `trade_ids`, and its fills are not booked.
 - If an executor cannot be read at the stop, the result is `failed`, and what its ladder's orders fill after that is not booked, because nobody knows how much of it is in the books already.
 - If the state cannot be written even at the second try, the last fills are not in the books of the next run either. The record of the stop says so. The same holds for the running total in the purse journal.
@@ -922,6 +933,13 @@ more field. New tests are in the same file, in `test_nonkyc_limits.py`, `test_no
 New tests are in both files, in `connector/exchange/nonkyc/test_nonkyc_resume.py`, in
 `strategy_v2/controllers/test_range_inventory_ladder_phase9.py` and in `core/test_trading_core.py`, all below
 `test/hummingbot/`.
+
+### Changed by the brief's HB-10.1, the books of the ladder after a crash (0 cleared)
+
+- `connector/exchange/nonkyc/test_nonkyc_resume.py`: the helpers of `TestAnOrderOfTheLadder` are in the base class
+  `_LadderTestCase` now, and can start more than one ladder. Its test keeps its name and what it checks.
+
+New tests are in `connector/exchange/nonkyc/test_nonkyc_ladder_after_a_crash.py`, below `test/hummingbot/` too.
 
 
 ## HB-7, after the switch: open findings in executors the ladders do not use

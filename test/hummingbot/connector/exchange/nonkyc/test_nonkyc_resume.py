@@ -47,7 +47,7 @@ class _ResumeTestCase(_CancellingTestCase):
         super().start_over()
         self.create_database()
 
-    def start_bot(self, config, resumed_from=None):
+    def start_bot(self, config, resumed_from=None, bot_run_id=None):
         """Nothing but the database is left of the bot before. The recorder hands back what it knows, and then the
         connector gets its orders, in the order in which the core does that."""
         self.start_connector()
@@ -56,7 +56,8 @@ class _ResumeTestCase(_CancellingTestCase):
                 os.environ.pop(VARIABLE, None)
             self.recorder = MarketsRecorder(
                 sql=self.sql, markets=[self.ex], config_file_path=config, strategy_name="resume",
-                market_data_collection=MarketDataCollectionConfigMap(market_data_collection_enabled=False))
+                market_data_collection=MarketDataCollectionConfigMap(market_data_collection_enabled=False),
+                bot_run_id=bot_run_id)
         self.recorder.start()
         self.recorder.restore_market_states(config, self.ex)
 
@@ -191,14 +192,15 @@ class TestTheOrdersOfTheBotBefore(_ResumeTestCase):
             [("c-1", "t-1", Decimal("4"), "first.yml"), ("c-1", "t-2", Decimal("1"), "third.yml")], self.fills())
 
 
-class TestAnOrderOfTheLadder(_ResumeTestCase):
-    """The whole way of one order for 10 XMR at a price of 10. Every trade costs a fee of 0.02 USDT."""
+class _LadderTestCase(_ResumeTestCase):
+    """An order of the ladder is for 10 XMR at a price of 10. Every trade costs a fee of 0.02 USDT."""
 
     def setUp(self):
         super().setUp()
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.state_path = Path(directory.name) / "ladder.json"
+        self.directory = Path(directory.name)
+        self.state_path = self.directory / "ladder.json"
 
         self.sleep = real_sleep = asyncio.sleep
 
@@ -211,7 +213,7 @@ class TestAnOrderOfTheLadder(_ResumeTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    async def start_ladder(self, config, usdt, xmr, resumed_from=None):
+    async def start_ladder(self, config, usdt, xmr, resumed_from=None, ladder_ids=("ladder",)):
         """The startup gate of the strategy stays closed, so the ladder places no orders of its own."""
         self.start_bot(config, resumed_from)
         for asset, amount in (("USDT", usdt), ("XMR", xmr)):
@@ -226,9 +228,17 @@ class TestAnOrderOfTheLadder(_ResumeTestCase):
         self.strategy.max_executors_close_attempts = 2
         self.strategy._set_current_timestamp(self.now)
         self.strategy.order_tracker._set_current_timestamp(self.now)
+        for ladder_id in ladder_ids:
+            self.strategy.controllers[ladder_id] = self.a_ladder(ladder_id)
+        self.strategy.executor_orchestrator = ExecutorOrchestrator(self.strategy)
+        self.strategy.start(None, self.now)
+        for ladder in self.strategy.controllers.values():
+            await ladder.update_processed_data()  # it reads its files, or makes them
+
+    def a_ladder(self, ladder_id) -> RangeInventoryLadderController:
         ladder = RangeInventoryLadderController(
             RangeInventoryLadderConfig(
-                id="ladder",
+                id=ladder_id,
                 controller_name="range_inventory_ladder",
                 controller_type="market_making",
                 connector_name="nonkyc",
@@ -242,25 +252,22 @@ class TestAnOrderOfTheLadder(_ResumeTestCase):
                 min_order_quote=Decimal("5"),
                 fee_rate=Decimal("0.01"),
                 allow_absolute_state_file_name=True,
-                state_file_name=str(self.state_path),
+                state_file_name=str(self.directory / f"{ladder_id}.json"),
             ),
             self.strategy.market_data_provider,
             self.strategy.actions_queue,
         )
         ladder._emit_structured = MagicMock()  # it would write into the data folder
-        self.strategy.controllers["ladder"] = ladder
-        self.strategy.executor_orchestrator = ExecutorOrchestrator(self.strategy)
-        self.strategy.start(None, self.now)
-        await ladder.update_processed_data()  # it reads its files, or makes them
+        return ladder
 
-    async def place_the_order(self):
+    async def place_the_order(self, ladder_id="ladder", executor_id="rung", exchange_id="EX-1"):
         """An order executor of the ladder places it. Returns the id that the bot has given it."""
-        self.exchange.creation_answers.append({"id": "EX-1", "createdAt": int(self.now * 1e3)})
+        self.exchange.creation_answers.append({"id": exchange_id, "createdAt": int(self.now * 1e3)})
         orchestrator = self.strategy.executor_orchestrator
-        orchestrator.execute_action(CreateExecutorAction(controller_id="ladder", executor_config=a_config(
-            id="rung", connector_name="nonkyc", trading_pair=PAIR, amount=Decimal("10"), price=Decimal("10"),
+        orchestrator.execute_action(CreateExecutorAction(controller_id=ladder_id, executor_config=a_config(
+            id=executor_id, connector_name="nonkyc", trading_pair=PAIR, amount=Decimal("10"), price=Decimal("10"),
             execution_strategy=ExecutionStrategy.LIMIT, level_id="buy_0")))
-        executor, = orchestrator.active_executors["ladder"]
+        executor, = orchestrator.active_executors[ladder_id]
 
         async def poll():
             while executor._order is None or not executor._order.is_open:
@@ -294,6 +301,9 @@ class TestAnOrderOfTheLadder(_ResumeTestCase):
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertEqual((Decimal(xmr), Decimal(usdt)), (Decimal(state["owned_base"]), Decimal(state["owned_quote"])))
         self.assertEqual(unresolved_orders, state["unresolved_orders"])
+
+
+class TestAnOrderOfTheLadder(_LadderTestCase):
 
     async def test_it_fills_while_no_bot_runs_and_is_booked_once(self):
         await self.start_ladder("first.yml", usdt="1000", xmr="0")
