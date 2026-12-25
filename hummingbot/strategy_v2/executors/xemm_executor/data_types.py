@@ -13,7 +13,7 @@ from hummingbot.strategy_v2.executors.validation import (
 )
 
 # These connectors send a market order that buys as an amount of the quote asset (see their _place_order), so it can buy
-# less than was asked for. Every other one sends the amount to buy, and all of that has to be reported.
+# less or more than was asked for. Every other one sends the amount to buy, and all of that has to be reported.
 CONNECTORS_THAT_BUY_FOR_A_QUOTE_AMOUNT = frozenset({"bitget", "bitmart", "coinbase_advanced_trade", "gate_io"})
 
 

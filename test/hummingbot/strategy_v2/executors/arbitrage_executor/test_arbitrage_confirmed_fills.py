@@ -134,22 +134,29 @@ class TestConfirmedFills(TwoMarketsTestCase):
         self.assert_recorded(executor, bought=("1", "100"), sold=("1", "100"), fees=None)
 
     async def test_a_later_rate_does_not_change_a_fee(self):
-        """The purchase costs 0.01 SOL. Every report converted it again, so the profit of a closed trade changed."""
+        """
+        The purchase costs 0.01 SOL. Every report converted it again, so the profit of a closed trade changed. A SOL
+        costs 100 USDT from the fill to the first report, so it does not matter which of them converts the fee.
+        """
         executor = await self.an_arbitrage()
-        self.at("binance")
-        await self.open("OID-BUY-1")
-        ExecutorOnAConnectorTestCase.fill(
-            self, "OID-BUY-1", Decimal("1"), flat_fees=[TokenAmount("SOL", Decimal("0.01"))])
-        await self.update("OID-BUY-1", OrderState.FILLED)
-        self.at("kucoin")
-        await self.complete("OID-SELL-2")
-        await self.poll(executor)
+        with self.a_rate("100"):
+            self.at("binance")
+            await self.open("OID-BUY-1")
+            ExecutorOnAConnectorTestCase.fill(
+                self, "OID-BUY-1", Decimal("1"), flat_fees=[TokenAmount("SOL", Decimal("0.01"))])
+            await self.update("OID-BUY-1", OrderState.FILLED)
+            self.at("kucoin")
+            await self.complete("OID-SELL-2")
+            await self.poll(executor)
+            self.assert_ended(executor, CloseType.COMPLETED)
+            self.assert_fees(executor, "1.04")
 
-        for rate in ("100", "110"):
-            with self.subTest(rate=rate), self.a_rate(rate):
-                self.assert_ended(executor, CloseType.COMPLETED)
-                self.assertEqual((Decimal("1.04"), Decimal("-1.04")), (executor.cum_fees_quote, executor.net_pnl_quote))
-                self.assertEqual(Decimal("1.04"), executor.get_custom_info()["cum_fees_quote"])
+        with self.a_rate("110"):
+            self.assert_fees(executor, "1.04")
+
+    def assert_fees(self, executor, fees):
+        self.assertEqual((Decimal(fees), Decimal(f"-{fees}")), (executor.cum_fees_quote, executor.net_pnl_quote))
+        self.assertEqual(Decimal(fees), executor.get_custom_info()["cum_fees_quote"])
 
     async def test_two_orders_with_the_same_ids_have_a_fee_each(self):
         """Both exchanges have given the same order ID and the same trade ID. One trade cost 0.04, the other 0.10."""
@@ -166,8 +173,8 @@ class TestConfirmedFills(TwoMarketsTestCase):
 
         self.assertEqual(Decimal("0.14"), executor.cum_fees_quote)
 
-    async def a_purchase_the_connector_does_not_follow_any_more(self, amount, price, exchange) -> ArbitrageExecutor:
-        """The sale is complete. This exchange calls the purchase filled, and this trade of it is known."""
+    async def an_open_purchase(self, amount, price, exchange) -> ArbitrageExecutor:
+        """The sale is complete. The purchase is open on this exchange, and this trade of it is known."""
         self.markets[exchange] = self.markets.pop("binance")
         self.strategy.connectors = {name: connector for name, (connector, _, _) in self.markets.items()}
         self.pairs["buying_market"] = ConnectorPair(connector_name=exchange, trading_pair="ETH-USDT")
@@ -178,6 +185,13 @@ class TestConfirmedFills(TwoMarketsTestCase):
         self.sell_order_types["OID-BUY-1"] = OrderType.MARKET  # the tracker gets the type from here
         await self.open("OID-BUY-1")
         self.fill("OID-BUY-1", amount, price=Decimal(price))
+        await self.poll(executor, 3)
+        self.assert_is_waiting(executor)
+        return executor
+
+    async def a_purchase_the_connector_does_not_follow_any_more(self, amount, price, exchange) -> ArbitrageExecutor:
+        """This exchange calls the purchase filled, and this trade of it is known."""
+        executor = await self.an_open_purchase(amount, price, exchange)
         await self.update("OID-BUY-1", OrderState.FILLED)
         await self.poll(executor, 3)
         self.assert_is_waiting(executor)  # as long as the connector follows the order, another trade can come
@@ -185,6 +199,42 @@ class TestConfirmedFills(TwoMarketsTestCase):
         self.tracker._cached_orders.clear()
         await self.poll(executor, 3)
         return executor
+
+    async def test_a_purchase_that_buys_more_than_was_asked_for_has_all_its_trades(self):
+        """
+        Gate.io takes 100 USDT. 95 of them buy the 1 ETH that was asked for, and the other 5 buy more. The executor
+        ended with the first trade, so nobody had the second one and its fee.
+        """
+        executor = await self.an_open_purchase("1", price="95", exchange="gate_io")
+        await self.update("OID-BUY-1", OrderState.FILLED)
+        await self.poll(executor, 3)
+        self.assert_is_waiting(executor)
+        self.fill("OID-BUY-1", "0.05", trade="LATE")
+        await self.poll(executor, 3)
+        self.assert_is_waiting(executor)  # nobody has said that this was the last one
+
+        self.tracker._cached_orders.clear()
+        await self.poll(executor)
+
+        self.assert_ended(executor, CloseType.COMPLETED)
+        self.assert_recorded(executor, bought=("1.05", "100"), sold=("1", "100"), fees="0.12")
+
+    async def test_a_lost_purchase_that_has_bought_what_was_asked_for_can_still_buy_more(self):
+        """It is lost and not failed, so it ends when the connector drops it, with what it has bought by then."""
+        executor = await self.an_open_purchase("1", price="95", exchange="gate_io")
+        await self.lose("OID-BUY-1")
+        await self.poll(executor, MANY_POLLS)
+        self.assert_is_waiting(executor)
+        self.fill("OID-BUY-1", "0.02", trade="LATE")
+        await self.poll(executor, 3)
+        self.assert_is_waiting(executor)
+
+        await self.drop("OID-BUY-1")
+        await self.poll(executor)
+
+        self.assertEqual(["OID-BUY-1", "OID-SELL-2"], list(self.placed))
+        self.assert_ended(executor, CloseType.COMPLETED)
+        self.assert_recorded(executor, bought=("1.02", "97"), sold=("1", "100"), fees="0.12")
 
     async def test_a_purchase_that_could_not_buy_more_completes_its_leg(self):
         """Gate.io takes a market order that buys as an amount of USDT. At 125, 100 USDT buy 0.8 ETH."""
@@ -197,6 +247,11 @@ class TestConfirmedFills(TwoMarketsTestCase):
         """40 of 100 USDT are spent, so a trade is missing, also when only its event is left to report it."""
         await self.assert_waits_for_the_last_trade_of_the_purchase(known="0.4", late="0.6", exchange="gate_io")
 
+    async def test_a_purchase_that_has_bought_enough_but_not_spent_enough_is_not_complete(self):
+        """1 ETH was asked for and is there, but it has cost 95 of 100 USDT, so a trade is missing."""
+        await self.assert_waits_for_the_last_trade_of_the_purchase(
+            known="1", price="95", late="0.05", exchange="gate_io", bought="1.05")
+
     async def test_a_purchase_of_a_fixed_amount_is_not_complete_without_its_last_trade(self):
         """
         Binance is asked for 1 ETH and not for 100 USDT, so the last 0.01 ETH are missing, although 99 USDT are spent.
@@ -204,8 +259,8 @@ class TestConfirmedFills(TwoMarketsTestCase):
         """
         await self.assert_waits_for_the_last_trade_of_the_purchase(known="0.99", late="0.01", exchange="binance")
 
-    async def assert_waits_for_the_last_trade_of_the_purchase(self, known, late, exchange):
-        executor = await self.a_purchase_the_connector_does_not_follow_any_more(known, price="100", exchange=exchange)
+    async def assert_waits_for_the_last_trade_of_the_purchase(self, known, late, exchange, price="100", bought="1"):
+        executor = await self.a_purchase_the_connector_does_not_follow_any_more(known, price=price, exchange=exchange)
         await self.poll(executor, MANY_POLLS)
         self.assert_is_waiting(executor)
 
@@ -213,7 +268,7 @@ class TestConfirmedFills(TwoMarketsTestCase):
         await self.poll(executor)
 
         self.assert_ended(executor, CloseType.COMPLETED)
-        self.assert_recorded(executor, bought=("1", "100"), sold=("1", "100"), fees="0.12")
+        self.assert_recorded(executor, bought=(bought, "100"), sold=("1", "100"), fees="0.12")
 
     async def test_a_swap_that_moves_a_little_less_completes_its_leg(self):
         """A swap through Gateway is one trade, so nothing more of it will be reported."""

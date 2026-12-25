@@ -445,36 +445,43 @@ class XEMMExecutor(ExecutorBase):
         if self._has_all_fills(tracked, connector_name):
             return True
         self._repeat_warning(
-            f"Executor {self.config.id}: {connector_name} calls order {tracked.order_id} filled, but not all of its "
-            f"trades are known. Waiting for them until the bot stops.")
+            f"Executor {self.config.id}: it is not certain that all trades of order {tracked.order_id} on "
+            f"{connector_name} are known. Waiting for them, until the bot stops at the latest.")
         return False
 
     def _has_all_fills(self, tracked: TrackedOrder, connector_name: str) -> bool:
         """
         Whether the trades of a finished order are known. The exchange can call it filled before it reports them. A
         swap through Gateway is a single trade, and what it moves can be a little less than what was asked for.
+
+        Some exchanges take a market order that buys as an amount of the quote asset. A higher price buys less than was
+        asked for, and a lower one more, so for such an order that amount says nothing: neither that a trade is missing,
+        nor that no other one follows.
         """
-        if tracked.order.current_state not in (OrderState.FILLED, OrderState.COMPLETED):
+        order = tracked.order
+        if connector_name in CONNECTORS_THAT_BUY_FOR_A_QUOTE_AMOUNT \
+                and order.order_type is OrderType.MARKET and order.trade_type is TradeType.BUY:
+            has_ended_early = (order.current_state in (OrderState.CANCELED, OrderState.FAILED)
+                               and not self._is_lost(tracked.order_id, connector_name))
+            return has_ended_early or self._has_spent_its_budget(tracked, connector_name)
+        if order.current_state not in (OrderState.FILLED, OrderState.COMPLETED):
             return True
         if isinstance(self.connectors[connector_name], GatewayBase):
             return self._executed_base(tracked, connector_name) > Decimal("0")
-        return self._is_order_complete(tracked, connector_name) or self._has_spent_its_budget(tracked, connector_name)
+        return self._is_order_complete(tracked, connector_name)
 
     def _has_spent_its_budget(self, tracked: TrackedOrder, connector_name: str) -> bool:
         """
-        Whether a market order that buys the hedge is all there, although it has bought less than was asked for. Some
-        exchanges take such an order as an amount of the quote asset, so a higher price buys less. No trade is missing
-        if the connector does not follow the order any more, and the order has spent what it was to cost. Some
-        connectors work that out from a price of their own, which can be a little lower.
+        Whether a hedge that buys for an amount of the quote asset is all there: the connector does not follow the order
+        any more, and it has spent what it was to cost. Some connectors work that out from a price of their own, which
+        can be a little lower.
 
         If the price of the hedge was missing when it was placed, nobody can say what it was to cost. Then it is all
         there once the connector has let go of it, which it does 30 seconds after the exchange has called it filled.
         """
-        order = self._with_event_fills(tracked, connector_name).order
-        if connector_name not in CONNECTORS_THAT_BUY_FOR_A_QUOTE_AMOUNT \
-                or order.order_type is not OrderType.MARKET or order.trade_type is not TradeType.BUY \
-                or self._find_in_tracker(tracked.order_id, connector_name) is not None:
+        if self._find_in_tracker(tracked.order_id, connector_name) is not None:
             return False
+        order = self._with_event_fills(tracked, connector_name).order
         price = usable_rate(self._taker_result_price)  # the order itself has none
         if price is None:
             return order.executed_amount_base > Decimal("0")
