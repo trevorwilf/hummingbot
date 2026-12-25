@@ -520,7 +520,7 @@ services:
     logging: *default-logging
 
   postgres:
-    image: postgres@sha256:004f63c1e58096cd86ba6d4ccc80e89897776553f654e935b33e920b6e141ba9
+    image: postgres@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084  # 16.16 (2026-11-12)
     container_name: hummingbot-postgres
     security_opt:
       - no-new-privileges:true
@@ -735,7 +735,8 @@ services:
         condition: service_completed_successfully
     environment:
       - TZ=Europe/Tirane
-      - AUTH_SYSTEM_ENABLED=False
+      # The login of the pages. User, password (as a hash) and the key of the cookie are in credentials.yml, see dashboard_login.py
+      - AUTH_SYSTEM_ENABLED=True
       - BACKEND_API_HOST=127.0.0.1
       - BACKEND_API_PORT=8000
       - BACKEND_API_USERNAME=${HBOT_API_USERNAME:-admin}
@@ -1013,7 +1014,7 @@ services:
 
   # ── MongoDB (candle data store, LAN-accessible for Quants Lab) ──────────
   mongodb:
-    image: mongo@sha256:81ed620b45935fb49704010b75d3fa73df547f71323cfdba49323a64412253a4
+    image: mongo@sha256:2e7d41a1f44c2298ee549ab9be485f1e09fc80864b39d55b2a738d7bd8651208  # 7.0.50 (2026-12-08)
     container_name: hummingbot-mongodb
     security_opt:
       - no-new-privileges:true

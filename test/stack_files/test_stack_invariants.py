@@ -588,6 +588,11 @@ class TestVpnNetworkRule(unittest.TestCase):
                     self.assertNotIn("privileged", service)
         self.assertEqual(["NET_ADMIN"], services["gluetun"]["cap_add"])
 
+    def test_the_dashboard_asks_for_a_login(self):
+        """The owner's decision D16. Whoever opens its pages acts with the API's own login."""
+        environment = load_stack(VPN_STACK)["services"]["dashboard"]["environment"]
+        self.assertIn("AUTH_SYSTEM_ENABLED=True", environment)
+
     def test_the_firewall_of_the_nas_goes_with_the_stack_file(self):
         """It knows the stack only by the name of the bridge, the ports and the port of the tunnel."""
         guard = (REPO_ROOT / "scripts" / "owner" / "docker_policy" / "hummingbot-lan-guard.nft.template").read_text(
