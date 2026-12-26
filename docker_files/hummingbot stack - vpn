@@ -486,7 +486,7 @@ services:
         echo "=== password init complete ==="
     environment:
       - TZ=Europe/Tirane
-      - CONFIG_PASSWORD=${HBOT_API_PASSWORD:?HBOT_API_PASSWORD is not set}
+      - CONFIG_PASSWORD=${CONFIG_PASSWORD:?CONFIG_PASSWORD is not set}
     volumes:
       - /mnt/sharedrive/apps/hummingbot:/humming_dir
     restart: "no"

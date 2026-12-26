@@ -308,6 +308,30 @@ class TestPatchSuppliedEnvPinned(unittest.TestCase):
                 )
 
 
+class TestEveryPasswordHasItsOwnName(unittest.TestCase):
+    """The passwords were all the same for a long time, so nobody noticed a service that took the wrong one."""
+
+    def test_the_keys_are_encrypted_with_the_same_password_everywhere(self):
+        for stack in STACKS:
+            with self.subTest(stack=stack.name):
+                api = env_map(service_of(stack, API_SERVICE))["HBOT_API_CONFIG_PASSWORD"]
+                first_run = env_map(service_of(stack, "hummingbot-password-init"))["CONFIG_PASSWORD"]
+                self.assertTrue(api.startswith("${CONFIG_PASSWORD:"), api)
+                self.assertEqual(api, first_run)
+
+    def test_each_variable_goes_only_where_it_belongs(self):
+        belongs = {"POSTGRES_PASSWORD": r"POSTGRES_PASSWORD|\w*DATABASE_URL|POSTGRES_URL", "MONGO_ROOT_PASSWORD": r"MONGO_\w+",
+                   "CONFIG_PASSWORD": r"CONFIG_PASSWORD|HBOT_API_CONFIG_PASSWORD",
+                   "HBOT_API_PASSWORD": r"HBOT_API_PASSWORD|PASSWORD|HUMMINGBOT_PASSWORD|BACKEND_API_PASSWORD"}
+        for stack in STACKS:
+            for name, service in load_stack(stack)["services"].items():
+                for key, value in env_map(service).items():
+                    for variable in re.findall(r"\$\{(\w+)", value):
+                        if variable in belongs:
+                            with self.subTest(stack=stack.name, service=name, key=key):
+                                self.assertRegex(key, f"^(?:{belongs[variable]})$")
+
+
 @unittest.skipIf(BASH is None, "no working bash available to syntax-check api-init")
 class TestApiInitShellIsValid(unittest.TestCase):
     """The api-init command is shell; YAML validity does not imply shell validity."""

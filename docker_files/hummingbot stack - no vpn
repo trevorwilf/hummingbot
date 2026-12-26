@@ -290,7 +290,7 @@ services:
         echo "=== password init complete ==="
     environment:
       - TZ=America/Boise
-      - CONFIG_PASSWORD=${HBOT_API_PASSWORD:-admin}
+      - CONFIG_PASSWORD=${CONFIG_PASSWORD:-admin}
     volumes:
       - /mnt/sharedrive/apps/hummingbot_us:/humming_dir
     restart: "no"
