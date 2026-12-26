@@ -452,6 +452,7 @@ class GrvtPerpetualDerivativeUnitTests(IsolatedAsyncioTestCase):
 
 
 class GrvtPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.PerpetualDerivativeTests):
+    a_failed_status_request_counts = True  # the answer of configure_http_error_order_status_response says "not found"
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()

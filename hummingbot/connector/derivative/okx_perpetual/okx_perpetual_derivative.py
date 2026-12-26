@@ -34,6 +34,7 @@ s_decimal_0 = Decimal(0)
 
 
 class OkxPerpetualDerivative(PerpetualDerivativePyBase):
+    RECOGNIZES_NOT_FOUND_ORDERS = False
 
     web_utils = web_utils
 

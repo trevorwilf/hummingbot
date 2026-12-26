@@ -44,6 +44,13 @@ class ExchangePyBase(ExchangeBase, ABC):
     TRADING_FEES_INTERVAL = TWELVE_HOURS
     TICK_INTERVAL_LIMIT = 60.0
 
+    # False in a connector whose _is_order_not_found_during_status_update_error always says no. Then every failed status
+    # request counts towards losing the order, as in Hummingbot itself.
+    RECOGNIZES_NOT_FOUND_ORDERS = True
+    # True: no other error counts, not even for an order that never got its exchange order id. For connectors that find an
+    # order by its client order id, or that look for it in another way.
+    ONLY_NOT_FOUND_LOSES_AN_ORDER = False
+
     def __init__(self,
                  balance_asset_limit: Optional[Dict[str, Dict[str, Decimal]]] = None,
                  rate_limits_share_pct: Decimal = Decimal("100")):
@@ -1096,17 +1103,26 @@ class ExchangePyBase(ExchangeBase, ABC):
                 )
 
     async def _handle_update_error_for_active_order(self, order: InFlightOrder, error: Exception):
-        is_not_found = self._is_order_not_found_during_status_update_error(status_update_exception=error)
-        if is_not_found:
+        """
+        Only the answer "not found" says something about the order. A connection that fails does not: the order can still
+        rest on the exchange, and a strategy that is told of a lost order places another one. So such an error is only
+        counted if the order would never end otherwise, see RECOGNIZES_NOT_FOUND_ORDERS and ONLY_NOT_FOUND_LOSES_AN_ORDER.
+        """
+        if self._is_order_not_found_during_status_update_error(status_update_exception=error):
             self.logger().warning(
                 f"Order {order.client_order_id} not found on exchange during status update."
             )
             await self._order_tracker.process_order_not_found(order.client_order_id)
-        else:
-            self.logger().warning(
-                f"Error fetching status update for the active order {order.client_order_id}: {error}.",
-            )
-            # Do NOT increment not-found counter for transport/network errors
+            return
+        self.logger().warning(
+            f"Error fetching status update for the active order {order.client_order_id}: {error}.",
+        )
+        if self.ONLY_NOT_FOUND_LOSES_AN_ORDER or (
+                order.exchange_order_id is not None and self.RECOGNIZES_NOT_FOUND_ORDERS):
+            return
+        # The order can have been lost while this request was under way. Counted once more, it would be forgotten, with its fills.
+        if self._order_tracker.fetch_tracked_order(order.client_order_id) is not None:
+            await self._order_tracker.process_order_not_found(order.client_order_id)
 
     async def _handle_update_error_for_lost_order(self, order: InFlightOrder, error: Exception):
         is_not_found = self._is_order_not_found_during_status_update_error(status_update_exception=error)

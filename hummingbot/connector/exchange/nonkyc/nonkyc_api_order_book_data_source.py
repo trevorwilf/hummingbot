@@ -135,7 +135,7 @@ class NonkycAPIOrderBookDataSource(OrderBookTrackerDataSource):
             await self._sleep(blocked_for)
         ws: WSAssistant = await self._api_factory.get_ws_assistant()
         await ws.connect(ws_url=CONSTANTS.WS_URL,
-                         ping_timeout=CONSTANTS.WS_HEARTBEAT_TIME_INTERVAL)
+                         ping_timeout=None)  # no pings of aiohttp on this exchange, see WSConnection.connect
         return ws
 
     async def _order_book_snapshot(self, trading_pair: str) -> OrderBookMessage:

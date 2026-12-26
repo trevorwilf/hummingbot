@@ -14,7 +14,7 @@ dependencies:
   - pip>=23.2.1
   - pre-commit>=3.3.3
   - python>=3.10.12
-  - pytest>=7.4.0
+  - pytest>=7.4.0,!=9.2.0  # 9.2.0 uses all memory on a test file with mock.call, as a package raises the recursion limit
   - pytest-asyncio>=0.16.0
   - pytest-timeout>=2.1.0
   - setuptools>=75.7.0

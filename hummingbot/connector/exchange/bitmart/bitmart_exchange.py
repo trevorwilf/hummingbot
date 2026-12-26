@@ -26,6 +26,7 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 
 
 class BitmartExchange(ExchangePyBase):
+    RECOGNIZES_NOT_FOUND_ORDERS = False
     """
     BitmartExchange connects with BitMart exchange and provides order book pricing, user account tracking and
     trading functionality.

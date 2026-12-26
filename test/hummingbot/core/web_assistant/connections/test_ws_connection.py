@@ -284,16 +284,23 @@ class WSConnectionTest(IsolatedAsyncioWrapperTestCase):
         self.assertNotEqual(0, self.ws_connection.last_recv_time)
 
     @patch("aiohttp.client.ClientSession.ws_connect", new_callable=AsyncMock)
-    async def test_connect_does_not_pass_heartbeat_to_aiohttp(self, ws_connect_mock):
-        """Fix 1: heartbeat must be None — aiohttp's internal PING/PONG is disabled."""
+    async def test_connect_passes_the_wanted_heartbeat_to_aiohttp(self, ws_connect_mock):
         ws_connect_mock.return_value = self.mocking_assistant.create_websocket_mock()
 
         await self.ws_connection.connect(self.ws_url, ping_timeout=30)
 
+        self.assertEqual(30, ws_connect_mock.call_args.kwargs["heartbeat"])
+
+    @patch("aiohttp.client.ClientSession.ws_connect", new_callable=AsyncMock)
+    async def test_connect_does_not_pass_heartbeat_to_aiohttp(self, ws_connect_mock):
+        """NonKYC, MEXC and Kraken connect like this: aiohttp's internal PING/PONG is disabled."""
+        ws_connect_mock.return_value = self.mocking_assistant.create_websocket_mock()
+
+        await self.ws_connection.connect(self.ws_url, ping_timeout=None)
+
         ws_connect_mock.assert_called_once()
         call_kwargs = ws_connect_mock.call_args[1]
-        self.assertIsNone(call_kwargs.get("heartbeat"),
-                          "heartbeat should be None, not the ping_timeout value")
+        self.assertIsNone(call_kwargs["heartbeat"])
         self.assertFalse(call_kwargs.get("autoping"),
                          "autoping should be False — manual PING/PONG handling")
 

@@ -24,6 +24,7 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 
 
 class HtxExchange(ExchangePyBase):
+    RECOGNIZES_NOT_FOUND_ORDERS = False
 
     web_utils = web_utils
 

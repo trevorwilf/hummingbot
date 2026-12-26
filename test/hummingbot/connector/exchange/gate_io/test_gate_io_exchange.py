@@ -1175,7 +1175,8 @@ class TestGateIoExchange(IsolatedAsyncioWrapperTestCase):
         self.async_run_with_timeout(self.exchange._update_order_status())
 
         self.assertTrue(order.is_open)
-        self.assertEqual(1, self.exchange._order_tracker._order_not_found_records[order.client_order_id])
+        # only the answer "not found" counts, see ExchangePyBase._handle_update_error_for_active_order
+        self.assertNotIn(order.client_order_id, self.exchange._order_tracker._order_not_found_records)
 
         self.assertTrue(
             self._is_logged(

@@ -953,7 +953,7 @@ class KrakenExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests)
                 f"Order {order.client_order_id} has failed. Order Update: OrderUpdate(trading_pair='{self.trading_pair}',"
                 f" update_timestamp={self.exchange.current_timestamp}, new_state={repr(OrderState.FAILED)}, "
                 f"client_order_id='{order.client_order_id}', exchange_order_id='{order.exchange_order_id}', "
-                "misc_updates=None, exchange_timestamp_ms=None, received_timestamp_ms=None, source_channel=None)")
+                "misc_updates=None)")
         )
 
     @patch("hummingbot.connector.exchange.kraken.kraken_exchange.get_new_numeric_client_order_id")

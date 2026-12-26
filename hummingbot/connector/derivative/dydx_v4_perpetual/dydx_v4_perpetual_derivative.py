@@ -33,6 +33,7 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 
 
 class DydxV4PerpetualDerivative(PerpetualDerivativePyBase):
+    RECOGNIZES_NOT_FOUND_ORDERS = False
     web_utils = web_utils
 
     def __init__(

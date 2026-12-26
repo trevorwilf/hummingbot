@@ -29,6 +29,7 @@ from hummingbot.core.network_iterator import NetworkStatus
 
 
 class HyperliquidPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.PerpetualDerivativeTests):
+    a_failed_status_request_counts = True  # the connector handles these errors itself, and counts each of them
     _logger = logging.getLogger(__name__)
 
     @classmethod

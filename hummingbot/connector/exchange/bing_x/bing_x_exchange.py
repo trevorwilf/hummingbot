@@ -28,6 +28,7 @@ s_decimal_NaN = Decimal("nan")
 
 
 class BingXExchange(ExchangePyBase):
+    RECOGNIZES_NOT_FOUND_ORDERS = False
     web_utils = web_utils
 
     def __init__(self,

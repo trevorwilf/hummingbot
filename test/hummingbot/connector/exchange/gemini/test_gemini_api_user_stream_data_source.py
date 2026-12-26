@@ -261,7 +261,7 @@ class GeminiUserStreamDataSourceTests(IsolatedAsyncioWrapperTestCase):
 
         self.assertTrue(self._is_logged(
             "ERROR", "Unexpected error while listening to user stream. Retrying after 5 seconds..."))
-        sleep_mock.assert_called_once_with(1.0)
+        sleep_mock.assert_called_once_with(5.0)
 
     @patch("aiohttp.ClientSession.ws_connect", new_callable=AsyncMock)
     async def test_listen_for_user_stream_raises_cancel_exception_during_connect(self, ws_connect_mock):

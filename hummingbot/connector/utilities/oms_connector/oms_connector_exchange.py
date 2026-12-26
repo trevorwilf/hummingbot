@@ -39,6 +39,7 @@ from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 
 
 class OMSExchange(ExchangePyBase):
+    RECOGNIZES_NOT_FOUND_ORDERS = False
 
     web_utils = ap_web_utils
 

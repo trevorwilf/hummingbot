@@ -1081,9 +1081,11 @@ class BitgetPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase)
             websocket_mock=second_connection, message=json.dumps(self._books_push("snapshot", seq=200, pseq=0))
         )
 
+        self.data_source._sleep = AsyncMock()  # it waits 5 seconds before the second connection
         self.listening_task = self.local_event_loop.create_task(self.data_source.listen_for_subscriptions())
         await self.mocking_assistant.run_until_all_aiohttp_messages_delivered(second_connection)
 
+        self.data_source._sleep.assert_awaited_once_with(5.0)
         self.assertEqual(2, mock_ws.call_count)
         self.assertTrue(self._is_logged(
             "WARNING",

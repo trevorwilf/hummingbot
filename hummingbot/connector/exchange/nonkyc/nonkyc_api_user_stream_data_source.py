@@ -49,7 +49,7 @@ class NonkycAPIUserStreamDataSource(UserStreamTrackerDataSource):
             self.logger().info(f"The API key is blocked. The next login is tried in {blocked_for:.0f} seconds.")
             await self._sleep(blocked_for)
         ws: WSAssistant = await self._get_ws_assistant()
-        await ws.connect(ws_url=CONSTANTS.WS_URL, ping_timeout=CONSTANTS.WS_HEARTBEAT_TIME_INTERVAL)
+        await ws.connect(ws_url=CONSTANTS.WS_URL, ping_timeout=None)  # no pings of aiohttp on this exchange, see WSConnection.connect
         await self._authenticate_ws_connection(ws)
         return ws
 

@@ -166,9 +166,14 @@ class TestXRPLTransactionPipelineSubmit(unittest.IsolatedAsyncioTestCase):
         async def failing_coroutine():
             raise ValueError("Test error")
 
-        with self.assertRaises(ValueError) as context:
+        # Not with assertRaises: it clears all frames of the error. One of them is the task of the pipeline, which still
+        # runs, and with Python 3.12 that ends the task.
+        error = None
+        try:
             await pipeline.submit(failing_coroutine())
-        self.assertEqual(str(context.exception), "Test error")
+        except ValueError as raised:
+            error = str(raised)
+        self.assertEqual(error, "Test error")
         self.assertEqual(pipeline._submissions_failed, 1)
         await pipeline.stop()
 

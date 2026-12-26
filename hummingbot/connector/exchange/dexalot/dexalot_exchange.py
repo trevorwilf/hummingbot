@@ -35,6 +35,7 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 
 
 class DexalotExchange(ExchangePyBase):
+    RECOGNIZES_NOT_FOUND_ORDERS = False
     UPDATE_ORDER_STATUS_MIN_INTERVAL = 10.0
 
     web_utils = web_utils

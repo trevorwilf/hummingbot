@@ -36,7 +36,7 @@ class WSAssistant:
         self,
         ws_url: str,
         *,
-        ping_timeout: float = 10,
+        ping_timeout: Optional[float] = 10,
         message_timeout: Optional[float] = None,
         ws_headers: Optional[Dict] = {},
         max_msg_size: Optional[int] = None,

@@ -130,7 +130,7 @@ class MexcAPIUserStreamDataSource(UserStreamTrackerDataSource):
         url = f"{CONSTANTS.WSS_URL.format(self._domain)}?listenKey={self._current_listen_key}"
 
         self.logger().info(f"Connecting to user stream with listen key {_redact_token(self._current_listen_key)}")
-        await ws.connect(ws_url=url, ping_timeout=CONSTANTS.WS_HEARTBEAT_TIME_INTERVAL)
+        await ws.connect(ws_url=url, ping_timeout=None)  # it sends its own pings
         self.logger().info("Successfully connected to user stream")
 
         return ws

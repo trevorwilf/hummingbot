@@ -33,6 +33,7 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 
 
 class GateIoPerpetualDerivative(PerpetualDerivativePyBase):
+    RECOGNIZES_NOT_FOUND_ORDERS = False
     """
     GateIoPerpetualExchange connects with Gate.io Derivative and provides order book pricing, user account tracking and
     trading functionality.

@@ -159,7 +159,7 @@ class KrakenAPIOrderBookDataSource(OrderBookTrackerDataSource):
     async def _connected_websocket_assistant(self) -> WSAssistant:
         ws: WSAssistant = await self._api_factory.get_ws_assistant()
         await ws.connect(ws_url=CONSTANTS.WS_URL,
-                         ping_timeout=CONSTANTS.PING_TIMEOUT)
+                         ping_timeout=None)  # Kraken itself sends a heartbeat every second
         return ws
 
     async def _parse_trade_message(self, raw_message: Dict[str, Any], message_queue: asyncio.Queue):

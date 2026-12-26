@@ -24,6 +24,7 @@ from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
 
 
 class KucoinPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.PerpetualDerivativeTests):
+    a_failed_status_request_counts = True  # the connector has an _update_order_status of its own, which counts every error
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()

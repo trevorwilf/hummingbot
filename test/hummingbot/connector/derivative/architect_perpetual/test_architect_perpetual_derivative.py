@@ -1516,7 +1516,8 @@ class ArchitectPerpetualDerivativeUnitTest(AbstractPerpetualDerivativeTests.Perp
         self.assertFalse(order.is_filled)
         self.assertFalse(order.is_done)
 
-        self.assertEqual(1, self.exchange._order_tracker._order_not_found_records[order.client_order_id])
+        # only the answer "not found" counts, see ExchangePyBase._handle_update_error_for_active_order
+        self.assertNotIn(order.client_order_id, self.exchange._order_tracker._order_not_found_records)
 
     @aioresponses()
     async def test_update_trading_rules(self, mock_api):

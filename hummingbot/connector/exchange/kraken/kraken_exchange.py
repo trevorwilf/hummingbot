@@ -34,6 +34,7 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 
 
 class KrakenExchange(ExchangePyBase):
+    ONLY_NOT_FOUND_LOSES_AN_ORDER = True
     UPDATE_ORDER_STATUS_MIN_INTERVAL = 10.0
     SHORT_POLL_INTERVAL = 30.0
 

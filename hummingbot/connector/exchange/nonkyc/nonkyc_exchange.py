@@ -146,6 +146,7 @@ class _NonkycOrderTracker(ClientOrderTracker):
 
 
 class NonkycExchange(ExchangePyBase):
+    ONLY_NOT_FOUND_LOSES_AN_ORDER = True
     UPDATE_ORDER_STATUS_MIN_INTERVAL = 10.0
     # Cap of the persisted processed-trade-id dedupe set (FIFO eviction of the oldest ids).
     _PROCESSED_TRADE_IDS_MAX = 5000

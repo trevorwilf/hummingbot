@@ -25,6 +25,7 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 
 
 class MexcExchange(ExchangePyBase):
+    ONLY_NOT_FOUND_LOSES_AN_ORDER = True
     UPDATE_ORDER_STATUS_MIN_INTERVAL = 10.0
 
     web_utils = web_utils

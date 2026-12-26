@@ -94,6 +94,7 @@ class XRPLOrderTracker(ClientOrderTracker):
 
 
 class XrplExchange(ExchangePyBase):
+    RECOGNIZES_NOT_FOUND_ORDERS = False
 
     web_utils = xrpl_web_utils
 

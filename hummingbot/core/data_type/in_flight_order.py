@@ -43,6 +43,12 @@ class OrderUpdate(NamedTuple):
     received_timestamp_ms: Optional[int] = None
     source_channel: Optional[str] = None
 
+    def __repr__(self) -> str:
+        """Leaves out the last three fields while they are empty. Only some connectors set them."""
+        fields = [f"{name}={value!r}" for name, value in zip(self._fields, self)
+                  if value is not None or name not in ("exchange_timestamp_ms", "received_timestamp_ms", "source_channel")]
+        return f"{type(self).__name__}({', '.join(fields)})"
+
 
 class TradeUpdate(NamedTuple):
     trade_id: str

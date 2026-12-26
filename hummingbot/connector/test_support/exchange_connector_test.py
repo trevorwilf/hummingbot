@@ -831,8 +831,7 @@ class AbstractExchangeConnectorTests:
                 f"OrderUpdate(trading_pair='{self.trading_pair}', "
                 f"update_timestamp={self.exchange.current_timestamp}, new_state={repr(OrderState.FAILED)}, "
                 f"client_order_id='{order_id_for_invalid_order}', exchange_order_id=None, "
-                f"misc_updates={repr(misc_updates)}, "
-                f"exchange_timestamp_ms=None, received_timestamp_ms=None, source_channel=None)"
+                f"misc_updates={repr(misc_updates)})"
             )
 
             self.assertTrue(self.is_logged("INFO", expected_log))
@@ -1204,6 +1203,11 @@ class AbstractExchangeConnectorTests:
             self.assertFalse(order.is_filled)
             self.assertFalse(order.is_done)
 
+        @property
+        def a_failed_status_request_counts(self) -> bool:
+            """Whether the answer of configure_http_error_order_status_response counts towards losing the order."""
+            return not self.exchange.RECOGNIZES_NOT_FOUND_ORDERS
+
         @aioresponses()
         async def test_update_order_status_when_request_fails_marks_order_as_not_found(self, mock_api):
             self.exchange._set_current_timestamp(1640780000)
@@ -1236,9 +1240,9 @@ class AbstractExchangeConnectorTests:
             self.assertFalse(order.is_filled)
             self.assertFalse(order.is_done)
 
-            # Fix 3: HTTP errors (e.g. 401) should NOT increment the not-found counter.
-            # Only exchange-specific "order not found" responses should increment it.
-            self.assertEqual(0, self.exchange._order_tracker._order_not_found_records.get(order.client_order_id, 0))
+            # A request that fails says nothing about the order, unless the connector cannot tell the difference
+            self.assertEqual(int(self.a_failed_status_request_counts),
+                             self.exchange._order_tracker._order_not_found_records.get(order.client_order_id, 0))
 
         @aioresponses()
         async def test_update_order_status_when_order_has_not_changed_and_one_partial_fill(self, mock_api):
