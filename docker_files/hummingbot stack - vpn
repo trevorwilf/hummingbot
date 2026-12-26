@@ -458,7 +458,6 @@ services:
 
         CONF_DIR="/humming_dir/hummingbot/conf"
         API_MASTER="/humming_dir/api/data/bots/credentials/master_account"
-        PW="$${CONFIG_PASSWORD:-admin}"
 
         if [ ! -f "$$CONF_DIR/.password_verification" ]; then
           echo "=== generating hummingbot .password_verification ==="
@@ -468,7 +467,7 @@ services:
         os.environ['CONF_DIR_PATH'] = '$$CONF_DIR'
         sys.path.insert(0, '/home/hummingbot')
         from hummingbot.client.config.config_crypt import store_password_verification, ETHKeyFileSecretManger
-        sm = ETHKeyFileSecretManger('$$PW')
+        sm = ETHKeyFileSecretManger(os.environ.get('CONFIG_PASSWORD') or 'admin')
         store_password_verification(sm)
         print('Created: $$CONF_DIR/.password_verification')
         "

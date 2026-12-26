@@ -319,6 +319,14 @@ class TestEveryPasswordHasItsOwnName(unittest.TestCase):
                 self.assertTrue(api.startswith("${CONFIG_PASSWORD:"), api)
                 self.assertEqual(api, first_run)
 
+    def test_the_password_of_the_keys_is_on_no_command_line(self):
+        for stack in STACKS:
+            with self.subTest(stack=stack.name):
+                command = command_text(service_of(stack, "hummingbot-password-init"))
+                self.assertIn("os.environ.get('CONFIG_PASSWORD')", command)
+                self.assertNotIn("$$PW", command)
+                self.assertNotIn("$${CONFIG_PASSWORD", command)
+
     def test_each_variable_goes_only_where_it_belongs(self):
         belongs = {"POSTGRES_PASSWORD": r"POSTGRES_PASSWORD|\w*DATABASE_URL|POSTGRES_URL", "MONGO_ROOT_PASSWORD": r"MONGO_\w+",
                    "CONFIG_PASSWORD": r"CONFIG_PASSWORD|HBOT_API_CONFIG_PASSWORD",
