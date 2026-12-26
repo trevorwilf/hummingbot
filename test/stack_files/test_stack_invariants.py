@@ -358,6 +358,22 @@ class TestSeedingLeavesTheFilesOfTheBotsAlone(unittest.TestCase):
                         self.assertEqual(0, result.returncode, result.stderr)
                         self.assertEqual(seeded, "SEEDED /image" in result.stdout, result.stdout)
 
+    def test_the_folder_of_the_docker_policy_belongs_to_root_alone_again(self):
+        """hummingbot-seed opens it to everybody at every start. The policy did not start again then (2026-12-25)."""
+        for stack in STACKS:
+            script = command_text(service_of(stack, API_INIT_SERVICE)).replace("$$", "$")
+            block = re.search(r'^if \[ -d "\$BASE/\.api-policy-mounts" \].*?^fi$', script, re.M | re.S)
+            self.assertGreater(block.start(), script.rindex("chmod -R 777"))
+            for there in (True, False):
+                with self.subTest(stack=stack.name, there=there), tempfile.TemporaryDirectory() as base:
+                    if there:
+                        (Path(base) / ".api-policy-mounts").mkdir()
+                    shell = "\n".join([
+                        "set -eu", f'BASE="{Path(base).as_posix()}"', 'chmod() { echo "CHMOD $1 ${2##*/}"; }', block.group(0)])
+                    result = subprocess.run([BASH, "-c", shell], capture_output=True, text=True, encoding="utf-8")
+                    self.assertEqual((0, "CHMOD 700 .api-policy-mounts" if there else ""),
+                                     (result.returncode, result.stdout.strip()), result.stderr)
+
 
 @unittest.skipIf(BASH is None, "no working bash available to execute provenance block")
 class TestProvenanceBlockBehaviour(unittest.TestCase):

@@ -203,6 +203,11 @@ services:
 
         chmod -R 777 "$$BASE/api" 2>/dev/null || true
         chmod -R 777 "$$BASE/patches" 2>/dev/null || true
+        # hummingbot-seed opens the whole folder at every start of the stack. The service that filters the API's requests to
+        # Docker only starts if this folder belongs to root alone.
+        if [ -d "$$BASE/.api-policy-mounts" ]; then
+          chmod 700 "$$BASE/.api-policy-mounts"
+        fi
         echo "[api-init] Done."
     volumes:
       - /mnt/sharedrive/apps/hummingbot_us:/humming_dir
