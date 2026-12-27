@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from test.hummingbot.core.rate_oracle.sources.test_us_local_rate_source import no_network, running_oracle
 from test.stack_files.stand_ins import BASH, REPO_ROOT
 from unittest.mock import patch
 
@@ -36,16 +37,22 @@ class SettingsTestCase(unittest.TestCase):
             kept.start()
             self.addCleanup(kept.stop)
 
-    def assert_the_oracle_asks_nobody(self):
-        oracle = RateOracle.get_instance()
-        self.assertIs(UsLocalRateSource, type(oracle.source))
-        self.assertEqual("USD", oracle.quote_token)
-        loop = asyncio.new_event_loop()  # asyncio.run would leave the tests after this one without an event loop
-        try:
-            prices = loop.run_until_complete(oracle.source.get_prices(quote_token=oracle.quote_token))
-        finally:
-            loop.close()
-        self.assertEqual({"USD-USD": Decimal("1")}, prices)
+    def assert_the_oracle_starts_and_asks_nobody(self, make_settings):
+        """Calls make_settings and starts the oracle that these settings set, both without a network. Gives the settings."""
+        async def start():
+            with no_network() as tried:
+                settings = make_settings()
+                async with running_oracle(RateOracle.get_instance()) as oracle:
+                    self.assertIs(UsLocalRateSource, type(oracle.source))
+                    self.assertEqual("USD", oracle.quote_token)
+                    self.assertEqual({"USD-USD": Decimal("1")}, oracle.prices)
+            self.assertEqual([], tried)
+            return settings
+
+        # asyncio.run would leave the tests after this one without an event loop. The runner makes its loop before it
+        # calls start: on Windows a new loop connects to itself, which no_network would refuse.
+        with asyncio.Runner(loop_factory=asyncio.new_event_loop) as runner:
+            return runner.run(start())
 
 
 class TestUsLocalRateSourceMode(SettingsTestCase):
@@ -61,8 +68,8 @@ class TestUsLocalRateSourceMode(SettingsTestCase):
                 self.assertIs(UsLocalRateSourceMode, type(ClientConfigMap.validate_rate_oracle_source(form)))
 
     def test_the_settings_of_a_bot_give_the_oracle_the_local_source(self):
-        ClientConfigMap(rate_oracle_source={"name": "us_local"}, global_token={"global_token_name": "USD"})
-        self.assert_the_oracle_asks_nobody()
+        self.assert_the_oracle_starts_and_asks_nobody(
+            lambda: ClientConfigMap(rate_oracle_source={"name": "us_local"}, global_token={"global_token_name": "USD"}))
 
     def test_a_bot_without_this_setting_keeps_its_source(self):
         settings = ClientConfigMap()
@@ -71,22 +78,20 @@ class TestUsLocalRateSourceMode(SettingsTestCase):
 
     def test_the_owner_can_choose_it_by_its_name_and_go_back(self):
         settings = ClientConfigAdapter(ClientConfigMap(global_token={"global_token_name": "USD"}))
-        settings.rate_oracle_source = "us_local"
-        self.assert_the_oracle_asks_nobody()
+        self.assert_the_oracle_starts_and_asks_nobody(lambda: setattr(settings, "rate_oracle_source", "us_local"))
         settings.rate_oracle_source = "gate_io"
         self.assertEqual("gate_io", RateOracle.get_instance().source.name)
 
     def test_the_setting_is_the_same_after_saving_and_loading(self):
+        settings = ClientConfigAdapter(ClientConfigMap(rate_oracle_source="us_local", global_token={"global_token_name": "USD"}))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "conf_client.yml"
-            path.write_text("rate_oracle_source:\n  name: us_local\nglobal_token:\n  global_token_name: USD\n", encoding="utf-8")
+            config_helpers.save_to_yml(path, settings)  # only logs a failure, so the new file has to show what was saved
+            self.assertEqual({"name": "us_local"}, yaml.safe_load(path.read_text(encoding="utf-8"))["rate_oracle_source"])
+            RateOracle._shared_instance = None  # from here on only the file can name the source
             with patch.object(config_helpers, "CLIENT_CONFIG_PATH", path):
-                for _ in range(2):  # loading writes the file again, so the second pass reads what the first one saved
-                    RateOracle._shared_instance = None
-                    settings = config_helpers.load_client_config_map_from_file()
-                    self.assertIs(UsLocalRateSourceMode, type(settings.rate_oracle_source.hb_config))
-                    self.assert_the_oracle_asks_nobody()
-                    self.assertEqual({"name": "us_local"}, yaml.safe_load(path.read_text(encoding="utf-8"))["rate_oracle_source"])
+                loaded = self.assert_the_oracle_starts_and_asks_nobody(config_helpers.load_client_config_map_from_file)
+            self.assertIs(UsLocalRateSourceMode, type(loaded.rate_oracle_source.hb_config))
 
 
 @unittest.skipIf(BASH is None, "no working bash available")
@@ -125,9 +130,8 @@ class TestTheSeedOfTheStackWithoutAVpn(SettingsTestCase):
     def test_a_new_bot_reads_the_first_settings_and_asks_nobody(self):
         settings = self.seed()
         self.assertIsNone(settings["instance_id"])  # the API gives each bot its own
-        loaded = ClientConfigMap(**{**settings, "instance_id": "a-bot"})
+        loaded = self.assert_the_oracle_starts_and_asks_nobody(lambda: ClientConfigMap(**{**settings, "instance_id": "a-bot"}))
         self.assertIs(UsLocalRateSourceMode, type(loaded.rate_oracle_source))
-        self.assert_the_oracle_asks_nobody()
 
     def test_a_file_changed_by_the_owner_survives_a_second_run(self):
         self.seed()

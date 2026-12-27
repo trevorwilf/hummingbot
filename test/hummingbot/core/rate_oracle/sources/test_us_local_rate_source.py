@@ -26,20 +26,22 @@ def no_network():
     tried = []
 
     def refuse(*args, **_):
-        tried.append(args[1:])
+        tried.append(args)
         raise OSError("there is no network in this test")
 
     with patch.object(aiohttp.ClientSession, "_request", refuse), \
             patch.object(asyncio.BaseEventLoop, "create_connection", refuse), \
             patch.object(asyncio.BaseEventLoop, "getaddrinfo", refuse), \
+            patch.object(socket, "getaddrinfo", refuse), \
             patch.object(socket.socket, "connect", refuse):
         yield tried
 
 
 @contextlib.asynccontextmanager
-async def running_oracle():
-    """The oracle with the local source, started as the bot starts it, once it is ready."""
-    oracle = RateOracle(source=UsLocalRateSource(), quote_token="USD")
+async def running_oracle(oracle=None):
+    """The given oracle, or a new one with the local source, started as the bot starts it, once it is ready."""
+    if oracle is None:
+        oracle = RateOracle(source=UsLocalRateSource(), quote_token="USD")
     oracle.start()
     try:
         await asyncio.wait_for(oracle.get_ready(), timeout=5)
@@ -93,7 +95,11 @@ class UsLocalRateSourceTest(IsolatedAsyncioWrapperTestCase):
                     await session.get("http://127.0.0.1:9/")
             with self.assertRaises(OSError):
                 await asyncio.get_running_loop().create_connection(asyncio.Protocol, "127.0.0.1", 9)
-        self.assertEqual(2, len(tried))
+            with self.assertRaises(OSError):
+                socket.getaddrinfo("127.0.0.1", 9)
+            with socket.socket() as plain, self.assertRaises(OSError):
+                plain.connect(("127.0.0.1", 9))
+        self.assertEqual(4, len(tried))
 
     async def test_a_rate_is_the_mid_price_of_a_registered_connector(self):
         connector = MockPaperExchange()
