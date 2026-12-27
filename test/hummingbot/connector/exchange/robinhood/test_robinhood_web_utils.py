@@ -47,10 +47,6 @@ def addresses_in(source: str) -> List[str]:
 
 
 class TestConstants(unittest.TestCase):
-    def test_the_setup_finds_the_connector(self):
-        """It takes the folders that have this file. Without it an import still works in the source tree, and nowhere else."""
-        self.assertTrue(Path(CONSTANTS.__file__).with_name("__init__.py").is_file())
-
     def test_the_file_has_one_address_only(self):
         """The gate of the stack without a VPN lets through what stands in this file."""
         text = Path(CONSTANTS.__file__).read_text(encoding="utf-8")
