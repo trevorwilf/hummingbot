@@ -258,6 +258,16 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
             self.assertLess(time.monotonic(), end, "It never happened.")
             await asyncio.sleep(0.01)
 
+    def hold_the_start(self) -> asyncio.Event:
+        """The order book tracker waits for this event after each of its first books."""
+        may_go_on = asyncio.Event()
+
+        async def wait(delay):
+            await may_go_on.wait()
+
+        self.patch(OrderBookTracker, "_sleep", AsyncMock(side_effect=wait))
+        return may_go_on
+
     async def one_status_pass(self):
         """The clock of the bot moves on by one interval, and the connector asks for everything once."""
         notifier = self.connector._poll_notifier
