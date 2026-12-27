@@ -1,0 +1,164 @@
+"""The dialect of the stand-in exchange, asked by the signer of the connector and by requests that are made here."""
+
+import json
+import time
+import unittest
+from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComDialect, CryptoComStandInTestCase
+
+from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
+from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledRefusalError
+from hummingbot.core.data_type.in_flight_order import OrderState
+
+CREATE, DETAIL = CONSTANTS.CREATE_ORDER_METHOD, CONSTANTS.ORDER_DETAIL_METHOD
+PLACE_PATH, ORDER_PATH = CryptoComDialect.PLACE_PATH, CryptoComDialect.ORDER_PATH
+
+
+class DialectTestCase(CryptoComStandInTestCase):
+    def signed(self, method=CREATE, client_order_id="A", parameters=None, **changes):
+        """A request with a good signature, whatever else is wrong with it. The dialect signs it and not the connector."""
+        envelope = {
+            "id": "7", "method": method, "api_key": self.dialect.key, "nonce": str(int(time.time() * 1000)),
+            "params": {"client_oid": client_order_id, "instrument_name": "COIN_USD", "side": "BUY", "type": "LIMIT",
+                       "price": "100", "quantity": "2", **(parameters or {})},
+            **changes}
+        return {**envelope, "sig": self.dialect.signature(envelope)}
+
+    async def assert_answer(self, expected, path, envelope):
+        status, answer = await self.send_as_it_is(path, envelope)
+        self.assertEqual((expected[0], int(expected[1])), (status, answer["code"]))
+
+
+class TestSignatureCheck(DialectTestCase):
+    async def test_a_request_with_a_list_is_verified_and_carried_out(self):
+        # The second element is made up. A list of one would not show how the elements are put together.
+        answer = await self.place("A", exec_inst=["POST_ONLY", "ANOTHER"])
+        self.assertEqual((0, "A"), (answer["code"], answer["result"]["client_oid"]))
+        self.assertEqual(["A"], list(self.stand_in.orders))
+        request, = self.stand_in.requests
+        self.assertEqual(["POST_ONLY", "ANOTHER"], json.loads(request.body)["params"]["exec_inst"])
+
+    async def test_a_request_that_was_changed_after_signing_is_refused(self):
+        await self.place("A", exec_inst=["POST_ONLY", "ANOTHER"])
+        sent = json.loads(self.stand_in.requests[-1].body)  # signed by the connector
+        for name, value in (
+            ("params", {**sent["params"], "quantity": "3"}), ("params", {**sent["params"], "exec_inst": ["ANOTHER", "POST_ONLY"]}),
+            ("params", {**sent["params"], "more": "1"}), ("params", {}), ("nonce", str(int(sent["nonce"]) + 1)), ("id", "8"),
+            ("method", DETAIL), ("api_key", "FAKE-KEY-another-one"), ("sig", "0" * 64), ("sig", None),
+        ):
+            with self.subTest(name=name, value=value):
+                await self.assert_answer(CryptoComDialect.BAD_SIGNATURE, PLACE_PATH, {**sent, name: value})
+        # Unchanged its signature is still good. Only the id of the order is taken.
+        await self.assert_answer(CryptoComDialect.DUPLICATE_ID, PLACE_PATH, sent)
+
+    async def test_a_request_without_a_part_of_the_envelope_is_refused(self):
+        sent = self.signed()
+        for name in sent:
+            with self.subTest(name=name):
+                await self.assert_answer(
+                    CryptoComDialect.BAD_SIGNATURE, PLACE_PATH, {key: value for key, value in sent.items() if key != name})
+        await self.assert_answer(CryptoComDialect.BAD_SIGNATURE, PLACE_PATH, "no envelope")
+        self.assertEqual({}, self.stand_in.orders)
+
+    async def test_a_signature_is_good_for_its_own_method_only(self):
+        await self.assert_answer(CryptoComDialect.BAD_SIGNATURE, ORDER_PATH, self.signed(CREATE))
+
+    async def test_a_wrong_secret_is_refused_and_nothing_is_carried_out(self):
+        self.dialect.secret = "FAKE-SECRET-another-one"
+        with self.assertRaises(PolledRefusalError) as caught:
+            await self.place("A")
+        self.assertEqual((401, "40101"), (caught.exception.status, caught.exception.code))
+        self.assertEqual({}, self.stand_in.orders)
+
+    async def test_a_nonce_can_be_off_by_60_seconds(self):
+        for seconds, is_taken in ((-120, False), (120, False), (-30, True), (30, True)):
+            with self.subTest(seconds=seconds):
+                nonce = str(int((time.time() + seconds) * 1000))
+                await self.assert_answer(
+                    (200, "0") if is_taken else CryptoComDialect.INVALID_NONCE, PLACE_PATH,
+                    self.signed(client_order_id=f"A{seconds}", nonce=nonce))
+                self.assertEqual(is_taken, f"A{seconds}" in self.stand_in.orders)
+
+    async def test_a_number_that_is_no_text_is_refused_with_a_good_signature(self):
+        for envelope in (
+            self.signed(parameters={"quantity": 2}), self.signed(parameters={"exec_inst": [1]}), self.signed(id=7),
+            self.signed(nonce=int(time.time() * 1000)),
+        ):
+            with self.subTest(envelope=envelope):
+                await self.assert_answer(CryptoComDialect.INVALID_REQUEST, PLACE_PATH, envelope)
+        self.assertEqual({}, self.stand_in.orders)
+
+
+class TestAnswers(DialectTestCase):
+    async def test_an_error_repeats_the_request_with_key_and_signature(self):
+        """Also one that is refused before its signature is looked at. The signature is then known as a secret, too."""
+        sent = self.signed()
+        self.stand_in.refuse_next(PLACE_PATH, 500, "50001")
+        status, answer = await self.send_as_it_is(PLACE_PATH, sent)
+        self.assertEqual((500, 7, CREATE, 50001), (status, answer["id"], answer["method"], answer["code"]))
+        self.assertEqual(sent, json.loads(answer["original"]))
+        self.assertIn(self.dialect.key, answer["message"])
+        self.assertEqual(
+            {self.dialect.key, self.dialect.secret, self.dialect.account, sent["sig"]}, set(self.stand_in.secrets()))
+
+    async def test_an_answer_to_no_envelope_has_the_id_and_the_method_of_the_documentation(self):
+        _, answer = await self.send_as_it_is(PLACE_PATH, "no envelope")
+        self.assertEqual((-1, "ERROR"), (answer["id"], answer["method"]))
+
+    async def test_an_order_that_no_read_shows_is_not_found_with_http_200(self):
+        await self.place("A")
+        self.assertEqual("ACTIVE", (await self.ask(DETAIL, {"client_oid": "A"}))["result"]["status"])
+        self.stand_in.hide_order("A")
+        for client_order_id in ("A", "never placed"):
+            with self.subTest(client_order_id=client_order_id), self.assertRaises(PolledRefusalError) as caught:
+                await self.ask(DETAIL, {"client_oid": client_order_id})
+            self.assertEqual((200, CONSTANTS.CRYPTO_COM_NOT_FOUND_CODE), (caught.exception.status, caught.exception.code))
+        self.assertEqual(["A"], list(self.stand_in.orders))
+
+    async def test_an_order_is_found_by_either_id_and_shows_its_running_total(self):
+        placed = (await self.place("A"))["result"]
+        self.stand_in.fill("A", "0.5", 100)
+        for parameters in ({"client_oid": "A"}, {"order_id": placed["order_id"]}):
+            with self.subTest(parameters=parameters):
+                order = (await self.ask(DETAIL, parameters))["result"]
+                self.assertEqual(("ACTIVE", "0.5"), (order["status"], order["cumulative_quantity"]))
+                self.assertEqual(placed["order_id"], order["order_id"])
+
+    async def test_a_client_order_id_is_taken_once(self):
+        await self.place("A")
+        with self.assertRaises(PolledRefusalError) as caught:
+            await self.place("A", quantity="1")
+        self.assertEqual((400, "204"), (caught.exception.status, caught.exception.code))
+        self.assertEqual(2, self.stand_in.orders["A"].amount)
+
+    async def test_an_order_that_lacks_something_or_has_no_plain_number_is_refused(self):
+        for parameters, expected in (
+            ({"price": "1E-7"}, CryptoComDialect.INVALID_PRICE), ({"quantity": "1E-7"}, CryptoComDialect.INVALID_QUANTITY),
+            ({"side": ""}, CryptoComDialect.MISSING_ARGUMENT),
+        ):
+            with self.subTest(parameters=parameters):
+                await self.assert_answer(expected, PLACE_PATH, self.signed(parameters=parameters))
+        self.assertEqual({}, self.stand_in.orders)
+
+    async def test_a_method_that_is_not_known_here_says_so_until_a_test_gives_its_result(self):
+        with self.assertRaises(PolledRefusalError) as caught:
+            await self.ask(CONSTANTS.USER_BALANCE_METHOD)
+        self.assertEqual((400, "40002"), (caught.exception.status, caught.exception.code))
+        self.dialect.results[CryptoComDialect.BALANCES_PATH] = {"made up": "by this test"}
+        await self.assert_answer(
+            (200, "0"), CryptoComDialect.BALANCES_PATH, self.signed(CONSTANTS.USER_BALANCE_METHOD))
+
+
+class TestWhatDialectAndConnectorShare(unittest.TestCase):
+    def test_the_paths_are_the_ones_of_the_connector(self):
+        for path, method in (
+            (PLACE_PATH, CREATE), (ORDER_PATH, DETAIL), (CryptoComDialect.BALANCES_PATH, CONSTANTS.USER_BALANCE_METHOD),
+            (CryptoComDialect.TICKERS_PATH, CONSTANTS.TICKERS_METHOD),
+        ):
+            with self.subTest(method=method):
+                self.assertEqual(f"https://api.crypto.com{path}", f"{CONSTANTS.REST_URL}/{method}")
+
+    def test_the_connector_knows_the_states_of_the_dialect(self):
+        self.assertEqual(
+            [OrderState.OPEN, OrderState.OPEN, OrderState.FILLED, OrderState.CANCELED],
+            [CONSTANTS.ORDER_STATE[state] for state in (
+                CryptoComDialect.OPEN, CryptoComDialect.PARTIALLY_FILLED, CryptoComDialect.FILLED, CryptoComDialect.CANCELED)])

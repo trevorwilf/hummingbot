@@ -1,0 +1,120 @@
+"""The Exchange of Crypto.com, as docs/crypto_com/common_reference.md describes it. Nobody has called this interface yet.
+
+The address below is the only one in this file. A test looks for others.
+"""
+from hummingbot.core.api_throttler.data_types import RateLimit
+from hummingbot.core.data_type.in_flight_order import OrderState
+
+EXCHANGE_NAME = "crypto_com"
+
+REST_URL = "https://api.crypto.com/exchange/v1"
+
+# The methods. Each of them is also the end of its address and the name of its rate limit.
+CREATE_ORDER_METHOD = "private/create-order"
+CANCEL_ORDER_METHOD = "private/cancel-order"
+ORDER_DETAIL_METHOD = "private/get-order-detail"
+OPEN_ORDERS_METHOD = "private/get-open-orders"
+ORDER_HISTORY_METHOD = "private/get-order-history"
+USER_BALANCE_METHOD = "private/user-balance"
+INSTRUMENTS_METHOD = "public/get-instruments"
+BOOK_METHOD = "public/get-book"
+TICKERS_METHOD = "public/get-tickers"
+# These three are not called. They have no rate limit below, so a request for one of them fails before it is sent.
+FEE_RATE_METHOD = "private/get-fee-rate"
+INSTRUMENT_FEE_RATE_METHOD = "private/get-instrument-fee-rate"
+TRADES_METHOD = "private/get-trades"
+
+# Budgets far below the documented limits, which count per key and method, and per internet address for public methods. They
+# are constants, and each process has its own: one bot per account. What is left has room for the balances of the API.
+RATE_LIMITS = [
+    RateLimit(limit_id=ORDER_DETAIL_METHOD, limit=10, time_interval=1),  # documented: 30 per 100 ms
+    RateLimit(limit_id=CREATE_ORDER_METHOD, limit=5, time_interval=1),  # documented: 15 per 100 ms
+    RateLimit(limit_id=CANCEL_ORDER_METHOD, limit=5, time_interval=1),  # documented: 15 per 100 ms
+    RateLimit(limit_id=OPEN_ORDERS_METHOD, limit=1, time_interval=1),  # documented: 3 per 100 ms
+    RateLimit(limit_id=USER_BALANCE_METHOD, limit=1, time_interval=1),  # documented: 3 per 100 ms
+    RateLimit(limit_id=ORDER_HISTORY_METHOD, limit=1, time_interval=2),  # documented: 1 per second
+    RateLimit(limit_id=INSTRUMENTS_METHOD, limit=10, time_interval=1),  # documented: 100 per second
+    RateLimit(limit_id=BOOK_METHOD, limit=10, time_interval=1),  # documented: 100 per second
+    RateLimit(limit_id=TICKERS_METHOD, limit=10, time_interval=1),  # documented: 100 per second
+]
+
+# An order that is ACTIVE with a `cumulative_quantity` above zero is partly filled. Its state alone does not say so.
+ORDER_STATE = {
+    "PENDING": OrderState.OPEN,
+    "NEW": OrderState.OPEN,
+    "ACTIVE": OrderState.OPEN,
+    "FILLED": OrderState.FILLED,
+    "CANCELED": OrderState.CANCELED,
+    "EXPIRED": OrderState.CANCELED,
+    "REJECTED": OrderState.FAILED,
+}
+
+CRYPTO_COM_SPOT_INST_TYPE = "CCY_PAIR"
+CRYPTO_COM_BOOK_POLL_INTERVAL = 2.0
+CRYPTO_COM_BOOK_DEPTH = 20
+CRYPTO_COM_HISTORY_LIMIT = 100
+CRYPTO_COM_HISTORY_MARGIN = 60
+
+# Codes are compared as texts: the documentation has them as numbers, and a text has to mean the same.
+SUCCESS_CODE = "0"
+CRYPTO_COM_NOT_FOUND_CODE = "40401"
+
+# What the documentation calls the codes that the methods above can answer with. An error text has these words and never the
+# ones of the answer.
+CODE_NAMES = {
+    "202": "ACCOUNT_IS_SUSPENDED",
+    "204": "DUPLICATE_CLORDID",
+    "205": "DUPLICATE_ORDERID",
+    "208": "INSTRUMENT_NOT_TRADABLE",
+    "209": "INVALID_INSTRUMENT",
+    "212": "INVALID_ORDERID",
+    "213": "INVALID_ORDERQTY",
+    "218": "INVALID_ORDTYPE",
+    "219": "INVALID_EXECINST",
+    "220": "INVALID_SIDE",
+    "221": "INVALID_TIF",
+    "223": "NO_CLORDID",
+    "224": "REJ_BY_MATCHING_ENGINE",
+    "306": "INSUFFICIENT_AVAILABLE_BALANCE",
+    "307": "INVALID_ORDSTATUS",
+    "308": "INVALID_PRICE",
+    "309": "MARKET_IS_NOT_OPEN",
+    "312": "ORDER_PRICE_GREATER_THAN_LIMITUPPRICE",
+    "313": "ORDER_PRICE_LESS_THAN_LIMITDOWNPRICE",
+    "314": "EXCEEDS_MAX_ORDER_SIZE",
+    "315": "FAR_AWAY_LIMIT_PRICE",
+    "316": "NO_ACTIVE_ORDER",
+    "318": "EXCEEDS_MAX_ALLOWED_ORDERS",
+    "321": "EXCEEDS_MAX_AVAILABLE_BALANCE",
+    "401": "ACCOUNT_DOES_NOT_EXIST",
+    "406": "ACCOUNT_IS_NOT_ACTIVE",
+    "410": "USER_IS_NOT_ACTIVE",
+    "415": "BELOW_MIN_ORDER_SIZE",
+    "40001": "BAD_REQUEST",
+    "40002": "METHOD_NOT_FOUND",
+    "40003": "INVALID_REQUEST",
+    "40004": "MISSING_OR_INVALID_ARGUMENT",
+    "40005": "INVALID_DATE",
+    "40006": "DUPLICATE_REQUEST",
+    "40101": "UNAUTHORIZED",
+    "40102": "INVALID_NONCE",
+    "40103": "IP_ILLEGAL",
+    "40104": "USER_TIER_INVALID",
+    CRYPTO_COM_NOT_FOUND_CODE: "NOT_FOUND",
+    "40801": "REQUEST_TIMEOUT",
+    "42901": "TOO_MANY_REQUESTS",
+    "43005": "POST_ONLY_REJ",
+    "43012": "SELF_TRADE_PREVENTION",
+    "50001": "ERR_INTERNAL",
+    "120009": "REJECTED",
+    "130008": "NON_APPLICABLE",
+}
+
+# The codes that say that an order was refused, so that none exists: something in the request is wrong, the money or a limit
+# does not allow it, or the sender is not let in. Each other code leaves it open whether the order exists. Left out on purpose:
+# a duplicate id (the order may be there), too many requests, a timeout, an internal error, and what the matching engine or
+# another service says about an order that had already reached it. The documentation has some of these codes under HTTP 500, so
+# the code counts and not the status.
+CRYPTO_COM_PLACE_REFUSAL_CODES = frozenset({
+    "208", "209", "213", "218", "220", "221", "306", "308", "309", "312", "313", "314", "315", "318", "321", "415",
+    "40004", "40101", "40102", "40103", "40104", "43005"})
