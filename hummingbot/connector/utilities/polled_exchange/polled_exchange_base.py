@@ -523,17 +523,35 @@ class PolledExchangeBase(ExchangePyBase):
         """
         What these orders can still take, for the limit that the owner has set. The base class takes the fee of a maker. But
         each order is checked with the fee of a taker, as in its hold, and has to count for as much when it is there. So the
-        fee is the same here. An order that the exchange does not have for certain takes nothing.
+        fee is the same here. An order that has ended, or that the exchange does not have for certain, takes nothing.
 
-        What is filled is not in here. The base class counts it in order_filled_balances, for every exchange without its fee.
+        Not by InFlightOrder.is_done: that is True already if only the last step of a large order is still open.
         """
         balances: Dict[str, Decimal] = {}
         for order_id, order in in_flight_orders.items():
-            if not order.is_done and order_id not in self._refused_orders:
+            if order.current_state not in _FINAL_STATES and order_id not in self._refused_orders:
                 token = self._token_to_hold(order)
-                still_open = self._highest_cost(order, order.amount - order.executed_amount_base)
-                balances[token] = balances.get(token, Decimal(0)) + still_open
+                balances[token] = balances.get(token, Decimal(0)) + self._cost_of_open_part(order)
         return balances
+
+    def _cost_of_open_part(self, order: InFlightOrder) -> Decimal:
+        """
+        What the exchange can still take for the part of the order that is not filled. As long as the order has a hold, at
+        least that part of the hold: the fee can be lower by now than when the order was placed.
+
+        What is filled is not in here. The base class counts it in order_filled_balances, for every exchange without its fee.
+
+        An order can come back from the saved state without a usable price or amount. Then only its hold counts, if it has
+        one: see _restored_hold. With a price below zero it would add to the limit otherwise.
+        """
+        _, held = self._holds.get(order.client_order_id, (None, Decimal(0)))
+        if not _is_positive(order.amount):
+            return held
+        filled = order.executed_amount_base
+        if filled >= order.amount:
+            return Decimal(0)
+        cost = self._highest_cost(order, order.amount - filled) if _is_positive(order.price) else Decimal(0)
+        return max(cost, held - held * filled / order.amount)
 
     def _check_funds(self, order_id: str, hold: Tuple[str, Decimal], not_counted: AbstractSet[str] = frozenset()):
         """
@@ -768,14 +786,15 @@ class PolledExchangeBase(ExchangePyBase):
         Called after each update of an order, so that a hold does not wait for the next status pass. And after each answer
         about the balances: the outcome of another order can have become known while that one was under way.
 
-        Orders that are placed together get one request, after the last answer. After a failed request only the next pass
-        asks again: each update would lead to one more otherwise, and the prices need the same rate limit.
+        It does not wait for the orders whose placing is not answered yet: that can take as long as PLACE_ORDER_TIMEOUT. All
+        holds that can end while a request is under way share the next one, so many orders do not lead to as many requests.
+        After a failed request only the next pass asks again: each update would lead to one more otherwise, and the prices
+        need the same rate limit.
         """
         is_running = self._status_polling_task is not None
         # The task that asks here has its answer already if it is the one that calls this.
         is_asking = self._balance_task not in (None, asyncio.current_task()) and not self._balance_task.done()
-        if (is_running and self._are_balances_good and not is_asking and not self._placing_in_progress
-                and self._orders_whose_hold_can_end):
+        if is_running and self._are_balances_good and not is_asking and self._orders_whose_hold_can_end:
             # The method of the base class: this request is not one of the status pass, so it says nothing about the pass.
             self._balance_task = safe_ensure_future(super()._update_all_balances())
 

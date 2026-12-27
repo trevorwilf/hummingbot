@@ -236,6 +236,94 @@ class TestTheLimitOfTheOwner(HoldsTestCase):
         self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
         self.assertEqual(Decimal(0), self.available)
 
+    async def restart_with(self, saved_order, **changes):
+        """As after a crash, if this order had been saved with these changes, and no other one."""
+        self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR], balance_asset_limit=self.limits)
+        self.start_recorder(self.connector)
+        self.connector.restore_tracking_states({saved_order["client_order_id"]: {**saved_order, **changes}})
+        await self.prepare()
+
+    async def test_an_order_counts_with_its_hold_or_with_the_fee_of_today_whichever_is_more(self):
+        """By a fee of 2 percent a buy order for 1 COIN at 100 USD costs 102 USD, and by one of 1 percent 101."""
+        order_id = (await self.place_with_unknown_outcome()).client_order_id
+        saved = self.saved_orders()[order_id]
+        for held, percent in (("102", "0.01"), ("101", "0.02")):
+            with self.subTest(held=held, percent=percent):
+                self.limits["plain_polled"]["USD"] = Decimal(202)
+                await self.restart_with(saved, polled_hold=["USD", held])
+                self.patch(self.connector, "_get_fee", return_value=AddedToCostTradeFee(percent=Decimal(percent)))
+                self.assertEqual({order_id: ("USD", Decimal(held))}, self.connector._holds)
+                self.assertEqual(Decimal(100), self.available)
+                refused = await self.place()
+                self.assertEqual(OrderState.FAILED, refused.current_state)
+                self.assertEqual([], self.sent_orders(refused.client_order_id))
+                self.assertIn("The limit that is set for USD", self.failed.event_log[-1].error_message)
+                self.limits["plain_polled"]["USD"] = Decimal(204)
+                self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
+
+    async def test_of_a_hold_only_the_part_that_is_not_filled_counts(self):
+        """The order holds 102 USD. The fill has used 50 of the 300 USD, and the rest of the order can take 51."""
+        order_id = (await self.place_with_unknown_outcome()).client_order_id
+        await self.restart_with(self.saved_orders()[order_id], polled_hold=["USD", "102"])
+        self.fill(self.connector.in_flight_orders[order_id], "0.5")
+        self.assertEqual(Decimal(199), self.available)
+        # When the hold has ended, the rest counts with the fee of today, which is 1 percent.
+        await self.update(order_id, OrderState.OPEN, "E-real")
+        await self.connector._update_balances()
+        self.assertEqual({}, self.connector._holds)
+        self.assertEqual(Decimal("199.5"), self.available)
+
+    async def test_a_saved_order_without_a_usable_price_does_not_change_what_is_left(self):
+        """It was never sent. With its price below zero it would add to the limit."""
+        order_id = (await self.place_with_unknown_outcome()).client_order_id
+        saved = self.saved_orders()[order_id]
+        del saved["polled_hold"]
+        for trade_type in ("BUY", "SELL"):
+            for price in ("-100", "0", "NaN"):
+                with self.subTest(trade_type=trade_type, price=price):
+                    await self.restart_with(
+                        saved, trade_type=trade_type, price=price, exchange_order_id=None,
+                        last_state=str(OrderState.PENDING_CREATE.value))
+                    self.assertEqual([order_id], list(self.connector.in_flight_orders))
+                    self.assertEqual({}, self.connector._holds)
+                    self.assertEqual(Decimal(300), self.available)
+                    self.assertEqual(Decimal(1), self.connector.get_available_balance("COIN"))
+                    refused = await self.place(TradeType.BUY, "3")  # 303 USD
+                    self.assertEqual(OrderState.FAILED, refused.current_state)
+                    self.assertEqual([], self.sent_orders(refused.client_order_id))
+                    self.assertIn("The limit that is set for USD", self.failed.event_log[-1].error_message)
+                    self.assertEqual(OrderState.OPEN, (await self.place(TradeType.BUY, "2.9")).current_state)
+                    self.assertEqual(OrderState.OPEN, (await self.place(TradeType.SELL, "1")).current_state)
+
+    async def test_a_saved_hold_counts_even_if_the_price_or_the_amount_cannot_be_used(self):
+        order_id = (await self.place_with_unknown_outcome()).client_order_id
+        saved = self.saved_orders()[order_id]
+        for changes in ({"price": "-100"}, {"price": "NaN"}, {"amount": "0"}):
+            with self.subTest(**changes):
+                await self.restart_with(saved, **changes)
+                self.assertEqual({order_id: ("USD", Decimal(101))}, self.connector._holds)
+                self.assertEqual(Decimal(199), self.available)
+
+    async def test_the_last_step_of_a_large_order_still_counts(self):
+        self.stand_in.dialect.amount_step = "0.00000001"
+        await self.connector._update_trading_rules()
+        self.stand_in.set_balance("COIN", 100, 100)
+        await self.connector._update_balances()
+        self.limits["plain_polled"]["COIN"] = Decimal(21)
+        order = await self.place(TradeType.SELL, "20")
+        self.fill(order, "19.99999999")
+        self.assertEqual((OrderState.OPEN, True), (order.current_state, order.is_done))  # it only seems to be done
+        for has_hold in (True, False):
+            with self.subTest(has_hold=has_hold):
+                self.assertEqual(has_hold, order.client_order_id in self.connector._holds)
+                self.assertEqual(Decimal(1), self.connector.get_available_balance("COIN"))
+                refused = await self.place(TradeType.SELL, "1.00000001")
+                self.assertEqual(OrderState.FAILED, refused.current_state)
+                self.assertEqual([], self.sent_orders(refused.client_order_id))
+                self.assertIn("The limit that is set for COIN", self.failed.event_log[-1].error_message)
+                await self.connector._update_balances()
+        self.assertEqual(OrderState.OPEN, (await self.place(TradeType.SELL, "1")).current_state)
+
     async def test_an_order_that_was_refused_here_uses_nothing_of_the_limit(self):
         """The second one is placed before the end of the first one is reported."""
         refused, placed = self.start_order(TradeType.SELL, "1.5"), self.start_order(TradeType.SELL, "1")
@@ -442,14 +530,36 @@ class TestWhenTheBalancesAreAskedFor(HoldsTestCase):
                 asked += 1
                 self.assertEqual(asked, self.balance_requests())
 
-    async def test_a_hold_that_can_end_while_a_request_is_under_way_leads_to_another_one(self):
+    async def test_an_order_without_an_answer_does_not_hold_up_the_request_for_another_one(self):
+        """The answer to the sell order is still missing when the one to the buy order has long arrived."""
+        asked, send_order, may_arrive = await self.start_with_one_pass(), self.connector._send_order, asyncio.Event()
+
+        async def send(order):
+            exchange_order_id = await send_order(order)
+            if order.trade_type is TradeType.SELL:
+                await may_arrive.wait()
+            return exchange_order_id
+
+        self.patch(self.connector, "_send_order", send)
+        waiting = self.start_order(TradeType.SELL)
+        await self.until(lambda: self.sent_orders(waiting))
+        answered = await self.place(TradeType.BUY)
+        await self.until(lambda: answered.client_order_id not in self.connector._holds, seconds=5)
+        self.assertEqual({waiting}, self.connector._placing_in_progress)
+        self.assertEqual({waiting: ("COIN", Decimal(1))}, self.connector._holds)
+        self.assertEqual(asked + 1, self.balance_requests())
+        may_arrive.set()
+        await self.until(lambda: not self.connector._holds, seconds=5)
+        self.assertEqual(asked + 2, self.balance_requests())
+
+    async def test_holds_that_can_end_while_a_request_is_under_way_lead_to_one_more(self):
         asked, arrivals = await self.start_with_one_pass(), self.hold_the_balances()
         await self.place()
         await self.until(lambda: len(arrivals) == 1)
-        second = await self.place()
+        later = [(await self.place()).client_order_id for _ in range(3)]
         arrivals[0].set()
         await self.until(lambda: len(arrivals) == 2, seconds=5)
-        self.assertEqual([second.client_order_id], list(self.connector._holds))
+        self.assertEqual(later, list(self.connector._holds))
         arrivals[1].set()
         await self.until(lambda: not self.connector._holds, seconds=5)
         self.assertEqual(asked + 2, self.balance_requests())
