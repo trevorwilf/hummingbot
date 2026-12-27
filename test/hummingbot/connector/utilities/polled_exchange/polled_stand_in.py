@@ -75,7 +75,7 @@ class StandInOrder:
     state: str
     filled_base: Decimal = Decimal(0)
     filled_quote: Decimal = Decimal(0)
-    fee: Optional[Decimal] = None  # not known until a fill has one
+    fee: Optional[Decimal] = None  # of all fills together, not known if one of them came without
     is_ended: bool = False
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
@@ -173,15 +173,16 @@ class PolledStandIn:
         self.balances[token] = (Decimal(str(total)), Decimal(str(available)))
 
     def fill(self, client_order_id: str, base_amount, price, fee=None):
+        """Without a fee the fee of this fill is not known. Then the one of the whole order is not known either, for good."""
         base_amount, price = Decimal(str(base_amount)), Decimal(str(price))
         with self._lock:
             order = self.orders[client_order_id]
             if order.is_ended or order.filled_base + base_amount > order.amount:
                 raise ValueError("The order has ended, or has not that much left.")
+            fee_before = order.fee if order.filled_base else Decimal(0)
+            order.fee = None if fee is None or fee_before is None else fee_before + Decimal(str(fee))
             order.filled_base += base_amount
             order.filled_quote += base_amount * price
-            if fee is not None:
-                order.fee = (order.fee or Decimal(0)) + Decimal(str(fee))
             order.is_ended = order.filled_base == order.amount
             order.state = self.dialect.FILLED if order.is_ended else self.dialect.PARTIALLY_FILLED
             order.updated_at = time.time()

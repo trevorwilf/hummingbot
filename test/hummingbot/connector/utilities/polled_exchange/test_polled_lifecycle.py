@@ -139,6 +139,40 @@ class TestStartAndStop(PlainExchangeTestCase):
         await self.start_until_ready()
         self.assertEqual(Decimal(6), self.connector.get_price(self.OTHER_PAIR, True))
 
+    async def add_a_pair_twice_at_once(self):
+        """The first request for its prices gets no answer. A second one would get one before the first has timed out."""
+        self.patch(CONSTANTS, "QUOTE_REQUEST_TIMEOUT", 0.5)
+        self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 60)
+        self.connector = self.new_connector([self.PAIR])
+        before = asyncio.all_tasks()
+        await self.start_until_ready()
+        self.stand_in.drop_next_request(PlainDialect.QUOTES_PATH)
+        first = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        await self.until(lambda: not self.stand_in._faults)
+        second = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        await asyncio.sleep(0.1)
+        return before, first, second
+
+    async def test_adding_a_pair_twice_at_once_leaves_no_task_after_a_stop(self):
+        before, first, second = await self.add_a_pair_twice_at_once()
+        self.assertEqual([True, True], await asyncio.gather(first, second))
+        self.assertIn(self.OTHER_PAIR, self.connector.order_books)
+        self.assertEqual(
+            1, sum(request.parameters.get("pairs") == self.OTHER_PAIR for request in self.stand_in.requests))
+        self.assertEqual({}, self.connector._pairs_being_added)
+        self.assertFalse(await self.connector.add_trading_pair(self.OTHER_PAIR))  # it is there already
+        await self.connector.stop_network()
+        await self.until(lambda: not asyncio.all_tasks() - before, seconds=5)
+
+    async def test_who_gives_up_adding_a_pair_does_not_end_it_for_another_one(self):
+        before, first, second = await self.add_a_pair_twice_at_once()
+        first.cancel()
+        self.assertTrue(await second)
+        self.assertTrue(first.cancelled())
+        self.assertIn(self.OTHER_PAIR, self.connector.order_books)
+        await self.connector.stop_network()
+        await self.until(lambda: not asyncio.all_tasks() - before, seconds=5)
+
     async def test_a_pair_can_be_added_before_the_network_starts(self):
         self.connector = self.new_connector([self.PAIR])
         adding = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))

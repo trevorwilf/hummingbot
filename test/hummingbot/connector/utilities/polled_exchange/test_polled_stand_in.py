@@ -173,12 +173,26 @@ class TestOrders(StandInTestCase):
         self.stand_in.fill("A", "0.5", 100)
         answer = await self.order("A")
         self.assertEqual(("partially_filled", "0.5", None), (answer["state"], answer["filled_amount"], answer["fee"]))
-        self.stand_in.fill("A", "1.5", 96, fee="0.3")
+        self.stand_in.fill("A", "1.5", 96)
         answer = await self.order("A")
-        self.assertEqual(("filled", "0.3"), (answer["state"], answer["fee"]))
+        self.assertEqual("filled", answer["state"])
         self.assertEqual((Decimal(2), Decimal(97)), (Decimal(answer["filled_amount"]), Decimal(answer["average_price"])))
         with self.assertRaises(ValueError):
             self.stand_in.fill("A", "0.1", 96)
+
+    async def test_the_fee_is_the_sum_of_all_fills_or_not_known(self):
+        for client_order_id, fees, expected in (
+            ("A", ("0.1", "0.3"), ("0.1", "0.4")), ("B", (0, "0.3"), ("0", "0.3")),
+            ("C", (None, "0.3"), (None, None)), ("D", ("0.1", None), ("0.1", None)),
+            ("E", ("0.1", None, "0.3"), ("0.1", None, None)),
+        ):
+            with self.subTest(fees=fees):
+                await self.place(client_order_id)
+                shown = []
+                for fee in fees:
+                    self.stand_in.fill(client_order_id, "0.5", 100, fee=fee)
+                    shown.append((await self.order(client_order_id))["fee"])
+                self.assertEqual(expected, tuple(shown))
 
     async def test_an_order_can_end_by_itself_and_keeps_its_fills(self):
         await self.place("A")

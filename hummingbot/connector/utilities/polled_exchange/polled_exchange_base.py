@@ -4,7 +4,7 @@ import time
 import uuid
 from abc import abstractmethod
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
 
@@ -16,11 +16,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAuthError,
     PolledRefusalError,
 )
-from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
-    PolledBook,
-    PolledQuote,
-    empty_order_book,
-)
+from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledBook, PolledQuote
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.utils.async_utils import safe_ensure_future
 
@@ -43,7 +39,8 @@ class PolledExchangeBase(ExchangePyBase):
         self._last_quotes: Dict[str, PolledQuote] = {}
         self._has_read_balances = False
         self._is_account_refused = False
-        self._pairs_being_added: Set[asyncio.Task] = set()
+        self._has_read_rules = False
+        self._pairs_being_added: Dict[str, asyncio.Task] = {}
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     # === What each exchange fills in ===
@@ -83,28 +80,44 @@ class PolledExchangeBase(ExchangePyBase):
             self._trading_rules_polling_task = safe_ensure_future(self._trading_rules_polling_loop())
 
     async def stop_network(self):
-        for adding in self._pairs_being_added:
+        for adding in self._pairs_being_added.values():
             adding.cancel()
         await super().stop_network()
-        # From now on nothing looks at the age of the prices.
-        for order_book in self.order_books.values():
-            empty_order_book(order_book)
+        self._orderbook_ds.stop_and_empty_books()
 
     async def add_trading_pair(self, trading_pair: str) -> bool:
         """
         False too if the network stops while the first prices are awaited. The tracker would otherwise start a task for the
         pair after the stop, which nothing ends. After the next start the pair gets its book together with the others.
+
+        Whoever asks for a pair that is just being added waits for the same task and gets the same answer. Two of them would
+        each start a task for the pair, and only the later one could be ended again. So the task also goes on if one of those
+        who wait for it is cancelled.
         """
-        if trading_pair not in self.order_books:
+        while trading_pair not in self.order_books and not self.order_book_tracker.ready:
             await self.order_book_tracker.wait_ready()
-        adding = asyncio.ensure_future(super().add_trading_pair(trading_pair))
-        self._pairs_being_added.add(adding)
-        try:
-            await asyncio.wait({adding})
-        finally:
-            adding.cancel()  # does something only if this call itself is cancelled
-            self._pairs_being_added.discard(adding)
+        adding = self._pairs_being_added.get(trading_pair)
+        if adding is None:
+            adding = asyncio.ensure_future(super().add_trading_pair(trading_pair))
+            self._pairs_being_added[trading_pair] = adding
+            adding.add_done_callback(lambda _: self._pairs_being_added.pop(trading_pair, None))
+        await asyncio.wait({adding})
         return not adding.cancelled() and adding.result()
+
+    async def _update_trading_rules(self):
+        try:
+            await super()._update_trading_rules()
+            self._has_read_rules = True
+        finally:
+            # A pair can have lost its rule or got it back. Its price goes or comes in the same step.
+            self._orderbook_ds.update_books()
+
+    def _lacks_trading_rule(self, trading_pair: str) -> bool:
+        """
+        True if the exchange gave its trading rules and none for this pair. Its order book is empty then: get_price rounds
+        each price to the price step of the pair, and fails without the rule.
+        """
+        return self._has_read_rules and trading_pair not in self._trading_rules
 
     # === No stream, no time of the exchange ===
 
@@ -179,30 +192,20 @@ class PolledExchangeBase(ExchangePyBase):
         """Asks once. What comes too late, is not good or is already too old does not replace the last good quote."""
         asked_at, clock = time.monotonic(), self._time()
         books = await asyncio.wait_for(self._request_quotes(trading_pairs), timeout=CONSTANTS.QUOTE_REQUEST_TIMEOUT)
+        took = time.monotonic() - asked_at
         for trading_pair in trading_pairs:
             book = books.get(trading_pair)
             if book is None or not book.is_good:
                 continue
-            last_quote = self._last_quotes.get(trading_pair)
-            if last_quote is not None and asked_at < last_quote.asked_at:
-                continue
-            age = 0.0 if book.exchange_time is None else max(0.0, clock - book.exchange_time)
-            last_time = None if last_quote is None else last_quote.book.exchange_time
-            if book.exchange_time is not None and last_time is not None:
-                # A quote that is too old itself does not count here: one wrong time would keep all later prices away.
-                if book.exchange_time < last_time and not last_quote.is_old:
-                    continue
-                if book.exchange_time == last_time:
-                    # The same prices once more. A clock that was set back does not make them younger.
-                    age = max(age, last_quote.age_at(asked_at))
-            quote = PolledQuote(book=book, asked_at=asked_at, age_when_asked=age, update_id=int(clock * 1e3))
-            if not quote.is_old:
+            quote = PolledQuote.of_answer(book, self._last_quotes.get(trading_pair), asked_at, took, clock)
+            if quote is not None and not quote.is_old:
                 self._last_quotes[trading_pair] = quote
 
     async def _get_last_traded_price(self, trading_pair: str) -> float:
         quote = self._last_good_quote(trading_pair)
         if quote is None or quote.is_old:
             await self._update_quotes([trading_pair])
+            self._orderbook_ds.update_books()  # the book must not go on showing the quote that was too old
             quote = self._last_good_quote(trading_pair)
         if quote is None or quote.is_old:
             raise PolledAnswerIncompleteError(f"The exchange gave no good price for {trading_pair}.")
