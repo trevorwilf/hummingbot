@@ -31,7 +31,26 @@ from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTr
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.core.web_assistant.auth import AuthBase
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTResponse
+from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessorBase
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
+
+KEY_REFUSED_STATUSES = (401, 403)  # the key or the signature
+
+
+class RefusedReads(RESTPostProcessorBase):
+    """
+    Ends a read whose key or signature was refused as soon as the status is there. The text of the error comes after that. If
+    it is late, the read would be given up while it waits, and look like one that got no answer at all.
+
+    Only for reads: they need nothing but the status. What the refusal of an order proves depends on its text.
+    """
+
+    async def post_process(self, response: RESTResponse) -> RESTResponse:
+        if response.method is not RESTMethod.GET or response.status not in KEY_REFUSED_STATUSES:
+            return response
+        response._aiohttp_response.close()  # if the text is still missing, no other request may get this connection
+        raise PolledRefusalError(response.status, "", web_utils.ERROR_STATUS_TEXTS[response.status])
 
 
 class RobinhoodExchange(PolledExchangeBase):
@@ -71,6 +90,7 @@ class RobinhoodExchange(PolledExchangeBase):
         self._account_number: Optional[str] = None
         self._balances_asked_at = -math.inf  # the last time with a good answer, by time.monotonic()
         self._balances_lock = asyncio.Lock()
+        self._network_stops = 0  # how many there were. Each start begins with one.
         # Those that refused the key or the signature, and could not be read since. Each with the number of its last refusal.
         self._refused_paths: Dict[str, int] = {}
         self._refusals = 0  # how many there were
@@ -135,7 +155,9 @@ class RobinhoodExchange(PolledExchangeBase):
         return False
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
-        return web_utils.build_api_factory(throttler=self._throttler, auth=self._auth)
+        factory = web_utils.build_api_factory(throttler=self._throttler, auth=self._auth)
+        factory._rest_post_processors.insert(0, RefusedReads())  # before the one that waits for the text of an error
+        return factory
 
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
         return RobinhoodAPIOrderBookDataSource(trading_pairs=self._trading_pairs, connector=self)
@@ -159,8 +181,12 @@ class RobinhoodExchange(PolledExchangeBase):
             self._status_polling_task = safe_ensure_future(self._read_the_account_once())
 
     async def stop_network(self):
-        """What the account was like before says nothing about the next start. So that has to look at it again."""
+        """
+        What the account was like before says nothing about the next start. So that has to look at it again. The count is for a
+        read that is under way now: see _update_balances.
+        """
         await super().stop_network()
+        self._network_stops += 1
         self._has_read_balances = False
         self._balances_asked_at = -math.inf
 
@@ -200,7 +226,7 @@ class RobinhoodExchange(PolledExchangeBase):
         try:
             return await self._api_get(path_url=path_url + query, limit_id=path_url, is_auth_required=True)
         except PolledRefusalError as error:
-            if error.status not in (401, 403):
+            if error.status not in KEY_REFUSED_STATUSES:
                 raise
             self._refusals += 1
             self._refused_paths[path_url] = self._refusals
@@ -372,11 +398,18 @@ class RobinhoodExchange(PolledExchangeBase):
         """
         One read at a time, because others than the poll can ask too. Of two reads the earlier one could be over last. Then its
         older balances would count, and so would an account that the later one has found to be refused.
+
+        A stop of the network does not end the read of such another one. If it is over only after that, its balances are taken,
+        but it does not count for the next start: that has to look at the account itself, and at its first poll.
         """
         async with self._balances_lock:
-            asked_at = time.monotonic()
+            asked_at, stops = time.monotonic(), self._network_stops
             await super()._update_balances()
-            self._balances_asked_at = asked_at
+            # Nothing is awaited between the good answer and this, so nobody sees the connector ready in between.
+            if self._network_stops == stops:
+                self._balances_asked_at = asked_at
+            else:
+                self._has_read_balances = False
 
     async def _request_account(self) -> Dict[str, Any]:
         """

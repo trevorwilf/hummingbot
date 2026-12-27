@@ -1,6 +1,7 @@
 """How the connector starts, which account it takes, the trading rules and the balances."""
 
 import asyncio
+import itertools
 import json
 import math
 import re
@@ -22,6 +23,7 @@ from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, DeductedFromReturnsTradeFee, TradeFeeSchema
 from hummingbot.core.event.events import MarketOrderFailureEvent
 from hummingbot.core.network_iterator import NetworkStatus
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.logger.logger import HummingbotLogger
 
 SECOND_ACCOUNT = "FAKE-ACCOUNT-second"
@@ -250,7 +252,10 @@ class TestStart(RobinhoodExchangeTestCase):
                 self.assertTrue(self.connector.ready)
 
     async def test_a_read_does_not_undo_a_refusal_that_came_while_it_was_under_way(self):
-        """What was answered before the key was refused does not show that the key is good again."""
+        """
+        What was answered before the key was refused does not show that the key is good again. That also goes for a read that
+        would give the readiness back after an earlier refusal of the same path: it makes up for that one only.
+        """
         self.patch(RobinhoodExchange, "QUOTE_POLL_INTERVAL", 60)  # no poll in between
         await self.start_until_ready()
         await self.until(lambda: self.connector._last_good_quote("BTC-USD") is not None)
@@ -259,15 +264,17 @@ class TestStart(RobinhoodExchangeTestCase):
             await self.connector._update_quotes(["BTC-USD", "ETH-USD"])
 
         signed_get = self.connector._signed_get
-        for path, read, refused_path, refused_request in (
+        cases = (
             # The accounts are read already, and the holdings are still awaited, when the network check is refused.
             (CONSTANTS.HOLDINGS_PATH_URL, self.connector._update_balances,
              CONSTANTS.ACCOUNTS_PATH_URL, self.connector._make_network_check_request),
             (CONSTANTS.TRADING_PAIRS_PATH_URL, self.connector._update_trading_rules,
              CONSTANTS.TRADING_PAIRS_PATH_URL, self.connector._make_trading_pairs_request),
             (CONSTANTS.BEST_BID_ASK_PATH_URL, ask_for_quotes, CONSTANTS.BEST_BID_ASK_PATH_URL, ask_for_quotes),
-        ):
-            with self.subTest(path):
+        )
+        for (path, read, refused_path, refused_request), is_refused_before in itertools.product(cases, (False, True)):
+            with self.subTest(path=path, is_refused_before=is_refused_before):
+                self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                 refusals = []
 
                 async def refused_meanwhile(path_url, query=""):
@@ -280,12 +287,102 @@ class TestStart(RobinhoodExchangeTestCase):
                     return answer
 
                 self.assertTrue(self.connector.ready)
+                if is_refused_before:
+                    self.stand_in.refuse_next(refused_path, 401, "client_error")
+                    with self.assertRaises(PolledAuthError):
+                        await refused_request()
+                    self.assertEqual({"account_balance"}, self.not_ready())
                 with patch.object(self.connector, "_signed_get", refused_meanwhile):
                     await read()
                 self.assertEqual([refused_path], refusals)
                 self.assertEqual({"account_balance"}, self.not_ready())
                 await read()
                 self.assertTrue(self.connector.ready)
+
+    async def test_a_refusal_counts_as_soon_as_its_status_is_there(self):
+        """The text of the error can be late. A read that is given up while it waits for that would not tell of the refusal."""
+        self.patch(RobinhoodExchange, "QUOTE_POLL_INTERVAL", 60)  # no poll in between
+        await self.start_until_ready()
+        await self.until(lambda: self.connector._last_good_quote("BTC-USD") is not None)
+        handle, has_stopped, refused = self.stand_in._handle, self.stand_in._has_stopped, []
+
+        def refuse_without_the_text(handler):
+            """Only the status and the headers. The connection stays open, as if the rest were on its way."""
+            self.stand_in._handle = handle
+            refused.append(handler.path.partition("?")[0])
+            handler.send_response(status)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", "100")
+            handler.end_headers()
+            has_stopped.wait()
+
+        async def ask_for_quotes():
+            await self.connector._update_quotes(["BTC-USD", "ETH-USD"])
+
+        ask_for_rules, update_balances = self.connector._update_trading_rules, self.connector._update_balances
+        for path, request, recover in (
+            (CONSTANTS.BEST_BID_ASK_PATH_URL, ask_for_quotes, ask_for_quotes),
+            (CONSTANTS.TRADING_PAIRS_PATH_URL, ask_for_rules, ask_for_rules),
+            (CONSTANTS.ACCOUNTS_PATH_URL, update_balances, update_balances),
+            (CONSTANTS.ACCOUNTS_PATH_URL, self.connector._make_network_check_request, update_balances),
+        ):
+            for status in (401, 403):
+                with self.subTest(path=path, status=status):
+                    self.assertTrue(self.connector.ready)
+                    self.stand_in._handle = refuse_without_the_text
+                    with self.assertRaises(PolledAuthError) as caught:
+                        await asyncio.wait_for(request(), timeout=3)  # less than each of the real limits
+                    self.assertEqual(path, refused[-1])
+                    self.assertIn(f"HTTP {status}", str(caught.exception))
+                    self.assertEqual({"account_balance"}, self.not_ready())
+                    await recover()
+                    self.assertTrue(self.connector.ready)
+        self.assertEqual(8, len(refused))
+
+    async def test_the_text_of_an_error_is_still_read_where_it_is_needed(self):
+        """What the refusal of an order proves depends on it, and so does what is no refusal of the key."""
+        assistant = await self.connector._web_assistants_factory.get_rest_assistant()
+        for method, status in ((RESTMethod.POST, 401), (RESTMethod.POST, 403), (RESTMethod.GET, 404)):
+            with self.subTest(method=method, status=status):
+                self.stand_in.refuse_next(CONSTANTS.ORDERS_PATH_URL, status, "client_error")
+                with self.assertRaises(PolledRefusalError) as caught:
+                    await assistant.execute_request(
+                        url=f"{CONSTANTS.REST_URL}{CONSTANTS.ORDERS_PATH_URL}", throttler_limit_id=CONSTANTS.ACCOUNT_POOL,
+                        method=method)
+                self.assertEqual((status, "client_error"), (caught.exception.status, caught.exception.code))
+
+    async def test_a_read_from_before_a_restart_does_not_make_the_next_start_ready(self):
+        """Others than the poll ask for the balances too, and no stop ends their read. The account can be refused by now."""
+        await self.start_until_ready()
+        request_all_rows, may_go_on, answered = self.connector._request_all_rows, asyncio.Event(), []
+
+        async def slow_request(path_url, **parameters):
+            rows = await request_all_rows(path_url, **parameters)
+            answered.append(path_url)
+            if path_url == CONSTANTS.HOLDINGS_PATH_URL:
+                await may_go_on.wait()
+            return rows
+
+        def reads_of_the_account():
+            return len(self.stand_in.requests_for(CONSTANTS.ACCOUNTS_PATH_URL))
+
+        with patch.object(self.connector, "_request_all_rows", slow_request):
+            read = asyncio.ensure_future(self.connector._update_balances())
+            await self.until(lambda: CONSTANTS.HOLDINGS_PATH_URL in answered)
+            self.dialect.account_changes = [{"is_api_tradable": False}]
+            await self.connector.stop_network()
+            await self.connector.start_network()
+            may_go_on.set()
+            await read
+        self.assertIn("user_stream_initialized", self.not_ready())
+        # The first poll looks at the account, although the balances are young.
+        asked = reads_of_the_account()
+        await self.one_status_pass()
+        self.assertEqual(asked + 1, reads_of_the_account())
+        await self.until(lambda: self.not_ready() == {"account_balance", "user_stream_initialized"})
+        self.dialect.account_changes = [{}]
+        await self.one_status_pass()
+        await self.until(lambda: self.connector.ready)
 
     async def test_two_reads_of_the_balances_do_not_overlap(self):
         """The first one could be over last, and would then call an account good that the second one has found to be refused."""
