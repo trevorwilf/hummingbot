@@ -36,7 +36,7 @@ class WebullAuth(AuthBase):
 
         if request.params:
             # The query is signed, so it is written here and not by aiohttp.
-            request.url = f"{request.url}?{urlencode(request.params)}"
+            request.url += ("&" if "?" in request.url else "?") + urlencode(request.params)
             request.params = None
         if request.data:
             # The exchange checks the signature over the bytes that it gets. So the text without spaces is the one that is sent.
@@ -53,13 +53,23 @@ class WebullAuth(AuthBase):
         # aiohttp writes the header Host, from the same URL.
         host = url.hostname if url.port in (None, 443) else f"{url.hostname}:{url.port}"
         query = parse_qsl(url.query, keep_blank_values=True)
-        headers["x-signature"] = self._signature(url.path, [*query, *headers.items(), ("host", host)], request.data)
+        signed_headers = {**headers, "host": host}
+        if any(name in signed_headers for name, _ in query):
+            # The guide does not say in which order the two values are signed.
+            raise ValueError("A parameter of the query has the name of a signed header.")
+        headers["x-signature"] = self._signature(url.path, [*query, *signed_headers.items()], request.data)
         # These two are not signed.
         headers["x-version"] = "v3"
         if self._access_token:
             headers["x-access-token"] = self._access_token
-        request.headers = {**(request.headers or {}), **headers}
+        # Of the headers that the request already had only this one is sent: no secret, no old token and no other host.
+        content_type = {name: value for name, value in (request.headers or {}).items() if name.lower() == "content-type"}
+        request.headers = {**content_type, **headers}
         return request
+
+    def has_secret(self, text: str) -> bool:
+        """Whether the key, the secret or the token is in the text, in small or in capital letters."""
+        return any(value and value.upper() in text.upper() for value in (self._app_key, self._app_secret, self._access_token))
 
     async def ws_authenticate(self, request: WSRequest) -> WSRequest:
         raise NotImplementedError("Webull is only asked. The connector opens no stream.")

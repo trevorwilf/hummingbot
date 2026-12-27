@@ -68,8 +68,8 @@ class WebullDialect:
 
     def is_signed(self, request: StandInRequest) -> bool:
         """
-        A nonce that comes twice is not refused here: aiohttp repeats a GET whose connection breaks, with the same headers, and
-        nobody knows what Webull says to that.
+        A nonce that comes twice is not refused here: nobody knows what Webull says to that. A test that needs to know whether a
+        request was repeated looks at the requests that came.
         """
         headers = request.headers
         if "x-app-secret" in headers or any(self.app_secret in value for value in headers.values()):
@@ -87,7 +87,10 @@ class WebullDialect:
         )
 
     def expected_signature(self, request: StandInRequest) -> str:
-        """Over the bytes that came. Written from docs/webull/authentication_signature.md, not from the signer."""
+        """
+        Over the bytes that came. Written from docs/webull/authentication_signature.md, not from the signer. The guide does not
+        say how a header and a parameter of the query with the same name are joined. The connector sends no such request.
+        """
         fields = [(name, request.headers.get(name, "")) for name in self.SIGNED_HEADERS]
         fields += parse_qsl(request.query, keep_blank_values=True)
         merged = [

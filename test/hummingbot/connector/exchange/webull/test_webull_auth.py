@@ -119,6 +119,20 @@ class TestOnTheWire(WebullStandInTestCase):
         self.assertEqual(200, (await self.send(request))[0])
         self.assertTrue(self.stand_in.requests[0].query.endswith("&name=1&name=2"))
 
+    async def test_parameters_are_added_to_a_query_that_the_address_already_has(self):
+        path = f"{ORDER}?{urlencode({'account_id': self.dialect.account_id})}"
+        answer = await self.ask(path, params={"client_order_id": "A", "note": "a&b=c?d"})
+        self.assertEqual("A", answer["client_order_id"])
+        self.assertEqual({**self.ids, "note": "a&b=c?d"}, self.stand_in.requests[0].parameters)
+
+    async def test_a_query_parameter_with_the_name_of_a_signed_header_is_not_sent(self):
+        for name in self.dialect.SIGNED_HEADERS:
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError) as caught:
+                    await self.ask(ORDER, params={**self.ids, name: "FAKE-value"})
+                self.assertNotIn("FAKE-value", str(caught.exception))
+        self.assertEqual([], self.stand_in.requests)
+
     async def test_only_the_headers_of_the_guide_are_sent_and_the_secret_nowhere(self):
         await self.ask(ORDER, params=self.ids)
         await self.ask(CANCEL, data=self.ids)
@@ -129,6 +143,25 @@ class TestOnTheWire(WebullStandInTestCase):
             everything = f"{request.headers.items()} {request.target} {request.body}"
             self.assertIn(self.dialect.app_key, everything)
             self.assertNotIn(self.dialect.app_secret, everything)
+
+    async def test_a_header_that_the_request_brings_along_is_not_sent(self):
+        """All of them are there before the request is signed, as if a caller had given them."""
+        brought = {
+            "x-app-secret": self.dialect.app_secret, "X-Access-Token": "FAKE-TOKEN-old", "Host": "another.invalid",
+            "X-Signature": "FAKE-signature", "x-note": "FAKE-note"}
+        with_token = WebullAuth(self.dialect.app_key, self.dialect.app_secret, "FAKE-TOKEN-1")
+        await self.ask(ORDER, params=self.ids, headers=brought)
+        await self.ask(CANCEL, data=self.ids, headers=brought)
+        await self.ask(ORDER, params=self.ids, headers=brought, auth=with_token)
+        tokens = [request.headers.get_all("x-access-token") for request in self.stand_in.requests]
+        self.assertEqual([None, None, ["FAKE-TOKEN-1"]], tokens)
+        for request in self.stand_in.requests:
+            names = [name.lower() for name in request.headers.keys()]
+            self.assertEqual(HEADERS_OF_THE_GUIDE, set(names) - HEADERS_OF_THE_WEB_LAYER - {"x-access-token"})
+            self.assertEqual(len(names), len(set(names)))
+            self.assertEqual(self.stand_in.base_url, "http://" + request.headers["Host"])
+            for value in brought.values():
+                self.assertNotIn(value, str(request.headers.items()))
 
     async def test_with_an_empty_token_no_token_header_is_sent(self):
         key, secret = self.dialect.app_key, self.dialect.app_secret
@@ -177,7 +210,7 @@ class TestThePartsOfASignature(WebullStandInTestCase):
         nonces = {(await self.signed(ORDER, params=self.ids)).headers["x-signature-nonce"] for _ in range(20)}
         self.assertEqual(20, len(nonces))
 
-    async def test_headers_that_the_request_already_had_stay(self):
+    async def test_the_content_type_that_the_request_already_had_stays(self):
         request = await self.signed(CANCEL, data=self.ids)
         self.assertEqual("application/json", request.headers["Content-Type"])
         self.assertEqual({"Content-Type"} | HEADERS_OF_THE_GUIDE, set(request.headers))

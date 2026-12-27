@@ -1,10 +1,12 @@
 """The address, the paths and the budgets of Webull, and what becomes of an answer that is an error."""
 
 import asyncio
+import copy
 import json
 import logging
 import re
 import unittest
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from test.hummingbot.connector.exchange.webull.test_webull_dialect import WebullStandInTestCase
 from test.hummingbot.connector.exchange.webull.webull_dialect import WebullDialect
@@ -15,6 +17,7 @@ import aiohttp
 from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS, webull_web_utils as web_utils
 from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledRefusalError
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 
 ORDER, CANCEL = WebullDialect.ORDER_PATH, WebullDialect.CANCEL_PATH
 OWN_TEXT = "The exchange answered with an error."
@@ -77,9 +80,94 @@ class TestTheConstants(unittest.TestCase):
 
     def test_the_exchange_counts_each_path_for_itself(self):
         self.assertEqual([[]] * 10, [limit.linked_limits for limit in CONSTANTS.RATE_LIMITS])
+        self.assertEqual([1] * 10, [limit.weight for limit in CONSTANTS.RATE_LIMITS])
         throttler = web_utils.build_api_factory().throttler
         for path in WebullDialect.PATHS:
             self.assertEqual(path, throttler.get_related_limits(path)[0].limit_id)
+
+
+class TestTheBudgets(WebullStandInTestCase):
+    """With the throttler that the connector gets. The other tests ask without waiting."""
+
+    async def test_each_budget_is_used_up_after_its_number_of_requests_and_leaves_the_others(self):
+        throttler = web_utils.build_api_factory().throttler
+        # The one for cancels comes last: nothing that was asked for before may have used any of it.
+        for limit in sorted(CONSTANTS.RATE_LIMITS, key=lambda limit: limit.limit_id == CANCEL):
+            with self.subTest(path=limit.limit_id):
+                for _ in range(limit.limit):
+                    self.assertTrue(throttler.execute_task(limit.limit_id).within_capacity())
+                    async with throttler.execute_task(limit.limit_id):
+                        pass
+                self.assertFalse(throttler.execute_task(limit.limit_id).within_capacity())
+
+    async def test_a_read_waits_for_its_budget_and_a_cancel_does_not_wait_for_the_read(self):
+        limits = copy.deepcopy(CONSTANTS.RATE_LIMITS)
+        for limit in limits:
+            limit.time_interval /= 2  # one second for a read
+        self.patch(CONSTANTS, "RATE_LIMITS", limits)
+        factory = web_utils.build_api_factory(auth=self.auth)
+
+        async def ask(path: str, method: RESTMethod, **sent):
+            assistant = await factory.get_rest_assistant()
+            return await assistant.execute_request(
+                url=web_utils.private_rest_url(path), throttler_limit_id=path, method=method, is_auth_required=True, **sent)
+
+        self.stand_in.lose_next_answer(ORDER, is_closed=True)
+        with self.assertRaises(aiohttp.ClientError):
+            await ask(ORDER, RESTMethod.GET, params=self.ids)  # it counts, although no answer came
+        waiting = asyncio.create_task(ask(ORDER, RESTMethod.GET, params=self.ids))
+        await ask(CANCEL, RESTMethod.POST, data=self.ids)
+        self.assertFalse(waiting.done())
+        self.assertEqual("A", (await waiting)["client_order_id"])
+        self.assertEqual([ORDER, CANCEL, ORDER], [request.path for request in self.stand_in.requests])
+        self.assertGreater(self.stand_in.moments[2] - self.stand_in.moments[0], 0.5)
+
+
+class TestEachRequestIsSentOnce(WebullStandInTestCase):
+    """aiohttp sends some requests again by itself. Each test shows at its end that it does so without the connector."""
+
+    async def test_a_redirect_is_an_error_and_is_not_followed(self):
+        address, end_headers = self.stand_in.base_url + CANCEL, BaseHTTPRequestHandler.end_headers
+
+        def end_headers_with_an_address(handler: BaseHTTPRequestHandler):
+            handler.send_header("Location", address)
+            end_headers(handler)
+
+        self.patch(BaseHTTPRequestHandler, "end_headers", end_headers_with_an_address)
+        for status in (301, 302, 303, 307, 308):
+            for path, sent in (
+                (CANCEL, {"data": self.ids}), (WebullDialect.PLACE_PATH, {"data": self.ids}), (ORDER, {"params": self.ids}),
+            ):
+                with self.subTest(status=status, path=path):
+                    self.stand_in.requests.clear()
+                    self.stand_in.refuse_next(path, status, "MOVED")
+                    error = await self.refused(path, **sent)
+                    self.assertEqual((status, "MOVED"), (error.status, error.code))
+                    self.assertEqual([path], [request.path for request in self.stand_in.requests])
+        self.assertEqual("SUBMITTED", self.stand_in.orders["A"].state)
+
+        self.stand_in.requests.clear()
+        self.stand_in.refuse_next(CANCEL, 307, "MOVED")
+        self.assertEqual(200, (await self.send(await self.signed(CANCEL, data=self.ids)))[0])
+        self.assertEqual(["POST", "POST"], [request.method for request in self.stand_in.requests])
+        self.assertEqual("CANCELLED", self.stand_in.orders["A"].state)
+
+    async def test_a_request_whose_connection_breaks_is_not_repeated(self):
+        for path, sent in ((ORDER, {"params": self.ids}), (CANCEL, {"data": self.ids})):
+            for make_fault in (self.stand_in.drop_next_request, self.stand_in.lose_next_answer):
+                with self.subTest(path=path, fault=make_fault.__name__):
+                    self.stand_in.requests.clear()
+                    make_fault(path, is_closed=True)
+                    with self.assertRaises(aiohttp.ClientError):
+                        await self.ask(path, **sent)
+                    self.assertEqual([path], [request.path for request in self.stand_in.requests])
+        self.assertEqual("A", (await self.ask(ORDER, params=self.ids))["client_order_id"])  # the next request goes on
+
+        self.stand_in.requests.clear()
+        self.stand_in.lose_next_answer(ORDER, is_closed=True)
+        self.assertEqual(200, (await self.send(await self.signed(ORDER, params=self.ids)))[0])
+        nonces = [request.headers["x-signature-nonce"] for request in self.stand_in.requests]
+        self.assertEqual((2, 1), (len(nonces), len(set(nonces))))
 
 
 class Answer:
@@ -139,11 +227,24 @@ class TestErrorAnswers(WebullStandInTestCase):
         for status in (400, 404, 500):
             self.assertEqual(OWN_TEXT, (await self.error_of(Answer(status, body))).message)
 
+    async def test_an_answer_with_a_field_that_comes_twice_is_not_that_answer(self):
+        """The last one of the two would count. Each of these would then say that the order is not present."""
+        for body in (
+            '{"error_code": "OPENAPI_PARAM_ERR", "message": "The account_id is wrong.", "message": "Order not present."}',
+            '{"error_code": "ANOTHER_CODE", "error_code": "OPENAPI_PARAM_ERR", "message": "Order not present."}',
+        ):
+            with self.subTest(body=body):
+                last_ones = json.loads(body)
+                self.assertEqual(("OPENAPI_PARAM_ERR", "Order not present."), (last_ones["error_code"], last_ones["message"]))
+                error = await self.error_of(Answer(417, body))
+                self.assertEqual((417, "", OWN_TEXT), (error.status, error.code, error.message))
+
     async def test_an_error_that_cannot_be_read_keeps_its_status_and_has_no_code(self):
         for content in (
             "", "<html>FAKE-DETAIL</html>", "null", "5", "[]", '"FAKE-DETAIL"', "{}", '{"code": "FAKE_DETAIL"}',
             '{"error_code": 5}', '{"error_code": null}', '{"error_code": ["FAKE_DETAIL"]}', '{"error_code": "key FAKE-DETAIL"}',
             '{"error_code": "FAKE-DETAIL"}', '{"error_code": "12345678"}', json.dumps({"error_code": "A" * 65}),
+            '{"error_code": "FAKE_ACCOUNT_12345678"}', '{"error_code": "BUSY", "error_code": "BUSY"}',
             aiohttp.ClientPayloadError("FAKE-DETAIL"), asyncio.TimeoutError("FAKE-DETAIL"),
         ):
             with self.subTest(content=content):
@@ -158,6 +259,19 @@ class TestErrorAnswers(WebullStandInTestCase):
             self.assertIs(answer, await web_utils.ErrorAnswers().post_process(answer))
         for status in (300, 304, 400, 417, 429, 500, 599):
             self.assertEqual(status, (await self.error_of(Answer(status, "{}"))).status)
+
+    async def test_a_code_with_a_secret_in_it_is_not_passed_on(self):
+        """All but the last one have the form of a code."""
+        key, secret, token = "FAKE_KEY_OF_LETTERS", "FAKE_SECRET_OF_LETTERS", "FAKE_TOKEN_OF_LETTERS"
+        auth = WebullAuth(key, secret, token.lower())
+        for code in (key, secret, token, f"NO_{token}_HERE", "FAKE_ACCOUNT_12345678"):
+            with self.subTest(code=code):
+                self.stand_in.refuse_next(CANCEL, 401, code)
+                error = await self.refused(CANCEL, data=self.ids, auth=auth)
+                self.assertEqual((401, "", OWN_TEXT), (error.status, error.code, error.message))
+                self.assertNotIn(code, f"{error!r} {error}")
+        self.stand_in.refuse_next(CANCEL, 401, "INVALID_TOKEN")
+        self.assertEqual("INVALID_TOKEN", (await self.refused(CANCEL, data=self.ids, auth=auth)).code)
 
     async def test_no_log_line_and_no_error_text_has_a_secret(self):
         """The errors of the stand-in have the key and the account in their text."""

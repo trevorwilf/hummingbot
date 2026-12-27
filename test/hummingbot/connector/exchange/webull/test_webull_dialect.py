@@ -24,6 +24,7 @@ from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledRefusalError
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.api_throttler.data_types import RateLimit
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
 
@@ -215,9 +216,11 @@ class TestTheAnswers(WebullStandInTestCase):
         self.stand_in.fill("A", 1, 100)
         self.assertEqual("FILLED", self.stand_in.orders["A"].state)
         dialect = self.dialect
-        self.assertEqual(
-            {dialect.PENDING, dialect.OPEN, dialect.PARTIALLY_FILLED, dialect.FILLED, dialect.CANCELED, dialect.FAILED},
-            set(CONSTANTS.ORDER_STATE))
+        self.assertEqual({
+            dialect.PENDING: OrderState.OPEN, dialect.OPEN: OrderState.OPEN,
+            dialect.PARTIALLY_FILLED: OrderState.PARTIALLY_FILLED, dialect.FILLED: OrderState.FILLED,
+            dialect.CANCELED: OrderState.CANCELED, dialect.FAILED: OrderState.FAILED,
+        }, CONSTANTS.ORDER_STATE)
 
     async def test_a_path_that_is_not_here_yet_says_so(self):
         for path in set(self.dialect.PATHS) - {ORDER, CANCEL}:
