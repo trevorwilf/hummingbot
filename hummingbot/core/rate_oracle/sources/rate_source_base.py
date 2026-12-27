@@ -9,6 +9,11 @@ from hummingbot.logger import HummingbotLogger
 class RateSourceBase(ABC):
     _logger: Optional[HummingbotLogger] = None
 
+    # The order in which RateOracle.get_pair_rate looks while this source is in use. False: the stored prices come before
+    # the order books of the registered connectors. True: the order books come first, and a pair that a registered
+    # connector carries never gets a stored price, not even when its book has no price.
+    ORDER_BOOKS_FIRST = False
+
     @property
     @abstractmethod
     def name(self) -> str:

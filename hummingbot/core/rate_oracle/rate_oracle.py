@@ -127,6 +127,23 @@ class RateOracle(NetworkBase):
                     return rate
         return None
 
+    def _is_carried_by_a_connector(self, pair: str) -> bool:
+        """
+        Tells whether a registered connector carries the pair or its reverse pair, with or without a usable price. The
+        trading pairs of a connector count as well as its order books: a book is missing while the connector starts, and
+        for as long as its first snapshot fails. A connector whose class has no order books, such as Gateway, carries no
+        pair, because the stored prices are the only ones it has.
+        """
+        base, quote = split_hb_trading_pair(pair)
+        pairs = {pair, combine_to_hb_trading_pair(base=quote, quote=base)}
+        for connector in self._connectors.values():
+            carried = set(self._get_order_books(connector))
+            if hasattr(type(connector), "order_books"):
+                carried.update(getattr(connector, "trading_pairs", None) or [])
+            if pairs & carried:
+                return True
+        return False
+
     def _get_order_books(self, connector: "ConnectorBase") -> Dict[str, "OrderBook"]:
         """
         Returns no order books for a connector that has none or cannot give them, so that the search goes on to the
@@ -252,16 +269,29 @@ class RateOracle(NetworkBase):
     def get_pair_rate(self, pair: str) -> Optional[Decimal]:
         """
         Finds a conversion rate for a given trading pair. The lookup tries, in order:
-          1. the configured rate source cache, without taking a USD-equivalent token for USDT
+          1. the stored prices, without taking a USD-equivalent token for USDT
           2. registered connectors' live order books (direct and reverse pair)
-          3. the configured rate source cache, with the USDT market standing in for a USD-equivalent token
-          4. the configured rate source cache (reverse pair, inverted)
+          3. the stored prices, with the USDT market standing in for a USD-equivalent token
+          4. the stored prices (reverse pair, inverted)
         The stand-in comes after the order books, because it would hide a real USD price that differs from USDT.
         Returns ``None`` when no rate can be resolved.
+
+        The stored prices are those of the configured rate source, of a source that was in use earlier in the same
+        process, and of the callers of set_price. A stored price has no age and stays when its updates stop.
+
+        When the class of the configured rate source sets ORDER_BOOKS_FIRST, the order books come before all of this. For
+        a pair that a registered connector carries, directly or reversed, they alone decide: a book without a usable
+        price means that the price is not known, so the answer is ``None`` and no stored price is used. Only a pair that
+        no registered connector carries is looked up in the order above.
+        Deliberately not handled: a stored price of such a pair still has no age, and is used however old it is.
 
         :param pair: A trading pair, e.g. BTC-USDT
         :return A finite, positive conversion rate, or ``None`` if no rate is available
         """
+        if getattr(type(self._source), "ORDER_BOOKS_FIRST", False) and validate_trading_pair(pair):
+            rate = self._get_rate_from_connectors(pair)
+            if rate is not None or self._is_carried_by_a_connector(pair):
+                return rate
         rate = find_rate(self._prices, pair, usd_equivalence=False)
         if rate is not None or not validate_trading_pair(pair):
             return rate

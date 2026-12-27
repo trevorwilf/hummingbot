@@ -11,10 +11,15 @@ class UsLocalRateSource(RateSourceBase):
     ready without any request. Real rates come from the order books of the connectors of the bot, through
     RateOracle.get_pair_rate. The lookups that ask only the source (get_rate and rate_async) find no other rate here.
 
-    RateOracle looks at the prices it has stored before it asks the order books. This source stores no price of a market,
-    but it also never renews one that something else has stored: a caller of RateOracle.set_price, such as the rate task
-    of MarketDataProvider, or another source that was in use earlier in the same process.
+    With this source RateOracle.get_pair_rate asks the order books before the prices it has stored. This source stores no
+    price of a market and never renews one that something else has stored: a caller of RateOracle.set_price, such as the
+    rate task of MarketDataProvider, or another source that was in use earlier in the same process. Such a price is not
+    used for a pair that a registered connector carries. If the book of that pair has no price, the pair has no rate.
+
+    Deliberately not handled: a stored price of a pair that no registered connector carries is still used, and it has no
+    age, so it stays when its updates stop.
     """
+    ORDER_BOOKS_FIRST = True
 
     @property
     def name(self) -> str:
