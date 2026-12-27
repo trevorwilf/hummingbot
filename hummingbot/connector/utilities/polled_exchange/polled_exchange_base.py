@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import re
 import time
 import uuid
@@ -46,7 +47,7 @@ class PolledExchangeBase(ExchangePyBase):
         self._has_read_balances = False
         self._is_account_refused = False
         self._has_read_rules = False
-        self._pairs_being_added: Dict[str, asyncio.Task] = {}
+        self._pairs_being_added: Dict[str, asyncio.Task] = {}  # since the last start of the order book tracker
         super().__init__(balance_asset_limit, rate_limits_share_pct)
         self._set_order_book_tracker(PolledOrderBookTracker(self._orderbook_ds, self.trading_pairs, self.domain))
 
@@ -88,8 +89,9 @@ class PolledExchangeBase(ExchangePyBase):
 
     async def stop_network(self):
         for trading_pair, adding in self._pairs_being_added.items():
-            if adding.cancel():  # not if it is done
+            if inspect.getcoroutinestate(adding.get_coro()) == inspect.CORO_SUSPENDED:  # it has begun, and is not done
                 self._orderbook_ds.add_trading_pair(trading_pair)  # the next start makes its book
+            adding.cancel()
         await super().stop_network()
         self._orderbook_ds.stop_and_empty_books()
 
@@ -107,7 +109,8 @@ class PolledExchangeBase(ExchangePyBase):
 
         From then on whoever asks for a pair that is just being added waits for the same task and gets the same answer. So
         the task also goes on if one of those who wait for it is cancelled, or all of them. It ends by itself, as soon as
-        the request for the price is over, and takes its entry with it.
+        the request for the price is over, and takes its entry with it. A stop of the tracker takes the entry away before:
+        who asks after the next start gets a task of that start.
         """
         stops = self.order_book_tracker.stops
         while trading_pair not in self.order_books and not self.order_book_tracker.ready:
@@ -118,7 +121,9 @@ class PolledExchangeBase(ExchangePyBase):
                 return False
         adding = self._pairs_being_added.get(trading_pair)
         if adding is None or adding.done():  # the entry goes a moment after the end, and the pair can be removed before
-            adding = asyncio.ensure_future(super().add_trading_pair(trading_pair))
+            # Not by the method of the base class: that would call the tracker in the first step of the task, and a stop can
+            # come before.
+            adding = asyncio.ensure_future(self.order_book_tracker.add_trading_pair(trading_pair))
             self._pairs_being_added[trading_pair] = adding
             adding.add_done_callback(lambda done: self._forget_addition(trading_pair, done))
         await asyncio.wait({adding})
@@ -240,29 +245,24 @@ class PolledExchangeBase(ExchangePyBase):
     # === Prices ===
 
     def _last_good_quote(self, trading_pair: str) -> Optional[PolledQuote]:
-        """It can be too old: see PolledQuote.is_old."""
-        return self._last_quotes.get(trading_pair)
-
-    def _may_have_quote(self, trading_pair: str, request: int) -> bool:
         """
-        False for a pair that was removed. Once it is added again, False for the answer to a request from before. A pair
+        It can be too old: see PolledQuote.is_old. None for a pair that was removed, until it is in the list again. A pair
         that was never in the list has a price for those who ask.
         """
-        removed_at = self._removed_at.get(trading_pair)
-        is_back = trading_pair in self.trading_pairs or trading_pair in self._pairs_being_added
-        return removed_at is None or (request > removed_at and is_back)
+        is_removed = trading_pair in self._removed_at and trading_pair not in self.trading_pairs
+        return None if is_removed else self._last_quotes.get(trading_pair)
 
     async def _update_quotes(self, trading_pairs: List[str]):
         """
         Asks once. The last good quote of a pair stays, with its age, if the answer comes too late, is not good or may not
-        replace it.
+        replace it. The answer to a request from before the removal of a pair never counts for it.
         """
         self._quote_requests += 1
         request, asked_at = self._quote_requests, time.monotonic()
         books = await asyncio.wait_for(self._request_quotes(trading_pairs), timeout=CONSTANTS.QUOTE_REQUEST_TIMEOUT)
         for trading_pair in trading_pairs:
             book = books.get(trading_pair)
-            if book is None or not book.is_good or not self._may_have_quote(trading_pair, request):
+            if book is None or not book.is_good or request <= self._removed_at.get(trading_pair, 0):
                 continue
             quote = PolledQuote(book, asked_at, request)
             if quote.may_replace(self._last_quotes.get(trading_pair)):

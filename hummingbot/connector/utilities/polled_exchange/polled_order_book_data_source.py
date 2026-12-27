@@ -2,7 +2,7 @@ import asyncio
 import time
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Dict, Iterator, List, Optional, Tuple
 
 import pandas as pd
 
@@ -151,21 +151,34 @@ class PolledOrderBookTracker(OrderBookTracker):
     def stop(self):
         if self._init_order_books_task is not None:  # each start begins with a stop, also the first one
             self.stops += 1
+            # These additions end without a book now. Who asks after the next start must not wait for one of them.
+            self._data_source._connector._pairs_being_added.clear()
         super().stop()
 
-    async def add_trading_pair(self, trading_pair: str) -> bool:
+    def add_trading_pair(self, trading_pair: str) -> Awaitable[bool]:
         """
         False too if the tracker was stopped since the call, also if it runs again by now. Paper trading stops the tracker
         only, so nothing else ends an addition that waits for its first quote.
 
-        Until that quote has come nothing of the pair is put anywhere, not even into the list of the pairs: a start in
+        The stops are read right here and not in the coroutine: a task can be made of it that a stop comes before.
+        """
+        return self._add_unless_stopped(trading_pair, self.stops)
+
+    async def _add_unless_stopped(self, trading_pair: str, stops: int) -> bool:
+        """
+        Until the first quote has come nothing of the pair is put anywhere, not even into the list of the pairs: a start in
         between would make a book for it. Then all of it is done in one step, without awaiting anything.
+
+        The book of a pair that was removed before is still empty then, as its quote counts only from this step on. The
+        next look at the books puts it there.
         """
         if trading_pair in self._order_books:
             self.logger().warning(f"Trading pair {trading_pair} is already being tracked")
             return False
-        stops = self.stops
-        await self.wait_ready()
+        while self.stops == stops and not self.ready:  # wait_ready would go on waiting after a stop
+            await asyncio.sleep(0.1)
+        if self.stops != stops:
+            return False
         self.logger().info(f"Adding trading pair {trading_pair} to order book tracker...")
         try:
             order_book = await self._initial_order_book_for_trading_pair(trading_pair)

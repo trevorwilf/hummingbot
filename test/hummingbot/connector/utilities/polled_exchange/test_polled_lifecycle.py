@@ -390,6 +390,148 @@ class TestAddingAPair(PlainExchangeTestCase):
         await self.connector.stop_network()
         await self.until(lambda: not self.connector._pairs_being_added, seconds=5)
         self.assertEqual([self.PAIR], list(self.connector.order_books))
+        # The next start does not add it after all.
+        self.assertEqual([self.PAIR], self.connector.trading_pairs)
+        await self.start_until_ready()
+        self.assert_only_the_first_pair_is_there(tasks=[self.PAIR])
+
+    async def test_a_stop_of_paper_trading_before_the_first_step_of_an_addition_ends_it(self):
+        for name in ("tracker", "connector"):
+            for starts_again in (False, True):
+                with self.subTest(asked=name, starts_again=starts_again):
+                    self.connector = self.new_connector([self.PAIR])
+                    tracker, before = self.connector.order_book_tracker, asyncio.all_tasks()
+                    paper = PaperTradeExchange(tracker, PlainPolledExchange, "plain_polled")
+                    await paper.start_network()
+                    await self.until(lambda: tracker.ready)
+                    asked = len(self.stand_in.requests)
+                    if name == "tracker":
+                        adding = asyncio.ensure_future(tracker.add_trading_pair(self.OTHER_PAIR))
+                    else:
+                        adding = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+                        await asyncio.sleep(0)
+                        self.assertEqual([self.OTHER_PAIR], list(self.connector._pairs_being_added))  # its task waits
+                    await paper.stop_network()
+                    if starts_again:
+                        await paper.start_network()
+                    self.assertFalse(await asyncio.wait_for(adding, timeout=5))
+                    if starts_again:
+                        await self.until(lambda: tracker.ready)
+                    self.assert_only_the_first_pair_is_there(tasks=[self.PAIR] if starts_again else [])
+                    self.assertNotIn(
+                        self.OTHER_PAIR, [request.parameters.get("pairs") for request in self.stand_in.requests[asked:]])
+                    await paper.stop_network()
+                    await self.until(lambda: not asyncio.all_tasks() - before, seconds=5)
+
+    async def test_who_asks_the_tracker_itself_waits_for_the_first_start_but_not_over_a_stop(self):
+        tracker = self.connector.order_book_tracker
+        paper = PaperTradeExchange(tracker, PlainPolledExchange, "plain_polled")
+        may_go_on = self.hold_the_start()
+        adding = asyncio.ensure_future(tracker.add_trading_pair(self.OTHER_PAIR))
+        await asyncio.sleep(0.05)
+        await paper.start_network()  # it begins with a stop, which must not end the wait
+        await self.until(lambda: self.PAIR in tracker.order_books)
+        await asyncio.sleep(0.2)
+        self.assertFalse(adding.done())
+        await paper.stop_network()
+        self.assertFalse(await asyncio.wait_for(adding, timeout=5))
+        self.assert_only_the_first_pair_is_there(tasks=[])
+        adding = asyncio.ensure_future(tracker.add_trading_pair(self.OTHER_PAIR))
+        await asyncio.sleep(0.05)
+        may_go_on.set()
+        await paper.start_network()
+        self.assertTrue(await asyncio.wait_for(adding, timeout=5))
+        self.assertEqual(6, paper.order_books[self.OTHER_PAIR].get_price(True))
+        await paper.stop_network()
+
+    async def test_who_asks_after_a_new_start_does_not_wait_for_an_addition_from_before(self):
+        tracker = self.connector.order_book_tracker
+        paper = PaperTradeExchange(tracker, PlainPolledExchange, "plain_polled")
+        request_quotes, answers = self.connector._request_quotes, []
+
+        async def slow_quotes(trading_pairs):
+            answer = await request_quotes(trading_pairs)
+            if trading_pairs == [self.OTHER_PAIR]:  # each request for the new pair waits for an event of its own
+                answers.append(asyncio.Event())
+                await answers[-1].wait()
+            return answer
+
+        self.patch(self.connector, "_request_quotes", slow_quotes)
+        await paper.start_network()
+        await self.until(lambda: tracker.ready)
+        older = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        await self.until(lambda: len(answers) == 1, seconds=5)
+        await paper.stop_network()
+        await paper.start_network()
+        await self.until(lambda: tracker.ready)
+        newer = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        await self.until(lambda: len(answers) == 2, seconds=5)
+        entry = self.connector._pairs_being_added[self.OTHER_PAIR]
+        answers[0].set()
+        self.assertFalse(await asyncio.wait_for(older, timeout=5))
+        # The end of the older one takes nothing from the newer one.
+        self.assertFalse(newer.done())
+        self.assertIs(entry, self.connector._pairs_being_added.get(self.OTHER_PAIR))
+        self.assertEqual([self.PAIR], list(self.connector.order_books))
+        answers[1].set()
+        self.assertTrue(await asyncio.wait_for(newer, timeout=5))
+        self.assertEqual({}, self.connector._pairs_being_added)
+        self.assertEqual(6, paper.order_books[self.OTHER_PAIR].get_price(True))
+        await paper.stop_network()
+
+    async def test_a_stop_of_the_network_does_not_keep_a_pair_that_a_stop_of_paper_trading_has_ended(self):
+        paper = PaperTradeExchange(self.connector.order_book_tracker, PlainPolledExchange, "plain_polled")
+        may_go_on = self.hold_first_quotes()
+        await paper.start_network()
+        await self.until(lambda: paper.ready)
+        adding = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        await self.until(lambda: self.held)
+        await paper.stop_network()
+        await self.connector.stop_network()
+        may_go_on.set()
+        self.assertFalse(await asyncio.wait_for(adding, timeout=5))
+        self.assert_only_the_first_pair_is_there(tasks=[])
+
+    async def test_a_removed_pair_that_the_tracker_itself_adds_again_has_its_price_without_a_poll(self):
+        self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 60)
+        self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
+        tracker = self.connector.order_book_tracker
+        paper = PaperTradeExchange(tracker, PlainPolledExchange, "plain_polled")
+        await paper.start_network()
+        await self.until(lambda: paper.ready and paper.get_price(self.OTHER_PAIR, True) == 6)
+        self.assertTrue(await self.connector.remove_trading_pair(self.OTHER_PAIR))
+        self.stand_in.set_quote(self.OTHER_PAIR, 7, 8)
+        self.assertTrue(await tracker.add_trading_pair(self.OTHER_PAIR))
+        self.assertEqual(8, paper.order_books[self.OTHER_PAIR].get_price(True))
+        await paper.stop_network()
+
+    async def test_a_removed_pair_gets_no_price_from_an_addition_that_a_stop_has_ended(self):
+        for name in ("tracker", "connector"):
+            with self.subTest(asked=name):
+                self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
+                tracker, before = self.connector.order_book_tracker, asyncio.all_tasks()
+                asked = tracker if name == "tracker" else self.connector
+                paper = PaperTradeExchange(tracker, PlainPolledExchange, "plain_polled")
+                await paper.start_network()
+                await self.until(lambda: paper.ready)
+                self.assertTrue(await self.connector.remove_trading_pair(self.OTHER_PAIR))
+                may_go_on = self.hold_first_quotes()
+                adding = asyncio.ensure_future(asked.add_trading_pair(self.OTHER_PAIR))
+                await self.until(lambda: self.held)
+                await paper.stop_network()
+                may_go_on.set()
+                self.assertFalse(await asyncio.wait_for(adding, timeout=5))
+                self.assertIsNone(self.connector._last_good_quote(self.OTHER_PAIR))
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.connector._get_last_traded_price(self.OTHER_PAIR)
+                # An addition that is not stopped brings it back.
+                await paper.start_network()
+                await self.until(lambda: tracker.ready)
+                self.assertTrue(await asked.add_trading_pair(self.OTHER_PAIR))
+                self.assertEqual(6, paper.order_books[self.OTHER_PAIR].get_price(True))
+                self.assertEqual(5.25, await self.connector._get_last_traded_price(self.OTHER_PAIR))
+                await paper.stop_network()
+                await self.until(lambda: not asyncio.all_tasks() - before, seconds=5)
 
     async def test_the_end_of_an_older_addition_does_not_remove_the_entry_of_a_newer_one(self):
         await self.start_until_ready()
@@ -494,6 +636,15 @@ class TestAddingAPair(PlainExchangeTestCase):
         self.assertEqual(
             {"pairs": f"{self.PAIR},{self.OTHER_PAIR}"},
             self.stand_in.requests_for(PlainDialect.QUOTES_PATH)[-1].parameters)
+        # Its task takes each snapshot out of the queue, and goes on until the stop.
+        tracker = self.connector.order_book_tracker
+        tracking, waiting = tracker._tracking_tasks[self.OTHER_PAIR], tracker._tracking_message_queues[self.OTHER_PAIR]
+        snapshot = tracker.data_source._snapshot_message(self.OTHER_PAIR)
+        waiting.put_nowait(snapshot)
+        await self.until(lambda: not any(message is snapshot for message in waiting._queue), seconds=5)
+        self.assertFalse(tracking.done())
+        await self.connector.stop_network()
+        await self.until(tracking.cancelled, seconds=5)
 
     async def test_an_addition_that_fails_leaves_nothing_and_can_be_tried_again(self):
         await self.start_until_ready()
