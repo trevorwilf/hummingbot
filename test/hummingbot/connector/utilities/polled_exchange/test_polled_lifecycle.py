@@ -235,6 +235,57 @@ class TestStartAndStop(PlainExchangeTestCase):
         self.assertEqual([self.PAIR], self.connector.trading_pairs)
         self.assertEqual([self.PAIR], list(self.connector.order_books))
 
+    async def test_a_new_start_right_after_a_stop_does_not_add_a_pair_that_waited_before_it(self):
+        """The one who waits looks only now and then, and finds a network that runs both times."""
+        for waits_before_the_first_start in (False, True):
+            with self.subTest(waits_before_the_first_start=waits_before_the_first_start):
+                self.connector = self.new_connector([self.PAIR])
+                may_go_on = self.hold_the_start()
+                if not waits_before_the_first_start:
+                    await self.connector.start_network()
+                adding = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+                await asyncio.sleep(0)  # now it waits, and nothing below lets it look before the new start
+                if waits_before_the_first_start:
+                    await self.connector.start_network()
+                await self.connector.stop_network()
+                await self.connector.start_network()
+                self.assertFalse(adding.done())
+                may_go_on.set()
+                self.assertFalse(await asyncio.wait_for(adding, timeout=5))
+                await self.until(lambda: self.connector.order_book_tracker.ready)
+                self.assertEqual([self.PAIR], self.connector.trading_pairs)
+                self.assertEqual([self.PAIR], list(self.connector.order_books))
+                await self.connector.stop_network()
+
+    async def test_a_pair_that_was_just_added_can_be_removed_and_added_again_at_once(self):
+        self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 60)
+        self.connector = self.new_connector([self.PAIR])
+        await self.start_until_ready()
+        await self.connector._get_last_traded_price(self.OTHER_PAIR)  # so the first addition has to wait for no request
+        first = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        for _ in range(20):
+            if self.OTHER_PAIR in self.connector.order_books:
+                break
+            await asyncio.sleep(0)
+        self.assertFalse(first.done())  # the pair is there, but the one who asked for it does not know yet
+
+        async def ask_once_more():
+            await first
+            return await self.connector.add_trading_pair(self.OTHER_PAIR)
+
+        third = asyncio.ensure_future(ask_once_more())
+        self.assertTrue(await self.connector.remove_trading_pair(self.OTHER_PAIR))
+        self.assertNotIn(self.OTHER_PAIR, self.connector.trading_pairs)
+        self.assertTrue(await self.connector.add_trading_pair(self.OTHER_PAIR))
+        self.assertEqual([self.PAIR, self.OTHER_PAIR], self.connector.trading_pairs)
+        self.assertEqual([self.PAIR, self.OTHER_PAIR], list(self.connector.order_book_tracker._tracking_tasks))
+        self.assertEqual(Decimal(6), self.connector.get_price(self.OTHER_PAIR, True))
+        # The end of the first addition did not hide the second one: the third caller has waited for that.
+        self.assertEqual([True, True], await asyncio.gather(first, third))
+        self.assertEqual(
+            2, sum(request.parameters.get("pairs") == self.OTHER_PAIR for request in self.stand_in.requests))
+        self.assertEqual({}, self.connector._pairs_being_added)
+
     async def test_a_pair_that_waits_for_the_start_to_be_removed_goes_with_a_stop(self):
         self.hold_the_start()
         await self.connector.start_network()

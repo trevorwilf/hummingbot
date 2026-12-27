@@ -108,19 +108,20 @@ class PolledExchangeBase(ExchangePyBase):
         of them would each start a task for the pair, and only the later one could be ended again. So the task also goes on
         if one of those who wait for it is cancelled. It ends by itself, as soon as the request for the price is over.
         """
+        stops = self.order_book_tracker.stops
         while trading_pair not in self.order_books and not self.order_book_tracker.ready:
-            had_started = self._has_tracker_started
             await self._sleep(0.1)
             if trading_pair in self.order_books:
                 return True  # another one who waited was faster, or the start has made the book
-            if had_started and not self._has_tracker_started:
+            if self.order_book_tracker.stops != stops:  # the next start can be at work already
                 return False
         adding = self._pairs_being_added.get(trading_pair)
-        if adding is None:
+        if adding is None or adding.done():  # the pair can have been removed since a task that is done
             adding = asyncio.ensure_future(super().add_trading_pair(trading_pair))
             self._pairs_being_added[trading_pair] = adding
-            adding.add_done_callback(lambda _: self._pairs_being_added.pop(trading_pair, None))
         await asyncio.wait({adding})
+        if self._pairs_being_added.get(trading_pair) is adding:
+            del self._pairs_being_added[trading_pair]
         return not adding.cancelled() and adding.result()
 
     async def remove_trading_pair(self, trading_pair: str) -> bool:

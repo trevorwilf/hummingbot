@@ -548,6 +548,7 @@ class TestOrderBooks(PlainExchangeTestCase):
             ("get_vwap_for_volume", lambda: paper.get_vwap_for_volume(pair, True, Decimal("0.5")).result_price),
             ("get_order_book", lambda: Decimal(paper.get_order_book(pair).last_trade_price)),
             ("order_books", lambda: Decimal(paper.order_books[pair].last_trade_price)),
+            ("snapshot", lambda: Decimal(float(paper.order_book_tracker.snapshot[pair][1].price.max()))),
         ):
             with self.subTest(name):
                 clock.monotonic.return_value = ends_at - 0.001
@@ -778,6 +779,26 @@ class TestOrderBooks(PlainExchangeTestCase):
         del self.stand_in.quotes[self.OTHER_PAIR]
         await self.until(lambda: self.ask_price(self.OTHER_PAIR).is_nan())
         await self.assert_it_brings_no_price_back(snapshot)
+
+    async def test_a_snapshot_on_its_way_brings_no_price_back_that_is_too_old_in_paper_trading(self):
+        """The books of paper trading are of another class, which writes down what the tracker gives it."""
+        self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 60)
+        tracker, pair = self.connector.order_book_tracker, self.OTHER_PAIR
+        paper = PaperTradeExchange(tracker, PlainPolledExchange, "plain_polled")
+        await paper.start_network()
+        await self.until(lambda: paper.ready and paper.get_price(pair, True) == 6)
+        snapshot = tracker.data_source._snapshot_message(pair)
+        self.assertEqual(6, snapshot.asks[0].price)
+        self.patch(CONSTANTS, "PRICE_MAX_AGE", -1.0)  # from now on each quote is too old
+        self.assertTrue(paper.get_price(pair, True).is_nan())
+        waiting = tracker._tracking_message_queues[pair]
+        # The empty snapshot is through. So nothing comes after this one that would take its price away again.
+        await self.until(lambda: tracker._order_book_snapshot_stream.empty() and waiting.empty())
+        waiting.put_nowait(snapshot)
+        for _ in range(20):
+            await asyncio.sleep(0)
+            self.assertTrue(paper.get_price(pair, True).is_nan())
+        self.assertTrue(waiting.empty())
 
     async def test_a_book_has_no_price_before_the_first_trading_rules(self):
         """The names of the pairs are there already, so the prices can be asked for. The market data provider starts such a

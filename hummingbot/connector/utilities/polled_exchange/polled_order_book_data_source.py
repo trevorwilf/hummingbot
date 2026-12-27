@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 
+import pandas as pd
+
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAnswerIncompleteError,
@@ -96,13 +98,7 @@ class PolledQuote:
 
 
 class PolledOrderBook(OrderBook):
-    """
-    A book that knows the quote it shows. Once this is too old the book gives no price, also to those who hold on to it.
-
-    The data source writes each snapshot into this book at once. The tracker gets the same snapshot over its queues and
-    would write it a second time, maybe over a newer one: for a moment a price would be back that is too old, or whose pair
-    has lost its trading rule. So what comes from the tracker changes nothing.
-    """
+    """A book that knows the quote it shows. Once this is too old it gives no price, also to those who hold on to it."""
 
     quote: Optional[PolledQuote] = None
 
@@ -132,18 +128,39 @@ class PolledOrderBook(OrderBook):
     def ask_entries(self) -> Iterator[OrderBookRow]:
         return iter([] if self._is_too_old else list(super().ask_entries()))
 
-    def restore_from_snapshot_and_diffs(self, snapshot: OrderBookMessage, diffs: List[OrderBookMessage]):
-        pass
-
 
 class PolledOrderBookTracker(OrderBookTracker):
-    """The connector, paper trading and all others get the books from here, each time they read a price."""
+    """
+    The connector, paper trading and all others get the books from here, each time they read a price. A price can have
+    become too old since the last check. So each look at the books is a check too.
+    """
+
+    stops = 0  # how often it was stopped after a start
 
     @property
     def order_books(self) -> Dict[str, OrderBook]:
-        """A price can have become too old since the last check. So each look at the books is a check too."""
         self._data_source.update_books()
         return self._order_books
+
+    @property
+    def snapshot(self) -> Dict[str, Tuple[pd.DataFrame, pd.DataFrame]]:
+        self._data_source.update_books()
+        return super().snapshot
+
+    def stop(self):
+        if self._init_order_books_task is not None:  # each start begins with a stop, also the first one
+            self.stops += 1
+        super().stop()
+
+    async def _track_single_book(self, trading_pair: str):
+        """
+        The data source writes each snapshot into the book at once. The same snapshot arrives here later, maybe after a
+        newer one: for a moment a price would be back that is too old, or whose pair has lost its trading rule. So it is
+        only taken out of the queue.
+        """
+        message_queue = self._tracking_message_queues[trading_pair]
+        while True:
+            await message_queue.get()
 
 
 class PolledOrderBookDataSource(OrderBookTrackerDataSource):
@@ -262,8 +279,7 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         the other pairs would ever get a book.
 
         The tracker can have a book of this pair already, which must not go on showing a quote that was too old. So the
-        snapshot is put for that one too. It is also needed for the first book: the tracker reads its queue only when each
-        pair has one. In the books of paper trading an older snapshot that waits there would then replace this one.
+        snapshot is put for that one too.
         """
         quote = self._connector._last_good_quote(trading_pair)
         if quote is None or quote.is_old:
@@ -283,8 +299,8 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
 
     def _put_snapshot(self, trading_pair: str):
         """
-        The tracker would apply a snapshot later, and before each pair has its first book not at all. It also leaves the
-        last trade price as it is. So the book is written right here, and a price that is too old goes at once.
+        The book is written right here and not by the tracker, so a price that is too old goes at once. This also works
+        before each pair has its first book.
 
         The pair can have been removed while an answer was awaited. Then there is nothing to put.
         """
