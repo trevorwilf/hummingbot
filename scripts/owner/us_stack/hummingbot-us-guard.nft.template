@@ -1,0 +1,53 @@
+# The firewall of the NAS for the Hummingbot stack without a VPN. Loaded before the containers start and again at the end of every
+# start of the NAS:   /usr/sbin/nft -f /mnt/sharedrive/.hummingbot-us/hummingbot-us-guard.nft
+# In:  only the owner's PC reaches the two pages (8502, 8504).
+# Out: only the gate (bridge br-hbus-out), only to port 443, and never to a computer in the house. The gate decides by the owner's
+#      list to which exchange. The bots are behind br-hbus-in, which has no way out; should it ever get one, this drops it.
+# It has nothing to do with the table of the stack with the VPN, and Docker never touches it.
+table inet hummingbot_us_guard
+delete table inet hummingbot_us_guard
+table inet hummingbot_us_guard {
+	set stack_ports {
+		type inet_service
+		elements = { 8502, 8504 }
+	}
+
+	set at_home {
+		type ipv4_addr
+		flags interval
+		elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }
+	}
+
+	# To the NAS itself: the PC to the two ports, and nothing from the containers of this stack
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+		iifname { "br-hbus-in", "br-hbus-out" } ct state established,related ct direction reply return
+		iifname { "br-hbus-in", "br-hbus-out" } counter drop comment "the stack has no business on the NAS"
+		iifname "@UPLINK@" ether saddr @PC_MAC@ ip saddr @PC_IP@ tcp dport @stack_ports counter return comment "hummingbot-trusted-workstation"
+		iifname "@UPLINK@" fib daddr type local tcp dport @stack_ports counter reject with tcp reset
+	}
+
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		iifname "br-hbus-in" oifname != "br-hbus-in" counter drop comment "the bots have no way out"
+		oifname "br-hbus-in" iifname != "br-hbus-in" counter drop comment "and none in"
+		iifname "br-hbus-out" oifname != "br-hbus-out" goto egress
+		oifname "br-hbus-out" iifname != "br-hbus-out" goto ingress
+		iifname "@UPLINK@" ct direction original ct status dnat meta l4proto tcp ct original proto-dst @stack_ports ether saddr @PC_MAC@ ip saddr @PC_IP@ counter return comment "hummingbot-trusted-workstation"
+		iifname "@UPLINK@" ct direction original ct status dnat meta l4proto tcp ct original proto-dst @stack_ports counter reject with tcp reset
+	}
+
+	# To the gate: answers to what it has begun, and the PC
+	chain ingress {
+		ct state established,related ct direction reply return
+		iifname "@UPLINK@" ether saddr @PC_MAC@ ip saddr @PC_IP@ meta l4proto tcp ct original proto-dst @stack_ports counter return comment "hummingbot-trusted-workstation"
+		counter drop
+	}
+
+	# From the gate
+	chain egress {
+		ct state established,related ct direction reply return
+		oifname "@UPLINK@" meta nfproto ipv4 tcp dport 443 ip daddr != @at_home counter return comment "the exchanges on the owner's list, and the address book (DNS over HTTPS)"
+		counter drop
+	}
+}

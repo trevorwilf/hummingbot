@@ -1,0 +1,181 @@
+"""The stack without a VPN: only its gate has a way out, NonKYC and MEXC exist nowhere in it, and it is as strict as the stack with the VPN."""
+import importlib.util
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from test.stack_files.test_stack_invariants import BASH, NO_VPN_STACK, REPO_ROOT, VPN_STACK, env_map, load_stack, read_text
+from test.stack_files.test_us_gate import us_gate
+
+import yaml
+
+US = REPO_ROOT / "scripts" / "owner" / "us_stack"
+OWN = "/mnt/sharedrive/.hummingbot-us"
+# What is another program or another setting here, and why, is said in the stack file
+OWN_SERVICES = {"gate", "net", "hummingbot-seed"}
+NOT_HERE = {"gluetun", "wait-for-vpn", "hummingbot", "hummingbot-mcp", "caddy-mcp", "condor", "dozzle", "dozzle-docker-proxy", "jupyter", "mongodb",
+            "candle-ingest", "tax-collector", "salvium-wallet-rpc"}
+
+
+class TestTheOnlyWayOut(unittest.TestCase):
+    def setUp(self):
+        self.stack = load_stack(NO_VPN_STACK)
+        self.services = self.stack["services"]
+
+    def test_the_network_of_the_bots_leads_nowhere(self):
+        inside = self.stack["networks"]["inside"]
+        self.assertIs(True, inside["internal"])
+        self.assertIs(False, inside["enable_ipv6"])
+        self.assertEqual("isolated", inside["driver_opts"]["com.docker.network.bridge.gateway_mode_ipv4"])
+        self.assertEqual({"inside"}, set(self.services["net"]["networks"]))
+        self.assertEqual(["10.254.20.2"], self.services["net"]["dns"])
+
+    def test_the_gate_and_the_rest_name_the_same_addresses(self):
+        gate, net = self.services["gate"], self.services["net"]
+        address, inner = (service["networks"]["inside"]["ipv4_address"] for service in (gate, net))
+        options = [*gate["entrypoint"], *gate["command"]]
+        self.assertEqual(address, options[options.index("--inside") + 1])
+        self.assertEqual([f"8502:{inner}:8501", f"8504:{inner}:8503"], [options[at + 1] for at, word in enumerate(options) if word == "--relay"])
+        self.assertIn(address, net["healthcheck"]["test"][1])
+        self.assertIn(us_gate.HEALTH_NAME, net["healthcheck"]["test"][1])
+
+    def test_nobody_in_the_stack_can_write_the_list_of_the_owner(self):
+        with_it = [(name, volume) for name, service in self.services.items() for volume in service.get("volumes") or [] if "whitelist" in volume or volume.startswith(OWN + ":")]
+        self.assertEqual([("gate", OWN + "/whitelist:/whitelist:ro")], with_it)
+        self.assertEqual(OWN + "/whitelist/exchanges.json", us_gate.LIST)
+        gate = self.services["gate"]
+        self.assertEqual((["ALL"], True, "65534:65534"), (gate["cap_drop"], gate["read_only"], gate["user"]))
+
+    def test_only_known_exchanges_exist_for_the_api_and_the_bots(self):
+        known = set(us_gate.EXCHANGES)
+        self.assertEqual(known, set(env_map(self.services["hummingbot-api"])["HUMMINGBOT_ONLY_EXCHANGES"].split()))
+        self.assertIn('"HUMMINGBOT_ONLY_EXCHANGES": " ".join(EXCHANGES)', read_text(US / "us_stack.py"))
+        settings = "\n".join(line for line in read_text(NO_VPN_STACK).splitlines() if not line.strip().startswith("#")) + read_text(US / "us_seed.sh")
+        for name in us_gate.NEVER:
+            self.assertNotIn(name, settings.lower())
+
+    def test_the_firewall_of_the_nas_goes_with_the_stack_file(self):
+        guard = "\n".join(line for line in read_text(US / "hummingbot-us-guard.nft.template").splitlines() if not line.startswith("#"))
+        bridges = {name: network["driver_opts"]["com.docker.network.bridge.name"] for name, network in self.stack["networks"].items()}
+        self.assertEqual({"inside": "br-hbus-in", "outside": "br-hbus-out"}, bridges)
+        self.assertEqual(set(bridges.values()), set(re.findall(r"br-[\w-]+", guard)))
+        guarded = {int(port) for port in re.search(r"elements = \{([\d, ]+)\}", guard).group(1).split(",")}
+        self.assertEqual({int(port.split(":")[0]) for port in self.services["gate"]["ports"]}, guarded)
+        self.assertEqual(1, guard.count("tcp dport 443"))
+
+
+class TestAsStrictAsTheOther(unittest.TestCase):
+    def setUp(self):
+        self.vpn, self.us = (load_stack(stack)["services"] for stack in (VPN_STACK, NO_VPN_STACK))
+
+    def test_every_service_of_the_other_stack_is_here_or_left_out_on_purpose(self):
+        self.assertEqual(set(self.vpn) - NOT_HERE, set(self.us) - {"gate", "net"})
+
+    def test_the_same_images_rights_and_checks(self):
+        for name in sorted(set(self.us) - OWN_SERVICES):
+            for part in ("image", "pull_policy", "security_opt", "cap_drop", "cap_add", "privileged", "read_only", "user", "healthcheck", "restart", "entrypoint",
+                         "labels", "mem_limit", "pids_limit", "logging"):
+                with self.subTest(service=name, part=part):
+                    self.assertEqual(self.vpn[name].get(part), self.us[name].get(part))
+
+    def test_the_same_settings_but_for_names(self):
+        def plain(service):
+            said = {key: str(value) for key, value in env_map(service).items() if key != "TZ"}
+            return {key: value.replace("hummingbot-us", "hummingbot").replace("hummingbot_us2", "hummingbot") for key, value in said.items()}
+        expected = {
+            "autoheal-docker-proxy": {"HB_PROXY_PROJECT"}, "purse-panel": {"PURSE_ENV_LABEL"},
+            "hummingbot-api": {"COMPOSE_PROJECT_NAME", "DOCKER_BOT_NETWORK_MODE", "HUMMINGBOT_ONLY_EXCHANGES"},
+        }
+        for name in sorted(set(self.us) - OWN_SERVICES):
+            with self.subTest(service=name):
+                there, here = plain(self.vpn[name]), plain(self.us[name])
+                self.assertEqual(expected.get(name, set()), {key for key in {*there, *here} if there.get(key) != here.get(key)})
+
+    def test_no_service_has_more_rights(self):
+        for name, service in self.us.items():
+            with self.subTest(service=name):
+                self.assertEqual(["no-new-privileges:true"], service.get("security_opt"))
+                self.assertIn(service.get("cap_drop"), (["NET_RAW"], ["ALL"]))
+                self.assertFalse({"cap_add", "privileged", "devices", "pid", "ipc"} & set(service))
+                self.assertEqual(name == "autoheal-docker-proxy", any(str(volume).startswith("/var/run/docker.sock") for volume in service.get("volumes") or []))
+
+    def test_no_folder_of_the_other_stack_is_used(self):
+        for name, service in self.us.items():
+            for volume in service.get("volumes") or []:
+                with self.subTest(service=name, volume=volume):
+                    self.assertRegex(volume, r"^(/mnt/sharedrive/apps/hummingbot_us2[:/]|/mnt/sharedrive/\.hummingbot-us/|/var/run/docker\.sock:)")
+
+    def test_no_password_has_a_fallback(self):
+        text = read_text(NO_VPN_STACK)
+        self.assertEqual([], re.findall(r"(?<!\$)\$\{(\w*(?:PASSWORD|TOKEN|SECRET|_KEY))(?::?-)([^}]+)\}", text))
+        self.assertIn("AUTH_SYSTEM_ENABLED=True", self.us["dashboard"]["environment"])
+        self.assertNotIn("777", text + read_text(US / "us_seed.sh"))
+
+
+@unittest.skipIf(BASH is None, "no working bash available")
+class TestTheFirstSettings(unittest.TestCase):
+    def test_the_folders_are_made_and_nothing_is_written_over(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            shell = "chown() { :; }; chmod() { :; }; . " + (US / "us_seed.sh").as_posix()
+
+            def run():
+                return subprocess.run([BASH, "-c", shell, "us_seed.sh", base.as_posix()], capture_output=True, text=True, encoding="utf-8",
+                                      env={**os.environ, "BASE": base.as_posix()})
+            script = read_text(US / "us_seed.sh")
+            copy = base / "seed.sh"
+            copy.write_text(script.replace("BASE=${1:-/humming_dir}", f'BASE="{base.as_posix()}"'), encoding="utf-8", newline="\n")
+            shell = f"chown() {{ :; }}; chmod() {{ :; }}; . '{copy.as_posix()}'"
+            self.assertEqual(1, run().returncode)  # the page of the purses is missing
+            (base / "purse_panel" / "purse_panel.py").write_text("# a page")
+            done = run()
+            self.assertEqual(0, done.returncode, done.stderr)
+            client = base / "api" / "data" / "bots" / "credentials" / "master_account" / "conf_client.yml"
+            settings = yaml.safe_load(client.read_text(encoding="utf-8"))
+            self.assertLessEqual({settings["rate_oracle_source"]["name"], *settings["paper_trade"]["paper_trade_exchanges"]}, set(us_gate.EXCHANGES))
+            login = yaml.safe_load((base / "dashboard" / "credentials.yml").read_text(encoding="utf-8"))
+            self.assertEqual({}, login["credentials"]["usernames"])
+            self.assertEqual(64, len(str(login["cookie"]["key"])))
+            client.write_text("changed by the owner")
+            self.assertEqual(0, run().returncode)
+            self.assertEqual("changed by the owner", client.read_text())
+
+
+class TestTheToolForTheNas(unittest.TestCase):
+    """us_stack.py runs as root on the NAS. Here: what can be tested without it."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("us_stack_tool", US / "us_stack.py")
+        cls.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.tool)
+
+    def test_the_firewall_takes_the_pc_out_of_the_one_in_use(self):
+        template = read_text(US / "hummingbot-us-guard.nft.template")
+        other = read_text(REPO_ROOT / "scripts" / "owner" / "docker_policy" / "hummingbot-lan-guard.nft.template")
+        filled = other.replace("@UPLINK@", "eno1").replace("@PC_MAC@", "02:00:00:00:00:01").replace("@PC_IP@", "192.168.77.20").replace("@OLD_BRIDGE@", "br-old")
+        made = self.tool.guard_text(template, filled)
+        self.assertEqual(template.replace("@UPLINK@", "eno1").replace("@PC_MAC@", "02:00:00:00:00:01").replace("@PC_IP@", "192.168.77.20"), made)
+        for wrong in (other, "", filled.replace("ip saddr", "ip")):
+            with self.assertRaises(SystemExit) as stopped:
+                self.tool.guard_text(template, wrong)
+            self.assertNotIn("77.20", str(stopped.exception))
+
+    def test_every_file_that_it_installs_is_there_and_every_one_of_the_stack_is_installed(self):
+        for name in self.tool.FILES:
+            self.assertTrue((REPO_ROOT / name).is_file(), name)
+        mounted = {volume.split(":")[0] for service in load_stack(NO_VPN_STACK)["services"].values() for volume in service.get("volumes") or [] if volume.startswith(OWN)}
+        installed = {f"{OWN}/{name}" for name in self.tool.FILES.values()}
+        self.assertEqual({f"{OWN}/whitelist", f"{OWN}/socket-policy/autoheal", f"{OWN}/api-socket-policy/run"}, mounted - installed)
+
+    def test_it_uses_the_names_of_the_stack(self):
+        services = load_stack(NO_VPN_STACK)["services"]
+        self.assertEqual((self.tool.NET, self.tool.API), (services["net"]["container_name"], services["hummingbot-api"]["container_name"]))
+        self.assertEqual(self.tool.PROJECT, load_stack(NO_VPN_STACK)["name"])
+        self.assertIn(f"BOTS_PATH={self.tool.APP}/api/data".replace("\\", "/"), services["hummingbot-api"]["environment"])
+
+
+if __name__ == "__main__":
+    unittest.main()

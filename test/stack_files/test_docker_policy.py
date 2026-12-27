@@ -127,6 +127,19 @@ class DockerPolicyTest(unittest.TestCase):
         self.assertEqual("container:" + VPN, host["NetworkMode"])
         self.assertEqual(["no-new-privileges:true"], host["SecurityOpt"])
 
+    def test_the_stack_without_a_vpn_has_other_names_and_says_which_exchanges_exist(self):
+        self.policy.network_service, self.policy.bot_service = "net", "hummingbot-us-bot-"
+        self.policy.fixed_env = {"HUMMINGBOT_ONLY_EXCHANGES": "kraken gemini"}
+        request = create_request(Labels={"com.docker.compose.project": PROJECT, "com.docker.compose.service": "hummingbot-us-bot-" + NAME})
+        with self.assertRaises(policy_module.Refused):
+            self.created(request)  # the network of the other stack
+        with patch.dict(CONTAINERS[VPN]["Config"]["Labels"], {"com.docker.compose.service": "net"}):
+            sent = self.created(request)
+            self.assertEqual("hummingbot-us-bot-" + NAME, sent["Labels"]["com.docker.compose.service"])
+            self.assertEqual("HUMMINGBOT_ONLY_EXCHANGES=kraken gemini", sent["Env"][-1])
+            with self.assertRaises(policy_module.Refused):  # the API cannot choose them itself
+                self.created(create_request(Env=["HUMMINGBOT_ONLY_EXCHANGES=nonkyc"], Labels=request["Labels"]))
+
     def test_a_bot_of_the_api_before_the_upgrade_is_still_allowed(self):
         request = create_request(host={"NetworkMode": "container:vpn"}, Env=["CONFIG_PASSWORD=x", "SCRIPT_CONFIG=a.yml"])
         del request["StopTimeout"], request["HostConfig"]["SecurityOpt"]

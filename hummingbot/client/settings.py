@@ -1,4 +1,5 @@
 import importlib
+import os
 from decimal import Decimal
 from enum import Enum
 from os import DirEntry, scandir
@@ -238,8 +239,13 @@ class AllConnectorSettings:
     def create_connector_settings(cls):
         """
         Iterate over files in specific Python directories to create a dictionary of exchange names to ConnectorSetting.
+
+        With HUMMINGBOT_ONLY_EXCHANGES (names with blanks between them) all others do not exist for this process, also not
+        as paper trade. The stack without a VPN sets it, so that no exchange is used there that needs one.
         """
         cls.all_connector_settings = {}  # reset
+        only = os.environ.get("HUMMINGBOT_ONLY_EXCHANGES")
+        only_exchanges = None if only is None else set(only.split())
         connector_exceptions = ["mock_paper_exchange", "mock_pure_python_paper_exchange", "paper_trade"]
 
         type_dirs: List[DirEntry] = [
@@ -255,6 +261,8 @@ class AllConnectorSettings:
             ]
             for connector_dir in connector_dirs:
                 if connector_dir.name.startswith("_") or connector_dir.name in connector_exceptions:
+                    continue
+                if only_exchanges is not None and connector_dir.name not in only_exchanges:
                     continue
                 if connector_dir.name in cls.all_connector_settings:
                     raise Exception(f"Multiple connectors with the same {connector_dir.name} name.")

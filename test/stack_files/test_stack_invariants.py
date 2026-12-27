@@ -263,7 +263,8 @@ class TestPatchSuppliedEnvPinned(unittest.TestCase):
         # it resolves straight to containers.run(network_mode=...).
         expected = {
             VPN_STACK: "${DOCKER_BOT_NETWORK_MODE:-none}",
-            NO_VPN_STACK: "${DOCKER_BOT_NETWORK_MODE:-hbnet-us}",
+            # No host override there: any other network would be a way around the gate.
+            NO_VPN_STACK: "container:hummingbot-us-net",
         }
         for stack in STACKS:
             with self.subTest(stack=stack.name):
@@ -272,7 +273,7 @@ class TestPatchSuppliedEnvPinned(unittest.TestCase):
                     expected[stack],
                     value,
                     f"{stack.name}: DOCKER_BOT_NETWORK_MODE must pin the exact fallback the "
-                    f"removed patch supplied (a host override stays possible).",
+                    f"removed patch supplied.",
                 )
 
     def test_compose_service_prefix_pinned_in_both_stacks(self):
@@ -391,8 +392,10 @@ class TestSeedingLeavesTheFilesOfTheBotsAlone(unittest.TestCase):
                         self.assertEqual(seeded, "SEEDED /image" in result.stdout, result.stdout)
 
     def test_the_folder_of_the_docker_policy_belongs_to_root_alone_again(self):
-        """hummingbot-seed opens it to everybody at every start. The policy did not start again then (2026-12-25)."""
-        for stack in STACKS:
+        """hummingbot-seed opens it to everybody at every start. The policy did not start again then (2026-12-25).
+
+        The other stack has the folder elsewhere, and opens nothing (test_us_stack.py)."""
+        for stack in (VPN_STACK,):
             script = command_text(service_of(stack, API_INIT_SERVICE)).replace("$$", "$")
             block = re.search(r'^if \[ -d "\$BASE/\.api-policy-mounts" \].*?^fi$', script, re.M | re.S)
             self.assertGreater(block.start(), script.rindex("chmod -R 777"))
@@ -706,14 +709,17 @@ class TestVpnNetworkRule(unittest.TestCase):
                 self.assertTrue(faults[0].startswith(f"{name} "), faults)
 
     def test_the_other_stack_uses_its_own_network_only(self):
+        """Only its gate has a way out. test_us_stack.py says more about it."""
         for name, service in load_stack(NO_VPN_STACK)["services"].items():
             with self.subTest(service=name):
-                if name in NO_NETWORK:
-                    self.assertEqual("none", service.get("network_mode"))
-                    self.assertNotIn("ports", service)
-                else:
+                if name in ("gate", "net"):
                     self.assertNotIn("network_mode", service)
-                    self.assertEqual(["hbnet-us"], service.get("networks"))
+                    self.assertEqual({"inside", "outside"} if name == "gate" else {"inside"}, set(service["networks"]))
+                else:
+                    self.assertEqual("none" if name in NO_NETWORK else "service:net", service.get("network_mode"))
+                    self.assertNotIn("networks", service)
+                if name != "gate":
+                    self.assertNotIn("ports", service)
 
 
 def entries_for(variable, entries):
@@ -855,13 +861,9 @@ class TestPorts(unittest.TestCase):
     def test_the_other_stack_publishes_the_same_ports_as_before(self):
         services = load_stack(NO_VPN_STACK)["services"]
         published = {name: service["ports"] for name, service in services.items() if "ports" in service}
-        self.assertEqual(
-            {
-                "emqx": ["18084:18083"], "hummingbot-api": ["8001:8000"], "dashboard": ["8502:8501"],
-                "purse-panel": ["8504:8503"],
-            },
-            published,
-        )
+        # The two pages, at the same address as before. The API and the console of the broker are not published any more, as
+        # in the stack with the VPN.
+        self.assertEqual({"gate": ["8502:8502", "8504:8504"]}, published)
 
     def test_both_files_say_that_the_ports_are_not_protected_here(self):
         # Owner decision D5: "only this PC" is a rule in the firewall of the NAS.
@@ -1012,21 +1014,11 @@ class TestGatewayNetworkContract(unittest.TestCase):
         )
 
     def test_no_vpn_network_is_created_by_this_stack_not_external(self):
-        parsed = load_stack(NO_VPN_STACK)
-        networks = parsed["networks"]
-        self.assertIn("hbnet-us", networks)
-        self.assertEqual(
-            "hbnet-us",
-            networks["hbnet-us"].get("name"),
-            "the network needs an explicit unprefixed name so bots spawned from the API's own "
-            "compose project can attach to it by that name",
-        )
-        self.assertNotIn(
-            "external",
-            networks["hbnet-us"],
-            "hbnet-us is created BY this stack; declaring it external would make compose demand "
-            "a pre-existing network and fail the deploy",
-        )
+        """Bots do not join a network by its name any more: they share the one of the container `net`."""
+        for name, network in load_stack(NO_VPN_STACK)["networks"].items():
+            with self.subTest(network=name):
+                self.assertNotIn("external", network)
+                self.assertIn(name, ("inside", "outside"))
 
 
 class TestGatewayHealthcheckIsNotTcpOnly(unittest.TestCase):

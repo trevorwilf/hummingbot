@@ -6,6 +6,9 @@
 It lets the API see, create, start, stop and remove its own bots, and nothing else. A new bot gets only what is written
 here, whatever the API asks for: an image whose id is in `local_images`, the network of the VPN container, its own folders, no
 new privileges, and a log with a limit. Everything else is refused.
+
+The stack without a VPN has one of its own. There, `vpn_name` and `network_service` name the container whose network leads nowhere
+but to the gate, and `fixed_env` says which exchanges its bots know at all.
 """
 
 import contextlib
@@ -148,6 +151,8 @@ def json_response(code, value):
     return code, {"Content-Type": "application/json"}, json.dumps(value).encode()
 
 class Policy:
+    network_service, bot_service, fixed_env = "gluetun", "hummingbot-bot-", {}  # the stack with the VPN
+
     def __init__(self, cfg):
         self.bots = Path(cfg["bots"])
         self.aliases = Path(cfg["aliases"])
@@ -157,6 +162,10 @@ class Policy:
         self.api_name = cfg["api_name"]
         self.local_images = set(cfg["local_images"])
         self.legacy_container = cfg.get("legacy_container")
+        self.network_service = cfg.get("network_service", self.network_service)
+        self.bot_service = cfg.get("bot_service", self.bot_service)
+        self.fixed_env = cfg.get("fixed_env", self.fixed_env)
+        require(type(self.fixed_env) is dict and not set(self.fixed_env) & ALLOWED_ENV)
         self.socket = Path(cfg["socket"])
         for target in (self.aliases, self.state, self.socket.parent):
             with directory_fd(target) as handle:
@@ -197,7 +206,7 @@ class Policy:
         vpn = self.inspect(prefix, self.vpn_name)
         require(vpn and vpn["State"]["Running"] and vpn["State"].get("Health", {}).get("Status") == "healthy")
         labels = vpn["Config"].get("Labels") or {}
-        require(labels.get(PROJECT_LABEL) == self.project and labels.get(SERVICE_LABEL) == "gluetun")
+        require(labels.get(PROJECT_LABEL) == self.project and labels.get(SERVICE_LABEL) == self.network_service)
         return vpn["Id"]
 
     def scoped(self, c):
@@ -207,7 +216,7 @@ class Policy:
             names = c.get("Names") or []
             name = names[0].removeprefix("/") if len(names) == 1 else ""
         return bool(BOT_NAME.fullmatch(name) and labels.get(PROJECT_LABEL) == self.project
-                    and labels.get(SERVICE_LABEL) == "hummingbot-bot-" + name
+                    and labels.get(SERVICE_LABEL) == self.bot_service + name
                     and (c.get("Id") == self.legacy_container
                          or re.fullmatch(r"[0-9a-f]{32}", labels.get(MANAGED_LABEL, ""))))
 
@@ -291,7 +300,7 @@ class Policy:
         user_labels = spec.get("Labels") or {}
         require(type(user_labels) is dict and set(user_labels) <= {PROJECT_LABEL,SERVICE_LABEL,"com.docker.compose.container-number","com.docker.compose.oneoff","autoheal"})
         require(user_labels.get(PROJECT_LABEL,self.project) == self.project)
-        require(user_labels.get(SERVICE_LABEL,"hummingbot-bot-"+name) == "hummingbot-bot-"+name)
+        require(user_labels.get(SERVICE_LABEL,self.bot_service+name) == self.bot_service+name)
         host = spec["HostConfig"]
         require(type(host) is dict and set(host) <= {"NetworkMode", "Binds", "LogConfig", "SecurityOpt"})
         require(host.get("SecurityOpt") is None or host["SecurityOpt"] in NO_NEW_PRIVILEGES)
@@ -336,11 +345,11 @@ class Policy:
         atomic_json(record,{"name":name,"binds":bindings})
         try:
             self.mounts(lease,bindings)
-            labels={PROJECT_LABEL:self.project,SERVICE_LABEL:"hummingbot-bot-"+name,
+            labels={PROJECT_LABEL:self.project,SERVICE_LABEL:self.bot_service+name,
                     "com.docker.compose.container-number":"1","com.docker.compose.oneoff":"false",
                     "autoheal":"true",MANAGED_LABEL:lease}
             controlled={
-                "Image":img,"Env":env,"Labels":labels,"Tty":True,"OpenStdin":True,
+                "Image":img,"Env":env+[key+"="+value for key,value in self.fixed_env.items()],"Labels":labels,"Tty":True,"OpenStdin":True,
                 "HostConfig":{
                     "NetworkMode":"container:"+vpn,
                     "Binds":[str(self.mount_dir(lease,i))+":"+b[1]+":"+b[2] for i,b in enumerate(bindings)],

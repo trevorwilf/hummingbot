@@ -1,24 +1,26 @@
 # =============================================================================
-# Hummingbot Trading Pod — US / LEAN / NO-VPN — ISOLATED INSTANCE
-# (stack v4.2-us-novpn)
+# Hummingbot without a VPN ("hummingbot-us"), for exchanges that do not allow VPN connections
 #
-# IMAGES:
-#   - Stock/infra images are pinned by digest.
-#   - The images of the bot, the API and dashboard + purse panel come from
-#     variables in .env that have no default. Compose stops when one is missing.
-#     See .env.example.
-#   - Local-built images have `pull_policy: never`.
+# WHICH EXCHANGES: none, until the owner allows one:
+#   sudo python3 -I -B /mnt/sharedrive/.hummingbot-us/us_gate.py list | allow NAME | remove NAME
+# NonKYC and MEXC are never allowed in this stack. Three things see to that, each on its own:
+#   1. `gate` passes on connections to the exchanges on the owner's list only, and its program refuses these two in every list.
+#   2. The API and the bots know no other exchanges than HUMMINGBOT_ONLY_EXCHANGES. For the bots, the filter between the API
+#      and Docker sets it (fixed_env in its settings).
+#   3. There is no VPN here for them. They belong into the other stack.
 #
-# PORTS: publishing a port alone protects nothing: every computer that reaches the
-# NAS reaches it. "Only this PC" is a firewall rule on the NAS (owner decision D5).
-# It is not in this file.
+# NETWORK: every service that talks to anything shares the network of `net`. That one is only in the network `inside`, which
+# leads nowhere: Docker gives it no way out and no address on the NAS. `gate` is in there too, and the only one in `outside`.
+# The firewall of the NAS (scripts/owner/us_stack/hummingbot-us-guard.nft.template) lets only the gate out, only to port 443,
+# and only the owner's PC in.
 #
-# Runs ALONGSIDE the anon stack. Namespaced: bind root hummingbot_us,
-# container names hummingbot-us-*, network hbnet-us, project hummingbot-us,
-# host ports 8502 / 18084 / 8001 / 8504 (purse panel).
+# PASSWORDS: everything that is needed comes from .env and has no default. Only the names are here.
+#
+# The services are the ones of the stack with the VPN, with other names and folders. test/stack_files/test_us_stack.py
+# compares them, so that a change there is not forgotten here.
 # =============================================================================
 
-name: hummingbot-us     # compose project name (matches the Portainer stack name)
+name: hummingbot-us
 
 x-logging: &default-logging
   driver: json-file
@@ -26,53 +28,171 @@ x-logging: &default-logging
     max-size: "10m"
     max-file: "3"
 
-# CDX-009 — gateway network reachability contract (declared, not implied):
-# hbnet-us is created BY this stack (not external) and is the only network here.
-# No gateway service is attached to it, and none is deployed by this stack at
-# all -- so a bot attached to hbnet-us has NO gateway route by design. That is
-# why GATEWAY_URL below is pinned to a reserved .invalid host that fails fast
-# instead of silently defaulting to https://localhost:15888 inside the API
-# container. Attaching a gateway would mean deploying one onto hbnet-us and
-# setting GATEWAY_URL to it.
+# No IPv6, and names of their own for the firewall
 networks:
-  hbnet-us:
-    name: hbnet-us       # explicit (no project prefix) so spawned bots can attach
-    driver: bridge
+  inside:
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-hbus-in
+      com.docker.network.bridge.gateway_mode_ipv4: isolated   # the NAS itself has no address in there
+    ipam:
+      config:
+        - subnet: 10.254.20.0/28
+  outside:
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-hbus-out
+    ipam:
+      config:
+        - subnet: 10.254.20.16/28
 
 services:
+
+  # ---------------------------------------------------------------------------
+  # The only way out, and the way to the pages for the owner's PC
+  # ---------------------------------------------------------------------------
+  gate:
+    image: python@sha256:c8271b1f627d0068857dce5b53e14a9558603b527e46f1f901722f935b786a39
+    container_name: hummingbot-us-gate
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    user: "65534:65534"
+    mem_limit: 256m
+    pids_limit: 100
+    networks:
+      inside:
+        ipv4_address: 10.254.20.2
+      outside: {}
+    environment:
+      - TZ=America/Boise
+    entrypoint: ["python", "-I", "-B", "/opt/us_gate.py", "--list", "/whitelist/exchanges.json", "serve", "--inside", "10.254.20.2"]
+    command: ["--relay", "8502:10.254.20.3:8501", "--relay", "8504:10.254.20.3:8503"]
+    volumes:
+      - /mnt/sharedrive/.hummingbot-us/us_gate.py:/opt/us_gate.py:ro
+      - /mnt/sharedrive/.hummingbot-us/whitelist:/whitelist:ro
+    # Publishing a port alone protects nothing: every computer that reaches the NAS reaches these ports.
+    # "Only this PC" is a firewall rule on the NAS (owner decision D5). It is not in this file.
+    ports:
+      - "8502:8502"  # dashboard
+      - "8504:8504"  # purse panel
+    healthcheck:
+      test: ["CMD", "python", "-I", "-c", "import socket; socket.create_connection((\"10.254.20.2\", 443), 3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    labels:
+      autoheal: "true"
+    logging: *default-logging
+
+  # Holds the network that all others share, also the bots that the API starts. Its only name server is the gate.
+  net:
+    image: alpine@sha256:25109184c71bdad752c8312a8623239686a9a2071e8825f20acb8f2198c3f659
+    container_name: hummingbot-us-net
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    mem_limit: 64m
+    pids_limit: 50
+    init: true
+    depends_on:
+      gate:
+        condition: service_healthy
+    networks:
+      inside:
+        ipv4_address: 10.254.20.3
+    dns:
+      - 10.254.20.2
+    command: ["sleep", "infinity"]
+    healthcheck:
+      test: ["CMD-SHELL", "nslookup -type=a health.gate | grep -q 10.254.20.2"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+    logging: *default-logging
 
   autoheal:
     image: willfarrell/autoheal@sha256:8dbe9c99adf2d353f0fff59a0cf605e1e2f996a9766426367eb7f8de41c37ca5
     container_name: hummingbot-us-autoheal
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: none
+    depends_on:
+      autoheal-docker-proxy:
+        condition: service_healthy
     environment:
+      - DOCKER_SOCK=/run/filtered/docker.sock
       - TZ=America/Boise
       - AUTOHEAL_CONTAINER_LABEL=autoheal
       - AUTOHEAL_INTERVAL=10
+      # After its own start it leaves the others an hour to come up, also after a restart of the NAS
+      - AUTOHEAL_START_PERIOD=3600
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - /mnt/sharedrive/.hummingbot-us/socket-policy/autoheal:/run/filtered:ro
+    restart: unless-stopped
+    logging: *default-logging
+
+  # It restarts containers that are not healthy. It sees Docker only through this program, which lets it read what it needs and nothing else.
+  autoheal-docker-proxy:
+    image: python@sha256:c8271b1f627d0068857dce5b53e14a9558603b527e46f1f901722f935b786a39
+    container_name: hummingbot-us-autoheal-docker-proxy
+    security_opt:
+      - no-new-privileges:true
+    network_mode: none
+    environment:
+      - HB_PROXY_ROLE=autoheal
+      - HB_PROXY_PROJECT=hummingbot-us
+    entrypoint: ["python", "-I", "-B", "/opt/proxy.py"]
+    command: []
+    read_only: true
+    cap_drop:
+      - ALL
+    mem_limit: 192m
+    pids_limit: 180
+    volumes:
+      - /var/run/docker.sock:/run/engine.sock:ro
+      - /mnt/sharedrive/.hummingbot-us/socket-policy/autoheal-docker-proxy.py:/opt/proxy.py:ro
+      - /mnt/sharedrive/.hummingbot-us/socket-policy/autoheal:/run/filtered:rw
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; c=socket.socket(socket.AF_UNIX); c.settimeout(2); c.connect(\"/run/filtered/docker.sock\"); c.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 3s
     restart: unless-stopped
     logging: *default-logging
 
   # ===========================================================================
-  # INIT CONTAINERS (run once, then exit) — filesystem only
+  # INIT CONTAINERS (run once, then exit)
   # ===========================================================================
 
+  # Folders and first settings. Not the script of the other stack: that one opens every folder to everybody and makes a login admin/admin.
   hummingbot-seed:
-    image: emqx@sha256:2829687a7e7d14df0ad2a2d17d83c2002e9aacae5e663b8bda586fdaaa01e949
+    image: alpine@sha256:25109184c71bdad752c8312a8623239686a9a2071e8825f20acb8f2198c3f659
     container_name: hummingbot-us-seed
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     user: "0:0"
     network_mode: none
-    entrypoint: ["/bin/sh", "-c"]
     environment:
       - TZ=America/Boise
-      - ADMIN_USER_ID=${ADMIN_USER_ID}
-      - TELEGRAM_TOKEN=${TELEGRAM_TOKEN}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
-      - SEED_IMAGE_VERSION=
     volumes:
-      - /mnt/sharedrive/apps/hummingbot_us:/humming_dir
-    command: "/humming_dir/bootstrap/hummingbot_seed.sh"
+      - /mnt/sharedrive/apps/hummingbot_us2:/humming_dir
+      - /mnt/sharedrive/.hummingbot-us/us_seed.sh:/us_seed.sh:ro
+    command: ["sh", "/us_seed.sh"]
     restart: "no"
     logging: *default-logging
 
@@ -80,6 +200,10 @@ services:
     image: ${HUMMINGBOT_API_IMAGE:?HUMMINGBOT_API_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-us-api-init
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: none
     user: "0:0"
     depends_on:
@@ -91,17 +215,19 @@ services:
         set -eu
         BASE="/humming_dir"
 
-        if [ -f "$$BASE/bootstrap/seed_helpers.sh" ]; then
-          . "$$BASE/bootstrap/seed_helpers.sh"
+        # Source shared helpers
+        if [ -f /seed_helpers.sh ]; then
+          . /seed_helpers.sh
         else
           echo "[api-init] ERROR: seed_helpers.sh not found"
           exit 1
         fi
 
+        # --- Detect image version ---
         API_VERSION="$$(fingerprint_dir /hummingbot-api 2>/dev/null || fingerprint_dir /app 2>/dev/null || echo unknown)"
         echo "[api-init] Image fingerprint: $$API_VERSION"
 
-        # --- Boot provenance: the image's own api source (CDX-002) ---
+        # --- 1. Boot provenance: the image's own api source (CDX-002) ---
         # The host bind-mount that shadowed services/docker_service.py is gone,
         # so the image's source is authoritative and the copy-forward hook wiring
         # (docker_service.py imports/calls seed_resume_state) ships with the build.
@@ -141,6 +267,8 @@ services:
           fi
         fi
 
+        # --- 2. Version-aware seed: controllers ---
+        # Find source controllers dir in the image
         CTRL_SRC=""
         for candidate in \
           /hummingbot-api/bots/controllers \
@@ -151,6 +279,7 @@ services:
             break
           fi
         done
+
         CTRL_DST="$$BASE/api/data/bots/controllers"
         # Only an empty folder is filled. The bots run what lies there, and it has to be what their image was built and
         # tested with: sync_controllers.sh puts it there. The copies in the API image are others, and a new API image
@@ -158,12 +287,13 @@ services:
         if [ -n "$$(ls -A "$$CTRL_DST" 2>/dev/null)" ]; then
           echo "[api-init] Controllers are there already — left alone."
         elif [ -n "$$CTRL_SRC" ]; then
-          echo "[api-init] Seeding controllers: $$CTRL_SRC -> $$CTRL_DST"
+          echo "[api-init] Seeding controllers: $$CTRL_SRC → $$CTRL_DST"
           version_aware_seed "$$CTRL_SRC" "$$CTRL_DST" "api-ctrl-$$API_VERSION"
         else
           echo "[api-init] No controllers source found in image — skipping."
         fi
 
+        # --- 3. Version-aware seed: scripts ---
         SCRIPTS_SRC=""
         for candidate in \
           /hummingbot-api/bots/scripts \
@@ -174,16 +304,18 @@ services:
             break
           fi
         done
+
         SCRIPTS_DST="$$BASE/api/data/bots/scripts"
         if [ -n "$$(ls -A "$$SCRIPTS_DST" 2>/dev/null)" ]; then  # the same holds for the scripts of the bots
           echo "[api-init] Scripts are there already — left alone."
         elif [ -n "$$SCRIPTS_SRC" ]; then
-          echo "[api-init] Seeding scripts: $$SCRIPTS_SRC -> $$SCRIPTS_DST"
+          echo "[api-init] Seeding scripts: $$SCRIPTS_SRC → $$SCRIPTS_DST"
           version_aware_seed "$$SCRIPTS_SRC" "$$SCRIPTS_DST" "api-scripts-$$API_VERSION"
         else
           echo "[api-init] No scripts source found in image — skipping."
         fi
 
+        # --- 4. Version-aware seed: conf (conf_client, etc.) ---
         CONF_SRC=""
         for candidate in \
           /hummingbot-api/bots/conf \
@@ -193,38 +325,34 @@ services:
             break
           fi
         done
+
         CONF_DST="$$BASE/api/data/bots/conf"
         if [ -n "$$CONF_SRC" ]; then
-          echo "[api-init] Seeding api bots/conf: $$CONF_SRC -> $$CONF_DST"
+          echo "[api-init] Seeding api bots/conf: $$CONF_SRC → $$CONF_DST"
           version_aware_seed "$$CONF_SRC" "$$CONF_DST" "api-conf-$$API_VERSION"
         else
           echo "[api-init] No bots/conf source found in image — skipping."
         fi
 
-        chmod -R 777 "$$BASE/api" 2>/dev/null || true
-        chmod -R 777 "$$BASE/patches" 2>/dev/null || true
-        # hummingbot-seed opens the whole folder at every start of the stack. The service that filters the API's requests to
-        # Docker only starts if this folder belongs to root alone.
-        if [ -d "$$BASE/.api-policy-mounts" ]; then
-          chmod 700 "$$BASE/.api-policy-mounts"
-        fi
         echo "[api-init] Done."
     volumes:
-      - /mnt/sharedrive/apps/hummingbot_us:/humming_dir
+      - /mnt/sharedrive/apps/hummingbot_us2:/humming_dir
+      - /mnt/sharedrive/.hummingbot-us/seed_helpers.sh:/seed_helpers.sh:ro
     restart: "no"
     logging: *default-logging
 
-  # ---------------------------------------------------------------------------
-  # INIT 2c: API DB migrations (Alembic) — bridge-networked, service-name DB host
-  #   Safe no-op until Alembic is scaffolded in the API fork image.
-  # ---------------------------------------------------------------------------
   hummingbot-api-migrate:
     image: ${HUMMINGBOT_API_IMAGE:?HUMMINGBOT_API_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-us-api-migrate
-    networks:
-      - hbnet-us
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
+    network_mode: "service:net"
     depends_on:
+      net:
+        condition: service_healthy
       postgres:
         condition: service_healthy
       hummingbot-api-init:
@@ -232,7 +360,7 @@ services:
     environment:
       - TZ=America/Boise
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
-      - DATABASE_URL=postgresql+asyncpg://hbot:${POSTGRES_PASSWORD}@postgres:5432/hummingbot_api
+      - DATABASE_URL=postgresql+asyncpg://hbot:${POSTGRES_PASSWORD}@127.0.0.1:5432/hummingbot_api
     entrypoint: ["bash", "-c"]
     command:
       - |
@@ -249,6 +377,10 @@ services:
     image: ${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-us-password-init
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     network_mode: none
     user: "0:0"
     depends_on:
@@ -289,22 +421,27 @@ services:
         echo "=== password init complete ==="
     environment:
       - TZ=America/Boise
-      - CONFIG_PASSWORD=${CONFIG_PASSWORD:-admin}
+      - CONFIG_PASSWORD=${CONFIG_PASSWORD:?CONFIG_PASSWORD is not set}
     volumes:
-      - /mnt/sharedrive/apps/hummingbot_us:/humming_dir
+      - /mnt/sharedrive/apps/hummingbot_us2:/humming_dir
     restart: "no"
     logging: *default-logging
 
   # ===========================================================================
-  # APP CONTAINERS — all on hbnet-us, addressed by service name
+  # APP CONTAINERS
   # ===========================================================================
 
   postgres:
-    image: postgres@sha256:004f63c1e58096cd86ba6d4ccc80e89897776553f654e935b33e920b6e141ba9
+    image: postgres@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084  # 16.16 (2026-11-12)
     container_name: hummingbot-us-postgres
-    networks:
-      - hbnet-us
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
+    network_mode: "service:net"
     depends_on:
+      net:
+        condition: service_healthy
       hummingbot-seed:
         condition: service_completed_successfully
     environment:
@@ -314,7 +451,7 @@ services:
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
       - POSTGRES_INITDB_ARGS=--encoding=UTF8
     volumes:
-      - /mnt/sharedrive/apps/hummingbot_us/postgres/data:/var/lib/postgresql/data
+      - /mnt/sharedrive/apps/hummingbot_us2/postgres/data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U hbot -d hummingbot_api"]
       interval: 10s
@@ -328,22 +465,25 @@ services:
   emqx:
     image: emqx@sha256:2829687a7e7d14df0ad2a2d17d83c2002e9aacae5e663b8bda586fdaaa01e949
     container_name: hummingbot-us-broker
-    networks:
-      - hbnet-us
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
+    network_mode: "service:net"
     depends_on:
+      net:
+        condition: service_healthy
       hummingbot-seed:
         condition: service_completed_successfully
     environment:
       - TZ=America/Boise
       - EMQX_NODE__NAME=emqx@127.0.0.1
-      - EMQX_LISTENERS__TCP__DEFAULT__BIND=0.0.0.0:1883
-      - EMQX_DASHBOARD__LISTENERS__HTTP__BIND=0.0.0.0:18083
+      - EMQX_LISTENER__TCP__EXTERNAL=127.0.0.1:1883
+      - EMQX_DASHBOARD__LISTENERS__HTTP__BIND=127.0.0.1:18083
+      - EMQX_LOADED_PLUGINS=emqx_recon,emqx_retainer,emqx_management,emqx_dashboard
     volumes:
-      - /mnt/sharedrive/apps/hummingbot_us/emqx/data:/opt/emqx/data
-      - /mnt/sharedrive/apps/hummingbot_us/emqx/log:/opt/emqx/log
-      - /mnt/sharedrive/apps/hummingbot_us/emqx/etc:/opt/emqx/etc
-    ports:
-      - "18084:18083"   # EMQX dashboard on host 18084 (the anon stack publishes none)
+      - /mnt/sharedrive/apps/hummingbot_us2/emqx/data:/opt/emqx/data
+      - /mnt/sharedrive/apps/hummingbot_us2/emqx/log:/opt/emqx/log
     healthcheck:
       test: ["CMD", "/opt/emqx/bin/emqx_ctl", "status", "--name", "emqx@127.0.0.1"]
       interval: 10s
@@ -359,9 +499,14 @@ services:
     image: ${HUMMINGBOT_API_IMAGE:?HUMMINGBOT_API_IMAGE is not set}   # LOCAL BUILD (custom)
     pull_policy: never
     container_name: hummingbot-us-api
-    networks:
-      - hbnet-us
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
+    network_mode: "service:net"
     depends_on:
+      net:
+        condition: service_healthy
       postgres:
         condition: service_healthy
       emqx:
@@ -373,15 +518,22 @@ services:
       hummingbot-api-migrate:
         condition: service_completed_successfully
     volumes:
-      - /mnt/sharedrive/apps/hummingbot_us/api/data/bots:/hummingbot-api/bots
-      - /var/run/docker.sock:/var/run/docker.sock
+      - /mnt/sharedrive/apps/hummingbot_us2/api/data/bots:/hummingbot-api/bots
+      # Not Docker itself: scripts/owner/docker_policy/hummingbot-docker-proxy.py listens there. It runs on the NAS as
+      # root, outside the stack, and only lets the API handle its own bots, from the images named in its settings.
+      - /mnt/sharedrive/.hummingbot-us/api-socket-policy/run:/run/hummingbot-docker:ro
     environment:
+      - DOCKER_HOST=unix:///run/hummingbot-docker/docker.sock
+      # This service shares the network of `net`, and with it its host name. The API looks up its own folders by this name.
+      - HOSTNAME=hummingbot-us-api
+      - COMPOSE_SERVICE_PREFIX=hummingbot-us-bot
+      - COMPOSE_PROJECT_NAME=hummingbot-us
       - TZ=America/Boise
       - USERNAME=${HBOT_API_USERNAME:-admin}
-      - PASSWORD=${HBOT_API_PASSWORD:-admin}
+      - PASSWORD=${HBOT_API_PASSWORD:?HBOT_API_PASSWORD is not set}
       - HBOT_API_USERNAME=${HBOT_API_USERNAME:-admin}
-      - HBOT_API_PASSWORD=${HBOT_API_PASSWORD:-admin}
-      - HBOT_API_CONFIG_PASSWORD=${CONFIG_PASSWORD:-admin}
+      - HBOT_API_PASSWORD=${HBOT_API_PASSWORD:?HBOT_API_PASSWORD is not set}
+      - HBOT_API_CONFIG_PASSWORD=${CONFIG_PASSWORD:?CONFIG_PASSWORD is not set}
       # Owner's rule: the login bypass is forced off on the NAS. This is a literal on
       # purpose, so no variable can switch it on.
       - HBOT_API_DEBUG_MODE=false
@@ -390,27 +542,15 @@ services:
       - HBOT_API_DEPLOYMENT=nas
       # The image of the bots that the API starts. Without it the API starts none.
       - DOCKER_BOT_IMAGE=${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}
-      - BROKER_HOST=emqx
+      # The only exchanges that exist for this API. Which of them can be reached is another question: the list of the owner.
+      - HUMMINGBOT_ONLY_EXCHANGES=kraken coinbase_advanced_trade gemini bitstamp
+      - BROKER_HOST=127.0.0.1
       - BROKER_PORT=1883
-      - DATABASE_URL=postgresql+asyncpg://hbot:${POSTGRES_PASSWORD}@postgres:5432/hummingbot_api
-      # CDX-009: this stack deliberately ships NO gateway service, so gateway routes
-      # MUST fail fast and loudly by design. Left unset, the API falls back to its
-      # built-in https://localhost:15888 default, which inside the API container
-      # points at nothing -- a silent, confusing failure. '.invalid' is reserved by
-      # RFC 6761 and is guaranteed never to resolve, so any gateway call fails
-      # immediately with an unmistakable DNS error naming this contract.
-      # To ACTUALLY use a gateway here, deploy one and set GATEWAY_URL to it.
+      - DATABASE_URL=postgresql+asyncpg://hbot:${POSTGRES_PASSWORD}@127.0.0.1:5432/hummingbot_api
+      # There is no gateway. ".invalid" never resolves, so a call to it fails at once.
       - GATEWAY_URL=https://gateway-not-deployed.invalid:15888
-      - DOCKER_BOT_NETWORK_MODE=${DOCKER_BOT_NETWORK_MODE:-hbnet-us}
-      # Pinned explicitly: the removed docker_service.py patch defaulted this to
-      # "hummingbot-us-bot"; the image's own source defaults to "hummingbot-bot".
-      # Without this the com.docker.compose.service label would change on cutover.
-      - COMPOSE_SERVICE_PREFIX=hummingbot-us-bot
-      - COMPOSE_PROJECT_NAME=hummingbot-us   # match Portainer stack name so spawned bots group here
-      - BOTS_PATH=/mnt/sharedrive/apps/hummingbot_us/api/data
-    # Publishing a port alone protects nothing, see PORTS at the top of this file.
-    ports:
-      - "8001:8000"     # API / Swagger on host 8001 (anon stack uses 8000)
+      - DOCKER_BOT_NETWORK_MODE=container:hummingbot-us-net
+      - BOTS_PATH=/mnt/sharedrive/apps/hummingbot_us2/api/data
     healthcheck:
       test:
         [
@@ -431,24 +571,28 @@ services:
   dashboard:
     image: ${HUMMINGBOT_DASHBOARD_IMAGE:?HUMMINGBOT_DASHBOARD_IMAGE is not set}
     container_name: hummingbot-us-dashboard
-    networks:
-      - hbnet-us
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
+    network_mode: "service:net"
     depends_on:
       hummingbot-api:
+        condition: service_healthy
+      net:
         condition: service_healthy
       hummingbot-seed:
         condition: service_completed_successfully
     environment:
       - TZ=America/Boise
-      - AUTH_SYSTEM_ENABLED=False
-      - BACKEND_API_HOST=hummingbot-api
+      # The login of the pages. User, password (as a hash) and the key of the cookie are in credentials.yml, see dashboard_login.py
+      - AUTH_SYSTEM_ENABLED=True
+      - BACKEND_API_HOST=127.0.0.1
       - BACKEND_API_PORT=8000
       - BACKEND_API_USERNAME=${HBOT_API_USERNAME:-admin}
-      - BACKEND_API_PASSWORD=${HBOT_API_PASSWORD:-admin}
+      - BACKEND_API_PASSWORD=${HBOT_API_PASSWORD:?HBOT_API_PASSWORD is not set}
     volumes:
-      - /mnt/sharedrive/apps/hummingbot_us/dashboard/credentials.yml:/home/dashboard/credentials.yml
-    ports:
-      - "8502:8501"     # dashboard on host 8502 (anon stack uses 8501)
+      - /mnt/sharedrive/apps/hummingbot_us2/dashboard/credentials.yml:/home/dashboard/credentials.yml
     healthcheck:
       test:
         [
@@ -466,36 +610,30 @@ services:
       autoheal: "true"
     logging: *default-logging
 
-  # ---------------------------------------------------------------------------
-  # Purse panel — US mirror. Fully independent of the anon stack: reads ONLY
-  # this stack's API (hummingbot-us-api over hbnet-us) and therefore shows ONLY
-  # the Kraken/US purses. Host :8504 (anon stack's panel owns host :8503, this
-  # stack's dashboard owns host :8502). Same app file as the anon panel — it is
-  # entirely env-configured, so each copy only ever sees its own stack's API.
-  # App file lives on the share:
-  #   apps/hummingbot_us/purse_panel/purse_panel.py
-  # ---------------------------------------------------------------------------
   purse-panel:
-    image: ${HUMMINGBOT_DASHBOARD_IMAGE:?HUMMINGBOT_DASHBOARD_IMAGE is not set}
+    image: ${HUMMINGBOT_DASHBOARD_IMAGE:?HUMMINGBOT_DASHBOARD_IMAGE is not set}   # the dashboard image, see above
     container_name: hummingbot-us-purse-panel
-    networks:
-      - hbnet-us
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
+    network_mode: "service:net"
     depends_on:
+      net:
+        condition: service_healthy
       hummingbot-api:
         condition: service_healthy
     environment:
       - TZ=America/Boise
-      - BACKEND_API_HOST=hummingbot-api
+      - BACKEND_API_HOST=127.0.0.1
       - BACKEND_API_PORT=8000
       - BACKEND_API_USERNAME=${HBOT_API_USERNAME:-admin}
-      - BACKEND_API_PASSWORD=${HBOT_API_PASSWORD:-admin}
-      - PURSE_ENV_LABEL=US / KRAKEN
-      - PURSE_ENV_ACCENT=#38bdf8
+      - BACKEND_API_PASSWORD=${HBOT_API_PASSWORD:?HBOT_API_PASSWORD is not set}
+      - PURSE_ENV_LABEL=US / WITHOUT VPN
+      - PURSE_ENV_ACCENT=#3b82f6
       - PURSE_REFRESH_SECONDS=60
     volumes:
-      - /mnt/sharedrive/apps/hummingbot_us/purse_panel/purse_panel.py:/home/panel/purse_panel.py:ro
-    ports:
-      - "8504:8503"     # purse panel on host 8504 (8503 in-container; anon stack owns host 8503)
+      - /mnt/sharedrive/apps/hummingbot_us2/purse_panel/purse_panel.py:/home/panel/purse_panel.py:ro
     entrypoint: ["/bin/bash", "-lc"]
     command:
       - >
