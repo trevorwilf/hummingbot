@@ -5,7 +5,7 @@ every request as evidence. Its dialect knows how one exchange talks:
 
     OPEN, PARTIALLY_FILLED, FILLED, CANCELED    what the exchange calls the state of an order
     BAD_SIGNATURE                               HTTP status and code for a request that is not signed as it has to be
-    SECRET_HEADERS                              the headers that no log line may contain
+    SECRET_HEADERS                            the headers that no log line may contain
     is_signed(request)                          whether the bytes that came are signed. It never uses the signer of a connector
     answer(stand_in, request)                   carries out the request, and gives HTTP status and answer
     refusal(status, code)                       HTTP status and answer of an error
@@ -147,9 +147,16 @@ class PolledStandIn:
         """The request gets an error. Its text has a key and an account, which no log line may contain."""
         self._add_fault(path, error=(status, code), retry_after=retry_after, is_carried_out=is_carried_out)
 
-    def lose_next_answer(self, path: str, is_closed: bool = False):
-        """The request is carried out, and no answer arrives. With is_closed the connection ends at once."""
-        self._add_fault(path, is_unanswered=True, is_closed=is_closed)
+    def lose_next_answer(self, path: str, is_closed: bool = False, has_headers: bool = False):
+        """
+        The request is carried out, and no answer arrives. With is_closed the connection ends at once. With has_headers the
+        answer begins as it should, but its body never comes.
+        """
+        self._add_fault(path, is_unanswered=True, is_closed=is_closed, has_headers=has_headers)
+
+    def cut_next_answer(self, path: str):
+        """The request is carried out. The answer arrives, but is only the first half of a text that can be read."""
+        self._add_fault(path, is_cut=True)
 
     def drop_next_request(self, path: str, is_closed: bool = False):
         """The request is not carried out, and no answer arrives. With is_closed the connection ends at once."""
@@ -257,17 +264,23 @@ class PolledStandIn:
             if fault:
                 self._faults.remove(fault)
             status, answer = (0, None) if fault.get("is_dropped") else self._answer(request, fault)
-        if fault.get("is_unanswered"):
+        if fault.get("is_unanswered") and not fault.get("has_headers"):
             if not fault["is_closed"]:
                 has_stopped.wait()
             return
         data = json.dumps(answer).encode("utf-8")
+        if fault.get("is_cut"):
+            data = data[:len(data) // 2]
         handler.send_response(status)
         if fault.get("retry_after"):
             handler.send_header("Retry-After", fault["retry_after"])
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", str(len(data)))
         handler.end_headers()
+        if fault.get("has_headers"):
+            if not fault["is_closed"]:
+                has_stopped.wait()
+            return
         handler.wfile.write(data)
 
     def _answer(self, request: StandInRequest, fault: Dict[str, Any]) -> Tuple[int, Any]:
@@ -302,6 +315,9 @@ class PlainDialect:
     BAD_SIGNATURE = (401, "BAD_SIGNATURE")
     NOT_FOUND = (404, "ORDER_NOT_FOUND")
     DUPLICATE_ID = (409, "DUPLICATE_ID")
+    # After one of these there is no order. A connector may take no other answer for a refusal.
+    PLACE_REFUSALS = (
+        BAD_SIGNATURE, (422, "UNKNOWN_PAIR"), (422, "NOT_A_PLAIN_NUMBER"), (400, "NOT_ENOUGH_FUNDS"))
     SECRET_HEADERS = ("X-Plain-Key", "X-Plain-Signature")
 
     MAX_CLOCK_DIFFERENCE = 30
@@ -312,6 +328,7 @@ class PlainDialect:
         self.secret = f"FAKE-SECRET-{secrets.token_hex(16)}"
         self.account = f"FAKE-ACCOUNT-{secrets.token_hex(4)}"
         self.pairs = ["COIN-USD", "OTHER-USD"]
+        self.amount_step = "0.0001"
 
     def is_signed(self, request: StandInRequest) -> bool:
         if request.path in self.PUBLIC_PATHS:
@@ -339,7 +356,8 @@ class PlainDialect:
         route, parameters = (request.method, request.path), request.parameters
         if route == ("GET", self.PAIRS_PATH):
             return 200, {"pairs": [
-                {"pair": pair, "amount_step": "0.0001", "price_step": "0.01", "min_amount": "0.001", "min_value": "1"}
+                {"pair": pair, "amount_step": self.amount_step, "price_step": "0.01", "min_amount": "0.001",
+                 "min_value": "1"}
                 for pair in self.pairs]}
         if route == ("GET", self.QUOTES_PATH):
             pairs = parameters.get("pairs", "").split(",")
