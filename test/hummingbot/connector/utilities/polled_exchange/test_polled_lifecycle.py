@@ -189,6 +189,34 @@ class TestStartAndStop(PlainExchangeTestCase):
         self.assertTrue(await adding)
         self.assertEqual(Decimal(6), self.connector.get_price(self.OTHER_PAIR, True))
 
+    async def test_who_gives_up_adding_a_pair_before_the_start_leaves_nothing_behind(self):
+        self.connector = self.new_connector([self.PAIR])
+        before = asyncio.all_tasks()
+        adding = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        await asyncio.sleep(0.05)
+        adding.cancel()
+        await asyncio.gather(adding, return_exceptions=True)
+        self.assertTrue(adding.cancelled())
+        self.assertEqual(set(), asyncio.all_tasks() - before)
+        # The next start does not add it after all.
+        await self.start_until_ready()
+        await asyncio.sleep(0.2)
+        self.assertEqual([self.PAIR], self.connector.trading_pairs)
+        self.assertEqual([self.PAIR], list(self.connector.order_books))
+
+    async def test_who_gives_up_adding_a_pair_before_the_start_does_not_end_it_for_the_others(self):
+        self.connector = self.new_connector([self.PAIR])
+        callers = []
+        for _ in range(3):  # they look at different times whether the start is over
+            callers.append(asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR)))
+            await asyncio.sleep(0.03)
+        callers[0].cancel()
+        await self.start_until_ready()
+        self.assertEqual([True, True], await asyncio.gather(*callers[1:]))
+        self.assertTrue(callers[0].cancelled())
+        self.assertEqual([self.PAIR, self.OTHER_PAIR], self.connector.trading_pairs)
+        self.assertEqual([self.PAIR, self.OTHER_PAIR], list(self.connector.order_book_tracker._tracking_tasks))
+
     async def test_stopping_during_the_start_ends_the_wait_of_a_pair_that_is_being_added(self):
         self.connector = self.new_connector([self.PAIR])
         before = asyncio.all_tasks()

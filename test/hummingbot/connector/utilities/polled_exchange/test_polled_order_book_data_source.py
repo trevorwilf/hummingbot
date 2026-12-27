@@ -462,13 +462,14 @@ class TestOrderBooks(PlainExchangeTestCase):
         self.assertTrue(math.isnan(order_book.last_trade_price))
 
     async def prices_everywhere(self):
-        """Of the other pair: the last price from each place that gives one, then the ask price from each book."""
+        """Of the other pair: the last price from each place that gives one, then the bid and ask price from each book."""
         source, pair = self.connector.order_book_tracker.data_source, self.OTHER_PAIR
         last_price = await self.connector._get_last_traded_price(pair)
         separate = await source.get_new_order_book(pair)
         return [
             last_price, (await source.get_last_traded_prices([pair]))[pair], separate.last_trade_price,
-            float(self.last_trade_price()), separate.get_price(True), self.ask_price(pair)]
+            float(self.last_trade_price()), separate.get_price(False), separate.get_price(True),
+            self.connector.get_price(pair, False), self.ask_price(pair)]
 
     async def hold_a_poll(self):
         """The next poll has its answer from the exchange, but gives it back only after the event that this returns."""
@@ -506,6 +507,69 @@ class TestOrderBooks(PlainExchangeTestCase):
                 self.assertFalse(read().is_nan())
                 clock.monotonic.return_value = ends_at + 0.001
                 self.assertTrue(read().is_nan())
+
+    async def test_a_book_that_somebody_holds_gives_no_price_that_has_become_too_old(self):
+        self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 60)
+        self.patch(PolledOrderBookDataSource, "AGE_CHECK_INTERVAL", 60)
+        await self.start_until_ready()
+        await self.until(lambda: self.ask_price(self.OTHER_PAIR) == 6)
+        separate = await self.connector.order_book_tracker.data_source.get_new_order_book(self.OTHER_PAIR)
+        held = self.connector.get_order_book(self.OTHER_PAIR)
+        self.assertIsNot(held, separate)
+        ends_at = self.connector._last_good_quote(self.OTHER_PAIR).asked_at + CONSTANTS.PRICE_MAX_AGE
+        clock = self.patch(polled_order_book_data_source, "time")
+        for name, book in (("the one of the tracker", held), ("a separate one", separate)):
+            with self.subTest(name):
+                # Nobody asks the connector for the book in between, and nothing else can run. So nothing has emptied it.
+                clock.monotonic.return_value = ends_at - 0.001
+                self.assertEqual((5.25, 5, 6), (book.last_trade_price, book.get_price(False), book.get_price(True)))
+                self.assertEqual([5], [row.price for row in book.bid_entries()])
+                self.assertEqual(6, book.get_vwap_for_volume(True, 0.5).result_price)
+                clock.monotonic.return_value = ends_at + 0.001
+                self.assert_is_empty(book)
+                self.assertTrue(math.isnan(book.get_vwap_for_volume(True, 0.5).result_price))
+                for is_buy in (True, False):
+                    with self.assertRaises(EnvironmentError):
+                        book.get_price(is_buy)
+
+    async def test_paper_trading_reads_no_price_that_has_become_too_old_since_the_last_check(self):
+        self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 60)
+        self.patch(PolledOrderBookDataSource, "AGE_CHECK_INTERVAL", 60)
+        paper = PaperTradeExchange(self.connector.order_book_tracker, PlainPolledExchange, "plain_polled")
+        pair = self.OTHER_PAIR
+        await paper.start_network()
+        await self.until(lambda: paper.ready and paper.get_price(pair, True) == 6)
+        ends_at = self.connector._last_good_quote(pair).asked_at + CONSTANTS.PRICE_MAX_AGE
+        clock = self.patch(polled_order_book_data_source, "time")
+        for name, read in (
+            ("get_price", lambda: paper.get_price(pair, True)),
+            ("get_mid_price", lambda: paper.get_mid_price(pair)),
+            ("get_price_by_type", lambda: paper.get_price_by_type(pair, PriceType.LastTrade)),
+            ("get_vwap_for_volume", lambda: paper.get_vwap_for_volume(pair, True, Decimal("0.5")).result_price),
+            ("get_order_book", lambda: Decimal(paper.get_order_book(pair).last_trade_price)),
+            ("order_books", lambda: Decimal(paper.order_books[pair].last_trade_price)),
+        ):
+            with self.subTest(name):
+                clock.monotonic.return_value = ends_at - 0.001
+                self.assertFalse(read().is_nan())
+                clock.monotonic.return_value = ends_at + 0.001
+                self.assertTrue(read().is_nan())
+
+    async def test_a_book_of_paper_trading_is_emptied_when_its_price_becomes_too_old(self):
+        """This book does not know how old its price is. So it is emptied then, and not only at the next check."""
+        self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 60)
+        self.patch(PolledOrderBookDataSource, "AGE_CHECK_INTERVAL", 60)
+        self.patch(CONSTANTS, "PRICE_MAX_AGE", 2.0)
+        paper = PaperTradeExchange(self.connector.order_book_tracker, PlainPolledExchange, "plain_polled")
+        await paper.start_network()
+        await self.until(lambda: paper.ready and paper.get_price(self.OTHER_PAIR, True) == 6)
+        book = paper.get_order_book(self.OTHER_PAIR)  # asking for it again would be another look at it
+        quote = self.connector._last_good_quote(self.OTHER_PAIR)
+        await self.until(lambda: book.snapshot[1].empty, seconds=5)
+        self.assertTrue(math.isnan(book.last_trade_price))
+        self.assertIs(quote, self.connector._last_good_quote(self.OTHER_PAIR))
+        self.assertGreater(quote.age, 2.0)
+        self.assertLess(quote.age, 2.5)
 
     async def test_a_failed_network_check_empties_the_books(self):
         self.connector.check_network_interval = 0.05
@@ -820,7 +884,7 @@ class TestOrderBooks(PlainExchangeTestCase):
         self.assertTrue(await self.connector.remove_trading_pair(self.OTHER_PAIR))
         self.stand_in.set_quote(self.OTHER_PAIR, 7, 8, last="7.5")
         self.assertTrue(await self.connector.add_trading_pair(self.OTHER_PAIR))
-        self.assertEqual([7.5] * 4 + [8, 8], await self.prices_everywhere())
+        self.assertEqual([7.5] * 4 + [7, 8] * 2, await self.prices_everywhere())
 
     async def test_an_answer_from_before_the_removal_brings_no_price_after_the_pair_has_come_back(self):
         self.patch(CONSTANTS, "QUOTE_REQUEST_TIMEOUT", 5.0)
@@ -852,19 +916,45 @@ class TestOrderBooks(PlainExchangeTestCase):
         self.assertEqual([self.OTHER_PAIR], self.connector.trading_pairs)
         await self.until(lambda: self.ask_price(self.OTHER_PAIR) == 6)
 
+    async def test_a_start_during_the_removal_of_a_pair_takes_no_other_book_away(self):
+        for steps in range(5):  # of the removal, before the network starts once more
+            with self.subTest(steps=steps):
+                self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
+                tracker, before = self.connector.order_book_tracker, asyncio.all_tasks()
+                await self.start_until_ready()
+                await self.until(lambda: self.ask_price() == 101 and self.ask_price(self.OTHER_PAIR) == 6)
+                book = self.connector.get_order_book(self.OTHER_PAIR)
+                may_go_on = self.hold_the_start()
+                removing = asyncio.ensure_future(self.connector.remove_trading_pair(self.PAIR))
+                for _ in range(steps):
+                    await asyncio.sleep(0)
+                await self.connector.start_network()
+                await asyncio.sleep(0.05)
+                may_go_on.set()
+                self.assertTrue(await removing)
+                await self.until(lambda: tracker.ready)
+                self.assertEqual([self.OTHER_PAIR], self.connector.trading_pairs)
+                self.assertEqual([self.OTHER_PAIR], list(self.connector.order_books))
+                # The start has made a new book for the other pair, and a task that looks after it.
+                self.assertIsNot(book, self.connector.get_order_book(self.OTHER_PAIR))
+                self.assertEqual([self.OTHER_PAIR], list(tracker._tracking_tasks))
+                await self.until(lambda: self.ask_price(self.OTHER_PAIR) == 6)
+                await self.connector.stop_network()
+                await self.until(lambda: not asyncio.all_tasks() - before, seconds=5)
+
     async def test_other_prices_with_the_same_time_of_the_exchange_get_everywhere(self):
         """The time of an exchange can be a coarse one, so that two different answers have the same."""
         self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 60)
         self.patch(CONSTANTS, "QUOTE_REQUEST_TIMEOUT", 5.0)
         await self.start_until_ready()
         await self.until(lambda: self.ask_price(self.OTHER_PAIR) == 6)
-        self.assertEqual([5.25] * 4 + [6, 6], await self.prices_everywhere())
+        self.assertEqual([5.25] * 4 + [5, 6] * 2, await self.prices_everywhere())
         exchange_time = self.connector._last_good_quote(self.OTHER_PAIR).book.exchange_time
         self.stand_in.change_next_answer(PlainDialect.QUOTES_PATH, quotes=[
             {"pair": self.OTHER_PAIR, "bid": "7", "ask": "8", "last": "7.5", "time": exchange_time}])
         await self.connector._update_quotes([self.OTHER_PAIR])
         self.assertEqual(exchange_time, self.connector._last_good_quote(self.OTHER_PAIR).book.exchange_time)
-        self.assertEqual([7.5] * 4 + [8, 8], await self.prices_everywhere())
+        self.assertEqual([7.5] * 4 + [7, 8] * 2, await self.prices_everywhere())
 
     async def test_every_place_takes_the_price_from_the_same_quote(self):
         self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 60)
@@ -875,7 +965,7 @@ class TestOrderBooks(PlainExchangeTestCase):
         # The exchange has other prices by now, but nobody asks as long as the quote is good.
         self.stand_in.set_quote(pair, 7, 8, last="7.5")
         asked = len(self.stand_in.requests_for(PlainDialect.QUOTES_PATH))
-        self.assertEqual([5.25] * 4 + [6, 6], await self.prices_everywhere())
+        self.assertEqual([5.25] * 4 + [5, 6] * 2, await self.prices_everywhere())
         self.assertEqual(asked, len(self.stand_in.requests_for(PlainDialect.QUOTES_PATH)))
         # It gets too old, and the only answer has older prices. The book is empty long before the next poll.
         self.patch(CONSTANTS, "PRICE_MAX_AGE", 1.0)
@@ -889,5 +979,5 @@ class TestOrderBooks(PlainExchangeTestCase):
         # One newer answer, and each place has it.
         self.stand_in.set_quote(pair, 7, 8, last="7.5")
         asked = len(self.stand_in.requests_for(PlainDialect.QUOTES_PATH))
-        self.assertEqual([7.5] * 4 + [8, 8], await self.prices_everywhere())
+        self.assertEqual([7.5] * 4 + [7, 8] * 2, await self.prices_everywhere())
         self.assertEqual(asked + 1, len(self.stand_in.requests_for(PlainDialect.QUOTES_PATH)))

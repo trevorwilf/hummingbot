@@ -16,9 +16,12 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAuthError,
     PolledRefusalError,
 )
-from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledBook, PolledQuote
+from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
+    PolledBook,
+    PolledOrderBookTracker,
+    PolledQuote,
+)
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.utils.async_utils import safe_ensure_future
 
 
@@ -43,9 +46,9 @@ class PolledExchangeBase(ExchangePyBase):
         self._has_read_balances = False
         self._is_account_refused = False
         self._has_read_rules = False
-        self._is_started = False
         self._pairs_being_added: Dict[str, asyncio.Task] = {}
         super().__init__(balance_asset_limit, rate_limits_share_pct)
+        self._set_order_book_tracker(PolledOrderBookTracker(self._orderbook_ds, self.trading_pairs, self.domain))
 
     # === What each exchange fills in ===
 
@@ -80,50 +83,61 @@ class PolledExchangeBase(ExchangePyBase):
 
     async def start_network(self):
         await super().start_network()
-        self._is_started = True
         if not self.is_trading_required:
             self._trading_rules_polling_task = safe_ensure_future(self._trading_rules_polling_loop())
 
     async def stop_network(self):
-        if self._is_started:  # each start begins with a stop, which must not end the wait for this start
-            self._is_started = False
-            for adding in self._pairs_being_added.values():
-                adding.cancel()
+        for adding in self._pairs_being_added.values():
+            adding.cancel()
         await super().stop_network()
         self._orderbook_ds.stop_and_empty_books()
+
+    @property
+    def _has_tracker_started(self) -> bool:
+        """True from each start of the order book tracker to its stop. Paper trading starts the tracker only."""
+        return self.order_book_tracker._init_order_books_task is not None
 
     async def add_trading_pair(self, trading_pair: str) -> bool:
         """
         False too if the network stops before the pair has its book. The tracker would otherwise start a task for the pair
         after the stop, which nothing ends. If the pair is in the list by then, the next start makes its book.
 
-        Whoever asks for a pair that is just being added waits for the same task and gets the same answer. Two of them would
-        each start a task for the pair, and only the later one could be ended again. So the task also goes on if one of those
-        who wait for it is cancelled.
+        Until the tracker has made its first books each caller waits on its own. So one who gives up leaves nothing behind.
+
+        From then on whoever asks for a pair that is just being added waits for the same task and gets the same answer. Two
+        of them would each start a task for the pair, and only the later one could be ended again. So the task also goes on
+        if one of those who wait for it is cancelled. It ends by itself, as soon as the request for the price is over.
         """
+        while trading_pair not in self.order_books and not self.order_book_tracker.ready:
+            had_started = self._has_tracker_started
+            await self._sleep(0.1)
+            if trading_pair in self.order_books:
+                return True  # another one who waited was faster, or the start has made the book
+            if had_started and not self._has_tracker_started:
+                return False
         adding = self._pairs_being_added.get(trading_pair)
         if adding is None:
-            adding = asyncio.ensure_future(self._add_when_ready(trading_pair))
+            adding = asyncio.ensure_future(super().add_trading_pair(trading_pair))
             self._pairs_being_added[trading_pair] = adding
             adding.add_done_callback(lambda _: self._pairs_being_added.pop(trading_pair, None))
         await asyncio.wait({adding})
         return not adding.cancelled() and adding.result()
-
-    async def _add_when_ready(self, trading_pair: str) -> bool:
-        if trading_pair not in self.order_books:
-            await self.order_book_tracker.wait_ready()
-        return await super().add_trading_pair(trading_pair)
 
     async def remove_trading_pair(self, trading_pair: str) -> bool:
         """
         Nothing looks at the age of its price any more. So the book is emptied for those who still hold it.
 
         While the tracker makes the first books it goes through the list of the pairs, and would skip another pair if this
-        one left the list. So it has to be done with them first, or be stopped.
+        one left the list. So it has to be done with them first, or be stopped. From then on nothing is awaited here, as a
+        start in between would go through the list again. That is why the task of the pair, for whose end the tracker would
+        wait, is taken from it.
         """
-        while self._is_started and not self.order_book_tracker.ready:
+        while self._has_tracker_started and not self.order_book_tracker.ready:
             await self._sleep(0.1)
         order_book = self.order_books.get(trading_pair)
+        tracking = self.order_book_tracker._tracking_tasks.pop(trading_pair, None)
+        if tracking is not None:
+            tracking.cancel()
         is_removed = await super().remove_trading_pair(trading_pair)
         if is_removed:
             self._removed_at[trading_pair] = self._quote_requests
@@ -218,11 +232,6 @@ class PolledExchangeBase(ExchangePyBase):
         return order_id
 
     # === Prices ===
-
-    def get_order_book(self, trading_pair: str) -> OrderBook:
-        """The connector reads each price from here. It can have become too old since the last check."""
-        self._orderbook_ds.update_books()
-        return super().get_order_book(trading_pair)
 
     def _last_good_quote(self, trading_pair: str) -> Optional[PolledQuote]:
         """It can be too old: see PolledQuote.is_old."""

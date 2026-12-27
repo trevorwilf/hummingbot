@@ -2,7 +2,7 @@ import asyncio
 import time
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
@@ -12,6 +12,8 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
 )
 from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_message import OrderBookMessage, OrderBookMessageType
+from hummingbot.core.data_type.order_book_row import OrderBookRow
+from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 
 if TYPE_CHECKING:
@@ -95,20 +97,60 @@ class PolledQuote:
 
 class PolledOrderBook(OrderBook):
     """
+    A book that knows the quote it shows. Once this is too old the book gives no price, also to those who hold on to it.
+
     The data source writes each snapshot into this book at once. The tracker gets the same snapshot over its queues and
     would write it a second time, maybe over a newer one: for a moment a price would be back that is too old, or whose pair
     has lost its trading rule. So what comes from the tracker changes nothing.
     """
 
+    quote: Optional[PolledQuote] = None
+
+    @property
+    def _is_too_old(self) -> bool:
+        return self.quote is not None and self.quote.is_old
+
+    @property
+    def last_trade_price(self) -> float:
+        return float("nan") if self._is_too_old else super().last_trade_price
+
+    @last_trade_price.setter
+    def last_trade_price(self, value: float):
+        OrderBook.last_trade_price.__set__(self, value)
+
+    def get_price(self, is_buy: bool) -> float:
+        if self._is_too_old:
+            raise EnvironmentError("The price in this order book is too old.")  # the same error as for an empty book
+        return super().get_price(is_buy)
+
+    # Everything else that a book tells is made of these two. They give lists, because the book can be emptied while
+    # somebody goes through its rows.
+
+    def bid_entries(self) -> Iterator[OrderBookRow]:
+        return iter([] if self._is_too_old else list(super().bid_entries()))
+
+    def ask_entries(self) -> Iterator[OrderBookRow]:
+        return iter([] if self._is_too_old else list(super().ask_entries()))
+
     def restore_from_snapshot_and_diffs(self, snapshot: OrderBookMessage, diffs: List[OrderBookMessage]):
         pass
+
+
+class PolledOrderBookTracker(OrderBookTracker):
+    """The connector, paper trading and all others get the books from here, each time they read a price."""
+
+    @property
+    def order_books(self) -> Dict[str, OrderBook]:
+        """A price can have become too old since the last check. So each look at the books is a check too."""
+        self._data_source.update_books()
+        return self._order_books
 
 
 class PolledOrderBookDataSource(OrderBookTrackerDataSource):
     """Fills the order books by asking for the prices again and again. It opens no other connection."""
 
-    # How often it is checked whether a price has become too old, also while an answer is awaited. The connector looks again
-    # each time it gives out a book. So only somebody who holds on to a book can see such a price for this much longer.
+    # The longest time between two checks whether the books show what they have to, also while an answer is awaited. If a
+    # price becomes too old before, the next check comes right then.
     AGE_CHECK_INTERVAL = 0.1
 
     def __init__(self, trading_pairs: List[str], connector: "PolledExchangeBase"):
@@ -122,13 +164,18 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         self._output: Optional[asyncio.Queue] = None  # None: nobody listens, and no book may get a price
         self._age_check: Optional[asyncio.Task] = None  # the one of the last start
 
+    @property
+    def _order_books(self) -> Dict[str, OrderBook]:
+        """Without the check of PolledOrderBookTracker, which is made in here."""
+        return self._connector.order_book_tracker._order_books
+
     def update_books(self):
         """
         Puts a snapshot for each pair whose order book does not show what it has to: its price has become too old, a newer
         one came without a poll, its trading rule has gone or come back, or the tracker has another book for it now.
         """
         for trading_pair in list(self._trading_pairs):
-            to_show = self.quote_to_show(trading_pair), self._connector.order_books.get(trading_pair)
+            to_show = self.quote_to_show(trading_pair), self._order_books.get(trading_pair)
             if to_show != self._shown.get(trading_pair, (None, None)):
                 self._put_snapshot(trading_pair)
 
@@ -138,7 +185,7 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         run once, so no snapshot is put any more until the next start.
         """
         self._output = None
-        for trading_pair, order_book in self._connector.order_books.items():
+        for trading_pair, order_book in self._order_books.items():
             self.empty_book(trading_pair, order_book)
             self._shown[trading_pair] = None, order_book
 
@@ -160,10 +207,15 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         return {trading_pair: self._last_price(trading_pair) for trading_pair in trading_pairs}
 
     async def get_new_order_book(self, trading_pair: str) -> OrderBook:
-        """A snapshot message has no last price. So the book gets it here, from the same quote."""
         order_book = await super().get_new_order_book(trading_pair)
-        order_book.last_trade_price = self._last_price(trading_pair)
+        self._complete(order_book, trading_pair)
         return order_book
+
+    def _complete(self, order_book: OrderBook, trading_pair: str):
+        """A snapshot has neither the last price nor the age of its quote. So the book gets both here."""
+        order_book.last_trade_price = self._last_price(trading_pair)
+        if isinstance(order_book, PolledOrderBook):  # paper trading has books of its own class
+            order_book.quote = self._connector._last_good_quote(trading_pair)
 
     async def listen_for_order_book_snapshots(self, ev_loop: asyncio.AbstractEventLoop, output: asyncio.Queue):
         # The tracker keeps its queue over a stop. What still waits there has the prices from before.
@@ -238,7 +290,7 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         """
         if self._output is None or trading_pair not in self._trading_pairs:
             return
-        order_book = self._connector.order_books.get(trading_pair)
+        order_book = self._order_books.get(trading_pair)
         if order_book is not self._shown.get(trading_pair, (None, None))[1]:
             self.empty_book(trading_pair, None)
         # Before the message is made: the quote can become too old in between. Then the next look at it finds a difference.
@@ -248,12 +300,13 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         self._output.put_nowait(message)
         if order_book is not None:
             order_book.apply_snapshot(message.bids, message.asks, message.update_id)
-            order_book.last_trade_price = self._last_price(trading_pair)
+            self._complete(order_book, trading_pair)
 
     async def _keep_books_updated(self):
         """A price can become too old while the next answer is awaited. So this does not wait for it."""
         while True:
-            await self._sleep(self.AGE_CHECK_INTERVAL)
+            highest_age = max((quote.age for quote, _ in self._shown.values() if quote is not None), default=0.0)
+            await self._sleep(min(self.AGE_CHECK_INTERVAL, max(0.001, CONSTANTS.PRICE_MAX_AGE - highest_age)))
             self.update_books()
 
     async def _ask_for_quotes(self, trading_pairs: List[str]):
