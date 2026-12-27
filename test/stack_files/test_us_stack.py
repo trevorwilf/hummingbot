@@ -15,7 +15,7 @@ US = REPO_ROOT / "scripts" / "owner" / "us_stack"
 OWN = "/mnt/sharedrive/.hummingbot-us"
 # What is another program or another setting here, and why, is said in the stack file
 OWN_SERVICES = {"gate", "net", "hummingbot-seed"}
-NOT_HERE = {"gluetun", "wait-for-vpn", "hummingbot", "hummingbot-mcp", "caddy-mcp", "condor", "dozzle", "dozzle-docker-proxy", "jupyter", "mongodb",
+NOT_HERE = {"gluetun", "wait-for-vpn", "hummingbot", "hummingbot-password-init", "hummingbot-mcp", "caddy-mcp", "condor", "dozzle", "dozzle-docker-proxy", "jupyter", "mongodb",
             "candle-ingest", "tax-collector", "salvium-wallet-rpc"}
 
 
@@ -35,7 +35,8 @@ class TestTheOnlyWayOut(unittest.TestCase):
     def test_the_gate_and_the_rest_name_the_same_addresses(self):
         gate, net = self.services["gate"], self.services["net"]
         address, inner = (service["networks"]["inside"]["ipv4_address"] for service in (gate, net))
-        options = [*gate["entrypoint"], *gate["command"]]
+        options = gate["command"][0].split()
+        self.assertEqual([address], gate["dns"])
         self.assertEqual(address, options[options.index("--inside") + 1])
         self.assertEqual([f"8502:{inner}:8501", f"8504:{inner}:8503"], [options[at + 1] for at, word in enumerate(options) if word == "--relay"])
         self.assertIn(address, net["healthcheck"]["test"][1])
@@ -46,6 +47,7 @@ class TestTheOnlyWayOut(unittest.TestCase):
         self.assertEqual([("gate", OWN + "/whitelist:/whitelist:ro")], with_it)
         self.assertEqual(OWN + "/whitelist/exchanges.json", us_gate.LIST)
         gate = self.services["gate"]
+        self.assertEqual("no", gate["restart"])  # not before the firewall: us_stack.py starts it after a restart of the NAS
         self.assertEqual((["ALL"], True, "65534:65534"), (gate["cap_drop"], gate["read_only"], gate["user"]))
 
     def test_only_known_exchanges_exist_for_the_api_and_the_bots(self):

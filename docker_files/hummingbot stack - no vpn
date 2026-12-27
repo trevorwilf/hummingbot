@@ -69,8 +69,18 @@ services:
       outside: {}
     environment:
       - TZ=America/Boise
-    entrypoint: ["python", "-I", "-B", "/opt/us_gate.py", "--list", "/whitelist/exchanges.json", "serve", "--inside", "10.254.20.2"]
-    command: ["--relay", "8502:10.254.20.3:8501", "--relay", "8504:10.254.20.3:8503"]
+    # The name server that Docker gives every container would ask the router. This one only has itself.
+    dns:
+      - 10.254.20.2
+    init: true
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        while :; do
+          python -I -B /opt/us_gate.py --list /whitelist/exchanges.json serve --inside 10.254.20.2 --relay 8502:10.254.20.3:8501 --relay 8504:10.254.20.3:8503
+          echo "the gate has ended, and starts again in 2 seconds"
+          sleep 2
+        done
     volumes:
       - /mnt/sharedrive/.hummingbot-us/us_gate.py:/opt/us_gate.py:ro
       - /mnt/sharedrive/.hummingbot-us/whitelist:/whitelist:ro
@@ -85,7 +95,9 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
-    restart: unless-stopped
+    # On purpose: after a restart of the NAS Docker would open the ports before the firewall is there. us_stack.py starts it then,
+    # after the firewall. If only the program ends, the loop above starts it again.
+    restart: "no"
     labels:
       autoheal: "true"
     logging: *default-logging
@@ -370,60 +382,6 @@ services:
         else
           echo "[migrate] scripts/run-migrations.sh not in image yet — skipping (rebuild the image to enable)."
         fi
-    restart: "no"
-    logging: *default-logging
-
-  hummingbot-password-init:
-    image: ${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}   # LOCAL BUILD (custom)
-    pull_policy: never
-    container_name: hummingbot-us-password-init
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - NET_RAW
-    network_mode: none
-    user: "0:0"
-    depends_on:
-      hummingbot-seed:
-        condition: service_completed_successfully
-    entrypoint: ["bash", "-c"]
-    command:
-      - |
-        . /opt/conda/etc/profile.d/conda.sh
-        conda activate hummingbot
-
-        CONF_DIR="/humming_dir/hummingbot/conf"
-        API_MASTER="/humming_dir/api/data/bots/credentials/master_account"
-
-        if [ ! -f "$$CONF_DIR/.password_verification" ]; then
-          echo "=== generating hummingbot .password_verification ==="
-          cd /home/hummingbot
-          python -c "
-        import os, sys
-        os.environ['CONF_DIR_PATH'] = '$$CONF_DIR'
-        sys.path.insert(0, '/home/hummingbot')
-        from hummingbot.client.config.config_crypt import store_password_verification, ETHKeyFileSecretManger
-        sm = ETHKeyFileSecretManger(os.environ.get('CONFIG_PASSWORD') or 'admin')
-        store_password_verification(sm)
-        print('Created: $$CONF_DIR/.password_verification')
-        "
-        else
-          echo "=== .password_verification already exists, skipping ==="
-        fi
-
-        if [ ! -f "$$API_MASTER/.password_verification" ] && [ -f "$$CONF_DIR/.password_verification" ]; then
-          echo "=== copying .password_verification to API master_account ==="
-          cp "$$CONF_DIR/.password_verification" "$$API_MASTER/.password_verification"
-        else
-          echo "=== API .password_verification already exists, skipping ==="
-        fi
-
-        echo "=== password init complete ==="
-    environment:
-      - TZ=America/Boise
-      - CONFIG_PASSWORD=${CONFIG_PASSWORD:?CONFIG_PASSWORD is not set}
-    volumes:
-      - /mnt/sharedrive/apps/hummingbot_us2:/humming_dir
     restart: "no"
     logging: *default-logging
 

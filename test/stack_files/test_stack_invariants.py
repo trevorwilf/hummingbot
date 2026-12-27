@@ -316,12 +316,13 @@ class TestEveryPasswordHasItsOwnName(unittest.TestCase):
         for stack in STACKS:
             with self.subTest(stack=stack.name):
                 api = env_map(service_of(stack, API_SERVICE))["HBOT_API_CONFIG_PASSWORD"]
-                first_run = env_map(service_of(stack, "hummingbot-password-init"))["CONFIG_PASSWORD"]
                 self.assertTrue(api.startswith("${CONFIG_PASSWORD:"), api)
-                self.assertEqual(api, first_run)
+                if stack == VPN_STACK:  # in the other one the API itself does what this service does
+                    self.assertEqual(api, env_map(service_of(stack, "hummingbot-password-init"))["CONFIG_PASSWORD"])
 
     def test_the_password_of_the_keys_is_on_no_command_line(self):
-        for stack in STACKS:
+        self.assertNotIn("hummingbot-password-init", load_stack(NO_VPN_STACK)["services"])
+        for stack in (VPN_STACK,):
             with self.subTest(stack=stack.name):
                 command = command_text(service_of(stack, "hummingbot-password-init"))
                 self.assertIn("os.environ.get('CONFIG_PASSWORD')", command)

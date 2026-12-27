@@ -31,6 +31,13 @@ UNIT = "hummingbot-us-docker-policy.service"
 POLICY = OWN / "api-socket-policy"
 GUARD = OWN / "hummingbot-us-guard.nft"
 COMPOSE = ["docker", "compose", "-p", PROJECT, "--env-file", str(OWN / "stack.env"), "-f", str(OWN / "stack.yml")]
+GATE = "hummingbot-us-gate"
+NOT_CLOSED = 2
+AT_BOOT = (
+    ("PREINIT", f"/usr/sbin/nft -f {GUARD}", "hummingbot-us firewall (only the PC in, only the gate out)"),
+    # In the background: Docker can take longer than TrueNAS waits for a command
+    ("POSTINIT", f"/usr/bin/systemd-run --quiet --collect --unit=hummingbot-us-boot.service /usr/bin/python3 -I -B {OWN}/us_stack.py boot", "hummingbot-us firewall, then its gate"),
+)
 FILES = {  # in the repository: here
     "docker_files/hummingbot stack - no vpn": "stack.yml",
     "scripts/owner/us_stack/us_gate.py": "us_gate.py",
@@ -63,6 +70,8 @@ def write(path, text, mode):
 
 
 def folder(path, mode):
+    if path.is_symlink() or path.exists() and path.stat().st_uid != 0:
+        sys.exit(f"{path} is there already and does not belong to root. Look at it first.")
     path.mkdir(parents=True, exist_ok=True)
     os.chown(path, 0, 0)
     path.chmod(mode)
@@ -72,6 +81,13 @@ def bots():
     """The bots of this stack that run."""
     names = run("docker", "ps", "--filter", f"label=com.docker.compose.project={PROJECT}", "--format", '{{.Names}} {{.Label "com.docker.compose.service"}}')
     return [line.split()[0] for line in names.splitlines() if line.split()[1:] and line.split()[1].startswith("hummingbot-us-bot-")]
+
+
+def of_this_stack(only_running):
+    """The names of its containers and the folders that they use."""
+    ids = run("docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}", *([] if only_running else ["-a"])).split()
+    found = json.loads(run("docker", "inspect", *ids)) if ids else []
+    return {container["Name"].lstrip("/"): [mount.get("Source") or "" for mount in container["Mounts"]] for container in found}
 
 
 def image_id(reference):
@@ -102,6 +118,8 @@ def guard_text(template, other):
 
 def out_of_the_image(image, source, target):
     """Copies a folder of the image of the bots into the one that they all use. What was there is kept beside it."""
+    if target.parent.resolve() != target.parent or target.is_symlink():
+        sys.exit(f"{target} leads to another folder. Look at it first.")
     name = f"hummingbot-us-copy-{os.getpid()}"
     fresh = target.with_name(target.name + ".new")
     if fresh.exists():
@@ -122,8 +140,8 @@ def out_of_the_image(image, source, target):
 
 
 def prepare(options):
-    if bots():
-        sys.exit("A bot of this stack runs. Stop and archive it first.")
+    if of_this_stack(only_running=True):
+        sys.exit("This stack runs. Stop it first, and before that its bots: a program that runs would go on with its old file.")
     source = Path(options.source)
     missing = [name for name in FILES if not (source / name).is_file()]
     if missing:
@@ -138,12 +156,15 @@ def prepare(options):
     for name, here in FILES.items():
         write(OWN / here, (source / name).read_text(encoding="utf-8"), 0o644)  # the folder itself is closed; the containers read them as another user
     write(GUARD, guard, 0o600)
-    if not (OWN / "whitelist/exchanges.json").exists():
-        write_list(str(OWN / "whitelist/exchanges.json"), {})
+    owners_list = OWN / "whitelist/exchanges.json"
+    if owners_list.is_symlink() or owners_list.exists() and (owners_list.stat().st_uid != 0 or owners_list.stat().st_mode & 0o022):
+        sys.exit("Others than root could have written the owner's list. Look at it first.")
+    if not owners_list.exists():
+        write_list(str(owners_list), {})
     have = settings()
-    have.setdefault("HBOT_API_USERNAME", "hbus")
+    have["HBOT_API_USERNAME"] = have.get("HBOT_API_USERNAME") or "hbus"
     for name in ("POSTGRES_PASSWORD", "CONFIG_PASSWORD", "HBOT_API_PASSWORD"):
-        have.setdefault(name, secrets.token_urlsafe(24).replace("-", "x").replace("_", "y"))
+        have[name] = have.get(name) or secrets.token_urlsafe(24).replace("-", "x").replace("_", "y")
     write(OWN / "stack.env", "".join(f"{key}={value}\n" for key, value in sorted({**have, **images}.items())), 0o600)
     write(POLICY / "settings.json", json.dumps({
         "project": PROJECT, "api_name": API, "vpn_name": NET, "network_service": "net", "bot_service": "hummingbot-us-bot-",
@@ -162,7 +183,7 @@ def prepare(options):
     print("Prepared. Nothing was started. Allowed exchanges:", ", ".join(read_list(str(OWN / "whitelist/exchanges.json"))) or "none")
 
 
-def protect():
+def protect(_=None):
     """The firewall and the filter in front of Docker. Both have to be there before the first container."""
     run("/usr/sbin/nft", "-f", GUARD)
     if run("systemctl", "is-active", UNIT, check=False) not in ("active", "activating"):
@@ -175,13 +196,32 @@ def protect():
         sys.exit("The filter between the API and Docker does not run. Nothing was started.")
 
 
-def start(_):
+def boot(_):
+    """After a restart of the NAS. Docker has started everything but the gate, which waits for the firewall."""
     protect()
+    for _attempt in range(120):
+        if run("docker", "inspect", NET, "--format", "{{.State.Running}}", check=False) == "true":  # else the owner has stopped the stack
+            run("docker", "start", GATE)
+            return
+        time.sleep(5)
+
+
+def start(_):
+    old = [name for name, folders in of_this_stack(only_running=False).items() if any(f"{path}/".startswith("/mnt/sharedrive/apps/hummingbot_us/") for path in folders)]
+    if old:
+        sys.exit(f"The containers of the stack before this one are still there: {', '.join(sorted(old))}. Compose would replace them. Ask the owner first.")
+    protect()
+    at_boot(_)
     print("Starting. The database, the API and the pages take a few minutes.", flush=True)
     done = subprocess.run([*COMPOSE, "up", "-d", "--quiet-pull"], capture_output=True, text=True, timeout=1500)
     if done.returncode:
-        sys.exit("FAILED to start:\n" + done.stderr[-1500:])
-    return check(_)
+        run("docker", "stop", GATE, check=False)
+        sys.exit("FAILED to start, the gate is closed:\n" + done.stderr[-1500:])
+    result = check(_)
+    if result == NOT_CLOSED:
+        run("docker", "stop", GATE, check=False)
+        print("The gate was stopped: nothing gets out or in until this is right.")
+    return result
 
 
 INSIDE = """
@@ -201,13 +241,15 @@ print(json.dumps({"names": {h: name(h) for h in hosts + never}, "through": {h: t
 
 def check(_):
     """What a look at the stack from outside and from inside says. Ends with an error if anything is not as it has to be."""
-    problems = []
+    problems, leaks = [], []
 
-    def expect(good, what):
+    def expect(good, what, leak=False):
         print("ok " if good else "BAD", what)
         if not good:
-            problems.append(what)
-    expect("hummingbot_us_guard" in run("/usr/sbin/nft", "list", "tables"), "the firewall is loaded")
+            (leaks if leak else problems).append(what)
+    expect("hummingbot_us_guard" in run("/usr/sbin/nft", "list", "tables"), "the firewall is loaded", leak=True)
+    tasks = {task["command"] for task in json.loads(run("midclt", "call", "initshutdownscript.query")) if task.get("enabled") and task.get("command")}
+    expect({command for _when, command, _comment in AT_BOOT} <= tasks, "the firewall is loaded at every start of the NAS")
     expect(run("systemctl", "is-active", UNIT, check=False) == "active", "the filter between the API and Docker runs")
     wanted = json.loads(run(*COMPOSE, "config", "--format", "json"))["services"]
     for _attempt in range(40):
@@ -220,7 +262,7 @@ def check(_):
         time.sleep(10)
     for name, service in wanted.items():
         status = states.get(service["container_name"], "not there")
-        once = service.get("restart") == "no"
+        once = service.get("restart") == "no" and "healthcheck" not in service
         expect("(healthy)" in status or (once and "Exited (0)" in status) or (name == "autoheal" and status.startswith("Up")), f"{service['container_name']}: {status}")
     try:
         allowed = read_list(str(OWN / "whitelist/exchanges.json"))
@@ -232,25 +274,27 @@ def check(_):
     never = ["api.nonkyc.io", "ws.nonkyc.io", "api.mexc.com", "wbs-api.mexc.com"]
     seen = json.loads(run("docker", "exec", API, "python", "-I", "-c", INSIDE, json.dumps(["10.254.20.2", list(hosts), never]), timeout=200))
     for host in never:
-        expect(seen["names"][host] == [] and seen["through"][host] == "no", f"{host} cannot be reached (never allowed)")
+        expect(seen["names"][host] == [] and seen["through"][host] == "no", f"{host} cannot be reached (never allowed)", leak=True)
     for name in EXCHANGES:
         own = [host for host in hosts if hosts[host] == name]
         if name in allowed:
             expect(all(seen["names"][host] == ["10.254.20.2"] and seen["through"][host] == "reached" for host in own), f"{name} is reached, with its own certificate")
         else:
-            expect(all(seen["names"][host] == [] and seen["through"][host] == "no" for host in own), f"{name} cannot be reached (not allowed)")
-    expect(set(seen["direct"].values()) == {"no"}, "there is no way past the gate")
+            expect(all(seen["names"][host] == [] and seen["through"][host] == "no" for host in own), f"{name} cannot be reached (not allowed)", leak=True)
+    expect(set(seen["direct"].values()) == {"no"}, "there is no way past the gate", leak=True)
     known = run("docker", "exec", API, "printenv", "HUMMINGBOT_ONLY_EXCHANGES", check=False).split()
     expect(set(known) == set(EXCHANGES) and not any(map(is_never, known)), "the API knows only " + ", ".join(known))
     keys = [path.stem for path in (APP / "api/data/bots").glob("**/connectors/*.yml")]
     expect(not [name for name in keys if name not in EXCHANGES], f"keys of other exchanges: {', '.join(name for name in set(keys) if name not in EXCHANGES) or 'none'}")
-    print("RESULT", "all right" if not problems else f"{len(problems)} wrong")
-    return 1 if problems else 0
+    print("RESULT", "all right" if not problems + leaks else f"{len(problems + leaks)} wrong")
+    return NOT_CLOSED if leaks else 1 if problems else 0
 
 
 def stop(_):
+    run("systemctl", "stop", UNIT, check=False)  # from here on the API can start no bot
     running = bots()
     if running:
+        protect()
         sys.exit(f"{len(running)} bot(s) of this stack run. Stop and archive them first, so that their orders are cancelled and their books are kept.")
     run(*COMPOSE, "stop", "-t", "60", timeout=900)
     print("Stopped. The firewall stays loaded.")
@@ -258,12 +302,10 @@ def stop(_):
 
 def at_boot(_):
     """TrueNAS runs these at every start: the firewall before Docker and again after it, and then the filter for the API."""
-    program = f"/usr/bin/python3 -I -B {OWN}/us_stack.py protect"
-    have = {task.get("command") for task in json.loads(run("midclt", "call", "initshutdownscript.query"))}
-    for when, command, comment in (("PREINIT", f"/usr/sbin/nft -f {GUARD}", "hummingbot-us firewall (only the PC in, only the gate out)"),
-                                   ("POSTINIT", program, "hummingbot-us firewall and filtered Docker socket")):
+    have = {task.get("command"): task for task in json.loads(run("midclt", "call", "initshutdownscript.query"))}
+    for when, command, comment in AT_BOOT:
         if command in have:
-            print("there already:", when, comment)
+            print("there already:" if have[command].get("enabled") and have[command].get("when") == when else "THERE, BUT SWITCHED OFF OR AT ANOTHER TIME:", when, comment)
             continue
         run("midclt", "call", "initshutdownscript.create", json.dumps({"type": "COMMAND", "command": command, "when": when, "enabled": True, "timeout": 30, "comment": comment}))
         print("added:", when, comment)
@@ -277,13 +319,13 @@ def main():
     first.add_argument("--bot", required=True)
     first.add_argument("--api", required=True)
     first.add_argument("--dashboard", help="as in the other stack, if it is not given")
-    for name in ("start", "check", "stop", "protect", "at-boot"):
+    for name in ("start", "check", "stop", "protect", "at-boot", "boot"):
         steps.add_parser(name)
     options = parser.parse_args()
     if os.geteuid() != 0:
         return "This runs on the NAS as root."
     os.umask(0o077)
-    return {"prepare": prepare, "start": start, "check": check, "stop": stop, "protect": lambda _: protect(), "at-boot": at_boot}[options.step](options)
+    return {"prepare": prepare, "start": start, "check": check, "stop": stop, "protect": protect, "at-boot": at_boot, "boot": boot}[options.step](options)
 
 
 if __name__ == "__main__":

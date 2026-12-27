@@ -9,6 +9,7 @@ The bots, the API, the database and the pages are in a network of Docker that le
 - It answers their question for the address of a name only if the name belongs to an allowed exchange, with its own address.
 - It takes the connection, reads for which name it is (TLS sends that name in the open), and passes it on if that name is
   allowed. It cannot read what is inside: the bot and the exchange encrypt it, and the bot checks the certificate as always.
+  A connection that hides a second name (Encrypted ClientHello) is refused.
 Everything else is refused and written to the log. The list starts empty. NonKYC and MEXC can never be on it.
 
 `allow` is the owner's approval. Whoever runs it for the owner gives the owner's own words with --owner-said. No program of the
@@ -32,6 +33,11 @@ import sys
 import tempfile
 import time
 
+try:
+    import fcntl
+except ImportError:  # not on Linux: only for the tests
+    fcntl = None
+
 LIST = "/mnt/sharedrive/.hummingbot-us/whitelist/exchanges.json"
 # Everything that the connector of an exchange asks. The name on the left is the one of the connector.
 EXCHANGES = {
@@ -45,6 +51,8 @@ NEVER = {"nonkyc": ("nonkyc.io",), "mexc": ("mexc.com", "mexc.co", "mexc.io", "m
 RESOLVERS = ("1.1.1.1", "8.8.8.8", "1.0.0.1")  # asked over HTTPS, by address
 HEALTH_NAME = "health.gate"
 MOST_CONNECTIONS = 512
+STALE = 3600  # seconds that an address may be used after its time, if no resolver answers
+LAST_WORDS = 30  # seconds for the other side, after one side has ended the connection
 FIRST_WORDS = 20  # seconds for a new connection to say for which name it is
 CHUNK = 65536
 
@@ -97,6 +105,14 @@ def write_list(path, allowed):
     os.replace(file.name, path)
 
 
+@contextlib.contextmanager
+def one_at_a_time(path):
+    with open(os.path.join(os.path.dirname(os.path.abspath(path)), ".lock"), "a", encoding="utf-8") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def command(options, ask=input):
     if options.action != "list" and hasattr(os, "geteuid") and os.geteuid() != 0:
         return "Only root can change the list."
@@ -118,10 +134,13 @@ def command(options, ask=input):
     if name not in EXCHANGES:
         return f"{name} is not known here. Known: {', '.join(EXCHANGES)}. Nothing was changed."
     if options.action == "remove":
-        if allowed.pop(name, None) is None:
-            return f"{name} was not allowed. Nothing was changed."
-        write_list(options.list, allowed)
-        print(f"{name} is not allowed any more. Open connections to it end within a few seconds.")
+        with one_at_a_time(options.list):
+            allowed = read_list(options.list)
+            if allowed.pop(name, None) is None:
+                return f"{name} was not allowed. Nothing was changed."
+            write_list(options.list, allowed)
+        time.sleep(options.wait)
+        print(f"{name} is not allowed any more. The gate has ended its connections.")
         return None
     if name in allowed:
         return f"{name} is allowed already. Nothing was changed."
@@ -135,9 +154,12 @@ def command(options, ask=input):
         if ask(f"Type {name} to allow it: ").strip().lower() != name:
             return "Not confirmed. Nothing was changed."
         how = "typed by the owner"
-    allowed[name] = {"when": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "how": how}
-    write_list(options.list, allowed)
-    print(f"{name} is allowed now. The gate takes it over within a few seconds.")
+    with one_at_a_time(options.list):  # it can have changed while the owner typed
+        allowed = read_list(options.list)
+        allowed[name] = {"when": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "how": how}
+        write_list(options.list, allowed)
+    time.sleep(options.wait)
+    print(f"{name} is allowed now.")
     return None
 
 
@@ -241,6 +263,8 @@ def name_in_hello(handshake):
         names = []
         while at + 4 <= end:
             kind, length = struct.unpack_from("!HH", handshake, at)
+            if kind == 0xFE0D:  # Encrypted ClientHello: it can name another computer behind the same provider
+                raise NotTls
             if kind == 0:
                 value = handshake[at + 4:at + 4 + length]
                 if len(value) < 5 or value[2] != 0 or struct.unpack_from("!H", value, 3)[0] != len(value) - 5:
@@ -275,7 +299,8 @@ class Gate:
     def __init__(self, inside, path, relays=()):
         self.inside, self.path, self.relays = inside, path, relays
         self.hosts, self.problem, self.seen = frozenset(), None, object()
-        self.open = {}  # the task of each connection that is passed on, and its name
+        self.open = {}  # the task of each connection that is passed on: its name, and the two ends
+        self.coming = 0
         self.cache = {}
         self.refused = collections.Counter()
         self.told = {}
@@ -313,14 +338,16 @@ class Gate:
             self.log("THE LIST", error, "- nothing is allowed")
         self.hosts = frozenset(hosts_of(allowed))
         self.log("allowed exchanges:", ", ".join(sorted(allowed)) or "none")
-        for task, name in list(self.open.items()):
+        for task, (name, *ends) in list(self.open.items()):
             if name not in self.hosts:
+                for end in ends:  # at once: what still waits to be sent is not sent any more
+                    end.transport.abort()
                 task.cancel()
 
     async def watch(self):
         while True:
             self.look_at_the_list()
-            await asyncio.sleep(2)
+            await asyncio.sleep(0.5)
 
     def address_of(self, name):
         return self.inside if name == HEALTH_NAME or self.is_allowed(name) else None
@@ -348,7 +375,7 @@ class Gate:
             if found:
                 self.cache[name] = (found, time.monotonic() + seconds)
                 return found
-        return known[0] if known else []  # better the last one than none: the certificate says whether it is right
+        return known[0] if known and known[1] + STALE > time.monotonic() else []  # the bot sees by the certificate whether it is still right
 
     async def connect(self, name):
         for address in (await self.addresses(name))[:4]:
@@ -363,26 +390,30 @@ class Gate:
         """A connection from the stack to an exchange."""
         task = asyncio.current_task()
         upstream = None
+        self.coming += 1
         try:
-            if len(self.open) >= MOST_CONNECTIONS:
+            if self.coming > MOST_CONNECTIONS:
                 self.refuse("connection, too many are open,", "")
                 return
             try:
                 first, name = await asyncio.wait_for(read_hello(reader), FIRST_WORDS)
             except NotTls:
-                self.refuse("connection without TLS", "")
+                self.refuse("connection without TLS or with a hidden name", "")
                 return
+            self.look_at_the_list()  # not the one of half a second ago
             if name is None or not self.is_allowed(name):
                 self.refuse("connection", name or "")
                 return
-            self.open[task] = name
+            self.open[task] = (name, writer)
             upstream = await self.connect(name)
+            self.open[task] = (name, writer, upstream[1])
             upstream[1].write(first)
             await self.both_ways((reader, writer), upstream)
         except (OSError, EOFError, asyncio.TimeoutError) as error:
             if task in self.open and upstream is None:
-                self.log("not reached:", self.open[task], type(error).__name__)
+                self.log("not reached:", self.open[task][0], type(error).__name__)
         finally:
+            self.coming -= 1
             self.open.pop(task, None)
             await self.end(writer, upstream and upstream[1])
 
@@ -403,7 +434,11 @@ class Gate:
                     link.setsockopt(socket.IPPROTO_TCP, getattr(socket, option), value)
         copies = [asyncio.ensure_future(copy(one[0], other[1])), asyncio.ensure_future(copy(other[0], one[1]))]
         try:
-            await asyncio.gather(*copies)
+            ended, others = await asyncio.wait(copies, return_when=asyncio.FIRST_COMPLETED)
+            for first in ended:
+                first.result()
+            if others:
+                await asyncio.wait_for(asyncio.gather(*others), LAST_WORDS)
         finally:
             for running in copies:
                 running.cancel()
@@ -472,6 +507,7 @@ def relay(text):
 def main(arguments=None):
     parser = argparse.ArgumentParser(description="Which exchanges the Hummingbot stack without a VPN may use.")
     parser.add_argument("--list", default=LIST, help=argparse.SUPPRESS)
+    parser.add_argument("--wait", type=float, default=2, help=argparse.SUPPRESS)  # the gate looks at the list twice a second
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("list")
     allow = actions.add_parser("allow")

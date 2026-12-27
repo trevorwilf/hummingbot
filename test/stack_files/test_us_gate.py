@@ -80,9 +80,9 @@ class TestTheList(WithAList):
 
 class TestTheCommandOfTheOwner(WithAList):
     def run_it(self, action, exchange=None, owner_said=None, typed=""):
-        options = argparse.Namespace(action=action, exchange=exchange, owner_said=owner_said, list=self.path)
+        options = argparse.Namespace(action=action, exchange=exchange, owner_said=owner_said, list=self.path, wait=0)
         with patch.object(us_gate.os, "geteuid", lambda: 0, create=True), contextlib.redirect_stdout(io.StringIO()) as shown:
-            problem = us_gate.command(options, ask=lambda _: typed)
+            problem = us_gate.command(options, ask=lambda _: typed() if callable(typed) else typed)
         return problem, shown.getvalue()
 
     def names(self):
@@ -114,6 +114,16 @@ class TestTheCommandOfTheOwner(WithAList):
         self.assertIsNone(self.run_it("remove", "kraken")[0])
         self.assertEqual(["gemini"], self.names())
         self.assertIn("was not allowed", self.run_it("remove", "kraken")[0])
+
+    def test_a_change_while_the_owner_types_is_kept(self):
+        """An older copy of the list would bring back an exchange that was removed in the meantime."""
+        self.allow("gemini")
+
+        def typed():
+            self.assertIsNone(self.run_it("remove", "gemini")[0])
+            return "kraken"
+        self.assertIsNone(self.run_it("allow", "kraken", typed=typed)[0])
+        self.assertEqual(["kraken"], self.names())
 
     def test_a_broken_list_is_not_written_over(self):
         self.write("{")
@@ -284,12 +294,61 @@ class TestTheGate(WithAList, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b"exchange: hello\n", answer)
         writer.close()
 
+    async def test_a_removed_exchange_gets_no_new_connection_before_the_next_look_at_the_list(self):
+        gate = await self.gate("kraken")
+        self.allow()
+        with self.assertRaises((OSError, asyncio.IncompleteReadError)):
+            await self.talk("api.kraken.com")
+        gate.connect.assert_not_awaited()
+
+    async def test_a_connection_that_only_one_side_has_ended_does_not_stay(self):
+        gate = await self.gate("kraken")
+        with patch.object(us_gate, "LAST_WORDS", 0.2):
+            async def silent(reader, _writer):
+                await reader.read()
+                await asyncio.sleep(9)
+            deaf = await asyncio.start_server(silent, "127.0.0.1", 0)
+            ends = [await asyncio.open_connection("127.0.0.1", deaf.sockets[0].getsockname()[1]) for _ in range(2)]
+            for _, writer in ends:
+                writer.transport.get_extra_info("socket")
+            ends[0][0].feed_eof()
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(gate.both_ways(*ends), 5)
+            for _, writer in ends:
+                writer.transport.abort()
+            deaf.close()
+
+    async def test_no_more_connections_than_it_can_hold(self):
+        await self.gate("kraken")
+        with patch.object(us_gate, "MOST_CONNECTIONS", 1):
+            silent = await asyncio.open_connection("127.0.0.1", self.port)  # it does not say for whom it is
+            await asyncio.sleep(0.1)
+            with self.assertRaises((OSError, asyncio.IncompleteReadError)):
+                await self.talk("api.kraken.com")
+            silent[1].close()
+
+    async def test_an_old_address_is_not_used_for_ever(self):
+        gate = await self.gate("kraken")
+        now = us_gate.time.monotonic()
+        with patch.object(us_gate, "ask_resolver", side_effect=OSError()):
+            gate.cache["api.kraken.com"] = (["104.16.1.1"], now - 60)
+            self.assertEqual(["104.16.1.1"], await gate.addresses("api.kraken.com"))
+            gate.cache["api.kraken.com"] = (["104.16.1.1"], now - us_gate.STALE - 1)
+            self.assertEqual([], await gate.addresses("api.kraken.com"))
+
     async def test_a_long_first_message_in_pieces(self):
         """New versions of TLS send more than one packet, and may cut the message into several records."""
         sent = ssl.MemoryBIO()
         with contextlib.suppress(ssl.SSLWantReadError):
             ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), sent, server_hostname="api.kraken.com").do_handshake()
         message = sent.read()[5:]
+        hidden = message[4:] + b"\xfe\x0d\0\x01x"  # the same with a second, encrypted name at the end
+        at = 34 + 1 + hidden[34]
+        at += 2 + int.from_bytes(hidden[at:at + 2], "big")
+        at += 1 + hidden[at]
+        hidden = message[:4] + hidden[:at] + (int.from_bytes(hidden[at:at + 2], "big") + 5).to_bytes(2, "big") + hidden[at + 2:]
+        with self.assertRaises(us_gate.NotTls):
+            us_gate.name_in_hello(hidden)
         pieces = b"".join(b"\x16\x03\x01" + len(part).to_bytes(2, "big") + part for part in (message[:3], message[3:90], message[90:]))
         reader = asyncio.StreamReader()
         reader.feed_data(pieces)

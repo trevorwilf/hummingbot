@@ -7,8 +7,7 @@ BASE=${1:-/humming_dir}
 BOTS="$BASE/api/data/bots"
 MASTER="$BOTS/credentials/master_account"
 
-for folder in hummingbot/conf hummingbot/logs hummingbot/data hummingbot/certs hummingbot/scripts hummingbot/controllers \
-              postgres/data emqx/data emqx/log dashboard purse_panel; do
+for folder in postgres/data emqx/data emqx/log dashboard purse_panel; do
   mkdir -p "$BASE/$folder"
 done
 mkdir -p "$MASTER/connectors" "$BOTS/instances" "$BOTS/archived" "$BOTS/controllers" "$BOTS/scripts" \
@@ -21,7 +20,7 @@ mkdir -p "$MASTER/connectors" "$BOTS/instances" "$BOTS/archived" "$BOTS/controll
 
 # The settings that every new bot starts with. The password of the database is not in here: the database asks for none from inside
 # the network that they share, and nobody else gets in there.
-CLIENT="$BASE/hummingbot/conf/conf_client.yml"
+CLIENT="$MASTER/conf_client.yml"
 [ -s "$CLIENT" ] || cat > "$CLIENT" <<'__CONF_CLIENT__'
 instance_id: null
 fetch_pairs_from_all_exchanges: false
@@ -88,7 +87,6 @@ market_data_collection:
   market_data_collection_interval: 60
   market_data_collection_depth: 20
 __CONF_CLIENT__
-[ -s "$MASTER/conf_client.yml" ] || cp "$CLIENT" "$MASTER/conf_client.yml"
 
 # Each database runs as a user of its own
 chown -R 999:999 "$BASE/postgres/data"
