@@ -66,10 +66,10 @@ class RobinhoodExchange(PolledExchangeBase):
         self._signer = RobinhoodAuth(robinhood_api_key, robinhood_private_key)  # the keys are kept nowhere else
         self._trading_pairs = trading_pairs or []
         self._trading_required = trading_required
-        # The one that the balances are of. In memory only: no log line, error or event may have it.
+        # The one that the balances are of, and no other one after it. In memory only: no log line, error or event may have it.
         self._account_number: Optional[str] = None
         self._balances_asked_at = -math.inf  # the last time with a good answer, by time.monotonic()
-        self._refused_paths = set()  # those whose last answer refused the key or the signature
+        self._refused_paths = set()  # those that refused the key or the signature, and could not be read since
         self._network_problem = ""  # what the log says already
         self._has_logged_estimate = False
         super().__init__(balance_asset_limit, rate_limits_share_pct)
@@ -170,20 +170,19 @@ class RobinhoodExchange(PolledExchangeBase):
 
     async def _signed_get(self, path_url: str, query: str = "") -> Any:
         """
-        If Robinhood refuses the key or the signature, the connector is not ready until this path gives a good answer. That
-        another path still does says nothing about this one.
+        If Robinhood refuses the key or the signature, the connector is not ready until this path could be read again. That
+        another path still can says nothing about this one. An answer alone is not enough: whoever has looked at all of it takes
+        the path out of _refused_paths.
 
         :param query: with its question mark. It stands in the URL, because it is signed too.
         """
         try:
-            answer = await self._api_get(path_url=path_url + query, limit_id=path_url, is_auth_required=True)
+            return await self._api_get(path_url=path_url + query, limit_id=path_url, is_auth_required=True)
         except PolledRefusalError as error:
             if error.status not in (401, 403):
                 raise
             self._refused_paths.add(path_url)
             raise PolledAuthError(f"Robinhood refused the key or the signature ({error}).") from None
-        self._refused_paths.discard(path_url)
-        return answer
 
     async def _request_page(self, path_url: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -209,6 +208,7 @@ class RobinhoodExchange(PolledExchangeBase):
             rows.extend(answer["results"])
             next_page = answer.get("next", "")
             if next_page is None:
+                self._refused_paths.discard(path_url)
                 return rows
             query = next_page.partition("?")[2] if isinstance(next_page, str) else ""
             cursor = parse_qs(query).get("cursor", [""])[-1]
@@ -225,14 +225,23 @@ class RobinhoodExchange(PolledExchangeBase):
         except InvalidOperation:
             return s_decimal_NaN
 
+    @classmethod
+    def _price(cls, value: Any) -> Decimal:
+        """
+        A price with the digits that an order book keeps, which has floats. get_price rounds that one down to the step of the
+        pair, so each check has to look at that one too. NaN or infinite if it cannot be used.
+        """
+        price = cls._decimal(value)
+        return Decimal(str(float(price))) if price.is_finite() else s_decimal_NaN
+
     async def _make_network_check_request(self):
         """
         Without this request nothing else starts, and check_network drops its error. So the reason is logged here, once until
-        it is another one.
+        it is another one. What the accounts are like is looked at where the balances are read.
         """
         try:
-            await self._signed_get(self.check_network_request_path)
-        except (PolledAuthError, PolledRefusalError) as error:
+            await self._request_all_rows(self.check_network_request_path)
+        except (PolledAuthError, PolledRefusalError, PolledAnswerIncompleteError) as error:
             if str(error) != self._network_problem:
                 self.logger().warning(f"The network check of Robinhood failed: {error}")
             self._network_problem = str(error)
@@ -276,6 +285,8 @@ class RobinhoodExchange(PolledExchangeBase):
         if not all(number.is_finite() for number in (asset_increment, price_step, max_amount, min_value)):
             return None
         if min(asset_increment, price_step, max_amount) <= 0 or min_value < 0:
+            return None
+        if price_step < Decimal("1E-18"):  # finer than documented, and get_price could fail at the rounding to such a step
             return None
         amount_step = self._amount_step(asset_increment)
         if amount_step is None:
@@ -367,13 +378,21 @@ class RobinhoodExchange(PolledExchangeBase):
         Only an order counts that was open before the first request and still is after the last one, with what it lacks then. The
         money of another one can be in the buying power or in a coin already, so the total would be too high. A fill that the
         bot has not read yet still counts as open money, until it is read.
+
+        All orders in here belong to the account of the first good answer. So another account is refused for as long as this
+        connector exists, also after a stop: its money would be added up with the orders of the first one. After a new start of
+        the bot nothing here can tell the two apart, because the number of the account is not saved.
         """
         open_buys = [order for order in self.in_flight_orders.values() if self._is_open_buy(order)]
         account = await self._request_account()
         account_number = account["account_number"]
         holdings = await self._request_all_rows(CONSTANTS.HOLDINGS_PATH_URL, account_number=account_number)
 
-        # From here on nothing is awaited, so no order changes in between.
+        # From here on nothing is awaited, so neither an order nor the account changes in between.
+        if self._account_number not in (None, account_number):
+            raise PolledAuthError(
+                "Robinhood shows another account for this key than before. The orders of this bot belong to the earlier one."
+                " Make sure that none of them is open there before the bot is started again with the other account.")
         balances = self._coins(holdings, account_number)
         buying_power = self._decimal(account.get("buying_power"))
         if not buying_power.is_finite():
@@ -404,10 +423,11 @@ class RobinhoodExchange(PolledExchangeBase):
         if not known:
             return {}
         answer = await self._request_page(CONSTANTS.BEST_BID_ASK_PATH_URL, {"symbol": list(known)})
+        self._refused_paths.discard(CONSTANTS.BEST_BID_ASK_PATH_URL)  # this answer has one page only
         return {
             known[row["symbol"]]: PolledBook(
-                bids=[(self._decimal(row.get("bid")), POLLED_CONSTANTS.BEST_PRICES_LEVEL_AMOUNT)],
-                asks=[(self._decimal(row.get("ask")), POLLED_CONSTANTS.BEST_PRICES_LEVEL_AMOUNT)],
+                bids=[(self._price(row.get("bid")), POLLED_CONSTANTS.BEST_PRICES_LEVEL_AMOUNT)],
+                asks=[(self._price(row.get("ask")), POLLED_CONSTANTS.BEST_PRICES_LEVEL_AMOUNT)],
             ) for row in answer["results"] if isinstance(row.get("symbol"), str) and row["symbol"] in known}
 
     async def _get_last_traded_price(self, trading_pair: str) -> float:
@@ -433,6 +453,49 @@ class RobinhoodExchange(PolledExchangeBase):
             percent=CONSTANTS.DEFAULT_FEES.taker_percent_fee_decimal)
 
     # === Orders: not built yet ===
+
+    async def _create_order(self,
+                            trade_type: TradeType,
+                            order_id: str,
+                            trading_pair: str,
+                            amount: Decimal,
+                            order_type: OrderType,
+                            price: Optional[Decimal] = None,
+                            **kwargs):
+        """
+        The base class starts to track an order before it calculates its value. If that fails, for example because the pair has
+        no price now, nobody would ever end the order, although nothing was sent. So an order whose numbers cannot be used
+        fails here, before that. This never ends an order that could have been sent.
+        """
+        problem = self._problem_of_order(trading_pair, amount, order_type, price)
+        if problem is None:
+            await super()._create_order(
+                trade_type=trade_type, order_id=order_id, trading_pair=trading_pair, amount=amount, order_type=order_type,
+                price=price, **kwargs)
+            return
+        # The tracker compares the amount with the fills, and that fails if it is no number.
+        self.start_tracking_order(
+            order_id=order_id, exchange_order_id=None, trading_pair=trading_pair, trade_type=trade_type, price=price,
+            amount=amount if amount.is_finite() and amount > 0 else s_decimal_0, order_type=order_type, **kwargs)
+        self._update_order_after_failure(
+            order_id=order_id, trading_pair=trading_pair, exception=OrderNotSentError(problem))
+
+    def _problem_of_order(
+            self, trading_pair: str, amount: Decimal, order_type: OrderType, price: Optional[Decimal]) -> Optional[str]:
+        """None if the base class can go on with it. That one also refuses what is below the smallest amount or value."""
+        if order_type not in self.supported_order_types():
+            # The words of the base class. The position executor knows them, and does not try again.
+            return f"{order_type} is not in the list of supported order types. Nothing was sent."
+        if trading_pair not in self._trading_rules:
+            return f"{trading_pair} has no trading rule. Nothing was sent."
+        try:
+            price = self.quantize_order_price(trading_pair, s_decimal_NaN if price is None else price)
+            amount = self.quantize_order_amount(trading_pair, amount)
+        except InvalidOperation:  # no number, or so far from its step that Decimal cannot tell
+            price = s_decimal_NaN
+        if price.is_finite() and price > 0 and amount.is_finite() and amount >= 0:
+            return None
+        return "The price or the amount cannot be used, or the price is zero in the steps of the pair. Nothing was sent."
 
     async def _place_order(self,
                            order_id: str,

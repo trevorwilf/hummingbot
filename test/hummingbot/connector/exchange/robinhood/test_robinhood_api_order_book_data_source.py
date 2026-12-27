@@ -1,5 +1,6 @@
 """The prices: one request for all pairs, the best bid and the best ask only, and no answer to a question about a volume."""
 
+import asyncio
 import math
 import time
 from decimal import Decimal
@@ -12,6 +13,7 @@ from hummingbot.connector.exchange.robinhood.robinhood_api_order_book_data_sourc
     RobinhoodOrderBook,
 )
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
+from hummingbot.connector.exchange_base import ExchangeBase
 from hummingbot.connector.utilities.polled_exchange import (
     polled_constants,
     polled_exchange_base,
@@ -23,6 +25,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
 )
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledOrderBookDataSource
 from hummingbot.core.data_type.common import PriceType
+from hummingbot.core.data_type.order_book import OrderBook
 
 
 class PricesTestCase(RobinhoodExchangeTestCase):
@@ -103,7 +106,8 @@ class TestQuotes(PricesTestCase):
         first = self.connector._last_good_quote("ETH-USD")
         for request, wrong in enumerate((
             None, {}, {"bid": 7}, {"bid": None, "ask": 8}, {"bid": "FAKE", "ask": 8}, {"bid": 0, "ask": 8},
-            {"bid": -7, "ask": 8}, {"bid": 8.5, "ask": 8}, {"bid": True, "ask": 8},
+            {"bid": -7, "ask": 8}, {"bid": 8.5, "ask": 8}, {"bid": True, "ask": 8}, {"bid": "sNaN", "ask": 8},
+            {"bid": "1E-400", "ask": 8}, {"bid": 7, "ask": "1E+400"},  # zero and infinite for an order book, which has floats
         ), start=1):
             with self.subTest(wrong):
                 rows = [{"symbol": symbol, "bid": 1, "ask": 2} for symbol in ("NO-USD", ["BTC-USD"], {"BTC-USD": 1}, None, 5)]
@@ -156,6 +160,39 @@ class TestOrderBooks(PricesTestCase):
             if request.path == CONSTANTS.BEST_BID_ASK_PATH_URL]
         self.assertGreater(moments[1] - moments[0], 0.25)
 
+    async def test_pairs_without_a_price_do_not_hold_up_the_start(self):
+        """The first and the third have none. The next poll comes after a minute, and the start has to be over before that."""
+        self.connector = self.new_connector("DOGE-USD", "BTC-USD", "NO-USD", "ETH-USD")
+        await self.start_with_prices()
+        self.assertEqual([self.target("DOGE-USD", "BTC-USD", "ETH-USD")], self.targets())
+        self.assertEqual((5, 6), self.public_prices("ETH-USD"))
+        self.assert_no_public_price("DOGE-USD")
+        self.stand_in.set_quote("DOGE-USD", "0.24", "0.25")
+        await self.connector._update_quotes(self.connector.trading_pairs)
+        self.assertEqual((Decimal("0.24"), Decimal("0.25")), self.public_prices("DOGE-USD"))
+
+    async def test_each_start_waits_for_its_own_first_poll(self):
+        self.patch(RobinhoodExchange, "QUOTE_POLL_INTERVAL", 60)
+        may_ask, update_quotes = asyncio.Event(), self.connector._update_quotes
+
+        async def held_up(trading_pairs):
+            await may_ask.wait()
+            await update_quotes(trading_pairs)
+
+        self.patch(self.connector, "_update_quotes", held_up)
+        for start in ("first", "second"):
+            with self.subTest(start):
+                may_ask.clear()
+                await self.connector.start_network()
+                await self.one_status_pass()
+                await self.until(lambda: ["order_books_initialized"] == [
+                    name for name, is_ready in self.connector.status_dict.items() if not is_ready])
+                may_ask.set()
+                await self.until(lambda: self.connector.ready)
+                self.assertEqual([(100, 101), (5, 6)], [self.public_prices(pair) for pair in ("BTC-USD", "ETH-USD")])
+                await self.connector.stop_network()
+                self.let_time_pass(polled_constants.PRICE_MAX_AGE + 1)  # what is known from this start is too old then
+
     async def test_a_pair_that_is_added_gets_its_price_with_the_others(self):
         self.patch(RobinhoodExchange, "QUOTE_POLL_INTERVAL", 0.5)
         self.stand_in.set_quote("DOGE-USD", "0.24", "0.25")
@@ -203,6 +240,23 @@ class TestOrderBooks(PricesTestCase):
         self.assert_no_public_price("DOGE-USD")
         self.assertEqual((100, 101), self.public_prices("BTC-USD"))
 
+    async def test_a_bid_that_is_below_the_price_step_only_as_a_float_is_no_price_either(self):
+        """The step has the 18 decimal places that are documented. A float has fewer digits, so the book has 0.1 for this bid."""
+        step = Decimal("0.100000000000000001")
+        self.dialect.pair_changes["DOGE-USD"] = {"quote_increment": str(step)}
+        self.connector = self.new_connector("BTC-USD", "DOGE-USD")
+        await self.start_with_prices()
+        for bid, prices in ((str(step), None), ("0.1000000000000001", (step, 2 * step))):
+            with self.subTest(bid):
+                self.stand_in.change_next_answer(
+                    CONSTANTS.BEST_BID_ASK_PATH_URL, results=[{"symbol": "DOGE-USD", "bid": bid, "ask": "0.25"}])
+                await self.connector._update_quotes(["BTC-USD", "DOGE-USD"])
+                self.assertIsNotNone(self.best_prices("DOGE-USD"))
+                if prices is None:
+                    self.assert_no_public_price("DOGE-USD")
+                else:
+                    self.assertEqual(prices, self.public_prices("DOGE-USD"))
+
     async def test_the_connector_has_the_source_and_the_books_of_robinhood(self):
         self.assertIsInstance(self.source, RobinhoodAPIOrderBookDataSource)
         await self.start_with_prices()
@@ -210,8 +264,11 @@ class TestOrderBooks(PricesTestCase):
         self.assertEqual(Decimal(100), self.connector.get_price("BTC-USD", False))
         self.assertEqual(Decimal("5.5"), self.connector.get_mid_price("ETH-USD"))
         self.assertTrue(self.connector.get_price_by_type("BTC-USD", PriceType.LastTrade).is_nan())
-        self.assertEqual([(101.0, 1.0)], [
-            (row.price, row.amount) for row in self.connector.get_order_book("BTC-USD").ask_entries()])
+        book = self.connector.get_order_book("BTC-USD")
+        for rows, frame, price in zip((book.bid_entries(), book.ask_entries()), book.snapshot, (100.0, 101.0)):
+            row, = rows
+            self.assertEqual((price, price, 1.0), (row.price, *row[:2]))
+            self.assertEqual([[price, 1.0]], frame[["price", "amount"]].values.tolist())  # what the client shows
 
     async def test_a_question_about_a_volume_is_refused_by_the_connector_and_by_the_book(self):
         await self.start_with_prices()
@@ -233,6 +290,33 @@ class TestOrderBooks(PricesTestCase):
             with self.assertRaises(PolledDepthNotAvailableError):
                 await ask("BTC-USD", True, volume)
         self.assertEqual(101, self.connector.get_price("BTC-USD", True))  # the price itself is known
+
+    async def test_compiled_code_that_asks_for_a_volume_is_refused_too(self):
+        """
+        It calls c_get_vwap_for_volume and its like, which no Python class can replace. The methods of the two compiled classes
+        do nothing else, so they are called here past those of Robinhood.
+        """
+        await self.start_with_prices()
+        book = self.connector.get_order_book("BTC-USD")
+        for name in (
+            "get_price_for_volume", "get_vwap_for_volume", "get_price_for_quote_volume", "get_quote_volume_for_base_amount",
+            "get_volume_for_price", "get_quote_volume_for_price",
+        ):
+            for is_buy in (True, False):
+                # Less than the placeholder, or a price at which something is on offer.
+                value = Decimal(200 if is_buy else 50) if name.endswith("for_price") else Decimal("0.5")
+                with self.subTest(name=name, is_buy=is_buy):
+                    with self.assertRaises(PolledDepthNotAvailableError):
+                        getattr(ExchangeBase, name)(self.connector, "BTC-USD", is_buy, value)
+                    with self.assertRaises(PolledDepthNotAvailableError):
+                        getattr(OrderBook, name)(book, is_buy, float(value))
+        for entries in (self.connector.order_book_bid_entries, self.connector.order_book_ask_entries):
+            with self.assertRaises(PolledDepthNotAvailableError):
+                list(entries("BTC-USD"))
+        for row in (*book.bid_entries(), *book.ask_entries()):
+            with self.assertRaises(PolledDepthNotAvailableError):
+                row.amount
+        self.assertEqual((100, 101), self.public_prices("BTC-USD"))
 
     async def test_the_age_of_a_price_counts_here_and_an_old_one_is_gone(self):
         await self.start_with_prices()
