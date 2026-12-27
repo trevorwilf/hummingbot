@@ -2,6 +2,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import re
 import subprocess
@@ -177,7 +178,7 @@ class TestTheToolForTheNas(unittest.TestCase):
         installed = {f"{OWN}/{name}" for name in self.tool.FILES.values()}
         self.assertEqual({f"{OWN}/whitelist", f"{OWN}/socket-policy/autoheal", f"{OWN}/api-socket-policy/run"}, mounted - installed)
 
-    def start(self, up=0, check=0, stops=True):
+    def start(self, up=0, check=0, stops="exited"):
         """Runs `start` with stand-ins for Docker and the firewall: (how it ended, whether the gate was closed, whether it comes back after a restart)."""
         with tempfile.TemporaryDirectory() as folder:
             wanted, closed = Path(folder) / "wanted", []
@@ -186,8 +187,9 @@ class TestTheToolForTheNas(unittest.TestCase):
             def run(*command, **_):
                 if command[:2] == ("docker", "stop"):
                     closed.append(command[-1])
-                return "" if stops else "still running"
-            with patch.multiple(self.tool, WANTED=wanted, run=run, of_this_stack=lambda only_running: {}, firewall=lambda: None, docker_filter=lambda: None, at_boot=lambda _: None,
+                return ""
+            nothing = {name: lambda: None for name in ("nobody_else_is_in_the_way", "the_gate_first")}
+            with patch.multiple(self.tool, WANTED=wanted, run=run, state_of=lambda _: stops, **nothing, of_this_stack=lambda only_running: {}, firewall=lambda: None, docker_filter=lambda: None, at_boot=lambda _: None,
                                 check=check if callable(check) else lambda _: check, write=lambda path, text, _mode: path.write_text(text)), \
                     patch.object(self.tool.subprocess, "run", MagicMock(return_value=MagicMock(returncode=up, stderr=""))), \
                     contextlib.redirect_stdout(io.StringIO()) as said:
@@ -196,7 +198,7 @@ class TestTheToolForTheNas(unittest.TestCase):
                 except (SystemExit, OSError) as error:
                     ended = type(error).__name__
             self.assertEqual(bool(closed), "THE GATE" in said.getvalue())
-            self.assertEqual(not stops, "DANGER" in said.getvalue())
+            self.assertEqual(stops != "exited", "DANGER" in said.getvalue())
             return ended, bool(closed), wanted.exists()
 
     def test_whatever_goes_wrong_at_the_start_closes_the_gate(self):
@@ -207,7 +209,27 @@ class TestTheToolForTheNas(unittest.TestCase):
         self.assertEqual((2, True, False), self.start(check=2))
         self.assertEqual(("SystemExit", True, False), self.start(up=1))
         self.assertEqual(("OSError", True, False), self.start(check=broken))
-        self.assertEqual((2, True, False), self.start(check=2, stops=False))
+        with patch.object(self.tool.time, "sleep"):
+            for state in ("running", "unknown"):  # also if Docker does not answer
+                self.assertEqual((2, True, False), self.start(check=2, stops=state))
+
+    def test_what_docker_says_about_a_container(self):
+        for code, out, err, expected in ((0, "running\n", "", "running"), (1, "", "Error: No such container: x", "not there"),
+                                         (1, "", "Cannot connect to the Docker daemon", "unknown")):
+            with patch.object(self.tool.subprocess, "run", return_value=MagicMock(returncode=code, stdout=out, stderr=err)):
+                self.assertEqual(expected, self.tool.state_of("x"))
+
+    def test_a_name_or_a_port_of_another_project_stops_the_start_before_any_change(self):
+        config = json.dumps({"services": {"gate": {"container_name": "hummingbot-us-gate", "ports": [{"published": "0"}]}}})
+        with patch.object(self.tool, "run", return_value=config):
+            for owner in ("another-project", "", "unknown"):
+                with patch.object(self.tool, "state_of", return_value=owner), self.assertRaises(SystemExit):
+                    self.tool.nobody_else_is_in_the_way()
+            with patch.object(self.tool, "state_of", return_value="not there"):
+                self.tool.nobody_else_is_in_the_way()
+                with patch.object(self.tool.socket.socket, "bind", side_effect=OSError()), self.assertRaises(SystemExit) as stopped:
+                    self.tool.nobody_else_is_in_the_way()
+                self.assertIn("Another program uses the port", str(stopped.exception))
 
     def test_it_uses_the_names_of_the_stack(self):
         services = load_stack(NO_VPN_STACK)["services"]

@@ -225,16 +225,50 @@ def close_the_gate(why):
     WANTED.unlink(missing_ok=True)
     for _attempt in range(3):
         run("docker", "stop", "-t", "5", GATE, check=False)
-        if run("docker", "ps", "-q", "--filter", f"name=^{GATE}$", check=False) == "":
+        if state_of(GATE) in ("not there", "exited", "created", "dead"):  # and not if Docker gives no answer
             print(f"THE GATE IS CLOSED: {why}")
             return
+        time.sleep(2)
     print(f"DANGER: {why}, AND THE GATE COULD NOT BE CLOSED. Stop the container {GATE} by hand, now.")
+
+
+def state_of(name, what="{{.State.Status}}"):
+    done = subprocess.run(["docker", "inspect", "--type", "container", name, "--format", what], capture_output=True, text=True, timeout=60)
+    return done.stdout.strip() if done.returncode == 0 else "not there" if "no such" in done.stderr.lower() else "unknown"
+
+
+def nobody_else_is_in_the_way():
+    """Before anything is changed: names and ports that belong to another project."""
+    for service in json.loads(run(*COMPOSE, "config", "--format", "json"))["services"].values():
+        owner = state_of(service["container_name"], '{{index .Config.Labels "com.docker.compose.project"}}')
+        if owner not in (PROJECT, "not there"):
+            sys.exit(f"There is a container {service['container_name']} that does not belong to this stack. Nothing was changed.")
+        for port in (service.get("ports") or []) if state_of(GATE) != "running" else []:
+            with socket.socket() as trial:
+                trial.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    trial.bind(("0.0.0.0", int(port["published"])))
+                except OSError:
+                    sys.exit(f"Another program uses the port {port['published']}. Nothing was changed.")
+
+
+def the_gate_first():
+    """If the gate was away for a while, `net` counts as unhealthy, and Compose would give up at once."""
+    done = subprocess.run([*COMPOSE, "up", "-d", "--quiet-pull", "gate"], capture_output=True, text=True, timeout=600)
+    if done.returncode:
+        sys.exit("FAILED to start the gate:\n" + done.stderr[-1500:])
+    for name in (GATE, NET):
+        for _attempt in range(45):
+            if state_of(name) != "running" and name == NET or state_of(name, "{{.State.Health.Status}}") == "healthy":
+                break
+            time.sleep(2)
 
 
 def start(_, after_a_restart=False):
     old = [name for name, folders in of_this_stack(only_running=False).items() if any(f"{path}/".startswith("/mnt/sharedrive/apps/hummingbot_us/") for path in folders)]
     if old:
         sys.exit(f"The containers of the stack before this one are still there: {', '.join(sorted(old))}. Compose would replace them. Ask the owner first.")
+    nobody_else_is_in_the_way()
     result, why = NOT_CLOSED, "the start did not come to its end"
     try:
         firewall()
@@ -242,6 +276,7 @@ def start(_, after_a_restart=False):
         if not after_a_restart:
             at_boot(_)
         print("Starting. The database, the API and the pages take a few minutes.", flush=True)
+        the_gate_first()
         done = subprocess.run([*COMPOSE, "up", "-d", "--quiet-pull"], capture_output=True, text=True, timeout=1500)
         if done.returncode:
             sys.exit("FAILED to start:\n" + done.stderr[-1500:])
@@ -326,6 +361,8 @@ def check(_):
         if (allowed, broken) == the_list():
             break  # else the owner has changed it meanwhile
         time.sleep(2)
+    else:
+        expect(False, "the owner's list was changed again and again during this check. Run it once more")
     expect(broken is None, f"the owner's list can be read{': it ' + broken if broken else ''}")
     print("    allowed by the owner:", ", ".join(allowed) or "none")
     for host in never:
