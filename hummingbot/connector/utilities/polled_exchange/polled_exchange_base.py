@@ -18,6 +18,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
 )
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledBook, PolledQuote
 from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.utils.async_utils import safe_ensure_future
 
 
@@ -37,9 +38,12 @@ class PolledExchangeBase(ExchangePyBase):
                  balance_asset_limit: Optional[Dict[str, Dict[str, Decimal]]] = None,
                  rate_limits_share_pct: Decimal = Decimal("100")):
         self._last_quotes: Dict[str, PolledQuote] = {}  # each price of a pair comes from the one quote it has here
+        self._quote_requests = 0  # how many there were
+        self._removed_at: Dict[str, int] = {}  # how many there were when this pair was removed
         self._has_read_balances = False
         self._is_account_refused = False
         self._has_read_rules = False
+        self._is_started = False
         self._pairs_being_added: Dict[str, asyncio.Task] = {}
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -76,41 +80,55 @@ class PolledExchangeBase(ExchangePyBase):
 
     async def start_network(self):
         await super().start_network()
+        self._is_started = True
         if not self.is_trading_required:
             self._trading_rules_polling_task = safe_ensure_future(self._trading_rules_polling_loop())
 
     async def stop_network(self):
-        for adding in self._pairs_being_added.values():
-            adding.cancel()
+        if self._is_started:  # each start begins with a stop, which must not end the wait for this start
+            self._is_started = False
+            for adding in self._pairs_being_added.values():
+                adding.cancel()
         await super().stop_network()
         self._orderbook_ds.stop_and_empty_books()
 
     async def add_trading_pair(self, trading_pair: str) -> bool:
         """
-        False too if the network stops while the first prices are awaited. The tracker would otherwise start a task for the
-        pair after the stop, which nothing ends. After the next start the pair gets its book together with the others.
+        False too if the network stops before the pair has its book. The tracker would otherwise start a task for the pair
+        after the stop, which nothing ends. If the pair is in the list by then, the next start makes its book.
 
         Whoever asks for a pair that is just being added waits for the same task and gets the same answer. Two of them would
         each start a task for the pair, and only the later one could be ended again. So the task also goes on if one of those
         who wait for it is cancelled.
         """
-        while trading_pair not in self.order_books and not self.order_book_tracker.ready:
-            await self.order_book_tracker.wait_ready()
         adding = self._pairs_being_added.get(trading_pair)
         if adding is None:
-            adding = asyncio.ensure_future(super().add_trading_pair(trading_pair))
+            adding = asyncio.ensure_future(self._add_when_ready(trading_pair))
             self._pairs_being_added[trading_pair] = adding
             adding.add_done_callback(lambda _: self._pairs_being_added.pop(trading_pair, None))
         await asyncio.wait({adding})
         return not adding.cancelled() and adding.result()
 
+    async def _add_when_ready(self, trading_pair: str) -> bool:
+        if trading_pair not in self.order_books:
+            await self.order_book_tracker.wait_ready()
+        return await super().add_trading_pair(trading_pair)
+
     async def remove_trading_pair(self, trading_pair: str) -> bool:
-        """Nothing looks at the age of its price any more. So the book is emptied for those who still hold it."""
+        """
+        Nothing looks at the age of its price any more. So the book is emptied for those who still hold it.
+
+        While the tracker makes the first books it goes through the list of the pairs, and would skip another pair if this
+        one left the list. So it has to be done with them first, or be stopped.
+        """
+        while self._is_started and not self.order_book_tracker.ready:
+            await self._sleep(0.1)
         order_book = self.order_books.get(trading_pair)
         is_removed = await super().remove_trading_pair(trading_pair)
         if is_removed:
+            self._removed_at[trading_pair] = self._quote_requests
             self._last_quotes.pop(trading_pair, None)
-            self._orderbook_ds.empty_book(order_book)
+            self._orderbook_ds.empty_book(trading_pair, order_book)
         return is_removed
 
     async def _update_trading_rules(self):
@@ -201,23 +219,36 @@ class PolledExchangeBase(ExchangePyBase):
 
     # === Prices ===
 
+    def get_order_book(self, trading_pair: str) -> OrderBook:
+        """The connector reads each price from here. It can have become too old since the last check."""
+        self._orderbook_ds.update_books()
+        return super().get_order_book(trading_pair)
+
     def _last_good_quote(self, trading_pair: str) -> Optional[PolledQuote]:
         """It can be too old: see PolledQuote.is_old."""
         return self._last_quotes.get(trading_pair)
 
+    def _may_have_quote(self, trading_pair: str, request: int) -> bool:
+        """
+        False for a pair that was removed. After it has come back, False for the answer to a request from before. A pair
+        that was never in the list has a price for those who ask.
+        """
+        removed_at = self._removed_at.get(trading_pair)
+        return removed_at is None or (request > removed_at and trading_pair in self.trading_pairs)
+
     async def _update_quotes(self, trading_pairs: List[str]):
         """
         Asks once. The last good quote of a pair stays, with its age, if the answer comes too late, is not good or may not
-        replace it. A pair that was removed while the answer was awaited gets none.
+        replace it.
         """
-        asked_at, listed = time.monotonic(), set(self.trading_pairs)
+        self._quote_requests += 1
+        request, asked_at = self._quote_requests, time.monotonic()
         books = await asyncio.wait_for(self._request_quotes(trading_pairs), timeout=CONSTANTS.QUOTE_REQUEST_TIMEOUT)
-        removed = listed.difference(self.trading_pairs)
         for trading_pair in trading_pairs:
             book = books.get(trading_pair)
-            if trading_pair in removed or book is None or not book.is_good:
+            if book is None or not book.is_good or not self._may_have_quote(trading_pair, request):
                 continue
-            quote = PolledQuote(book, asked_at)
+            quote = PolledQuote(book, asked_at, request)
             if quote.may_replace(self._last_quotes.get(trading_pair)):
                 self._last_quotes[trading_pair] = quote
 
@@ -226,9 +257,9 @@ class PolledExchangeBase(ExchangePyBase):
         if quote is None or quote.is_old:
             await self._update_quotes([trading_pair])
             self._orderbook_ds.update_books()  # the book must not go on showing the quote that was too old
-            quote = self._last_good_quote(trading_pair)
-        if quote is None or quote.is_old:
-            raise PolledAnswerIncompleteError(f"The exchange gave no good price for {trading_pair}.")
+        quote = self._orderbook_ds.quote_to_show(trading_pair)
+        if quote is None:
+            raise PolledAnswerIncompleteError(f"There is no good price for {trading_pair}.")
         return float(quote.book.price)
 
     # === Requests ===

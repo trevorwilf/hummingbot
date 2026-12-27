@@ -71,6 +71,7 @@ class PolledQuote:
     """
     book: PolledBook
     asked_at: float  # of time.monotonic()
+    request: int  # the number of the request, from 1 on: time.monotonic() can give two requests the same time
 
     def may_replace(self, used: Optional["PolledQuote"]) -> bool:
         """
@@ -81,7 +82,7 @@ class PolledQuote:
             return True
         own_time, used_time = self.book.exchange_time, used.book.exchange_time
         is_older = own_time is not None and used_time is not None and own_time < used_time
-        return self.asked_at >= used.asked_at and not is_older
+        return self.request > used.request and not is_older
 
     @property
     def age(self) -> float:
@@ -90,10 +91,6 @@ class PolledQuote:
     @property
     def is_old(self) -> bool:
         return self.age > CONSTANTS.PRICE_MAX_AGE
-
-    @property
-    def update_id(self) -> int:
-        return int(self.asked_at * 1e3)
 
 
 class PolledOrderBook(OrderBook):
@@ -110,8 +107,8 @@ class PolledOrderBook(OrderBook):
 class PolledOrderBookDataSource(OrderBookTrackerDataSource):
     """Fills the order books by asking for the prices again and again. It opens no other connection."""
 
-    # How often it is checked whether a price has become too old, also while an answer is awaited. A book can show it for
-    # this much longer.
+    # How often it is checked whether a price has become too old, also while an answer is awaited. The connector looks again
+    # each time it gives out a book. So only somebody who holds on to a book can see such a price for this much longer.
     AGE_CHECK_INTERVAL = 0.1
 
     def __init__(self, trading_pairs: List[str], connector: "PolledExchangeBase"):
@@ -123,6 +120,7 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         self._shown: Dict[str, Tuple[Optional[PolledQuote], Optional[OrderBook]]] = {}
         self._had_price: Dict[str, bool] = {}  # what the log says of each pair
         self._output: Optional[asyncio.Queue] = None  # None: nobody listens, and no book may get a price
+        self._age_check: Optional[asyncio.Task] = None  # the one of the last start
 
     def update_books(self):
         """
@@ -130,7 +128,7 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         one came without a poll, its trading rule has gone or come back, or the tracker has another book for it now.
         """
         for trading_pair in list(self._trading_pairs):
-            to_show = self._quote_to_show(trading_pair), self._connector.order_books.get(trading_pair)
+            to_show = self.quote_to_show(trading_pair), self._connector.order_books.get(trading_pair)
             if to_show != self._shown.get(trading_pair, (None, None)):
                 self._put_snapshot(trading_pair)
 
@@ -141,13 +139,18 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         """
         self._output = None
         for trading_pair, order_book in self._connector.order_books.items():
-            self.empty_book(order_book)
+            self.empty_book(trading_pair, order_book)
             self._shown[trading_pair] = None, order_book
 
-    @staticmethod
-    def empty_book(order_book: OrderBook):
-        order_book.apply_snapshot([], [], order_book.snapshot_uid)
-        order_book.last_trade_price = float("nan")
+    def empty_book(self, trading_pair: str, order_book: Optional[OrderBook]):
+        """
+        Also the book that was last written for the pair. After a stop the tracker makes new ones, and nothing looks at the
+        price in the one from before, which somebody can still hold.
+        """
+        for book in (order_book, self._shown.pop(trading_pair, (None, None))[1]):
+            if book is not None:
+                book.apply_snapshot([], [], book.snapshot_uid)
+                book.last_trade_price = float("nan")
 
     async def get_last_traded_prices(self, trading_pairs: List[str], domain: Optional[str] = None) -> Dict[str, float]:
         """
@@ -156,12 +159,18 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         """
         return {trading_pair: self._last_price(trading_pair) for trading_pair in trading_pairs}
 
+    async def get_new_order_book(self, trading_pair: str) -> OrderBook:
+        """A snapshot message has no last price. So the book gets it here, from the same quote."""
+        order_book = await super().get_new_order_book(trading_pair)
+        order_book.last_trade_price = self._last_price(trading_pair)
+        return order_book
+
     async def listen_for_order_book_snapshots(self, ev_loop: asyncio.AbstractEventLoop, output: asyncio.Queue):
         # The tracker keeps its queue over a stop. What still waits there has the prices from before.
         while not output.empty():
             output.get_nowait()
         self._output = output
-        age_check = asyncio.ensure_future(self._keep_books_updated())
+        age_check = self._age_check = asyncio.ensure_future(self._keep_books_updated())
         try:
             while True:
                 started_at = time.monotonic()
@@ -174,6 +183,9 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
                 await self._sleep(max(0.0, self._connector.QUOTE_POLL_INTERVAL - passed))
         finally:
             age_check.cancel()
+            # Paper trading stops the tracker only. If that was for a new start, the next listener can be at work already.
+            if self._age_check is age_check:
+                self.stop_and_empty_books()
 
     async def listen_for_subscriptions(self):
         await asyncio.Event().wait()
@@ -207,13 +219,13 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         self._put_snapshot(trading_pair)
         return self._snapshot_message(trading_pair)
 
-    def _quote_to_show(self, trading_pair: str) -> Optional[PolledQuote]:
-        """The last good quote. None, so that the order book is empty, if it is too old or its pair has no trading rule."""
+    def quote_to_show(self, trading_pair: str) -> Optional[PolledQuote]:
+        """The last good quote. None, so no price anywhere, if it is too old or its pair has no trading rule."""
         quote = self._connector._last_good_quote(trading_pair)
         return None if quote is None or quote.is_old or self._connector._lacks_trading_rule(trading_pair) else quote
 
     def _last_price(self, trading_pair: str) -> float:
-        quote = self._quote_to_show(trading_pair)
+        quote = self.quote_to_show(trading_pair)
         last_price = None if quote is None else quote.book.last_price
         return float("nan") if last_price is None else float(last_price)
 
@@ -227,8 +239,10 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         if self._output is None or trading_pair not in self._trading_pairs:
             return
         order_book = self._connector.order_books.get(trading_pair)
+        if order_book is not self._shown.get(trading_pair, (None, None))[1]:
+            self.empty_book(trading_pair, None)
         # Before the message is made: the quote can become too old in between. Then the next look at it finds a difference.
-        self._shown[trading_pair] = self._quote_to_show(trading_pair), order_book
+        self._shown[trading_pair] = self.quote_to_show(trading_pair), order_book
         message = self._snapshot_message(trading_pair)
         self._log_change(trading_pair, len(message.bids) > 0)
         self._output.put_nowait(message)
@@ -259,13 +273,13 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
 
     def _snapshot_message(self, trading_pair: str) -> OrderBookMessage:
         """
-        The quote to show, or an empty book. The update id is the one of the last good quote in both cases: for a
+        The quote to show, or an empty book. The update id is the request of the last good quote in both cases: for a
         controller each new id is a sign that the market data is alive.
         """
-        last_quote, quote = self._connector._last_good_quote(trading_pair), self._quote_to_show(trading_pair)
+        last_quote, quote = self._connector._last_good_quote(trading_pair), self.quote_to_show(trading_pair)
         content = {
             "trading_pair": trading_pair,
-            "update_id": 0 if last_quote is None else last_quote.update_id,
+            "update_id": 0 if last_quote is None else last_quote.request,
             "bids": [] if quote is None else quote.book.bids,
             "asks": [] if quote is None else quote.book.asks,
         }

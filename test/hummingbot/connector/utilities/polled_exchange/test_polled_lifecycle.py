@@ -189,6 +189,35 @@ class TestStartAndStop(PlainExchangeTestCase):
         self.assertTrue(await adding)
         self.assertEqual(Decimal(6), self.connector.get_price(self.OTHER_PAIR, True))
 
+    async def test_stopping_during_the_start_ends_the_wait_of_a_pair_that_is_being_added(self):
+        self.connector = self.new_connector([self.PAIR])
+        before = asyncio.all_tasks()
+        may_go_on = self.hold_the_start()
+        await self.connector.start_network()
+        await self.until(lambda: self.PAIR in self.connector.order_books)
+        adding = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        await asyncio.sleep(0.05)
+        self.assertFalse(adding.done())
+        await self.connector.stop_network()
+        self.assertFalse(await asyncio.wait_for(adding, timeout=5))
+        await self.until(lambda: not asyncio.all_tasks() - before, seconds=5)
+        # The next start does not add it after all.
+        may_go_on.set()
+        await self.start_until_ready()
+        self.assertEqual([self.PAIR], self.connector.trading_pairs)
+        self.assertEqual([self.PAIR], list(self.connector.order_books))
+
+    async def test_a_pair_that_waits_for_the_start_to_be_removed_goes_with_a_stop(self):
+        self.hold_the_start()
+        await self.connector.start_network()
+        await self.until(lambda: self.PAIR in self.connector.order_books)
+        removing = asyncio.ensure_future(self.connector.remove_trading_pair(self.PAIR))
+        await asyncio.sleep(0.2)
+        self.assertFalse(removing.done())
+        await self.connector.stop_network()
+        self.assertTrue(await asyncio.wait_for(removing, timeout=5))
+        self.assertEqual([self.OTHER_PAIR], self.connector.trading_pairs)
+
     async def test_it_can_start_again_after_a_stop(self):
         await self.start_until_ready()
         await self.connector.stop_network()
