@@ -189,7 +189,7 @@ class TestTheToolForTheNas(unittest.TestCase):
                     closed.append(command[-1])
                 return ""
             nothing = {name: lambda: None for name in ("nobody_else_is_in_the_way", "the_gate_first")}
-            with patch.multiple(self.tool, WANTED=wanted, run=run, state_of=lambda _: stops, **nothing, of_this_stack=lambda only_running: {}, firewall=lambda: None, docker_filter=lambda: None, at_boot=lambda _: None,
+            with patch.multiple(self.tool, WANTED=wanted, run=run, state_of=lambda _: stops, **nothing, firewall=lambda: None, docker_filter=lambda: None, at_boot=lambda _: None,
                                 check=check if callable(check) else lambda _: check, write=lambda path, text, _mode: path.write_text(text)), \
                     patch.object(self.tool.subprocess, "run", MagicMock(return_value=MagicMock(returncode=up, stderr=""))), \
                     contextlib.redirect_stdout(io.StringIO()) as said:
@@ -219,9 +219,18 @@ class TestTheToolForTheNas(unittest.TestCase):
             with patch.object(self.tool.subprocess, "run", return_value=MagicMock(returncode=code, stdout=out, stderr=err)):
                 self.assertEqual(expected, self.tool.state_of("x"))
 
+    def test_the_containers_of_the_stack_before_are_never_replaced_unasked(self):
+        old, own = ["/mnt/sharedrive/apps/hummingbot_us/api"], ["/mnt/sharedrive/apps/hummingbot_us2/api"]
+        there = [("hummingbot-us-api", "hummingbot-api", own), ("hummingbot-us-api-rollback", "hummingbot-api", old), ("A_BOT", "hummingbot-us-bot-A_BOT", old)]
+        with patch.object(self.tool, "of_this_stack", return_value=there):
+            self.assertEqual(["hummingbot-us-api-rollback"], self.tool.of_the_stack_before({"hummingbot-api": {}, "gate": {}}))
+            with patch.object(self.tool, "run", return_value=json.dumps({"services": {"hummingbot-api": {}}})), self.assertRaises(SystemExit) as stopped:
+                self.tool.nobody_else_is_in_the_way()
+            self.assertIn("Ask the owner first", str(stopped.exception))
+
     def test_a_name_or_a_port_of_another_project_stops_the_start_before_any_change(self):
         config = json.dumps({"services": {"gate": {"container_name": "hummingbot-us-gate", "ports": [{"published": "0"}]}}})
-        with patch.object(self.tool, "run", return_value=config):
+        with patch.object(self.tool, "run", return_value=config), patch.object(self.tool, "of_this_stack", return_value=[]):
             for owner in ("another-project", "", "unknown"):
                 with patch.object(self.tool, "state_of", return_value=owner), self.assertRaises(SystemExit):
                     self.tool.nobody_else_is_in_the_way()

@@ -90,10 +90,17 @@ def bots():
 
 
 def of_this_stack(only_running):
-    """The names of its containers and the folders that they use."""
+    """Its containers: the name, the service that it is for Compose, and the folders that it uses."""
     ids = run("docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}", *([] if only_running else ["-a"])).split()
     found = json.loads(run("docker", "inspect", *ids)) if ids else []
-    return {container["Name"].lstrip("/"): [mount.get("Source") or "" for mount in container["Mounts"]] for container in found}
+    return [(container["Name"].lstrip("/"), container["Config"]["Labels"].get("com.docker.compose.service"), [mount.get("Source") or "" for mount in container["Mounts"]])
+            for container in found]
+
+
+def of_the_stack_before(services):
+    """What Compose would take for its own and replace. The bots of the stack before are not concerned: Compose leaves them alone."""
+    return [name for name, service, folders in of_this_stack(only_running=False)
+            if service in services and any(f"{path}/".startswith("/mnt/sharedrive/apps/hummingbot_us/") for path in folders)]
 
 
 def image_id(reference):
@@ -148,7 +155,7 @@ def out_of_the_image(image, source, target):
 def prepare(options):
     if of_this_stack(only_running=True):
         sys.exit("This stack runs. Stop it first, and before that its bots: a program that runs would go on with its old file.")
-    left = [name for name, folders in of_this_stack(only_running=False).items() if any(path.startswith(str(POLICY / "mounts")) for path in folders)]
+    left = [name for name, _service, folders in of_this_stack(only_running=False) if any(path.startswith(str(POLICY / "mounts")) for path in folders)]
     if left:
         sys.exit(f"There are bots that are stopped, but not archived: {', '.join(left)}. Archive them first: they use the folders that are replaced now.")
     source = Path(options.source)
@@ -238,8 +245,12 @@ def state_of(name, what="{{.State.Status}}"):
 
 
 def nobody_else_is_in_the_way():
-    """Before anything is changed: names and ports that belong to another project."""
-    for service in json.loads(run(*COMPOSE, "config", "--format", "json"))["services"].values():
+    """Before anything is changed: containers of the stack before this one, and names and ports that belong to another project."""
+    services = json.loads(run(*COMPOSE, "config", "--format", "json"))["services"]
+    old = of_the_stack_before(services)
+    if old:
+        sys.exit(f"The containers of the stack before this one are still there: {', '.join(sorted(old))}. Compose would replace them. Ask the owner first.")
+    for service in services.values():
         owner = state_of(service["container_name"], '{{index .Config.Labels "com.docker.compose.project"}}')
         if owner not in (PROJECT, "not there"):
             sys.exit(f"There is a container {service['container_name']} that does not belong to this stack. Nothing was changed.")
@@ -265,9 +276,6 @@ def the_gate_first():
 
 
 def start(_, after_a_restart=False):
-    old = [name for name, folders in of_this_stack(only_running=False).items() if any(f"{path}/".startswith("/mnt/sharedrive/apps/hummingbot_us/") for path in folders)]
-    if old:
-        sys.exit(f"The containers of the stack before this one are still there: {', '.join(sorted(old))}. Compose would replace them. Ask the owner first.")
     nobody_else_is_in_the_way()
     result, why = NOT_CLOSED, "the start did not come to its end"
     try:
