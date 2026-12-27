@@ -63,6 +63,10 @@ QUOTE_CURRENCY = "USD"
 # also far below QUOTE_REQUEST_TIMEOUT of the shared base, which ends the whole poll and takes the prices of all pairs with it.
 CRYPTO_COM_QUOTE_REQUEST_TIMEOUT = 1.8
 
+# Each page of the list of the instruments has this long, in seconds. Only one read of the list is under way at a time, so an
+# answer that never comes would hold up the trading rules and the prices for as long as the web layer waits, five minutes.
+CRYPTO_COM_INSTRUMENTS_REQUEST_TIMEOUT = 10.0
+
 # The list of the instruments can come in pages. One that does not end after so many of them is not taken.
 MAX_INSTRUMENT_PAGES = 100
 

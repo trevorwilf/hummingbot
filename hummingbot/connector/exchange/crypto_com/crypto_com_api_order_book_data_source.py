@@ -1,7 +1,7 @@
 import asyncio
 import math
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
@@ -9,6 +9,12 @@ from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_sourc
     PolledBook,
     PolledOrderBookDataSource,
 )
+
+
+class SpotMarket(NamedTuple):
+    """What the prices of a pair depend on. If one of the two changes, a price from before is no longer good."""
+    symbol: str
+    price_step: Decimal
 
 
 def read_rows(answer: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -58,26 +64,45 @@ class CryptoComAPIOrderBookDataSource(PolledOrderBookDataSource):
         A pair whose book fails or takes too long is left out, and the others keep theirs. If no book could be read, that is the
         error of the first one. The exchange gives no time with a book, so the books have none.
 
-        A pair can get another symbol while the answers are awaited. Its book is left out then, as it is the one of the old symbol.
+        A pair can get another symbol or price step while the answers are awaited. Its book is left out then, as it is the one of
+        the old symbol, or was checked with the old step.
+
+        The symbols are not asked for here, as the time for a poll is running already: see CryptoComExchange._update_quotes.
         """
-        symbols = (await self._connector.trading_pair_symbol_map()).inverse
-        known = [trading_pair for trading_pair in trading_pairs if trading_pair in symbols]
+        markets = self._connector.markets  # a change makes a new dictionary, so this one stays as it is
+        known = [trading_pair for trading_pair in trading_pairs if trading_pair in markets]
         if not known:
             return {}
-        last_prices, *books = await asyncio.gather(
-            self._request_last_prices([symbols[trading_pair] for trading_pair in known]),
-            *(self._request_book(symbols[trading_pair]) for trading_pair in known),
-            return_exceptions=True)
-        good = {pair: book for pair, book in zip(known, books) if not isinstance(book, BaseException)}
+        symbols = [markets[trading_pair].symbol for trading_pair in known]
+        last_prices, *answers = await asyncio.gather(
+            self._request_last_prices(symbols), *(self._request_book(symbol) for symbol in symbols), return_exceptions=True)
+        good = {pair: answer for pair, answer in zip(known, answers) if not isinstance(answer, BaseException)}
         if not good:
-            raise books[0]
+            raise answers[0]
         self._log_change_of_last_prices(last_prices)
         if isinstance(last_prices, BaseException):
             last_prices = {}
-        return {
-            trading_pair: PolledBook(bids=bids, asks=asks, last_price=last_prices.get(symbols[trading_pair]))
-            for trading_pair, (bids, asks) in good.items()
-            if self._connector.symbol_by_pair.get(trading_pair) == symbols[trading_pair]}
+        books = {}
+        for trading_pair, (bids, asks) in good.items():
+            symbol, price_step = market = markets[trading_pair]
+            book = PolledBook(bids=bids, asks=asks, last_price=last_prices.get(symbol))
+            if self._connector.markets.get(trading_pair) == market and self._shows_its_best_prices(book, price_step):
+                books[trading_pair] = book
+        return books
+
+    @staticmethod
+    def _shows_its_best_prices(book: PolledBook, price_step: Decimal) -> bool:
+        """
+        The order book of the bot has each price as a float, and get_price rounds that down to the price step. For a price below
+        the step this gives zero. For one with more digits than a float has, it can give the step below the right one.
+        """
+        if not book.is_good:
+            return False
+        best_prices = max(price for price, _ in book.bids), min(price for price, _ in book.asks)
+        try:
+            return all(0 < Decimal(str(float(price))) // price_step == price // price_step for price in best_prices)
+        except ArithmeticError:
+            return False  # more steps than a Decimal can count, and get_price would fail
 
     async def _ask(self, method: str, parameters: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         return await asyncio.wait_for(

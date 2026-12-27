@@ -1,3 +1,4 @@
+import asyncio
 import time
 from collections import Counter
 from decimal import ROUND_FLOOR, Context, Decimal
@@ -12,6 +13,7 @@ from hummingbot.connector.exchange.crypto_com import (
 )
 from hummingbot.connector.exchange.crypto_com.crypto_com_api_order_book_data_source import (
     CryptoComAPIOrderBookDataSource,
+    SpotMarket,
     read_number,
     read_rows,
 )
@@ -61,7 +63,10 @@ class CryptoComExchange(PolledExchangeBase):
         self._secret_key = crypto_com_secret_key
         self._trading_pairs = [] if trading_pairs is None else trading_pairs
         self._trading_required = trading_required
-        self.symbol_by_pair: Dict[str, str] = {}  # of each pair that has a trading rule
+        self.markets: Dict[str, SpotMarket] = {}  # of each pair that has a trading rule
+        # One read at a time of each. The last one that was sent is then the last one that is taken, whatever takes how long.
+        self._instruments_lock = asyncio.Lock()
+        self._balances_lock = asyncio.Lock()
         self._balances_asked_at: Optional[float] = None  # by time.monotonic(), None if the last read failed or there was none
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -137,6 +142,19 @@ class CryptoComExchange(PolledExchangeBase):
 
     # === Trading rules ===
 
+    async def _update_trading_rules(self):
+        async with self._instruments_lock:
+            await super()._update_trading_rules()
+
+    async def _initialize_trading_pair_symbol_map(self):
+        """
+        At a start the prices need the symbols while the loop for the rules begins, too. Whoever waits here for that loop can
+        have the symbols by then. Another list would at best be the same one, and otherwise not fit to the rules.
+        """
+        async with self._instruments_lock:
+            if not self.trading_pair_symbol_map_ready():
+                await super()._initialize_trading_pair_symbol_map()
+
     async def _make_trading_rules_request(self) -> List[Dict[str, Any]]:
         """
         The instruments of all pages. The documentation says that the value of `next_cursor` goes into the parameter `cursor` of
@@ -145,7 +163,9 @@ class CryptoComExchange(PolledExchangeBase):
         """
         instruments, parameters = [], None
         for _ in range(CONSTANTS.MAX_INSTRUMENT_PAGES):
-            answer = await self._api_get(path_url=self.trading_rules_request_path, params=parameters)
+            answer = await asyncio.wait_for(
+                self._api_get(path_url=self.trading_rules_request_path, params=parameters),
+                timeout=CONSTANTS.CRYPTO_COM_INSTRUMENTS_REQUEST_TIMEOUT)
             instruments.extend(read_rows(answer))
             cursor = answer["result"].get("next_cursor")
             if cursor is None or cursor == "":
@@ -164,14 +184,16 @@ class CryptoComExchange(PolledExchangeBase):
     def _initialize_trading_pair_symbols_from_exchange_info(self, exchange_info: List[Dict[str, Any]]):
         """
         The same pairs that have a trading rule, so no other instrument is ever asked for. A pair that is gone or has another
-        symbol now loses its price, which was the one of the old symbol.
+        symbol or price step now loses its price: it was the one of the old symbol, or was checked with the old step.
         """
-        symbol_by_pair = {rule.trading_pair: symbol for symbol, rule in self._spot_rules(exchange_info).items()}
-        for trading_pair, symbol in self.symbol_by_pair.items():
-            if symbol_by_pair.get(trading_pair) != symbol:
+        markets = {
+            rule.trading_pair: SpotMarket(symbol, rule.min_price_increment)
+            for symbol, rule in self._spot_rules(exchange_info).items()}
+        for trading_pair, market in self.markets.items():
+            if markets.get(trading_pair) != market:
                 self._last_quotes.pop(trading_pair, None)
-        self.symbol_by_pair = symbol_by_pair
-        self._set_trading_pair_symbol_map(bidict({symbol: pair for pair, symbol in symbol_by_pair.items()}))
+        self.markets = markets
+        self._set_trading_pair_symbol_map(bidict({market.symbol: pair for pair, market in markets.items()}))
 
     @classmethod
     def _spot_rules(cls, instruments: List[Dict[str, Any]]) -> Dict[str, TradingRule]:
@@ -228,6 +250,15 @@ class CryptoComExchange(PolledExchangeBase):
 
     # === Prices and balances ===
 
+    async def _update_quotes(self, trading_pairs: List[str]):
+        """
+        Without the symbols nothing can be asked, so the first poll gets them before its time begins to run. In that time a slow
+        list of the instruments would leave too little for a book without an answer, and the prices of all pairs would be lost
+        with it. If the symbols cannot be read, that is logged, and the poll asks for nothing.
+        """
+        await self.trading_pair_symbol_map()
+        await super()._update_quotes(trading_pairs)
+
     async def _request_quotes(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
         return await self._orderbook_ds.request_books(trading_pairs)
 
@@ -257,7 +288,12 @@ class CryptoComExchange(PolledExchangeBase):
         The status loop comes here each time it looks at the orders. The balances are due every BALANCE_POLL_INTERVAL seconds
         only, or right away if the last read failed. The passes of the loop are never exactly one interval apart, so half of one
         too early is in time.
+
+        If somebody else is reading them, this pass leaves it at that: the look at the orders must not wait for others. If that
+        read fails, the next pass asks.
         """
+        if self._balances_lock.locked():
+            return
         if self._balances_asked_at is not None:
             age = time.monotonic() - self._balances_asked_at
             if age + self.ORDER_POLL_INTERVAL / 2 < POLLED_CONSTANTS.BALANCE_POLL_INTERVAL:
@@ -265,10 +301,11 @@ class CryptoComExchange(PolledExchangeBase):
         await super()._update_all_balances()
 
     async def _update_balances(self):
-        """Always asks. Only the status loop waits until the balances are due."""
-        asked_at, self._balances_asked_at = time.monotonic(), None
-        await super()._update_balances()
-        self._balances_asked_at = asked_at
+        """Always asks, after a read that is under way. Only the status loop waits until the balances are due."""
+        async with self._balances_lock:
+            asked_at, self._balances_asked_at = time.monotonic(), None
+            await super()._update_balances()
+            self._balances_asked_at = asked_at
 
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
         """

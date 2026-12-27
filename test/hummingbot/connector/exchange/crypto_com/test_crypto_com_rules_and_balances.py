@@ -254,6 +254,48 @@ class TestRules(CryptoComExchangeTestCase):
         self.assertEqual([self.PAIR, "NEW-USD"], list(self.connector.trading_rules))
         self.assertEqual(Decimal("0.5"), self.connector.trading_rules[self.PAIR].min_price_increment)
 
+    async def test_the_rules_and_the_symbols_are_the_ones_of_the_last_list(self):
+        """At each start two ask for the list at once. The one who asks first is answered last here."""
+        for first, second, requests in (
+            ("trading_pair_symbol_map", "_update_trading_rules", 2), ("_update_trading_rules", "_update_trading_rules", 2),
+            ("_update_trading_rules", "trading_pair_symbol_map", 1),
+        ):
+            with self.subTest(first=first, second=second):
+                connector, may_go_on, lists = self.new_connector([self.PAIR]), asyncio.Event(), []
+                request_list = connector._make_trading_rules_request
+
+                async def request_list_and_wait():
+                    instruments = await request_list()
+                    lists.append(instruments)
+                    if len(lists) == 1:
+                        await may_go_on.wait()
+                    return instruments
+
+                self.patch(connector, "_make_trading_rules_request", request_list_and_wait)
+                self.dialect.instruments = [spot_instrument("COIN")]
+                earlier = asyncio.ensure_future(getattr(connector, first)())
+                await self.until(lambda: lists)
+                self.dialect.instruments = [spot_instrument("COIN", symbol="COIN_USD_2", price_tick_size="0.05")]
+                later = asyncio.ensure_future(getattr(connector, second)())
+                await asyncio.wait({later}, timeout=0.2)  # time enough to overtake the earlier one
+                may_go_on.set()
+                await asyncio.gather(earlier, later)
+                self.assertEqual(requests, len(lists))
+                symbol, price_step = (("COIN_USD", "0.01"), ("COIN_USD_2", "0.05"))[requests - 1]
+                self.assertEqual(symbol, await connector.exchange_symbol_associated_to_pair(self.PAIR))
+                self.assertEqual(Decimal(price_step), connector.trading_rules[self.PAIR].min_price_increment)
+
+    async def test_a_list_that_never_comes_is_given_up(self):
+        """Whoever needs the list waits for the one who is reading it. So one lost answer must not hold up all of them."""
+        self.patch(CONSTANTS, "CRYPTO_COM_INSTRUMENTS_REQUEST_TIMEOUT", 0.5)
+        self.stand_in.drop_next_request(INSTRUMENTS_PATH)
+        losing = asyncio.ensure_future(self.connector._update_trading_rules())
+        await self.until(lambda: self.stand_in.requests)
+        self.assertEqual([self.PAIR, self.OTHER_PAIR], await self.connector.all_trading_pairs())
+        with self.assertRaises(asyncio.TimeoutError):
+            await losing
+        self.assertEqual(2, len(self.stand_in.requests))
+
     async def test_a_pair_that_is_no_longer_tradable_loses_its_rule_and_is_not_asked_for(self):
         await self.connector._update_trading_rules()
         rules = await self.rules_of(spot_instrument("COIN", tradable=False), spot_instrument("OTHER"))
@@ -388,6 +430,40 @@ class TestBalances(CryptoComExchangeTestCase):
         # Whoever asks for the balances without the loop gets them at once.
         await self.connector._update_balances()
         self.assertEqual(6, len(self.stand_in.requests_for(BALANCES_PATH)))
+
+    async def test_two_reads_never_overlap_and_the_status_loop_waits_for_none(self):
+        """Otherwise the second one could fail unseen behind the first one, or be overwritten by what the first one says."""
+        await self.start_until_ready()
+        request_balances, answered, may_go_on = self.connector._request_balances, [], asyncio.Event()
+
+        async def request_balances_and_wait():
+            balances = await request_balances()
+            answered.append(balances)
+            await may_go_on.wait()
+            return balances
+
+        self.patch(self.connector, "_request_balances", request_balances_and_wait)
+        for is_refused in (False, True):
+            with self.subTest(is_refused=is_refused):
+                answered.clear()
+                may_go_on.clear()
+                self.stand_in.set_balance("USD", 1000, 900)
+                before = len(self.stand_in.requests_for(BALANCES_PATH))
+                one = asyncio.ensure_future(self.connector._update_balances())
+                await self.until(lambda: answered)
+                self.stand_in.set_balance("USD", 1000, 800)
+                if is_refused:
+                    self.stand_in.refuse_next(BALANCES_PATH, 500, "50001")
+                other = asyncio.ensure_future(self.connector._update_balances())
+                await self.one_status_pass()  # it neither asks nor waits
+                self.assertEqual((before + 1, False), (len(self.stand_in.requests_for(BALANCES_PATH)), one.done()))
+                may_go_on.set()
+                _, error = await asyncio.gather(one, other, return_exceptions=True)
+                self.assertIs(is_refused, isinstance(error, PolledRefusalError))
+                self.assertEqual(Decimal(900 if is_refused else 800), self.connector.get_available_balance("USD"))
+                await self.one_status_pass()  # it asks again only if the last read has failed, and then at once
+                self.assertEqual(before + 2 + is_refused, len(self.stand_in.requests_for(BALANCES_PATH)))
+                self.assertEqual(Decimal(800), self.connector.get_available_balance("USD"))
 
     async def test_the_request_is_signed_and_has_no_parameters(self):
         await self.connector._update_balances()

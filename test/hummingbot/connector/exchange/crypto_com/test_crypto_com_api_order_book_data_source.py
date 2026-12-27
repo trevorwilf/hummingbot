@@ -138,6 +138,46 @@ class TestRequests(CryptoComExchangeTestCase):
         one, _ = await self.quotes()
         self.assertEqual((Decimal(51), Decimal("50.5")), (one.book.asks[0][0], one.book.last_price))
 
+    async def test_a_price_does_not_outlive_its_price_step(self):
+        """From then on get_price rounds by the new step. This one is above the price, so the result would be zero."""
+        await self.connector._update_trading_rules()
+        await self.quotes()
+        self.dialect.instruments[0] = spot_instrument("COIN", price_tick_size="1000")
+        await self.connector._update_trading_rules()
+        self.assertIsNone(self.connector._last_good_quote(self.PAIR))
+        self.assertEqual(1, self.connector._last_good_quote(self.OTHER_PAIR).request)
+        one, other = await self.quotes()
+        self.assertEqual((None, 2), (one, other.request))
+
+
+class TestFirstPoll(CryptoComExchangeTestCase):
+    async def test_a_slow_list_of_the_instruments_takes_no_time_from_the_books(self):
+        """The list alone takes as long as the shared base gives to a whole poll, and then a book does not come."""
+        self.patch(POLLED_CONSTANTS, "QUOTE_REQUEST_TIMEOUT", 1.0)
+        self.patch(CONSTANTS, "CRYPTO_COM_QUOTE_REQUEST_TIMEOUT", 0.5)
+        request_list = self.connector._make_trading_rules_request
+
+        async def request_list_slowly():
+            instruments = await request_list()
+            await asyncio.sleep(1.0)
+            return instruments
+
+        self.patch(self.connector, "_make_trading_rules_request", request_list_slowly)
+        self.stand_in.drop_next_request(BOOK_PATH)  # whichever comes first
+        pairs = [self.PAIR, self.OTHER_PAIR]
+        await self.connector._update_quotes(pairs)
+        self.assertEqual(1, [self.connector._last_good_quote(pair) for pair in pairs].count(None))
+        self.assertEqual(1, len(self.stand_in.requests_for(INSTRUMENTS_PATH)))
+
+    async def test_without_the_list_nothing_is_asked_for_and_the_next_poll_tries_again(self):
+        self.stand_in.refuse_next(INSTRUMENTS_PATH, 500, "50001")
+        with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+            await self.connector._update_quotes([self.PAIR])
+        self.assertEqual([], [secret for secret in self.stand_in.secrets() if secret in "\n".join(logs.output)])
+        self.assertEqual([INSTRUMENTS_PATH], [request.path for request in self.stand_in.requests])
+        await self.connector._update_quotes([self.PAIR])
+        self.assertEqual(Decimal(101), self.connector._last_good_quote(self.PAIR).book.asks[0][0])
+
 
 class TestLastTradedPrices(CryptoComExchangeTestCase):
     """The method that others call for a few pairs, polled or not."""
@@ -213,7 +253,32 @@ class TestAnswers(CryptoComExchangeTestCase):
                 await self.connector._update_quotes([self.PAIR])
                 self.assertIsNone(self.connector._last_good_quote(self.PAIR))
 
+    async def test_a_best_price_that_the_bot_would_show_wrongly_gives_no_price(self):
+        """The order book of the bot has it as a float, and get_price rounds that down to the price step."""
+        step = "1.00000000000000001"  # more digits than a float has
+        for price_step, bid, ask, wrong, shown in (
+            (step, step, "9", step, "0"),
+            (step, "2.00000000000000002", "9", "2.00000000000000002", step),
+            (step, "5", "6.00000000000000006", "6.00000000000000006", "5.00000000000000005"),
+            ("0.5", "0.4", "9", "0.4", "0"),
+        ):
+            with self.subTest(price_step=price_step, wrong=wrong):
+                self.dialect.instruments = [spot_instrument("COIN", price_tick_size=price_step)]
+                await self.connector._update_trading_rules()
+                self.assertEqual(
+                    Decimal(shown), self.connector.quantize_order_price(self.PAIR, Decimal(str(float(wrong)))))
+                self.dialect.results[BOOK_PATH] = self.book(bids=[[bid, "1", "1"]], asks=[[ask, "1", "1"]])
+                await self.connector._update_quotes([self.PAIR])
+                self.assertIsNone(self.connector._last_good_quote(self.PAIR))
+        # With the last step, 0.5. The first price has more steps than a Decimal can count. The other two are fine.
+        for price, is_shown in (("1e40", False), ("0.5", True), ("0.7", True)):
+            with self.subTest(price=price):
+                self.dialect.results[BOOK_PATH] = self.book(bids=[[price, "1", "1"]], asks=[[price, "1", "1"]])
+                await self.connector._update_quotes([self.PAIR])
+                self.assertIs(is_shown, self.connector._last_good_quote(self.PAIR) is not None)
+
     async def test_a_last_price_that_is_missing_is_not_known_and_takes_none_from_the_others(self):
+        await self.connector.trading_pair_symbol_map()
         for value in (None, "", "abc", "NaN", "0", "-1", True, [], "1e-400", "1e400"):
             with self.subTest(value=value):
                 self.dialect.results[TICKERS_PATH] = {"data": [
