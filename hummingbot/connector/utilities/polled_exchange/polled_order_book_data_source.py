@@ -17,6 +17,7 @@ from hummingbot.core.data_type.order_book_message import OrderBookMessage, Order
 from hummingbot.core.data_type.order_book_row import OrderBookRow
 from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
+from hummingbot.core.utils.async_utils import safe_ensure_future
 
 if TYPE_CHECKING:
     from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase
@@ -151,6 +152,35 @@ class PolledOrderBookTracker(OrderBookTracker):
         if self._init_order_books_task is not None:  # each start begins with a stop, also the first one
             self.stops += 1
         super().stop()
+
+    async def add_trading_pair(self, trading_pair: str) -> bool:
+        """
+        False too if the tracker was stopped since the call, also if it runs again by now. Paper trading stops the tracker
+        only, so nothing else ends an addition that waits for its first quote.
+
+        Until that quote has come nothing of the pair is put anywhere, not even into the list of the pairs: a start in
+        between would make a book for it. Then all of it is done in one step, without awaiting anything.
+        """
+        if trading_pair in self._order_books:
+            self.logger().warning(f"Trading pair {trading_pair} is already being tracked")
+            return False
+        stops = self.stops
+        await self.wait_ready()
+        self.logger().info(f"Adding trading pair {trading_pair} to order book tracker...")
+        try:
+            order_book = await self._initial_order_book_for_trading_pair(trading_pair)
+        except Exception:
+            self.logger().exception(f"Error adding trading pair {trading_pair}")
+            return False
+        if self.stops != stops:
+            return False
+        if trading_pair not in self._order_books:  # two can have asked for it at the same time
+            self._data_source.add_trading_pair(trading_pair)  # the connector and the tracker have the same list
+            self._order_books[trading_pair] = order_book
+            self._tracking_message_queues[trading_pair] = asyncio.Queue()
+            self._tracking_tasks[trading_pair] = safe_ensure_future(self._track_single_book(trading_pair))
+            self.logger().info(f"Successfully added trading pair {trading_pair} to order book tracker")
+        return True
 
     async def _track_single_book(self, trading_pair: str):
         """
@@ -302,7 +332,7 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         The book is written right here and not by the tracker, so a price that is too old goes at once. This also works
         before each pair has its first book.
 
-        The pair can have been removed while an answer was awaited. Then there is nothing to put.
+        The pair can have been removed while an answer was awaited, or is only being added. Then there is nothing to put.
         """
         if self._output is None or trading_pair not in self._trading_pairs:
             return

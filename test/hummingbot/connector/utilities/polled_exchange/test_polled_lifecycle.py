@@ -7,8 +7,9 @@ from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange i
     PlainPolledExchange,
 )
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
+from hummingbot.connector.exchange.paper_trade.paper_trade_exchange import PaperTradeExchange
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS, polled_errors
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAnswerIncompleteError,
@@ -310,6 +311,199 @@ class TestStartAndStop(PlainExchangeTestCase):
         listener.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await listener
+
+
+class TestAddingAPair(PlainExchangeTestCase):
+    """What an addition leaves behind when nobody waits for it any more, or when only the order book tracker was stopped."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 0.05)
+        self.connector = self.new_connector([self.PAIR])
+
+    def hold_first_quotes(self):
+        """
+        The exchange answers each request for the prices of a new pair, but the answer arrives only after the event that
+        this returns. The polls for the first pair go on. self.held has the pairs of the requests that were held.
+        """
+        request_quotes, may_go_on = self.connector._request_quotes, asyncio.Event()
+        self.held = []
+
+        async def slow_quotes(trading_pairs):
+            answer = await request_quotes(trading_pairs)
+            if trading_pairs != [self.PAIR]:
+                self.held.extend(trading_pairs)
+                await may_go_on.wait()
+            return answer
+
+        self.patch(self.connector, "_request_quotes", slow_quotes)
+        return may_go_on
+
+    def assert_only_the_first_pair_is_there(self, tasks):
+        self.assertEqual([self.PAIR], self.connector.trading_pairs)
+        self.assertEqual([self.PAIR], list(self.connector.order_books))
+        self.assertEqual(tasks, list(self.connector.order_book_tracker._tracking_tasks))
+        self.assertEqual({}, self.connector._pairs_being_added)
+
+    async def test_an_addition_whose_only_caller_was_cancelled_leaves_no_entry(self):
+        may_go_on = self.hold_first_quotes()
+        await self.start_until_ready()
+        adding = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        await self.until(lambda: self.held)
+        adding.cancel()
+        await asyncio.gather(adding, return_exceptions=True)
+        self.assertTrue(adding.cancelled())
+        self.assertEqual([self.OTHER_PAIR], list(self.connector._pairs_being_added))  # it goes on
+        may_go_on.set()
+        await self.until(lambda: self.OTHER_PAIR in self.connector.order_books, seconds=5)
+        await self.until(lambda: not self.connector._pairs_being_added, seconds=5)
+        self.assertEqual(Decimal(6), self.connector.get_price(self.OTHER_PAIR, True))
+
+    async def test_ten_additions_whose_callers_were_cancelled_leave_no_entry(self):
+        pairs = [f"COIN{number}-USD" for number in range(10)]
+        self.stand_in.dialect.pairs += pairs
+        for trading_pair in pairs:
+            self.stand_in.set_quote(trading_pair, 5, 6)
+        may_go_on = self.hold_first_quotes()
+        before = asyncio.all_tasks()
+        await self.start_until_ready()
+        callers = [asyncio.ensure_future(self.connector.add_trading_pair(trading_pair)) for trading_pair in pairs]
+        await self.until(lambda: len(self.held) == 10)
+        for caller in callers:
+            caller.cancel()
+        await asyncio.gather(*callers, return_exceptions=True)
+        self.assertEqual([True] * 10, [caller.cancelled() for caller in callers])
+        self.assertEqual(pairs, list(self.connector._pairs_being_added))
+        may_go_on.set()
+        await self.until(lambda: len(self.connector.order_books) == 11, seconds=5)
+        await self.until(lambda: not self.connector._pairs_being_added, seconds=5)
+        self.assertEqual({self.PAIR, *pairs}, set(self.connector.order_book_tracker._tracking_tasks))
+        await self.connector.stop_network()
+        await self.until(lambda: not asyncio.all_tasks() - before, seconds=5)
+
+    async def test_an_addition_that_a_stop_ends_before_its_first_step_leaves_no_entry(self):
+        await self.start_until_ready()
+        adding = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        await asyncio.sleep(0)
+        self.assertEqual([self.OTHER_PAIR], list(self.connector._pairs_being_added))  # its task has not run yet
+        adding.cancel()
+        await self.connector.stop_network()
+        await self.until(lambda: not self.connector._pairs_being_added, seconds=5)
+        self.assertEqual([self.PAIR], list(self.connector.order_books))
+
+    async def test_the_end_of_an_older_addition_does_not_remove_the_entry_of_a_newer_one(self):
+        await self.start_until_ready()
+        await self.connector._get_last_traded_price(self.OTHER_PAIR)  # so the older one has to wait for no request
+        caller = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        older = None
+        for _ in range(20):
+            older = self.connector._pairs_being_added.get(self.OTHER_PAIR)
+            if older is not None and older.done():
+                break
+            await asyncio.sleep(0)
+        # Nothing else has run since the older one ended. So its entry is still there when the newer one begins.
+        self.assertTrue(older is not None and older.done())
+        request_quotes, entries = self.connector._request_quotes, []
+
+        async def slow_quotes(trading_pairs):
+            if self.OTHER_PAIR in trading_pairs:
+                await asyncio.sleep(0.05)  # by now nothing of the older one is left to run
+                entries.append(self.connector._pairs_being_added.get(self.OTHER_PAIR))
+            return await request_quotes(trading_pairs)
+
+        self.patch(self.connector, "_request_quotes", slow_quotes)
+        self.assertTrue(await self.connector.remove_trading_pair(self.OTHER_PAIR))
+        self.assertTrue(await self.connector.add_trading_pair(self.OTHER_PAIR))
+        self.assertIsNotNone(entries[0])
+        self.assertIsNot(older, entries[0])
+        self.assertTrue(await caller)
+        self.assertEqual({}, self.connector._pairs_being_added)
+        self.assertEqual(Decimal(6), self.connector.get_price(self.OTHER_PAIR, True))
+
+    async def stop_paper_trading_before_the_first_quote(self, starts_again):
+        """Paper trading asks the tracker itself for a new pair. Someone can also ask the connector it was made from."""
+        for name in ("tracker", "connector"):
+            with self.subTest(asked=name):
+                self.connector = self.new_connector([self.PAIR])
+                tracker, before = self.connector.order_book_tracker, asyncio.all_tasks()
+                asked = tracker if name == "tracker" else self.connector
+                paper = PaperTradeExchange(tracker, PlainPolledExchange, "plain_polled")
+                may_go_on = self.hold_first_quotes()
+                await paper.start_network()
+                await self.until(lambda: paper.ready)
+                adding = asyncio.ensure_future(asked.add_trading_pair(self.OTHER_PAIR))
+                await self.until(lambda: self.held)
+                self.assertEqual([self.PAIR], list(paper.order_books))
+                await paper.stop_network()
+                if starts_again:
+                    await paper.start_network()
+                    await self.until(lambda: paper.ready, seconds=5)
+                self.assertFalse(adding.done())
+                may_go_on.set()
+                self.assertFalse(await asyncio.wait_for(adding, timeout=5))
+                self.assertIsNotNone(self.connector._last_good_quote(self.OTHER_PAIR))  # the quote did come
+                self.assert_only_the_first_pair_is_there(tasks=[self.PAIR] if starts_again else [])
+                if starts_again:
+                    polls = len(self.stand_in.requests)
+                    await self.until(lambda: len(self.stand_in.requests) > polls + 2)
+                    self.assertEqual({"pairs": self.PAIR}, self.stand_in.requests[-1].parameters)
+                    self.assert_only_the_first_pair_is_there(tasks=[self.PAIR])
+                    # The tracker that runs now takes the pair, if it is asked itself.
+                    self.assertTrue(await asked.add_trading_pair(self.OTHER_PAIR))
+                    self.assertEqual(6, paper.order_books[self.OTHER_PAIR].get_price(True))
+                    await paper.stop_network()
+                await self.until(lambda: not asyncio.all_tasks() - before, seconds=5)
+
+    async def test_a_stop_of_paper_trading_before_the_first_quote_leaves_nothing_of_the_pair(self):
+        await self.stop_paper_trading_before_the_first_quote(starts_again=False)
+
+    async def test_a_new_start_of_paper_trading_before_the_first_quote_does_not_bring_the_pair(self):
+        await self.stop_paper_trading_before_the_first_quote(starts_again=True)
+
+    async def test_two_who_ask_the_tracker_itself_at_once_leave_no_task_after_a_stop(self):
+        tracker, before = self.connector.order_book_tracker, asyncio.all_tasks()
+        paper = PaperTradeExchange(tracker, PlainPolledExchange, "plain_polled")
+        may_go_on = self.hold_first_quotes()
+        await paper.start_network()
+        await self.until(lambda: paper.ready)
+        callers = [asyncio.ensure_future(tracker.add_trading_pair(self.OTHER_PAIR)) for _ in range(2)]
+        await self.until(lambda: len(self.held) == 2)
+        may_go_on.set()
+        self.assertEqual([True, True], await asyncio.gather(*callers))
+        self.assertEqual([self.PAIR, self.OTHER_PAIR], self.connector.trading_pairs)
+        await paper.stop_network()
+        await self.until(lambda: not asyncio.all_tasks() - before, seconds=5)
+
+    async def test_an_ordinary_addition_works_as_before(self):
+        may_go_on = self.hold_first_quotes()
+        await self.start_until_ready()
+        adding = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        await self.until(lambda: self.held)
+        self.assertFalse(adding.done())
+        may_go_on.set()
+        self.assertTrue(await asyncio.wait_for(adding, timeout=5))
+        self.assertEqual({}, self.connector._pairs_being_added)
+        self.assertEqual([self.PAIR, self.OTHER_PAIR], self.connector.trading_pairs)
+        self.assertEqual([self.PAIR, self.OTHER_PAIR], list(self.connector.order_book_tracker._tracking_tasks))
+        self.assertEqual(Decimal(6), self.connector.get_price(self.OTHER_PAIR, True))
+        self.assertEqual(5.25, self.connector.get_order_book(self.OTHER_PAIR).last_trade_price)
+        self.assertFalse(await self.connector.add_trading_pair(self.OTHER_PAIR))  # it is there already
+        # From now on each poll asks for both.
+        self.stand_in.set_quote(self.OTHER_PAIR, 7, 8)
+        await self.until(lambda: self.connector.get_price(self.OTHER_PAIR, True) == 8)
+        self.assertEqual(
+            {"pairs": f"{self.PAIR},{self.OTHER_PAIR}"},
+            self.stand_in.requests_for(PlainDialect.QUOTES_PATH)[-1].parameters)
+
+    async def test_an_addition_that_fails_leaves_nothing_and_can_be_tried_again(self):
+        await self.start_until_ready()
+        tracker = self.connector.order_book_tracker
+        with patch.object(tracker.data_source, "get_new_order_book", AsyncMock(side_effect=ValueError("made up"))):
+            with self.assertLogs(tracker.logger(), level="ERROR"):
+                self.assertFalse(await self.connector.add_trading_pair(self.OTHER_PAIR))
+        self.assert_only_the_first_pair_is_there(tasks=[self.PAIR])
+        self.assertTrue(await self.connector.add_trading_pair(self.OTHER_PAIR))
+        self.assertEqual(Decimal(6), self.connector.get_price(self.OTHER_PAIR, True))
 
 
 class TestPolling(PlainExchangeTestCase):

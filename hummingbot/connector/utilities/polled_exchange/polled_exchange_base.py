@@ -87,8 +87,9 @@ class PolledExchangeBase(ExchangePyBase):
             self._trading_rules_polling_task = safe_ensure_future(self._trading_rules_polling_loop())
 
     async def stop_network(self):
-        for adding in self._pairs_being_added.values():
-            adding.cancel()
+        for trading_pair, adding in self._pairs_being_added.items():
+            if adding.cancel():  # not if it is done
+                self._orderbook_ds.add_trading_pair(trading_pair)  # the next start makes its book
         await super().stop_network()
         self._orderbook_ds.stop_and_empty_books()
 
@@ -99,14 +100,14 @@ class PolledExchangeBase(ExchangePyBase):
 
     async def add_trading_pair(self, trading_pair: str) -> bool:
         """
-        False too if the network stops before the pair has its book. The tracker would otherwise start a task for the pair
-        after the stop, which nothing ends. If the pair is in the list by then, the next start makes its book.
+        False too if the network stops before the pair has its book. If its task had begun by then, stop_network puts the
+        pair into the list, and the next start makes its book.
 
         Until the tracker has made its first books each caller waits on its own. So one who gives up leaves nothing behind.
 
-        From then on whoever asks for a pair that is just being added waits for the same task and gets the same answer. Two
-        of them would each start a task for the pair, and only the later one could be ended again. So the task also goes on
-        if one of those who wait for it is cancelled. It ends by itself, as soon as the request for the price is over.
+        From then on whoever asks for a pair that is just being added waits for the same task and gets the same answer. So
+        the task also goes on if one of those who wait for it is cancelled, or all of them. It ends by itself, as soon as
+        the request for the price is over, and takes its entry with it.
         """
         stops = self.order_book_tracker.stops
         while trading_pair not in self.order_books and not self.order_book_tracker.ready:
@@ -116,13 +117,17 @@ class PolledExchangeBase(ExchangePyBase):
             if self.order_book_tracker.stops != stops:  # the next start can be at work already
                 return False
         adding = self._pairs_being_added.get(trading_pair)
-        if adding is None or adding.done():  # the pair can have been removed since a task that is done
+        if adding is None or adding.done():  # the entry goes a moment after the end, and the pair can be removed before
             adding = asyncio.ensure_future(super().add_trading_pair(trading_pair))
             self._pairs_being_added[trading_pair] = adding
+            adding.add_done_callback(lambda done: self._forget_addition(trading_pair, done))
         await asyncio.wait({adding})
+        return not adding.cancelled() and adding.result()
+
+    def _forget_addition(self, trading_pair: str, adding: asyncio.Task):
+        """If the pair is being added once more already, that is the entry of the newer task."""
         if self._pairs_being_added.get(trading_pair) is adding:
             del self._pairs_being_added[trading_pair]
-        return not adding.cancelled() and adding.result()
 
     async def remove_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -240,11 +245,12 @@ class PolledExchangeBase(ExchangePyBase):
 
     def _may_have_quote(self, trading_pair: str, request: int) -> bool:
         """
-        False for a pair that was removed. After it has come back, False for the answer to a request from before. A pair
+        False for a pair that was removed. Once it is added again, False for the answer to a request from before. A pair
         that was never in the list has a price for those who ask.
         """
         removed_at = self._removed_at.get(trading_pair)
-        return removed_at is None or (request > removed_at and trading_pair in self.trading_pairs)
+        is_back = trading_pair in self.trading_pairs or trading_pair in self._pairs_being_added
+        return removed_at is None or (request > removed_at and is_back)
 
     async def _update_quotes(self, trading_pairs: List[str]):
         """
