@@ -3,7 +3,7 @@ import hashlib
 import hmac
 import json
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 from uuid import uuid4
 
@@ -28,6 +28,7 @@ class WebullAuth(AuthBase):
         self._app_key = app_key
         self._app_secret = app_secret
         self._access_token = access_token
+        self._account_ids: Set[str] = set()  # the ones that a request was about, for has_secret
 
     async def rest_authenticate(self, request: RESTRequest) -> RESTRequest:
         for setting, value in (("webull_app_key", self._app_key), ("webull_app_secret", self._app_secret)):
@@ -38,9 +39,11 @@ class WebullAuth(AuthBase):
             # The query is signed, so it is written here and not by aiohttp.
             request.url += ("&" if "?" in request.url else "?") + urlencode(request.params)
             request.params = None
+        body = None
         if request.data:
             # The exchange checks the signature over the bytes that it gets. So the text without spaces is the one that is sent.
-            request.data = json.dumps(json.loads(request.data), separators=(",", ":"))
+            body = json.loads(request.data)
+            request.data = json.dumps(body, separators=(",", ":"))
 
         url = urlsplit(request.url)
         headers = {
@@ -53,6 +56,11 @@ class WebullAuth(AuthBase):
         # aiohttp writes the header Host, from the same URL.
         host = url.hostname if url.port in (None, 443) else f"{url.hostname}:{url.port}"
         query = parse_qsl(url.query, keep_blank_values=True)
+        # Known before the answer comes, which can name it.
+        account_ids = [value for name, value in query if name == "account_id"]
+        if isinstance(body, dict):
+            account_ids.append(body.get("account_id"))
+        self._account_ids.update(str(account_id) for account_id in account_ids if account_id)
         signed_headers = {**headers, "host": host}
         if any(name in signed_headers for name, _ in query):
             # The guide does not say in which order the two values are signed.
@@ -68,8 +76,12 @@ class WebullAuth(AuthBase):
         return request
 
     def has_secret(self, text: str) -> bool:
-        """Whether the key, the secret or the token is in the text, in small or in capital letters."""
-        return any(value and value.upper() in text.upper() for value in (self._app_key, self._app_secret, self._access_token))
+        """
+        Whether the key, the secret, the token or the account of any request that was signed here is in the text, in small or in
+        capital letters.
+        """
+        values = (self._app_key, self._app_secret, self._access_token, *self._account_ids)
+        return any(value and value.upper() in text.upper() for value in values)
 
     async def ws_authenticate(self, request: WSRequest) -> WSRequest:
         raise NotImplementedError("Webull is only asked. The connector opens no stream.")

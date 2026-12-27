@@ -201,6 +201,12 @@ class TestThePartsOfASignature(WebullStandInTestCase):
             self.assertEqual(data, request.data)
             self.assertEqual(200, (await self.send(request))[0])
 
+    async def test_a_body_that_is_no_object_is_signed_too(self):
+        request = await self.signed(CANCEL, data=[1, "account_id"])
+        self.assertEqual('[1,"account_id"]', request.data)
+        host = urlsplit(self.stand_in.base_url).netloc
+        self.assertEqual(self.dialect.expected_signature(as_received(request, host)), request.headers["x-signature"])
+
     async def test_the_time_is_the_one_of_utc_in_the_form_of_the_guide(self):
         with patch.object(webull_auth, "time", clock_at(EXAMPLE_MOMENT + 0.999)):
             request = await self.signed(ORDER)

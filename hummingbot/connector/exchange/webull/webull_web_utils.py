@@ -34,9 +34,9 @@ async def read_refusal(response: RESTResponse, auth: Optional[WebullAuth] = None
     """
     The error for an answer that is one. Its text goes into logs, so it has nothing of the answer but the code. That has to have
     the form of the documented ones, which are capital letters and underscores: a number can be the one of an account. It is
-    left out too if the key, the secret or the token is in it. The message of the exchange can name anything: only the
-    documented one for an order that it does not have is passed on, because it alone tells that answer from other wrong
-    parameters.
+    left out too if the key, the secret, the token or the account that a request was about is in it, because these can have the
+    same form. The message of the exchange can name anything: only the documented one for an order that it does not have is
+    passed on, because it alone tells that answer from other wrong parameters.
     """
     try:
         answer = json.loads(await response.text(), object_pairs_hook=_fields_that_come_once)

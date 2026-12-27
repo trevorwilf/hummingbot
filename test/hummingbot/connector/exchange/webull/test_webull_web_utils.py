@@ -11,6 +11,7 @@ from pathlib import Path
 from test.hummingbot.connector.exchange.webull.test_webull_dialect import WebullStandInTestCase
 from test.hummingbot.connector.exchange.webull.webull_dialect import WebullDialect
 from typing import Union
+from urllib.parse import urlencode
 
 import aiohttp
 
@@ -272,6 +273,31 @@ class TestErrorAnswers(WebullStandInTestCase):
                 self.assertNotIn(code, f"{error!r} {error}")
         self.stand_in.refuse_next(CANCEL, 401, "INVALID_TOKEN")
         self.assertEqual("INVALID_TOKEN", (await self.refused(CANCEL, data=self.ids, auth=auth)).code)
+
+    async def test_a_code_with_the_account_of_a_request_in_it_is_not_passed_on(self):
+        """The account has letters and underscores only here. So the code that names it has the form of a documented one."""
+        async def code_of_the_error(answered: str, path: str, auth: WebullAuth, **sent) -> str:
+            self.stand_in.refuse_next(path.partition("?")[0], 403, answered)
+            error = await self.refused(path, auth=auth, **sent)
+            self.assertEqual((403, OWN_TEXT), (error.status, error.message))
+            self.assertEqual(f"HTTP 403, code {error.code or 'not known'}: {OWN_TEXT}", str(error))
+            return error.code
+
+        for account in ("FAKE_ACCOUNT", "fake_account"):
+            ids = {**self.ids, "account_id": account}
+            for path, sent in (
+                (ORDER, {"params": ids}), (CANCEL, {"data": ids}), (f"{ORDER}?{urlencode(ids)}", {}),
+            ):
+                with self.subTest(account=account, path=path):
+                    auth = WebullAuth(self.dialect.app_key, self.dialect.app_secret)
+                    # This request is about another account. It shows that nothing but the account keeps the code back.
+                    self.assertEqual("FAKE_ACCOUNT", await code_of_the_error("FAKE_ACCOUNT", ORDER, auth, params=self.ids))
+                    for code in ("FAKE_ACCOUNT", "NO_FAKE_ACCOUNT_HERE"):
+                        self.assertEqual("", await code_of_the_error(code, path, auth, **sent))
+                    # A later request that does not name the account can be answered with it too.
+                    self.assertEqual("", await code_of_the_error("FAKE_ACCOUNT", WebullDialect.ACCOUNTS_PATH, auth))
+                    self.assertEqual(
+                        "ACCOUNT_ACCESS_DENIED", await code_of_the_error("ACCOUNT_ACCESS_DENIED", path, auth, **sent))
 
     async def test_no_log_line_and_no_error_text_has_a_secret(self):
         """The errors of the stand-in have the key and the account in their text."""
