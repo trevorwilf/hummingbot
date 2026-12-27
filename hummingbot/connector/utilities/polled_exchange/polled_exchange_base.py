@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import inspect
 import json
 import math
@@ -43,17 +44,46 @@ _FINAL_STATES = (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
 _UNKNOWN_COST = Decimal("Infinity")
 
 
-def _saved_number(value: Any) -> Optional[Decimal]:
+def _saved_number(value: Any, lowest: Decimal) -> Decimal:
     """
-    A number of a saved order, or None if no order can work with it: below zero, or not to be compared with eight decimals.
-    That is what an order does with its numbers, and it is an error for NaN, for infinity and for one with too many digits.
+    A number of a saved order. NaN if no order can work with it: if it is no number, if it is lower than possible, or if it
+    cannot be compared with eight decimals, like infinity or one with too many digits. An order does that with its numbers.
     """
     try:
         number = Decimal(value)
         number.quantize(CONSTANTS.MIN_AMOUNT_STEP)
-        return number if number >= 0 else None
+        return number if number >= lowest else s_decimal_NaN
     except (ArithmeticError, TypeError, ValueError):
-        return None
+        return s_decimal_NaN
+
+
+class _OrderOfUnknownQuantity(InFlightOrder):
+    """
+    An order that was saved without a usable amount, or without a usable total of what is filled. That number is NaN here,
+    and it is saved as NaN again. So nobody takes it for known, also not after another restart.
+
+    The base class tells by these two whether an order is complete. With zero for the amount it would be complete from the
+    start: no stop would cancel it, and nobody would wait for its last fill. Here only the exchange says that it has ended.
+    """
+
+    @classmethod
+    def from_json(cls, data: Dict[str, Any]) -> InFlightOrder:
+        # The base class compares the two at once, which is an error for NaN. So it gets those of an order without a fill.
+        order = InFlightOrder.from_json({**data, "amount": "1", "executed_amount_base": "0"})
+        order.__class__ = cls  # the base class always makes one of its own
+        order.amount, order.executed_amount_base = Decimal(data["amount"]), Decimal(data["executed_amount_base"])
+        return order
+
+    @property
+    def is_done(self) -> bool:
+        return self.current_state in _FINAL_STATES
+
+    @property
+    def is_filled(self) -> bool:
+        return self.current_state is OrderState.FILLED
+
+    def check_filled_condition(self):
+        pass
 
 
 class _Placing:
@@ -168,7 +198,8 @@ class PolledOrderTracker(ClientOrderTracker):
         if order is not None:
             is_end_to_save = has_ended and (order.is_failure or not was_created)
             is_id_to_save = was_created and order.exchange_order_id != id_before
-            if is_end_to_save or is_id_to_save:
+            is_unrecorded = order.amount.is_nan()  # see _trigger_created_event
+            if is_end_to_save or is_id_to_save or is_unrecorded:
                 self._connector._commit_tracking_states()
         self._connector._ask_for_balances_if_a_hold_can_end()
 
@@ -192,6 +223,31 @@ class PolledOrderTracker(ClientOrderTracker):
             if order_update.new_state is OrderState.OPEN and not order.is_pending_create:
                 return
             await super()._process_order_update(order_update)
+
+    def _trigger_created_event(self, order: InFlightOrder):
+        """
+        Not without an amount: the recorder cannot write that order. It would try again at each stop, and none would be
+        complete. It then has nothing to save the end of the order with either, so _process_and_save does that.
+        """
+        if not order.amount.is_nan():
+            super()._trigger_created_event(order)
+
+    def _trigger_order_fills(self, tracked_order: InFlightOrder, prev_executed_amount_base: Decimal, **fill):
+        """
+        The base class compares the totals before and after the fill, which is an error if nobody knows them. The fill is a
+        new one all the same: this is not called for one that the order has already.
+        """
+        if prev_executed_amount_base.is_nan():
+            self._trigger_filled_event(order=tracked_order, **fill)
+        else:
+            super()._trigger_order_fills(
+                tracked_order=tracked_order, prev_executed_amount_base=prev_executed_amount_base, **fill)
+
+    @staticmethod
+    def _restore_order_from_json(serialized_order: Dict[str, Any]) -> InFlightOrder:
+        quantity = (Decimal(serialized_order[name]) for name in ("amount", "executed_amount_base"))
+        is_unknown = any(number.is_nan() for number in quantity)
+        return (_OrderOfUnknownQuantity if is_unknown else InFlightOrder).from_json(serialized_order)
 
 
 class PolledExchangeBase(ExchangePyBase):
@@ -564,10 +620,11 @@ class PolledExchangeBase(ExchangePyBase):
         What is filled is not in here. The base class counts it in order_filled_balances, for every exchange without its fee.
 
         An order can come back from the saved state without a usable price or amount. If its cost cannot be worked out, its
-        hold says it. Without a hold nobody knows it, and then nothing is left of the limit until the order has ended.
+        hold says it. Without a hold nobody knows it, and then nothing is left of the limit until the order has ended. If
+        nobody knows how much of it is filled, all of it counts as open.
         """
         _, held = self._holds.get(order.client_order_id, (None, Decimal(0)))
-        filled = order.executed_amount_base
+        filled = Decimal(0) if order.executed_amount_base.is_nan() else order.executed_amount_base
         if _is_positive(order.amount):
             if filled >= order.amount:
                 return Decimal(0)
@@ -751,12 +808,15 @@ class PolledExchangeBase(ExchangePyBase):
         """
         Each hold that was saved is back, also that of an order with an exchange order id: the next balance ends it.
 
-        A wrong number keeps no order from coming back. But a saved order that cannot be read at all, for example because
-        its side is missing, is an error. The bot does not start then, and what is saved stays as it is. If it went on
-        without that order, the next save would lose it, and it can be on the exchange.
+        A wrong amount, price or fee keeps no order from coming back. But a saved order that cannot be read at all, for
+        example because its side or its state is missing, is an error. The bot does not start then, and what is saved stays
+        as it is. If it went on without that order, the next save would lose it, and it can be on the exchange. So no other
+        order is back by then either: the stop after such a start would cancel it, and that would be saved.
         """
         saved_states = {
-            order_id: self._with_usable_numbers(order_id, saved_state) for order_id, saved_state in saved_states.items()}
+            order_id: self._with_marked_numbers(order_id, saved_state) for order_id, saved_state in saved_states.items()}
+        for saved_state in saved_states.values():  # only to see that each of them can be read, and what it would hold
+            self._token_to_hold(self._order_tracker._restore_order_from_json(saved_state))
         super().restore_tracking_states(saved_states)
         for order_id, order in self._order_tracker.all_updatable_orders.items():
             hold = self._restored_hold(order, saved_states[order_id]) if order_id in saved_states else None
@@ -767,29 +827,43 @@ class PolledExchangeBase(ExchangePyBase):
                         f"Nobody can say what order {order_id} can cost, because it was not saved as it should be. No "
                         f"{hold[0]} is available until its outcome is known and the balances were read after that.")
 
-    def _with_usable_numbers(self, order_id: str, saved_state: Dict[str, Any]) -> Dict[str, Any]:
+    def _with_marked_numbers(self, order_id: str, saved_state: Dict[str, Any]) -> Dict[str, Any]:
         """
-        An order compares its amount with what is filled of it as soon as it is made from the saved state. A number that
-        cannot be compared would be an error there, and no other order would come back with its hold either.
+        Each number of the order and of its fills that no order can work with is NaN from here on, because nobody knows it.
+        Otherwise it could be an error in the base class, and no other order would come back with its hold either.
 
-        So such a number is replaced. The amount becomes zero and the price NaN: nobody knows them, see _has_known_cost.
-        What is filled is the sum of the saved fills, as it always is, without those whose own amount cannot be used.
+        A total of what is filled is the sum of the saved fills. So it can be worked out again, but only if each of them
+        says its part: if one is NaN, so is the sum. Without that one the sum would pass for the total, and nothing could
+        put it right, because a fill that the order has already never counts again.
         """
-        fills = (saved_state.get("order_fills") or {}).values()
+        saved_state, wrong = copy.deepcopy(saved_state), []
+        zero, any_number = Decimal(0), Decimal("-Infinity")
 
-        def filled(name: str) -> Decimal:
-            return sum((_saved_number(fill.get(name)) or Decimal(0) for fill in fills), Decimal(0))
+        def mark(numbers: Dict[str, Any], name: str, lowest: Decimal, text: Optional[str] = None):
+            if _saved_number(numbers.get(name), lowest).is_nan():
+                numbers[name] = str(s_decimal_NaN)
+                wrong.append(text or name)
 
-        replacements = {
-            "amount": Decimal(0), "price": s_decimal_NaN,
-            "executed_amount_base": filled("fill_base_amount"), "executed_amount_quote": filled("fill_quote_amount")}
-        wrong = {name: str(number) for name, number in replacements.items()
-                 if _saved_number(saved_state.get(name)) is None}
+        mark(saved_state, "amount", CONSTANTS.MIN_AMOUNT_STEP)  # an order for less counts as filled from the start
+        mark(saved_state, "price", zero)
+        fills = saved_state.get("order_fills", {}).values()
+        for fill in fills:
+            for name in ("fill_price", "fill_base_amount", "fill_quote_amount"):
+                mark(fill, name, zero)
+            # A fee can be below zero: some exchanges pay for an order.
+            mark(fill["fee"], "percent", any_number, "fee percent")
+            for flat_fee in fill["fee"]["flat_fees"]:
+                mark(flat_fee, "amount", any_number, "flat fee")
+        for asset in ("base", "quote"):
+            total = f"executed_amount_{asset}"
+            mark(saved_state, total, zero)
+            if total in wrong and "order_fills" in saved_state:
+                saved_state[total] = str(sum((Decimal(fill[f"fill_{asset}_amount"]) for fill in fills), zero))
         if wrong:
             self.logger().warning(
                 f"Order {order_id} was not saved as it should be. These numbers of it cannot be used: {', '.join(wrong)}. "
                 f"It is kept all the same.")
-        return {**saved_state, **wrong}
+        return saved_state
 
     def _restored_hold(self, order: InFlightOrder, saved_state: Dict[str, Any]) -> Optional[Tuple[str, Decimal]]:
         """

@@ -3,6 +3,7 @@
 import asyncio
 import math
 from decimal import Decimal
+from itertools import product
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import (
     PlacingTestCase,
     PlainPolledExchange,
@@ -11,6 +12,7 @@ from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS, polled_exchange_base
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAnswerIncompleteError,
@@ -18,9 +20,12 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledRefusalError,
 )
 from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase
+from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
+from hummingbot.core.event.event_logger import EventLogger
+from hummingbot.core.event.events import BuyOrderCompletedEvent, MarketEvent
 
 UNKNOWN = CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID
 BALANCES_PATH = PlainDialect.BALANCES_PATH
@@ -1019,21 +1024,172 @@ class TestHoldsAfterARestart(HoldsTestCase):
                         (Decimal("0.75"), Decimal(75)), (order.executed_amount_base, order.executed_amount_quote))
                     self.assertEqual({order_id: ("USD", Decimal(101))}, self.connector._holds)
                     self.assertEqual(Decimal("274.75"), self.available)
-        # A fill of an amount that nobody knows makes the sum useless too. Without it more of the order is still open.
-        fills = saved["order_fills"]
-        unknown_fill = {**fills[f"{order_id}-0.5"], "fill_base_amount": "NaN"}
+        # Without the saved fills there is no sum either, and zero would say that nothing is filled.
+        del saved["order_fills"]
+        await self.restart_with(saved, executed_amount_base="NaN")
+        self.assertTrue(self.connector.in_flight_orders[order_id].executed_amount_base.is_nan())
+        self.assertEqual(Decimal(199), self.available)
+
+    async def test_a_part_of_what_is_filled_never_counts_as_all_of_it(self):
+        """
+        The saved total and the amount of the second fill cannot be used. The first fill alone would pass for the total, and
+        nothing could put that right: the order has the second one already, so it does not count again. So nobody knows the
+        total, also not after a new fill and another restart, and all of the order counts as open.
+        """
+        order = await self.place_with_unknown_outcome()
+        order_id = order.client_order_id
+        self.fill(order, "0.25")
+        self.fill(order, "0.5")
+        saved = self.saved_orders()[order_id]
+        fills, damaged_id = saved["order_fills"], f"{order_id}-0.5"
+        for number, (asset, value) in enumerate(product(("base", "quote"), ("NaN", "no number", None)), start=1):
+            with self.subTest(asset=asset, value=value):
+                new, other = f"0.0{number}", "quote" if asset == "base" else "base"
+                known, more = (Decimal(75), Decimal(new) * 100) if other == "quote" else (Decimal("0.75"), Decimal(new))
+                self.limits = {"plain_polled": {"USD": Decimal(300)}}
+                await self.restart_with(saved, **{
+                    f"executed_amount_{asset}": value,
+                    "order_fills": {**fills, damaged_id: {**fills[damaged_id], f"fill_{asset}_amount": value}}})
+                order, filled = self.connector.in_flight_orders[order_id], EventLogger()
+                self.connector.add_listener(MarketEvent.OrderFilled, filled)
+                self.assertTrue(getattr(order, f"executed_amount_{asset}").is_nan())
+                self.assertEqual(known, getattr(order, f"executed_amount_{other}"))
+                self.assertEqual(Decimal("199" if asset == "base" else "274.75"), self.available)
+                self.fill(order, "0.5")  # once more, and now with all its numbers
+                self.assertEqual([], filled.event_log)
+                self.assertTrue(getattr(order, f"executed_amount_{asset}").is_nan())
+                for _ in range(2):
+                    self.fill(order, new)
+                self.assertEqual([Decimal(new)], [event.amount for event in filled.event_log])
+                self.assertEqual("NaN", self.saved_orders()[order_id][f"executed_amount_{asset}"])
+                await self.restart()
+                order = self.connector.in_flight_orders[order_id]
+                self.assertTrue(getattr(order, f"executed_amount_{asset}").is_nan())
+                self.assertEqual(known + more, getattr(order, f"executed_amount_{other}"))
+                self.assertEqual({*fills, f"{order_id}-{new}"}, set(order.order_fills))
+
+    async def test_an_order_of_unknown_quantity_is_not_complete_before_the_exchange_says_so(self):
+        """
+        With zero for its amount it would be complete from the start: no stop would cancel it, and nobody would wait for its
+        last fill.
+        """
+        order = await self.place_with_unknown_outcome()
+        order_id = order.client_order_id
+        self.fill(order, "0.25")
+        saved = self.saved_orders()[order_id]
+        [(trade_id, fill)] = saved["order_fills"].items()
+        self.patch(ClientOrderTracker, "TRADE_FILLS_WAIT_TIMEOUT", 0.5)
+        for number, changes in enumerate((
+                {"amount": "NaN"}, {"amount": None}, {"amount": "0"}, {"amount": "0.000000001"},
+                {"executed_amount_base": "NaN", "order_fills": {trade_id: {**fill, "fill_base_amount": None}}}), start=1):
+            with self.subTest(**changes):
+                await self.restart_with(saved, **changes)
+                order, filled, completed = self.connector.in_flight_orders[order_id], EventLogger(), EventLogger()
+                self.connector.add_listener(MarketEvent.OrderFilled, filled)
+                self.connector.add_listener(MarketEvent.BuyOrderCompleted, completed)
+
+                def assert_open():
+                    self.assertEqual(OrderState.OPEN, order.current_state)
+                    self.assertEqual(
+                        (False, False, False), (order.is_done, order.is_filled, order.completely_filled_event.is_set()))
+
+                assert_open()
+                place_cancel = self.patch(self.connector, "_place_cancel", AsyncMock(return_value=False))
+                self.assertEqual([CancellationResult(order_id, False)], await self.connector.cancel_all(5))
+                place_cancel.assert_awaited_once()
+                ending = asyncio.ensure_future(self.update(order_id, OrderState.FILLED))
+                await asyncio.sleep(0.05)
+                assert_open()  # it waits for the last fill, and here that comes
+                self.fill(order, f"0.0{number}")
+                self.assertEqual([Decimal(f"0.0{number}")], [event.amount for event in filled.event_log])
+                assert_open()
+                await ending
+                self.assertEqual((OrderState.FILLED, True, True), (order.current_state, order.is_done, order.is_filled))
+                self.assertEqual([BuyOrderCompletedEvent], [type(event) for event in completed.event_log])
+                self.assertNotIn(order_id, self.connector.in_flight_orders)
+                await self.restart()
+                self.assertEqual({}, self.connector._order_tracker.all_updatable_orders)
+
+    async def test_an_order_without_its_amount_is_saved_but_not_reported_as_created(self):
+        """The recorder could not write it. It would try that again at each stop, and none would be complete."""
+        order_id = (await self.place_with_unknown_outcome()).client_order_id
+        saved = {**self.saved_orders()[order_id], "client_order_id": "an-id"}  # the recorder has not written this one yet
         await self.restart_with(
-            saved, executed_amount_base="NaN", order_fills={**fills, f"{order_id}-0.5": unknown_fill})
-        self.assertEqual(Decimal("0.25"), self.connector.in_flight_orders[order_id].executed_amount_base)
-        self.assertEqual(Decimal("224.25"), self.available)
+            saved, amount="NaN", exchange_order_id=None, last_state=str(OrderState.PENDING_CREATE.value))
+        await self.update("an-id", OrderState.OPEN, "E-real")
+        order = self.connector.in_flight_orders["an-id"]
+        self.assertEqual((OrderState.OPEN, "E-real"), (order.current_state, order.exchange_order_id))
+        self.assertEqual([], self.created.event_log)
+        self.recorder.write_missed_records()  # an error if there is one
+        self.assertEqual("E-real", self.saved_orders()["an-id"]["exchange_order_id"])
+        await self.update("an-id", OrderState.CANCELED)
+        self.recorder.write_missed_records()
+        self.assertEqual({}, self.saved_orders())
+
+    async def test_a_number_of_a_fill_that_cannot_be_used_keeps_no_other_order_from_coming_back(self):
+        """Here too the wrong order comes first. How much of it is filled is known all the same, by its saved total."""
+        wrong, good = [await self.place_with_unknown_outcome() for _ in range(2)]
+        wrong_id, good_id = wrong.client_order_id, good.client_order_id
+        self.fill(wrong, "0.25")
+        saved = self.saved_orders()
+        [(trade_id, fill)] = saved[wrong_id]["order_fills"].items()
+
+        def damaged(name, value):
+            if name == "fee percent":
+                return {**fill, "fee": {**fill["fee"], "percent": value}}
+            if name == "flat fee":
+                return {**fill, "fee": {**fill["fee"], "flat_fees": [{"token": "USD", "amount": value}]}}
+            return {**fill, name: value}
+
+        for name in ("fill_price", "fill_base_amount", "fill_quote_amount", "fee percent", "flat fee"):
+            for value in ("NaN", "sNaN", "Infinity", "1E+30", "no number", None, *(("-1",) if "fill" in name else ())):
+                with self.subTest(name=name, value=value):
+                    with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                        await self.restart_with_all({
+                            wrong_id: {**saved[wrong_id], "order_fills": {trade_id: damaged(name, value)}},
+                            good_id: saved[good_id]})
+                    self.assertIn(
+                        f"Order {wrong_id} was not saved as it should be. These numbers of it cannot be used: {name}.",
+                        "\n".join(logs.output))
+                    for is_again in (False, True):
+                        if is_again:  # from what is saved now
+                            self.assertTrue(self.connector._commit_tracking_states())
+                            await self.restart()
+                        self.assertEqual({wrong_id, good_id}, set(self.connector.in_flight_orders))
+                        self.assertEqual(
+                            {wrong_id: ("USD", Decimal(101)), good_id: ("USD", Decimal(101))}, self.connector._holds)
+                        self.assertEqual(Decimal(698), self.available)
+                        self.assertEqual(
+                            Decimal("0.25"), self.connector.in_flight_orders[wrong_id].executed_amount_base)
+                    self.assertEqual({trade_id: damaged(name, "NaN")}, self.saved_orders()[wrong_id]["order_fills"])
+
+    async def test_a_fee_below_zero_is_a_number_like_any_other(self):
+        order = await self.place_with_unknown_outcome()
+        self.fill(order, "0.25")
+        saved = self.saved_orders()[order.client_order_id]
+        [(trade_id, fill)] = saved["order_fills"].items()
+        fee = {**fill["fee"], "percent": "-0.001", "flat_fees": [{"token": "USD", "amount": "-1"}]}
+        await self.restart_with(saved, order_fills={trade_id: {**fill, "fee": fee}})
+        self.assertTrue(self.connector._commit_tracking_states())
+        self.assertEqual(fee, self.saved_orders()[order.client_order_id]["order_fills"][trade_id]["fee"])
 
     async def test_a_saved_order_that_cannot_be_read_at_all_is_an_error_and_stays_saved(self):
-        """The bot does not start then. If it did, its next save would lose an order that can be on the exchange."""
-        order_id = (await self.place_with_unknown_outcome()).client_order_id
+        """
+        The bot does not start then. If it did, its next save would lose an order that can be on the exchange. No other
+        order is back either: the stop after such a start would cancel it, and that would be saved too.
+        """
+        good_id, wrong_id = [(await self.place_with_unknown_outcome()).client_order_id for _ in range(2)]
         saved = self.saved_orders()
-        with self.assertRaises(AttributeError):
-            await self.restart_with(saved[order_id], trade_type="SIDEWAYS")
-        self.assertEqual(saved, self.saved_orders())
+        for error, changes in (
+                (AttributeError, {"trade_type": "SIDEWAYS"}), (ValueError, {"last_state": "no number"}),
+                (IndexError, {"trading_pair": "COIN"}), (AttributeError, {"order_fills": None})):
+            with self.subTest(**changes):
+                with self.assertRaises(error):
+                    await self.restart_with_all({good_id: saved[good_id], wrong_id: {**saved[wrong_id], **changes}})
+                self.assertEqual({}, self.connector._order_tracker.all_updatable_orders)
+                self.assertEqual({}, self.connector._holds)
+                self.assertEqual([], await self.connector.cancel_all(5))
+                self.assertEqual(saved, self.saved_orders())
 
     async def test_a_sell_order_needs_no_usable_price_for_its_hold(self):
         """It has none only if its hold has ended: then the exchange has named the order."""
