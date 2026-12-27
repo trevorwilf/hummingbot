@@ -55,13 +55,21 @@ class TestStartAndStop(PlainExchangeTestCase):
         self.assertEqual(
             ["account_balance"], [name for name, is_ready in self.connector.status_dict.items() if not is_ready])
         self.assertEqual(Decimal(1000), self.connector.get_balance("USD"))
-        # Another error says nothing about the key.
-        self.stand_in.refuse_next(PlainDialect.BALANCES_PATH, 500, "INTERNAL")
-        await self.one_status_pass()
-        self.assertFalse(self.connector.ready)
+        # The key is good again. But another error says nothing about it, so the refusal still counts.
         self.stand_in.dialect.secret = secret
+        self.stand_in.refuse_next(PlainDialect.BALANCES_PATH, 500, "INTERNAL")
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            await self.one_status_pass()
+        self.assertIn("Failed to update balances. Error: HTTP 500", "\n".join(logs.output))
+        self.assertFalse(self.connector.ready)
         await self.one_status_pass()
         self.assertTrue(self.connector.ready)
+
+    async def test_a_normal_start_warns_of_no_missing_price(self):
+        """The order books are empty until the trading rules are there. That is no news."""
+        with self.assertNoLogs(self.connector._orderbook_ds.logger(), level="INFO"):
+            await self.start_until_ready()
+            await self.until(lambda: self.connector.get_price(self.OTHER_PAIR, True) == 6)
 
     async def test_an_amount_that_is_no_number_is_no_balance(self):
         for total, available in (("Infinity", 1), (1, "Infinity"), ("NaN", 1), (1, "NaN")):

@@ -2,7 +2,7 @@ import asyncio
 import time
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Tuple
 
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
@@ -10,6 +10,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAuthError,
     PolledRefusalError,
 )
+from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_message import OrderBookMessage, OrderBookMessageType
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 
@@ -64,23 +65,31 @@ class PolledBook:
 @dataclass(frozen=True)
 class PolledQuote:
     """A good book with its age. The age counts from the moment it was asked for, so it is never too low."""
+    # Two clocks that differ by no more seconds than this show the same time.
+    SAME_TIME: ClassVar[float] = 1.0
+
     book: PolledBook
     asked_at: float  # of time.monotonic(), which no change of the clock moves
     age_when_asked: float  # by the time that the exchange gave
     exchange_clock: float  # what the clock of the exchange showed when it was asked, as far as it is known here
+    prices_from: float  # the time that the exchange gave for the prices. Without one: its clock when it was asked
     update_id: int
 
     @classmethod
     def of_answer(cls, book: PolledBook, last_quote: Optional["PolledQuote"], asked_at: float, took: float,
                   clock: float) -> Optional["PolledQuote"]:
         """
-        None if this good book does not replace the last good quote of its pair: it was asked for earlier, its time goes
-        back, or its time is so far ahead that it has to be wrong.
+        None if this good book does not replace the last good quote of its pair: it was asked for earlier, its prices are
+        from an earlier time, or its time is so far ahead that it has to be wrong.
 
         The age is the time of the exchange now less the time that it gave for the prices. The clock of this computer
         alone does not tell the time of the exchange: set back, it would make old prices young. So the time that the last
-        good quote showed goes on by time.monotonic(), and the later one of the two counts. It goes on 1 % too slowly. So a
-        clock that was ahead and was put right, or a wrong time of the exchange, is forgotten after some minutes.
+        good quote showed goes on by time.monotonic(), however long that was ago, and the later one of the two counts.
+
+        That time can be ahead: the clock was ahead and was put right, or the exchange once gave a wrong time. Later
+        prices then look older than they are. This is only taken back while the clock and the exchange, which know nothing
+        of each other, show the same time. It takes many answers in a row, 1 % of the time between them each. A silence
+        shows nothing, so it counts for one answer at most.
 
         :param book: the good book of the answer
         :param last_quote: the last good quote of the pair, if there is one
@@ -88,30 +97,37 @@ class PolledQuote:
         :param took: after how many seconds the answer came
         :param clock: what the clock of this computer showed when the exchange was asked
         """
-        exchange_clock = clock
+        exchange_clock, passed = clock, 0.0
         if last_quote is not None:
             passed = asked_at - last_quote.asked_at
             if passed < 0:
                 return None
-            exchange_clock = max(clock, last_quote.exchange_clock + 0.99 * passed)
+            exchange_clock = last_quote.exchange_clock + passed
         age = 0.0
-        if book.exchange_time is not None:
-            # The prices are from before the answer. A time that is ahead by more than this, or that is no number, does not
-            # count. What is ahead by less makes later prices look older, but they stay good for longer than one poll.
-            shown_at_least = book.exchange_time - took
+        if book.exchange_time is None:
+            # Nobody says how old these prices are, so they count as new. What comes after them must not be from before.
+            # The clock counts only without a last quote: if it is far ahead just now, no later prices would be taken.
+            prices_from = exchange_clock if last_quote is None else max(exchange_clock, last_quote.prices_from)
+        else:
+            exchange_clock = max(clock, exchange_clock)
+            prices_from = book.exchange_time
+            # The prices are from before the answer. A time that is ahead by more than this, or that is no number, does
+            # not count. What is ahead by less makes later prices look older, but they stay good for more than one poll.
+            shown_at_least = prices_from - took
             if not shown_at_least <= exchange_clock + CONSTANTS.PRICE_MAX_AGE / 2:
                 return None
+            if shown_at_least - cls.SAME_TIME <= clock <= prices_from + cls.SAME_TIME:
+                exchange_clock = max(clock, exchange_clock - 0.01 * min(passed, CONSTANTS.PRICE_MAX_AGE))
             exchange_clock = max(exchange_clock, shown_at_least)
-            age = max(0.0, exchange_clock - book.exchange_time)
-            last_time = None if last_quote is None else last_quote.book.exchange_time
-            if last_time is not None:
-                if book.exchange_time < last_time:
+            age = max(0.0, exchange_clock - prices_from)
+            if last_quote is not None:
+                if prices_from < last_quote.prices_from:
                     return None
-                if book.exchange_time == last_time:
+                if prices_from == last_quote.prices_from:
                     # The same prices once more.
                     age = max(age, last_quote.age_at(asked_at))
         return cls(book=book, asked_at=asked_at, age_when_asked=age, exchange_clock=exchange_clock,
-                   update_id=int(clock * 1e3))
+                   prices_from=prices_from, update_id=int(clock * 1e3))
 
     def age_at(self, moment: float) -> float:
         """The moment is one of time.monotonic()."""
@@ -126,6 +142,17 @@ class PolledQuote:
         return self.age > CONSTANTS.PRICE_MAX_AGE
 
 
+class PolledOrderBook(OrderBook):
+    """
+    The data source writes each snapshot into this book at once. The tracker gets the same snapshot over its queues and
+    would write it a second time, maybe over a newer one: for a moment a price would be back that is too old, or whose pair
+    has lost its trading rule. So what comes from the tracker changes nothing.
+    """
+
+    def restore_from_snapshot_and_diffs(self, snapshot: OrderBookMessage, diffs: List[OrderBookMessage]):
+        pass
+
+
 class PolledOrderBookDataSource(OrderBookTrackerDataSource):
     """Fills the order books by asking for the prices again and again. It opens no other connection."""
 
@@ -134,9 +161,11 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
 
     def __init__(self, trading_pairs: List[str], connector: "PolledExchangeBase"):
         super().__init__(trading_pairs)
+        self._order_book_create_function = PolledOrderBook  # paper trading replaces it by one of its own
         self._connector = connector
         self._is_failing = False
         self._shown_quotes: Dict[str, Optional[PolledQuote]] = {}  # by the last snapshot of each pair, None: no price
+        self._had_price: Dict[str, bool] = {}  # what the log says of each pair
         self._output: Optional[asyncio.Queue] = None  # None: nobody listens, and no book may get a price
 
     def update_books(self):
@@ -211,8 +240,8 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
             await self._ask_for_quotes([trading_pair])
         message = self._snapshot_message(trading_pair)
         if self._output is not None:
-            # The tracker reads its queue only when each pair has its first book. An older snapshot that waits there would
-            # then replace this one, so this one has to come after it.
+            # The tracker reads its queue only when each pair has its first book. In the books of paper trading an older
+            # snapshot that waits there would then replace this one, so this one has to come after it.
             self._output.put_nowait(message)
         return message
 
@@ -228,8 +257,8 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
 
     def _put_snapshot(self, trading_pair: str):
         """
-        The tracker applies a snapshot later, and before each pair has its first book not at all. It also leaves the last
-        trade price as it is. So the book is brought up to date right here, and a price that is too old goes at once.
+        The tracker would apply a snapshot later, and before each pair has its first book not at all. It also leaves the
+        last trade price as it is. So the book is written right here, and a price that is too old goes at once.
         """
         if self._output is None:
             return
@@ -279,10 +308,13 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
             OrderBookMessageType.SNAPSHOT, content, timestamp=self._time() - (0 if quote is None else quote.age))
 
     def _log_change(self, trading_pair: str, has_price: bool):
-        had_price = self._shown_quotes.get(trading_pair) is not None
-        if has_price and not had_price and trading_pair in self._shown_quotes:
+        if self._connector._awaits_trading_rules:
+            return  # each start begins like this
+        had_price = self._had_price.get(trading_pair)
+        self._had_price[trading_pair] = has_price
+        if has_price and had_price is False:
             self.logger().info(f"{trading_pair} has a price again.")
-        elif not has_price and (had_price or trading_pair not in self._shown_quotes):
+        elif not has_price and had_price is not False:
             self.logger().warning(
                 f"{trading_pair} has no price: the exchange no longer lists a trading rule for it, or there is no good quote"
                 f" from the last {CONSTANTS.PRICE_MAX_AGE} seconds, by the clock of this computer and the time that the"

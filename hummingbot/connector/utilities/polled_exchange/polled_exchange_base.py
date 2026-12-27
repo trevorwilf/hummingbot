@@ -112,12 +112,20 @@ class PolledExchangeBase(ExchangePyBase):
             # A pair can have lost its rule or got it back. Its price goes or comes in the same step.
             self._orderbook_ds.update_books()
 
+    @property
+    def _awaits_trading_rules(self) -> bool:
+        """True from the start of the network until the trading rules could be read once."""
+        return self._trading_rules_polling_task is not None and not self._has_read_rules
+
     def _lacks_trading_rule(self, trading_pair: str) -> bool:
         """
-        True if the exchange gave its trading rules and none for this pair. Its order book is empty then: get_price rounds
-        each price to the price step of the pair, and fails without the rule.
+        True if the pair has no trading rule, or none yet. Its order book is empty then: get_price rounds each price to the
+        price step of the pair, and fails without the rule.
+
+        False as long as nobody asks for the rules. Paper trading starts the order book tracker and nothing else of the
+        connector, and it rounds by steps of its own.
         """
-        return self._has_read_rules and trading_pair not in self._trading_rules
+        return (self._has_read_rules or self._awaits_trading_rules) and trading_pair not in self._trading_rules
 
     # === No stream, no time of the exchange ===
 

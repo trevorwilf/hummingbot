@@ -271,10 +271,11 @@ class PolledStandIn:
         handler.wfile.write(data)
 
     def _answer(self, request: StandInRequest, fault: Dict[str, Any]) -> Tuple[int, Any]:
-        if not self.dialect.is_signed(request):
-            return self.dialect.refusal(*self.dialect.BAD_SIGNATURE)
+        # First of all, so that a test gets the error it asked for, and not the one for a bad signature.
         if "error" in fault and not fault["is_carried_out"]:
             return self.dialect.refusal(*fault["error"])
+        if not self.dialect.is_signed(request):
+            return self.dialect.refusal(*self.dialect.BAD_SIGNATURE)
         status, answer = self.dialect.answer(self, request)
         if "error" in fault:
             return self.dialect.refusal(*fault["error"])

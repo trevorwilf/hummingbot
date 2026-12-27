@@ -12,6 +12,7 @@ from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange i
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
 from unittest.mock import AsyncMock
 
+from hummingbot.connector.exchange.paper_trade.paper_trade_exchange import PaperTradeExchange
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
     PolledBook,
@@ -67,13 +68,31 @@ class TestTheAgeOfAQuote(unittest.TestCase):
         # 20 seconds later the clock is back by a minute, and a server of the exchange answers that lags behind.
         self.assertIsNone(self.answer(first, 20, clock=-40, exchange_time=-1))
         self.assertEqual(20, self.answer(first, 20, clock=-40, exchange_time=0).age_when_asked)
-        self.assertAlmostEqual(19, self.answer(first, 20, clock=-40, exchange_time=1).age_when_asked, delta=0.3)
+        self.assertAlmostEqual(19, self.answer(first, 20, clock=-40, exchange_time=1).age_when_asked, delta=0.01)
         # The prices of right now are still taken.
         self.assertAlmostEqual(0, self.answer(first, 20, clock=-40, exchange_time=20).age_when_asked, delta=0.01)
         # The first prices had an age already, and only the clock from before told it.
         lagging = self.answer(None, 0, clock=13, exchange_time=0)
         self.assertEqual(13, lagging.age_when_asked)
-        self.assertAlmostEqual(17, self.answer(lagging, 5, clock=-42, exchange_time=1).age_when_asked, delta=0.3)
+        self.assertAlmostEqual(17, self.answer(lagging, 5, clock=-42, exchange_time=1).age_when_asked, delta=0.01)
+
+    def test_after_a_long_silence_prices_are_as_old_as_they_are(self):
+        first = self.answer(None, 0, clock=0, exchange_time=0)
+        for silence in (60, 3600, 86400):
+            # The clock is right, or back by a minute, or back to where it was, or back by just as much as the prices lag.
+            for clock in (silence, silence - 60, 0, silence - 30):
+                with self.subTest(silence=silence, clock=clock):
+                    lagging = self.answer(first, silence, clock=clock, exchange_time=silence - 30)
+                    self.assertAlmostEqual(30, lagging.age_when_asked, delta=0.2)
+                    current = self.answer(first, silence, clock=clock, exchange_time=silence)
+                    self.assertAlmostEqual(0, current.age_when_asked, delta=0.2)
+
+    def test_prices_that_lag_do_not_get_younger_with_the_number_of_answers(self):
+        quote = self.answer(None, 0, clock=0, exchange_time=0)
+        for moment in range(15, 5000, 5):
+            # The clock is back by a minute, so it does not show what the exchange shows.
+            quote = self.answer(quote, moment, clock=moment - 60, exchange_time=moment - 10)
+            self.assertAlmostEqual(10, quote.age_when_asked, delta=0.01)
 
     def test_a_clock_that_is_a_little_behind_is_put_right_by_the_exchange(self):
         first = self.answer(None, 0, clock=-5, exchange_time=0)
@@ -111,6 +130,30 @@ class TestTheAgeOfAQuote(unittest.TestCase):
         self.assertEqual(0, first.age_when_asked)
         self.assertIsNone(self.answer(first, 4, clock=4, exchange_time=None))
         self.assertEqual(0, self.answer(first, 6, clock=-60, exchange_time=None).age_when_asked)
+
+    def test_an_answer_without_a_time_lets_no_older_prices_in(self):
+        first = self.answer(None, 0, clock=0, exchange_time=0)
+        for clock in (5, -55):
+            without_time = self.answer(first, 5, clock=clock, exchange_time=None)
+            self.assertEqual(0, without_time.age_when_asked)
+            again = self.answer(without_time, 6, clock=clock + 1, exchange_time=None)
+            for last_quote, asked_at in ((without_time, 5), (again, 6)):
+                with self.subTest(clock=clock, asked_at=asked_at):
+                    # From before the last time that the exchange gave, the same time, and from before the last answer.
+                    for exchange_time in (-4, 0, 1, asked_at - 0.1):
+                        self.assertIsNone(self.answer(last_quote, 10, clock=clock + 5, exchange_time=exchange_time))
+                    later = self.answer(last_quote, 10, clock=clock + 5, exchange_time=8)
+                    self.assertAlmostEqual(2, later.age_when_asked, delta=0.01)
+
+    def test_a_clock_that_is_far_ahead_for_a_moment_keeps_no_later_prices_away(self):
+        first = self.answer(None, 0, clock=0, exchange_time=0)
+        # The clock is an hour ahead just when an answer without a time comes. Then it is right again.
+        without_time = self.answer(first, 5, clock=3605, exchange_time=None)
+        self.assertEqual(0, without_time.age_when_asked)
+        self.assertIsNone(self.answer(without_time, 10, clock=10, exchange_time=4))
+        later = self.answer(without_time, 10, clock=10, exchange_time=10)
+        self.assertIsNotNone(later)
+        self.assertAlmostEqual(0, later.age_when_asked, delta=0.01)
 
 
 class TestListening(PlainExchangeTestCase):
@@ -309,6 +352,16 @@ class TestListening(PlainExchangeTestCase):
         self.assertIs(newer, (await self.quote_after(older)).book)
         newest = a_book(bid="5", ask="6", exchange_time=now + 0.5)
         self.assertIs(newest, (await self.quote_after(newest)).book)
+
+    async def test_prices_without_a_time_are_not_replaced_by_older_ones(self):
+        now = time.time()
+        await self.quote_after(a_book(exchange_time=now))
+        without_time = a_book(bid="3", ask="4")
+        self.assertIs(without_time, (await self.quote_after(without_time)).book)
+        older = a_book(bid="1", ask="2", exchange_time=now - 4)
+        self.assertIs(without_time, (await self.quote_after(older)).book)
+        newer = a_book(bid="5", ask="6", exchange_time=time.time() + 0.5)
+        self.assertIs(newer, (await self.quote_after(newer)).book)
 
     async def test_one_wrong_time_of_the_exchange_does_not_keep_later_prices_away(self):
         # How old these prices are cannot be known, so they are not shown either.
@@ -560,6 +613,68 @@ class TestOrderBooks(PlainExchangeTestCase):
         self.assertIn(self.OTHER_PAIR, self.stand_in.requests_for(PlainDialect.QUOTES_PATH)[-1].parameters["pairs"])
         self.assertTrue(self.ask_price(self.OTHER_PAIR).is_nan())
         self.assertEqual(101, self.ask_price())
+
+    async def assert_it_brings_no_price_back(self, snapshot):
+        """The router of the tracker had already passed this snapshot on when the price went."""
+        waiting = self.connector.order_book_tracker._tracking_message_queues[self.OTHER_PAIR]
+        self.assertEqual(6, snapshot.asks[0].price)
+        self.assertTrue(self.ask_price(self.OTHER_PAIR).is_nan())
+        waiting.put_nowait(snapshot)
+        for _ in range(20):
+            await asyncio.sleep(0)
+            self.assertTrue(self.ask_price(self.OTHER_PAIR).is_nan())
+            self.assertTrue(self.connector.get_mid_price(self.OTHER_PAIR).is_nan())
+        # The tracker has read it. Meanwhile a poll can have put another one there.
+        self.assertFalse(any(message is snapshot for message in waiting._queue))
+
+    async def test_a_snapshot_on_its_way_brings_no_price_back_after_the_trading_rule_has_gone(self):
+        await self.start_until_ready()
+        await self.until(lambda: self.ask_price(self.OTHER_PAIR) == 6)
+        snapshot = self.connector.order_book_tracker.data_source._snapshot_message(self.OTHER_PAIR)
+        self.stand_in.dialect.pairs = [self.PAIR]
+        await self.connector._update_trading_rules()
+        await self.assert_it_brings_no_price_back(snapshot)
+        self.assertEqual(101, self.ask_price())
+
+    async def test_a_snapshot_on_its_way_brings_no_price_back_that_is_too_old(self):
+        self.patch(CONSTANTS, "PRICE_MAX_AGE", 0.6)
+        await self.start_until_ready()
+        await self.until(lambda: self.ask_price(self.OTHER_PAIR) == 6)
+        snapshot = self.connector.order_book_tracker.data_source._snapshot_message(self.OTHER_PAIR)
+        del self.stand_in.quotes[self.OTHER_PAIR]
+        await self.until(lambda: self.ask_price(self.OTHER_PAIR).is_nan())
+        await self.assert_it_brings_no_price_back(snapshot)
+
+    async def test_a_book_has_no_price_before_the_first_trading_rules(self):
+        """The names of the pairs are there already, so the prices can be asked for. The market data provider starts such a
+        connector without trading, and reads a price as soon as the book has one."""
+        for trading_required in (False, True):
+            with self.subTest(trading_required=trading_required):
+                self.connector = self.new_connector([self.PAIR], trading_required=trading_required)
+                await self.connector.trading_pair_symbol_map()
+                self.stand_in.drop_next_request(PlainDialect.PAIRS_PATH)
+                await self.connector.start_network()
+                tracker = self.connector.order_book_tracker
+                await self.until(lambda: tracker.ready and self.connector._last_good_quote(self.PAIR) is not None)
+                for _ in range(5):
+                    self.assertEqual({}, self.connector.trading_rules)
+                    self.assertEqual([True, True], [side.empty for side in tracker.order_books[self.PAIR].snapshot])
+                    self.assertTrue(self.ask_price().is_nan())
+                    self.assertTrue(self.connector.get_price_by_type(self.PAIR, PriceType.MidPrice).is_nan())
+                    await asyncio.sleep(0.05)
+                # The next request for the rules is answered, and the price is there at once.
+                await self.connector._update_trading_rules()
+                self.assertEqual(101, self.ask_price())
+                await self.connector.stop_network()
+
+    async def test_paper_trading_has_prices_without_the_trading_rules(self):
+        """It starts the order book tracker and nothing else of the connector."""
+        paper = PaperTradeExchange(self.connector.order_book_tracker, PlainPolledExchange, "plain_polled")
+        await paper.start_network()
+        await self.until(lambda: paper.ready and paper.get_price(self.PAIR, True) == 101)
+        self.assertEqual({}, self.connector.trading_rules)
+        self.stand_in.set_quote(self.PAIR, 110, 111)
+        await self.until(lambda: paper.get_price(self.PAIR, True) == 111)
 
     async def test_the_book_is_empty_while_the_exchange_is_silent_and_fills_again(self):
         self.patch(CONSTANTS, "PRICE_MAX_AGE", 0.6)

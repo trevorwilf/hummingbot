@@ -105,6 +105,18 @@ class TestFaults(StandInTestCase):
         self.assertEqual({}, self.stand_in.orders)
         self.assertEqual(200, (await self.place("A"))[0])  # a fault is about one request
 
+    async def test_a_refusal_that_was_asked_for_comes_before_the_one_for_a_bad_signature(self):
+        self.stand_in.dialect.secret = "FAKE-SECRET-another-one"
+        self.stand_in.refuse_next(PLACE, 503, "BUSY")
+        status, answer, _ = await self.place("A")
+        self.assertEqual((503, "BUSY"), (status, answer["code"]))
+        status, answer, _ = await self.place("A")
+        self.assertEqual((401, "BAD_SIGNATURE"), (status, answer["code"]))
+        # Without a good signature nothing is carried out, whatever a test asks for.
+        self.stand_in.refuse_next(PLACE, 503, "BUSY", is_carried_out=True)
+        self.assertEqual(401, (await self.place("A"))[0])
+        self.assertEqual({}, self.stand_in.orders)
+
     async def test_an_error_can_hide_that_the_request_was_carried_out(self):
         self.stand_in.refuse_next(PLACE, 500, "INTERNAL", is_carried_out=True)
         self.assertEqual(500, (await self.place("A"))[0])
