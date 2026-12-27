@@ -10,8 +10,9 @@ import traceback
 from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodDialect, RobinhoodTestCase
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import StandInRequest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from hummingbot.connector.exchange.robinhood import robinhood_auth, robinhood_constants as CONSTANTS, robinhood_web_utils
 from hummingbot.connector.exchange.robinhood.robinhood_auth import RobinhoodAuth
@@ -230,10 +231,20 @@ class TestTheSigner(AuthTestCase):
         self.assertEqual(self.dialect.account, answer["results"][0]["account_number"])
 
     async def test_the_private_key_is_read_once_and_not_kept(self):
-        self.patch(robinhood_auth, "base64", SimpleNamespace(b64encode=base64.b64encode))  # nothing can be read any more
-        for _ in range(2):
-            await self.ask(CONSTANTS.ACCOUNTS_PATH_URL)
-        self.assertNotIn(self.dialect.private_key, vars(self.auth).values())
+        decoder = self.patch(robinhood_auth, "base64", Mock(wraps=base64))
+        reader = self.patch(robinhood_auth, "Ed25519PrivateKey", Mock(wraps=Ed25519PrivateKey))
+        auth = RobinhoodAuth(self.dialect.key, self.dialect.private_key)
+        factory = robinhood_web_utils.build_api_factory(self.throttler, auth)
+        for _ in range(3):
+            await self.ask(CONSTANTS.ACCOUNTS_PATH_URL, factory=factory)
+        self.assertEqual(3, decoder.b64encode.call_count)  # one for each signature, so the signer does use this one
+        decoder.b64decode.assert_called_once()
+        reader.from_private_bytes.assert_called_once()
+        # Neither the text nor its 32 bytes. The bytes of this key are letters, so they would show as they are.
+        kept = repr(vars(auth))
+        self.assertIn(self.dialect.key, kept)
+        for secret in (self.dialect.private_key, base64.b64decode(self.dialect.private_key).decode("ascii")):
+            self.assertNotIn(secret, kept)
 
     async def test_a_query_that_would_not_be_signed_is_an_error(self):
         error = await self.error_of(self.ask(CONSTANTS.BEST_BID_ASK_PATH_URL, params={"symbol": "BTC-USD"}))
@@ -254,7 +265,12 @@ class TestSecrets(AuthTestCase):
         root.setLevel(logging.DEBUG)
         root.debug("the first line")
 
-        await self.place()
+        # The good key is read here too, while each log line is kept.
+        self.auth = RobinhoodAuth(self.dialect.key, self.dialect.private_key)
+        self.factory = robinhood_web_utils.build_api_factory(self.throttler, self.auth)
+        order = self.order()
+        await self.ask(self.orders_path(), data=order, method=RESTMethod.POST)
+        self.assertIn(order["client_order_id"], self.stand_in.orders)
         errors = []
         self.stand_in.refuse_next(CONSTANTS.ORDERS_PATH_URL, 400, "validation_error")
         errors.append(await self.error_of(self.ask(self.orders_path(), data=self.order(), method=RESTMethod.POST)))

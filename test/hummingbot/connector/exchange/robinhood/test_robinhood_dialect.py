@@ -45,6 +45,17 @@ class TestWords(RobinhoodTestCase):
         self.assertEqual((400, example), answer)
         self.assertEqual({}, self.stand_in.orders)
 
+    async def test_a_client_order_id_is_a_text_with_hyphens(self):
+        """The shared base makes ids without hyphens if a connector says nothing else, so the stand-in must not take them."""
+        good = str(uuid.uuid4())
+        for wrong in (good.replace("-", ""), f"{{{good}}}", f"urn:uuid:{good}", f"{good}\n", int("1" * 32)):
+            with self.subTest(wrong):
+                status, answer = await self.say(
+                    self.orders_path(), data=self.order(client_order_id=wrong), method=RESTMethod.POST)
+                self.assertEqual((400, "client_order_id"), (status, answer["errors"][0]["attr"]))
+        self.assertEqual({}, self.stand_in.orders)
+        self.assertEqual(good, (await self.place(client_order_id=good))["client_order_id"])
+
     async def test_what_the_documentation_does_not_name_is_refused(self):
         order = await self.place()
         for path, method, status in (
@@ -144,6 +155,59 @@ class TestOrders(RobinhoodTestCase):
                 status, answer = await self.say(self.orders_path(), data=self.order(**wrong), method=RESTMethod.POST)
                 self.assertEqual((400, attr), (status, answer["errors"][0]["attr"]))
         self.assertEqual({}, self.stand_in.orders)
+
+    async def test_an_order_has_to_be_within_the_limits_that_the_pair_shows(self):
+        pair = (await self.say(CONSTANTS.TRADING_PAIRS_PATH_URL))[1]["results"][0]
+        self.assertEqual(("1000", "1"), (pair["max_order_size"], pair["min_order_amount"]))
+        for quantity, price, side, is_taken in (
+            ("1000", "1", "buy", True), ("1000.00001", "1", "buy", False), ("1001", "1", "sell", False),
+            ("0.01", "100", "sell", True), ("0.00999", "100", "sell", False), ("0.00001", "0.01", "buy", False),
+        ):
+            with self.subTest(quantity=quantity, price=price):
+                order = self.order(side=side, limit_order_config={"asset_quantity": quantity, "limit_price": price})
+                status, answer = await self.say(self.orders_path(), data=order, method=RESTMethod.POST)
+                self.assertEqual(201 if is_taken else 400, status)
+                self.assertEqual(is_taken, order["client_order_id"] in self.stand_in.orders)
+                if not is_taken:
+                    self.assertEqual("asset_quantity", answer["errors"][0]["attr"])
+
+    async def test_a_field_of_another_type_is_an_error_and_not_a_lost_connection(self):
+        for body, attr in (
+            ([], "non_field_errors"), ("limit", "non_field_errors"), (5, "non_field_errors"), ({}, "type"),
+            (self.order(client_order_id=None), "client_order_id"), (self.order(client_order_id=5), "client_order_id"),
+            (self.order(client_order_id=[]), "client_order_id"), (self.order(limit_order_config=None), "limit_order_config"),
+            (self.order(limit_order_config=[]), "limit_order_config"), (self.order(symbol=None), "symbol"),
+            (self.order(symbol={}), "symbol"), (self.order(side=[]), "side"), (self.order(type=None), "type"),
+            (self.order(limit_order_config={"asset_quantity": None, "limit_price": "1"}), "asset_quantity"),
+            (self.order(limit_order_config={"asset_quantity": "1", "limit_price": []}), "limit_price"),
+            (self.order(limit_order_config={"asset_quantity": "1", "limit_price": "1", "time_in_force": {}}), "time_in_force"),
+        ):
+            with self.subTest(body):
+                status, answer = await self.say(self.orders_path(), data=body, method=RESTMethod.POST)
+                self.assertEqual((400, "validation_error"), (status, answer["type"]))
+                self.assertEqual([attr], [error["attr"] for error in answer["errors"]])
+        self.assertEqual({}, self.stand_in.orders)
+
+    async def test_only_the_documented_words_filter_the_list(self):
+        order = await self.place()
+        self.stand_in.fill(order["client_order_id"], "0.125", 100)
+        for name, words in {
+            "state": ("partially_filled", "OPEN", "cancelled", ""), "side": ("hold", "BUY"), "type": ("ioc", ""),
+        }.items():
+            for word in words:
+                with self.subTest(name=name, word=word):
+                    status, answer = await self.say(self.orders_path(**{name: word}))
+                    self.assertEqual((400, name), (status, answer["errors"][0]["attr"]))
+        status, answer = await self.say(f"{self.orders_path()}&state=open&state=filled")
+        self.assertEqual((400, "state"), (status, answer["errors"][0]["attr"]))
+        for name, words in {
+            "state": ("open", "canceled", "filled", "failed", "pending"), "side": ("buy", "sell"),
+            "type": ("market", "limit", "stop_loss", "stop_limit"),
+        }.items():
+            for word in words:
+                with self.subTest(name=name, word=word):
+                    self.assertEqual(200, (await self.say(self.orders_path(**{name: word})))[0])
+        self.assertEqual([order["id"]], [row["id"] for row in await self.shown(side="buy", type="limit")])
 
     async def test_the_list_shows_what_the_query_asks_for(self):
         first = await self.place()

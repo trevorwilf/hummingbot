@@ -7,6 +7,9 @@ and that a timestamp is good for 30 seconds.
 Made up, because the documentation does not say it:
 - the order of the list of orders (the newest first), the size of a page, and that a cursor is a position
 - the answer to a client order id that is taken, to a cancel of an order that has ended, and to a wrong account number
+- the answer to an amount outside of the limits of its pair, and that the smallest value counts for both sides
+- that a client order id is taken with hyphens and small letters only: the documentation says "uuid" and no more
+- that the filter for the state "open" leaves out an order that is partly filled: no filter is documented for that state
 - that a timestamp may be ahead by 30 seconds too
 - that an order is cancelled at once, and that the word for a pair that can be traded is "tradable"
 
@@ -79,6 +82,12 @@ class RobinhoodDialect:
         ("POST", ORDERS_PATH): (("account_number",), ()),
         ("POST", CANCEL_PATH): ((), ()),
     }
+    # The words that the list of orders can be filtered by. An order can be in a state that is not among them.
+    ORDER_FILTERS = {
+        "side": ("buy", "sell"),
+        "type": ("market", "limit", "stop_loss", "stop_limit"),
+        "state": ("open", "canceled", "filled", "failed", "pending"),
+    }
 
     PENDING, OPEN, PARTIALLY_FILLED = "pending", "open", "partially_filled"
     FILLED, CANCELED, FAILED = "filled", "canceled", "failed"
@@ -90,9 +99,13 @@ class RobinhoodDialect:
     SECRET_HEADERS = ("x-api-key", "x-signature")
 
     VALID_SECONDS = 30
+    # An id that is written in another way could come back in this one. Then no search for the order would find it.
+    UUID_FORM = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
     PAGE_SIZE = 2
     ASSET_INCREMENT = Decimal("0.00001")
     QUOTE_INCREMENT = Decimal("0.01")
+    MAX_ORDER_SIZE = Decimal("1000")  # of the asset
+    MIN_ORDER_AMOUNT = Decimal("1")  # in USD
     FEE_RATIO = Decimal("0.0095")
 
     def __init__(self):
@@ -171,6 +184,10 @@ class RobinhoodDialect:
         for name in query:
             if name not in (*required, *optional):
                 raise _Invalid(name, "The documentation does not name this parameter.")
+        if route == ("GET", self.ORDERS_PATH):
+            for name, words in self.ORDER_FILTERS.items():
+                if name in query and (len(query[name]) != 1 or query[name][0] not in words):
+                    raise _Invalid(name, "The documentation does not name this value.")
         if request.body and route != ("POST", self.ORDERS_PATH):
             raise _Invalid("non_field_errors", "The documentation names no body for this request.")
 
@@ -179,18 +196,21 @@ class RobinhoodDialect:
             order = json.loads(body)
         except ValueError:
             raise _Invalid("non_field_errors", "The body is no JSON text.") from None
+        if not isinstance(order, dict):
+            raise _Invalid("non_field_errors", "The body is no JSON object.")
         if order.get("type") != "limit":
             raise _Invalid("type", "The stand-in takes limit orders only.")
         self._check_fields(order, {"symbol", "client_order_id", "side", "type", "limit_order_config"}, set())
-        try:
-            uuid.UUID(order["client_order_id"])
-        except ValueError:
-            raise _Invalid("client_order_id", "Must be a valid UUID.") from None
+        client_order_id = order["client_order_id"]
+        if not isinstance(client_order_id, str) or not re.fullmatch(self.UUID_FORM, client_order_id):
+            raise _Invalid("client_order_id", "Must be a valid UUID.")
         if order["symbol"] not in self.pairs:
             raise _Invalid("symbol", "This pair cannot be traded.")
         if order["side"] not in ("buy", "sell"):
             raise _Invalid("side", "Not a side.")
         config = order["limit_order_config"]
+        if not isinstance(config, dict):
+            raise _Invalid("limit_order_config", "Not an object.")
         self._check_fields(config, {"asset_quantity", "limit_price"}, {"time_in_force"})
         if config.get("time_in_force", "gtc") not in ("gtc", "gfd", "gfw", "gfm"):
             raise _Invalid("time_in_force", "Not a time in force.")
@@ -200,6 +220,9 @@ class RobinhoodDialect:
                 raise _Invalid(name, "Not a plain number as text.")
             if Decimal(value) == 0 or Decimal(value) % step != 0:
                 raise _Invalid(name, "Zero, or not a multiple of the increment.")
+        quantity = Decimal(config["asset_quantity"])
+        if quantity > self.MAX_ORDER_SIZE or quantity * Decimal(config["limit_price"]) < self.MIN_ORDER_AMOUNT:
+            raise _Invalid("asset_quantity", "Outside of the limits of this pair.")
         placed = stand_in.place_order(
             order["client_order_id"], order["symbol"], order["side"], order["type"], config["limit_price"],
             config["asset_quantity"])
@@ -260,7 +283,8 @@ class RobinhoodDialect:
         return [{
             "symbol": pair, "asset_code": pair.split("-")[0], "quote_code": pair.split("-")[1],
             "asset_increment": f"{self.ASSET_INCREMENT:f}", "quote_increment": f"{self.QUOTE_INCREMENT:f}",
-            "max_order_size": "1000", "min_order_amount": "1", "status": "tradable", "is_api_tradable": True,
+            "max_order_size": f"{self.MAX_ORDER_SIZE:f}", "min_order_amount": f"{self.MIN_ORDER_AMOUNT:f}",
+            "status": "tradable", "is_api_tradable": True,
         } for pair in self.pairs if pair in query.get("symbol", self.pairs)]
 
     def _holding_rows(self, stand_in: PolledStandIn, query: Query) -> List[Dict[str, Any]]:
@@ -349,10 +373,13 @@ class RobinhoodTestCase(IsolatedAsyncioWrapperTestCase):
         self.patch(CONSTANTS, "REST_URL", self.stand_in.base_url)
         # Another test can have left its session behind, which belongs to an event loop that no longer runs.
         self.patch(ConnectionsFactory, "_instance", None)
+        self.patch(web_utils.RobinhoodConnectionsFactory, "_instance", None)
         self.throttler = AsyncThrottler(CONSTANTS.RATE_LIMITS)
         self.auth = RobinhoodAuth(self.dialect.key, self.dialect.private_key)
         self.factory = web_utils.build_api_factory(self.throttler, self.auth)
         self.addAsyncCleanup(self.factory.close)
+        self.plain_factory = WebAssistantsFactory(throttler=self.throttler, auth=self.auth)
+        self.addAsyncCleanup(self.plain_factory.close)
 
     def patch(self, target, attribute: str, *args, **kwargs):
         patcher = patch.object(target, attribute, *args, **kwargs)
@@ -369,8 +396,7 @@ class RobinhoodTestCase(IsolatedAsyncioWrapperTestCase):
 
     async def say(self, path: str, data=None, method: RESTMethod = RESTMethod.GET) -> Tuple[int, Any]:
         """HTTP status and answer as they came, errors too: what the web layer of the connector does to them is left out."""
-        factory = WebAssistantsFactory(throttler=self.throttler, auth=self.auth)
-        assistant = await factory.get_rest_assistant()
+        assistant = await self.plain_factory.get_rest_assistant()
         response = await assistant.execute_request_and_get_response(
             url=web_utils.private_rest_url(path), throttler_limit_id=CONSTANTS.ACCOUNT_POOL, method=method, data=data,
             is_auth_required=True, return_err=True)
