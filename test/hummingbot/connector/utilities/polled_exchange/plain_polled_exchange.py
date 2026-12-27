@@ -7,7 +7,6 @@ import asyncio
 import hashlib
 import hmac
 import json
-import re
 import sys
 import time
 from decimal import Decimal
@@ -233,10 +232,10 @@ class PlainPolledExchange(PolledExchangeBase):
     @staticmethod
     def _without_details(error: Exception) -> Exception:
         """The base class knows only the HTTP status. Where the code stands differs from exchange to exchange."""
-        safe_error = PolledExchangeBase._without_details(error)
-        code = re.search(r'"code": "(\w+)"', str(error))
-        if isinstance(safe_error, PolledRefusalError) and code is not None:
-            return PolledRefusalError(safe_error.status, code[1], safe_error.message)
+        safe_error, answer = PolledExchangeBase._without_details(error), PolledExchangeBase._answer_of(error)
+        code = answer.get("code") if isinstance(answer, dict) else None
+        if isinstance(safe_error, PolledRefusalError) and isinstance(code, str):
+            return PolledRefusalError(safe_error.status, code, safe_error.message)
         return safe_error
 
     # The base class of this phase places orders. No test of it looks one up or cancels one.
@@ -356,11 +355,14 @@ class PlacingTestCase(PlainExchangeTestCase):
         await self.connector._update_quotes([self.PAIR, self.OTHER_PAIR])
         await self.connector._update_balances()
 
-    async def restart(self):
-        """As after a crash: a new connector gets what was saved last, and nothing else."""
+    def restore(self):
+        """As after a crash: a new connector gets what was saved last, and nothing else. It has asked for nothing yet."""
         self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
         self.start_recorder(self.connector)
         self.recorder.restore_market_states(self.CONFIG_FILE, self.connector)
+
+    async def restart(self):
+        self.restore()
         await self.prepare()
 
     def saved_orders(self) -> Dict[str, Any]:

@@ -12,7 +12,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS, polled_exchange_base
-from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
+from hummingbot.connector.utilities.polled_exchange.polled_errors import (
+    PolledAnswerIncompleteError,
+    PolledAuthError,
+    PolledRefusalError,
+)
 from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
@@ -40,13 +44,22 @@ class HoldsTestCase(PlacingTestCase):
         return order
 
     def hold_the_balances(self):
-        """The exchange answers each request for the balances at once, but the answer arrives only after its own event."""
+        """
+        The exchange answers each request for the balances at once, but the answer arrives only after its own event. That
+        goes for a refusal too.
+        """
         request_balances, arrivals = self.connector._request_balances, []
 
         async def request():
-            answer, may_arrive = await request_balances(), asyncio.Event()
+            answer, refusal, may_arrive = None, None, asyncio.Event()
+            try:
+                answer = await request_balances()
+            except Exception as error:
+                refusal = error
             arrivals.append(may_arrive)
             await may_arrive.wait()
+            if refusal is not None:
+                raise refusal
             return answer
 
         self.patch(self.connector, "_request_balances", request)
@@ -82,18 +95,24 @@ class TestWhatAnOrderHolds(HoldsTestCase):
         self.assertIs(False, get_fee.call_args.args[-1])
 
     async def test_two_orders_placed_at_once_cannot_both_count_on_the_same_funds(self):
-        send_order, seen = self.connector._send_order, []
-
-        async def send(order):
-            seen.append(self.available)
-            return await send_order(order)
-
-        self.patch(self.connector, "_send_order", send)
-        first, second = self.start_order(amount="5"), self.start_order(amount="5")
-        await self.outcome_of(first)
-        await self.outcome_of(second)
-        self.assertEqual([Decimal(395), Decimal(0)], seen)  # each order holds 505, and 900 were there
-        self.assertEqual(Decimal(0), self.available)
+        """Each of them alone could be paid. A buy order for 5 COIN holds 505 USD, and 900 are there."""
+        for trade_type, amount, token, left in (
+                (TradeType.BUY, "5", "USD", Decimal(395)), (TradeType.SELL, "1.5", "COIN", Decimal("0.5"))):
+            with self.subTest(trade_type):
+                first, second = self.start_order(trade_type, amount), self.start_order(trade_type, amount)
+                self.assertEqual(OrderState.OPEN, (await self.outcome_of(first)).current_state)
+                self.assertEqual(OrderState.FAILED, (await self.outcome_of(second)).current_state)
+                self.assertEqual((1, 0), (len(self.sent_orders(first)), len(self.sent_orders(second))))
+                failure = self.failed.event_log[-1]
+                self.assertEqual((second, "OrderNotSentError"), (failure.order_id, failure.error_type))
+                self.assertIn(f"The available balance of {token} is lower", failure.error_message)
+                self.assertIn(first, self.connector._holds)
+                self.assertNotIn(second, self.connector._holds)
+                self.assertEqual(left, self.connector.get_available_balance(token))
+        # What is left can be used, but the fee has to fit in too: 3.95 COIN would cost 398.95 USD.
+        self.assertEqual(OrderState.FAILED, (await self.place(amount="3.95")).current_state)
+        self.assertEqual(OrderState.OPEN, (await self.place(amount="3.9")).current_state)
+        self.assertEqual(Decimal("1.1"), self.available)
 
     async def test_the_available_balance_is_never_below_zero_and_no_token_appears(self):
         may_arrive = self.hold_the_answers()
@@ -122,6 +141,17 @@ class TestTheEndOfAHold(HoldsTestCase):
         self.stand_in.refuse_next(PLACE_PATH, 400, "NOT_ENOUGH_FUNDS")
         order = await self.place()
         self.assertEqual(OrderState.FAILED, order.current_state)
+        self.assertEqual(Decimal(799), self.available)
+        await self.connector._update_balances()
+        self.assertEqual({}, self.connector._holds)
+        self.assertEqual(Decimal(900), self.available)
+
+    async def test_a_failed_request_ends_no_hold(self):
+        order = await self.place()
+        self.stand_in.refuse_next(BALANCES_PATH, 500, "INTERNAL")
+        with self.assertRaises(PolledRefusalError):
+            await self.connector._update_balances()
+        self.assertEqual({order.client_order_id: ("USD", Decimal(101))}, self.connector._holds)
         self.assertEqual(Decimal(799), self.available)
         await self.connector._update_balances()
         self.assertEqual({}, self.connector._holds)
@@ -184,6 +214,39 @@ class TestTheEndOfAHold(HoldsTestCase):
         await older
         self.assertEqual(Decimal(799), self.available)  # and not the 900 from before the order
 
+    async def ask_twice_and_answer_the_later_request_first(self, is_later_one_refused):
+        """The exchange refuses the key in one of the two requests, and has answered both before the first answer arrives."""
+        arrivals, requests = self.hold_the_balances(), []
+        for is_refused in (not is_later_one_refused, is_later_one_refused):
+            if is_refused:
+                self.stand_in.refuse_next(BALANCES_PATH, *PlainDialect.BAD_SIGNATURE)
+            requests.append(await self.ask_for_the_balances(arrivals))
+        results = []
+        for request, may_arrive in ((requests[1], arrivals[1]), (requests[0], arrivals[0])):
+            may_arrive.set()
+            results += await asyncio.gather(request, return_exceptions=True)
+        refusals = [isinstance(result, PolledAuthError) for result in results]
+        self.assertEqual([is_later_one_refused, not is_later_one_refused], refusals)
+        return arrivals
+
+    async def test_an_older_answer_does_not_take_back_that_the_exchange_refuses_the_key(self):
+        arrivals = await self.ask_twice_and_answer_the_later_request_first(is_later_one_refused=True)
+        self.assertFalse(self.connector.status_dict["account_balance"])
+        self.assertFalse(self.connector._are_balances_good)
+        self.assertEqual(OrderState.FAILED, (await self.place()).current_state)
+        self.assertEqual([], self.sent_orders())
+        asking = await self.ask_for_the_balances(arrivals)
+        arrivals[-1].set()
+        await asking
+        self.assertTrue(self.connector.status_dict["account_balance"])
+        self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
+
+    async def test_an_older_refusal_does_not_count_after_a_later_answer(self):
+        await self.ask_twice_and_answer_the_later_request_first(is_later_one_refused=False)
+        self.assertTrue(self.connector.status_dict["account_balance"])
+        self.assertTrue(self.connector._are_balances_good)
+        self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
+
 
 class TestWhenTheBalancesAreAskedFor(HoldsTestCase):
     async def asyncSetUp(self):
@@ -207,6 +270,47 @@ class TestWhenTheBalancesAreAskedFor(HoldsTestCase):
         self.assertEqual({}, self.connector._holds)
         await self.connector._update_balances()
         self.assertEqual(2, self.balance_requests())
+
+    async def start_with_one_pass(self):
+        """The loops run from now on. No other pass comes, because nothing moves the clock of the bot."""
+        await self.connector.start_network()
+        await self.one_status_pass()
+        return self.balance_requests()
+
+    async def test_two_orders_placed_together_lead_to_one_request_without_another_pass(self):
+        asked, may_arrive = await self.start_with_one_pass(), self.hold_the_answers()
+        for _ in range(2):
+            self.start_order()
+        await self.until(lambda: len(self.answered) == 2)
+        self.assertEqual((2, asked), (len(self.connector._holds), self.balance_requests()))
+        may_arrive.set()
+        await self.until(lambda: not self.connector._holds, seconds=5)
+        self.assertEqual(asked + 1, self.balance_requests())
+
+    async def test_a_real_id_and_an_end_lead_to_a_request_without_another_pass(self):
+        asked = await self.start_with_one_pass()
+        for new_state, exchange_order_id in ((OrderState.OPEN, "E-real"), (OrderState.CANCELED, None)):
+            with self.subTest(new_state):
+                order = await self.place_with_unknown_outcome()
+                self.assertEqual(asked, self.balance_requests())
+                await self.update(order.client_order_id, new_state, exchange_order_id)
+                await self.until(lambda: not self.connector._holds, seconds=5)
+                asked += 1
+                self.assertEqual(asked, self.balance_requests())
+
+    async def test_after_a_failed_request_only_the_next_pass_asks_again(self):
+        asked = await self.start_with_one_pass()
+        self.stand_in.refuse_next(BALANCES_PATH, 500, "INTERNAL")
+        order = await self.place()
+        await self.until(lambda: not self.connector._are_balances_good, seconds=5)
+        for _ in range(3):
+            await self.update(order.client_order_id, OrderState.OPEN)
+        await asyncio.sleep(0.2)
+        self.assertEqual(asked + 1, self.balance_requests())
+        self.assertEqual([order.client_order_id], list(self.connector._holds))
+        await self.one_status_pass()
+        self.assertEqual({}, self.connector._holds)
+        self.assertEqual(asked + 2, self.balance_requests())
 
     async def test_an_order_of_unknown_outcome_does_not_make_it_ask_more_often(self):
         await self.place_with_unknown_outcome()
@@ -240,13 +344,17 @@ class TestWhenTheBalancesAreAskedFor(HoldsTestCase):
         self.assertTrue(self.connector.is_balance_settling)
         self.assertFalse(await is_settling_after_a_pass())
         order = await self.place()
-        self.patch(self.connector, "_all_trade_updates_for_order", AsyncMock(return_value=[]))
+        ask_for_fills = self.patch(self.connector, "_all_trade_updates_for_order", AsyncMock(return_value=[]))
         ask = self.patch(self.connector, "_request_order_status", AsyncMock(side_effect=ConnectionError("made up")))
         self.assertTrue(await is_settling_after_a_pass())
         ask.side_effect = None
         ask.return_value = OrderUpdate(
             client_order_id=order.client_order_id, exchange_order_id=order.exchange_order_id, trading_pair=self.PAIR,
             update_timestamp=self.now, new_state=OrderState.OPEN)
+        self.assertFalse(await is_settling_after_a_pass())
+        ask_for_fills.side_effect = ConnectionError("made up")  # everything else can be read
+        self.assertTrue(await is_settling_after_a_pass())
+        ask_for_fills.side_effect = None
         self.assertFalse(await is_settling_after_a_pass())
         # A new start has to see one complete pass again, and it asks for the balances although they are not due.
         requests = self.balance_requests()
@@ -279,35 +387,64 @@ class TestHoldsAfterARestart(HoldsTestCase):
         may_arrive.set()
         await self.until(lambda: not stopped.in_flight_orders[order_id].is_pending_create)
 
-    async def test_an_order_that_the_exchange_has_named_has_no_hold_after_a_restart(self):
+    async def test_an_order_that_the_exchange_has_named_keeps_its_hold_until_the_first_balance(self):
         order = await self.place()
-        self.assertIn("polled_hold", self.saved_orders()[order.client_order_id])
-        await self.restart()
-        self.assertIn(order.client_order_id, self.connector.in_flight_orders)
+        self.restore()
+        self.assertEqual(
+            order.exchange_order_id, self.connector.in_flight_orders[order.client_order_id].exchange_order_id)
+        hold = {order.client_order_id: ("USD", Decimal(101))}
+        self.assertEqual(hold, self.connector._holds)
+        self.stand_in.refuse_next(BALANCES_PATH, 500, "INTERNAL")
+        with self.assertRaises(PolledRefusalError):
+            await self.connector._update_balances()
+        self.assertEqual(hold, self.connector._holds)
+        await self.connector._update_balances()
+        self.assertEqual({}, self.connector._holds)
+        self.assertEqual(Decimal(900), self.available)
+
+    async def test_an_id_that_became_known_later_and_the_end_of_the_hold_are_saved(self):
+        order_id = (await self.place_with_unknown_outcome()).client_order_id
+        await self.update(order_id, OrderState.OPEN, "E-real")
+        self.restore()
+        self.assertEqual("E-real", self.connector.in_flight_orders[order_id].exchange_order_id)
+        self.assertEqual([order_id], list(self.connector._holds))
+        await self.connector._update_balances()
+        self.assertEqual({}, self.connector._holds)
+        self.restore()
+        self.assertEqual("E-real", self.connector.in_flight_orders[order_id].exchange_order_id)
         self.assertEqual({}, self.connector._holds)
 
-    async def test_a_hold_that_cannot_be_read_is_worked_out_again(self):
+    async def test_a_hold_that_cannot_be_used_is_worked_out_again(self):
         order_id = (await self.place_with_unknown_outcome()).client_order_id
         saved = self.saved_orders()[order_id]
-        for value in (None, 7, ["USD"], ["USD", None], ["USD", "no number"]):
-            with self.subTest(value=value):
-                connector = self.new_connector([self.PAIR])
-                connector.restore_tracking_states({order_id: {**saved, "polled_hold": value}})
-                self.assertEqual({order_id: ("USD", Decimal(101))}, connector._holds)
+        for value in (None, 7, ["USD"], ["USD", None], ["USD", "no number"], ["USD", "-101"], ["USD", "0"],
+                      ["USD", "NaN"], ["USD", "sNaN"], ["USD", "Infinity"], ["COIN", "101"], [None, "101"]):
+            for exchange_order_id in (UNKNOWN, "E-real"):
+                with self.subTest(value=value, exchange_order_id=exchange_order_id):
+                    connector = self.new_connector([self.PAIR])
+                    connector.restore_tracking_states({order_id: {
+                        **saved, "exchange_order_id": exchange_order_id, "polled_hold": value}})
+                    self.assertEqual({order_id: ("USD", Decimal(101))}, connector._holds)
+                    await connector._update_balances()
+                    self.assertEqual(
+                        Decimal(799 if exchange_order_id == UNKNOWN else 900), connector.get_available_balance("USD"))
         del saved["polled_hold"]
         connector = self.new_connector([self.PAIR])
         connector.restore_tracking_states({order_id: saved})
         self.assertEqual({order_id: ("USD", Decimal(101))}, connector._holds)
 
-    async def test_a_saved_order_without_a_price_holds_nothing(self):
+    async def test_a_saved_order_without_a_usable_price_holds_nothing(self):
         """It was refused before it was sent, and its end could not be saved."""
         order_id = (await self.place_with_unknown_outcome()).client_order_id
         saved = self.saved_orders()[order_id]
         del saved["polled_hold"]
-        connector = self.new_connector([self.PAIR])
-        connector.restore_tracking_states({order_id: {
-            **saved, "price": "NaN", "exchange_order_id": None, "last_state": str(OrderState.FAILED.value)}})
-        self.assertEqual({}, connector._holds)
+        for price in ("NaN", "-100", "0"):
+            for state in (OrderState.FAILED, OrderState.PENDING_CREATE):
+                with self.subTest(price=price, state=state):
+                    connector = self.new_connector([self.PAIR])
+                    connector.restore_tracking_states({order_id: {
+                        **saved, "price": price, "exchange_order_id": None, "last_state": str(state.value)}})
+                    self.assertEqual({}, connector._holds)
 
 
 class TestTheAmountStep(HoldsTestCase):
@@ -316,7 +453,7 @@ class TestTheAmountStep(HoldsTestCase):
         for step, expected in (
                 ("1", Decimal(1)), ("0.0001", Decimal("0.0001")), ("0.00000001", finest), ("0.00000003", Decimal("0.00000003")),
                 ("0.000000001", finest), ("0.000000005", finest), ("1E-18", finest), ("0.000000003", None),
-                ("0", None), ("-1", None), ("NaN", None), ("Infinity", None)):
+                ("1E-40", finest), ("8E-40", finest), ("3E-40", None), ("0", None), ("-1", None), ("NaN", None), ("Infinity", None)):
             with self.subTest(step):
                 self.assertEqual(expected, PolledExchangeBase._amount_step(Decimal(step)))
 

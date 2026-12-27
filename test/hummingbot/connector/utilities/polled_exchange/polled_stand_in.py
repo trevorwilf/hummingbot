@@ -143,9 +143,17 @@ class PolledStandIn:
     # it once more by itself: a connector sees that error only after two of these faults. It never repeats a POST.
 
     def refuse_next(self, path: str, status: int, code: str, retry_after: Optional[str] = None,
-                    is_carried_out: bool = False):
-        """The request gets an error. Its text has a key and an account, which no log line may contain."""
-        self._add_fault(path, error=(status, code), retry_after=retry_after, is_carried_out=is_carried_out)
+                    is_carried_out: bool = False, is_cut: bool = False):
+        """
+        The request gets an error. Its text has a key and an account, which no log line may contain. With is_cut only the
+        first half of it arrives.
+        """
+        self._add_fault(
+            path, error=(status, code), retry_after=retry_after, is_carried_out=is_carried_out, is_cut=is_cut)
+
+    def redirect_next(self, path: str, status: int):
+        """The request is not carried out. The answer wants it to be sent once more, to the same address."""
+        self._add_fault(path, redirect=status)
 
     def lose_next_answer(self, path: str, is_closed: bool = False, has_headers: bool = False):
         """
@@ -274,6 +282,8 @@ class PolledStandIn:
         handler.send_response(status)
         if fault.get("retry_after"):
             handler.send_header("Retry-After", fault["retry_after"])
+        if "redirect" in fault:
+            handler.send_header("Location", handler.path)
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", str(len(data)))
         handler.end_headers()
@@ -284,6 +294,8 @@ class PolledStandIn:
         handler.wfile.write(data)
 
     def _answer(self, request: StandInRequest, fault: Dict[str, Any]) -> Tuple[int, Any]:
+        if "redirect" in fault:
+            return fault["redirect"], {}
         # First of all, so that a test gets the error it asked for, and not the one for a bad signature.
         if "error" in fault and not fault["is_carried_out"]:
             return self.dialect.refusal(*fault["error"])

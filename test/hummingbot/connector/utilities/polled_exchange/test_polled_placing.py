@@ -1,6 +1,10 @@
 """How an order is placed: what is checked and saved before, that it is sent only once, and what each answer means."""
 
 import asyncio
+import json
+import math
+from contextlib import asynccontextmanager
+from dataclasses import replace
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import PlacingTestCase
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
@@ -45,18 +49,22 @@ class TestBeforeTheRequest(PlacingTestCase):
         self.assertNotIn(order.client_order_id, self.connector._placing_in_progress)
 
     async def test_an_order_is_saved_with_its_hold_before_it_is_sent(self):
-        send_order, seen = self.connector._send_order, []
+        send_order, seen, in_progress = self.connector._send_order, [], []
 
         async def send(order):
+            # No assertion in here: the connector takes every error that comes out of here for an unknown outcome.
             seen.append((len(self.sent_orders()), self.saved_orders()[order.client_order_id]))
-            self.assertEqual({order.client_order_id}, self.connector._placing_in_progress)
+            in_progress.append(set(self.connector._placing_in_progress))
             exchange_order_id = await send_order(order)
-            self.assertEqual({order.client_order_id}, self.connector._placing_in_progress)
+            in_progress.append(set(self.connector._placing_in_progress))
             return exchange_order_id
 
         self.patch(self.connector, "_send_order", send)
         order = await self.place(TradeType.BUY, "2", "100")
         self.assertEqual(OrderState.OPEN, order.current_state)
+        self.assertEqual(self.stand_in.orders[order.client_order_id].exchange_order_id, order.exchange_order_id)
+        self.assertEqual(1, len(self.sent_orders()))
+        self.assertEqual([{order.client_order_id}] * 2, in_progress)
         [(sent, saved)] = seen
         self.assertEqual(0, sent)
         self.assertEqual((str(OrderState.PENDING_CREATE.value), None), (saved["last_state"], saved["exchange_order_id"]))
@@ -125,6 +133,55 @@ class TestBeforeTheRequest(PlacingTestCase):
         await self.assert_not_sent("There is no good price")
         await self.connector._update_quotes([self.PAIR])
         self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
+
+    async def test_a_price_that_becomes_too_old_during_the_wait_for_the_rate_limit_stops_the_order(self):
+        waiting, may_go_on = [], asyncio.Event()
+
+        @asynccontextmanager
+        async def wait_for_capacity(limit_id):
+            waiting.append(limit_id)
+            await may_go_on.wait()
+            yield
+
+        with patch.object(self.connector._throttler, "execute_task", wait_for_capacity):
+            in_time = self.start_order()
+            too_late = self.start_order(amount="20", price="5", trading_pair=self.OTHER_PAIR)
+            await self.until(lambda: len(waiting) == 2)
+            self.assertEqual({in_time, too_late}, set(self.saved_orders()))
+            quotes = self.connector._last_quotes
+            quotes[self.OTHER_PAIR] = replace(quotes[self.OTHER_PAIR], asked_at=-math.inf)
+            may_go_on.set()
+            self.assertEqual(OrderState.OPEN, (await self.outcome_of(in_time)).current_state)
+            self.assertEqual(OrderState.FAILED, (await self.outcome_of(too_late)).current_state)
+        self.assertEqual([PLACE_PATH] * 2, waiting)
+        self.assertEqual([in_time], [body["client_order_id"] for body in self.sent_orders()])
+        [failure] = self.failed.event_log
+        self.assertEqual((too_late, "OrderNotSentError"), (failure.order_id, failure.error_type))
+        self.assertIn("There is no good price", failure.error_message)
+        self.assertEqual({in_time}, set(self.saved_orders()))
+
+    async def test_an_order_that_was_refused_here_is_not_saved_with_the_next_one(self):
+        """It is still tracked when the next one is saved, because its end is reported a moment later."""
+        send_order, seen = self.connector._send_order, []
+
+        async def send(order):
+            seen.append((set(self.connector.in_flight_orders), set(self.saved_orders())))
+            return await send_order(order)
+
+        self.patch(self.connector, "_send_order", send)
+        for name, trade_type, amount, price in (
+                ("before it is tracked", TradeType.BUY, "1", "-1"), ("by _place_order", TradeType.SELL, "9", "100")):
+            with self.subTest(name):
+                seen.clear()
+                refused, placed = self.start_order(trade_type, amount, price), self.start_order(amount="0.1")
+                self.assertEqual(OrderState.FAILED, (await self.outcome_of(refused)).current_state)
+                self.assertEqual(OrderState.OPEN, (await self.outcome_of(placed)).current_state)
+                [(tracked, saved)] = seen
+                self.assertLessEqual({refused, placed}, tracked)
+                self.assertIn(placed, saved)
+                self.assertNotIn(refused, saved)
+                self.assertNotIn(refused, self.saved_orders())
+                self.assertEqual(set(), self.connector._refused_orders)
 
     async def test_only_the_order_types_of_the_exchange_are_sent(self):
         for order_type in (OrderType.MARKET, OrderType.LIMIT_MAKER):
@@ -225,6 +282,21 @@ class TestTheOutcome(PlacingTestCase):
         self.patch(PlainDialect, "PLACE_REFUSALS", ((503, "BUSY"),))
         self.stand_in.refuse_next(PLACE_PATH, 503, "BUSY", is_carried_out=True)
         self.assert_unknown(await self.place())
+
+    async def test_a_refusal_that_was_cut_is_unknown_even_if_its_code_is_still_there(self):
+        for status, code in PlainDialect.PLACE_REFUSALS:
+            with self.subTest(code):
+                text = json.dumps(self.stand_in.dialect.refusal(status, code)[1])
+                self.assertIn(f'"code": "{code}"', text[:len(text) // 2])
+                self.stand_in.refuse_next(PLACE_PATH, status, code, is_carried_out=True, is_cut=True)
+                self.assert_unknown(await self.place(amount="0.1"))
+
+    async def test_a_redirect_is_unknown_and_does_not_send_the_order_once_more(self):
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status):
+                self.stand_in.redirect_next(PLACE_PATH, status)
+                self.assert_unknown(await self.place(amount="0.1"), is_on_exchange=False)
+        self.assertEqual(["POST"] * 5, [request.method for request in self.stand_in.requests_for(PLACE_PATH)])
 
     async def test_an_id_that_the_exchange_has_already_is_unknown(self):
         """The order that is there can be this one."""
@@ -371,6 +443,18 @@ class TestTheOrderTracker(PlacingTestCase):
                 await self.update(order.client_order_id, OrderState.OPEN, UNKNOWN)
                 await self.update(order.client_order_id, OrderState.OPEN, "E-other")
                 self.assertEqual(("E-real", new_state), (order.exchange_order_id, order.current_state))
+
+    async def test_an_order_that_has_ended_stays_as_it_ended_and_only_gets_its_id(self):
+        for end in (OrderState.CANCELED, OrderState.FILLED, OrderState.FAILED):
+            with self.subTest(end):
+                order = await self.place_with_unknown_outcome()
+                await self.update(order.client_order_id, end)
+                self.assertEqual((end, UNKNOWN), (order.current_state, order.exchange_order_id))
+                for later in (OrderState.PARTIALLY_FILLED, OrderState.OPEN, OrderState.CANCELED, OrderState.FILLED,
+                              OrderState.FAILED):
+                    await self.update(order.client_order_id, later, "E-real")
+                    self.assertEqual((end, "E-real"), (order.current_state, order.exchange_order_id))
+                self.assertNotIn(order.client_order_id, self.connector.in_flight_orders)
 
     async def test_no_order_is_found_by_the_text_for_an_unknown_id(self):
         order = await self.place_with_unknown_outcome()
