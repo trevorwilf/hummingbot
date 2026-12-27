@@ -10,6 +10,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAuthError,
     PolledRefusalError,
 )
+from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_message import OrderBookMessage, OrderBookMessageType
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 
@@ -19,6 +20,12 @@ if TYPE_CHECKING:
 
 def _is_positive(value: Any) -> bool:
     return isinstance(value, Decimal) and value.is_finite() and value > 0
+
+
+def empty_order_book(order_book: OrderBook):
+    """No price at all. An empty snapshot alone would leave the last trade price."""
+    order_book.apply_snapshot([], [], order_book.snapshot_uid)
+    order_book.last_trade_price = float("nan")
 
 
 @dataclass
@@ -69,9 +76,13 @@ class PolledQuote:
     age_when_asked: float  # by the time that the exchange gave
     update_id: int
 
+    def age_at(self, moment: float) -> float:
+        """The moment is one of time.monotonic()."""
+        return moment - self.asked_at + self.age_when_asked
+
     @property
     def age(self) -> float:
-        return time.monotonic() - self.asked_at + self.age_when_asked
+        return self.age_at(time.monotonic())
 
     @property
     def is_old(self) -> bool:
@@ -81,34 +92,41 @@ class PolledQuote:
 class PolledOrderBookDataSource(OrderBookTrackerDataSource):
     """Fills the order books by asking for the prices again and again. It opens no other connection."""
 
+    # How often it is checked whether a price has become too old, also while an answer is awaited.
+    AGE_CHECK_INTERVAL = 0.5
+
     def __init__(self, trading_pairs: List[str], connector: "PolledExchangeBase"):
         super().__init__(trading_pairs)
         self._connector = connector
         self._is_failing = False
-        self._pairs_without_price: Set[str] = set()
+        self._pairs_without_price: Set[str] = set()  # by the last snapshot of each
+        self._output: Optional[asyncio.Queue] = None
 
     async def get_last_traded_prices(self, trading_pairs: List[str], domain: Optional[str] = None) -> Dict[str, float]:
         """
         The order book tracker asks again at once for each pair that is missing here. So each pair gets a row, and
         nothing is requested.
         """
-        prices = {}
-        for trading_pair in trading_pairs:
-            quote = self._connector._last_good_quote(trading_pair)
-            last_price = None if quote is None or quote.is_old else quote.book.last_price
-            prices[trading_pair] = float("nan") if last_price is None else float(last_price)
-        return prices
+        return {trading_pair: self._last_price(trading_pair) for trading_pair in trading_pairs}
 
     async def listen_for_order_book_snapshots(self, ev_loop: asyncio.AbstractEventLoop, output: asyncio.Queue):
-        while True:
-            started_at = time.monotonic()
-            trading_pairs = list(self._trading_pairs)
-            if trading_pairs:
-                await self._ask_for_quotes(trading_pairs)
-            for trading_pair in trading_pairs:
-                output.put_nowait(self._snapshot_message(trading_pair))
-            passed = time.monotonic() - started_at
-            await self._sleep(max(0.0, self._connector.QUOTE_POLL_INTERVAL - passed))
+        # The tracker keeps its queue over a stop. What still waits there has the prices from before.
+        while not output.empty():
+            output.get_nowait()
+        self._output = output
+        age_check = asyncio.ensure_future(self._empty_old_books())
+        try:
+            while True:
+                started_at = time.monotonic()
+                trading_pairs = list(self._trading_pairs)
+                if trading_pairs:
+                    await self._ask_for_quotes(trading_pairs)
+                for trading_pair in trading_pairs:
+                    self._put_snapshot(trading_pair)
+                passed = time.monotonic() - started_at
+                await self._sleep(max(0.0, self._connector.QUOTE_POLL_INTERVAL - passed))
+        finally:
+            age_check.cancel()
 
     async def listen_for_subscriptions(self):
         await asyncio.Event().wait()
@@ -135,7 +153,41 @@ class PolledOrderBookDataSource(OrderBookTrackerDataSource):
         quote = self._connector._last_good_quote(trading_pair)
         if quote is None or quote.is_old:
             await self._ask_for_quotes([trading_pair])
-        return self._snapshot_message(trading_pair)
+        message = self._snapshot_message(trading_pair)
+        if self._output is not None:
+            # The tracker reads its queue only when each pair has its first book. An older snapshot that waits there would
+            # then replace this one, so this one has to come after it.
+            self._output.put_nowait(message)
+        return message
+
+    def _last_price(self, trading_pair: str) -> float:
+        quote = self._connector._last_good_quote(trading_pair)
+        last_price = None if quote is None or quote.is_old else quote.book.last_price
+        return float("nan") if last_price is None else float(last_price)
+
+    def _put_snapshot(self, trading_pair: str):
+        """
+        The tracker applies a snapshot later, and before each pair has its first book not at all. It also leaves the last
+        trade price as it is. So this is set right here, and a price that is too old goes at once.
+        """
+        message = self._snapshot_message(trading_pair)
+        self._output.put_nowait(message)
+        order_book = self._connector.order_books.get(trading_pair)
+        if order_book is None:
+            return
+        if message.content["bids"]:
+            order_book.last_trade_price = self._last_price(trading_pair)
+        else:
+            empty_order_book(order_book)
+
+    async def _empty_old_books(self):
+        """A price can become too old while the next answer is awaited. So this does not wait for it."""
+        while True:
+            await self._sleep(self.AGE_CHECK_INTERVAL)
+            for trading_pair in list(self._trading_pairs):
+                quote = self._connector._last_good_quote(trading_pair)
+                if quote is not None and quote.is_old and trading_pair not in self._pairs_without_price:
+                    self._put_snapshot(trading_pair)
 
     async def _ask_for_quotes(self, trading_pairs: List[str]):
         try:

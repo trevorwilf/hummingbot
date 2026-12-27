@@ -4,8 +4,10 @@ import asyncio
 import json
 import time
 from decimal import Decimal
+from test.hummingbot.connector.utilities.polled_exchange import plain_polled_exchange
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import PlainExchangeTestCase
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
+from types import SimpleNamespace
 
 import aiohttp
 
@@ -58,8 +60,19 @@ class TestSignatures(StandInTestCase):
         self.assertFalse(is_signed(request._replace(method="GET")))
 
     async def test_a_signature_from_another_time_is_refused(self):
-        self.stand_in.dialect.MAX_CLOCK_DIFFERENCE = -1
-        self.assertEqual(401, (await self.place("A"))[0])
+        dialect = self.stand_in.dialect
+        self.assertEqual(30, dialect.MAX_CLOCK_DIFFERENCE)
+        for difference, status in ((-60, 401), (60, 401), (-10, 200), (10, 200)):
+            with self.subTest(difference):
+                # Only the signer has this clock. The one of the stand-in is right.
+                self.patch(plain_polled_exchange, "time", SimpleNamespace(
+                    time=lambda: time.time() + difference, monotonic=time.monotonic))
+                self.assertEqual(status, (await self.place(f"A{difference}"))[0])
+                self.assertEqual(status == 200, f"A{difference}" in self.stand_in.orders)
+                # Nothing but the time was wrong with it.
+                dialect.MAX_CLOCK_DIFFERENCE = 120
+                self.assertTrue(dialect.is_signed(self.stand_in.requests[-1]))
+                dialect.MAX_CLOCK_DIFFERENCE = 30
 
 
 class TestEvidence(StandInTestCase):

@@ -44,6 +44,43 @@ class TestStartAndStop(PlainExchangeTestCase):
         self.stand_in.refuse_next(PlainDialect.BALANCES_PATH, 500, "INTERNAL")
         await self.one_status_pass()
         self.assertTrue(self.connector.status_dict["user_stream_initialized"])
+        await self.until(lambda: self.connector.ready)
+
+    async def test_it_is_not_ready_while_the_exchange_refuses_the_key(self):
+        await self.start_until_ready()
+        secret = self.stand_in.dialect.secret
+        self.stand_in.dialect.secret = "FAKE-SECRET-another-one"
+        await self.one_status_pass()
+        self.assertFalse(self.connector.ready)
+        self.assertEqual(
+            ["account_balance"], [name for name, is_ready in self.connector.status_dict.items() if not is_ready])
+        self.assertEqual(Decimal(1000), self.connector.get_balance("USD"))
+        # Another error says nothing about the key.
+        self.stand_in.refuse_next(PlainDialect.BALANCES_PATH, 500, "INTERNAL")
+        await self.one_status_pass()
+        self.assertFalse(self.connector.ready)
+        self.stand_in.dialect.secret = secret
+        await self.one_status_pass()
+        self.assertTrue(self.connector.ready)
+
+    async def test_an_amount_that_is_no_number_is_no_balance(self):
+        for total, available in (("Infinity", 1), (1, "Infinity"), ("NaN", 1), (1, "NaN")):
+            with self.subTest(total=total, available=available):
+                self.stand_in.set_balance("COIN", total, available)
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.connector._update_balances()
+                self.assertFalse(self.connector.status_dict["user_stream_initialized"])
+                self.assertEqual({}, self.connector.get_all_balances())
+        self.stand_in.set_balance("COIN", 3, 2)
+        await self.connector._update_balances()
+        self.assertTrue(self.connector.status_dict["user_stream_initialized"])
+        # Nothing of a wrong answer is taken, neither the good amounts nor one of the two maps.
+        self.stand_in.set_balance("USD", 1, 1)
+        self.stand_in.set_balance("COIN", 5, "Infinity")
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.connector._update_balances()
+        self.assertEqual({"USD": Decimal(1000), "COIN": Decimal(3)}, self.connector.get_all_balances())
+        self.assertEqual({"USD": Decimal(900), "COIN": Decimal(2)}, self.connector.available_balances)
 
     async def test_the_balances_are_the_ones_of_the_last_answer(self):
         await self.connector._update_balances()
@@ -58,7 +95,11 @@ class TestStartAndStop(PlainExchangeTestCase):
     async def test_without_trading_it_is_ready_without_asking_for_the_account(self):
         self.connector = self.new_connector([self.PAIR], trading_required=False)
         await self.connector.start_network()
+        self.assertFalse(self.connector.status_dict["trading_rule_initialized"])
         await self.until(lambda: self.connector.ready)
+        # Each price is rounded to the price step of its pair, so it cannot be read without the trading rules.
+        self.assertEqual(Decimal(101), self.connector.get_price(self.PAIR, True))
+        self.assertEqual(Decimal("100.5"), self.connector.get_mid_price(self.PAIR))
         self.assertEqual([], self.stand_in.requests_for(PlainDialect.BALANCES_PATH))
 
     async def test_the_network_check_asks_the_exchange(self):
@@ -78,6 +119,33 @@ class TestStartAndStop(PlainExchangeTestCase):
         asked = len(self.stand_in.requests)
         await asyncio.sleep(0.3)
         self.assertEqual(asked, len(self.stand_in.requests))
+
+    async def test_stopping_leaves_no_task_of_a_pair_that_is_being_added(self):
+        self.patch(CONSTANTS, "QUOTE_REQUEST_TIMEOUT", 0.5)
+        self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 60)
+        self.connector = self.new_connector([self.PAIR])
+        before = asyncio.all_tasks()
+        await self.start_until_ready()
+        self.stand_in.drop_next_request(PlainDialect.QUOTES_PATH)
+        adding = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        await self.until(lambda: not self.stand_in._faults)
+        self.assertEqual({"pairs": self.OTHER_PAIR}, self.stand_in.requests[-1].parameters)
+        await self.connector.stop_network()
+        self.assertFalse(await adding)
+        await asyncio.sleep(0.7)  # by now the request has timed out
+        self.assertEqual(set(), asyncio.all_tasks() - before)
+        self.assertNotIn(self.OTHER_PAIR, self.connector.order_books)
+        # The next start has it from the beginning.
+        await self.start_until_ready()
+        self.assertEqual(Decimal(6), self.connector.get_price(self.OTHER_PAIR, True))
+
+    async def test_a_pair_can_be_added_before_the_network_starts(self):
+        self.connector = self.new_connector([self.PAIR])
+        adding = asyncio.ensure_future(self.connector.add_trading_pair(self.OTHER_PAIR))
+        await asyncio.sleep(0.05)
+        await self.start_until_ready()  # it begins with a stop, which must not end the wait
+        self.assertTrue(await adding)
+        self.assertEqual(Decimal(6), self.connector.get_price(self.OTHER_PAIR, True))
 
     async def test_it_can_start_again_after_a_stop(self):
         await self.start_until_ready()
@@ -124,6 +192,20 @@ class TestPolling(PlainExchangeTestCase):
             self.connector.tick(self.now + 1)
             await asyncio.sleep(0.05)
             self.assertEqual(passes, ask.await_count)
+
+    async def test_a_balance_request_that_never_answers_does_not_stop_the_order_polls(self):
+        self.patch(PlainPolledExchange, "ORDER_POLL_INTERVAL", 1.0)
+        ask = self.patch(self.connector, "_update_order_status", AsyncMock())
+        await self.connector.start_network()
+        self.stand_in.drop_next_request(PlainDialect.BALANCES_PATH)
+        # The clock of the bot runs with the real one here: it does not wait for the end of a pass.
+        for polls in (1, 2, 3):
+            self.now += self.connector.ORDER_POLL_INTERVAL
+            self.connector.tick(self.now)
+            await asyncio.sleep(self.connector.ORDER_POLL_INTERVAL)
+            self.assertEqual(polls, ask.await_count)
+        self.assertEqual(3, len(self.stand_in.requests_for(PlainDialect.BALANCES_PATH)))
+        self.assertEqual(Decimal(1000), self.connector.get_balance("USD"))
 
     async def test_nobody_is_asked_for_the_time(self):
         await self.connector._update_time_synchronizer()

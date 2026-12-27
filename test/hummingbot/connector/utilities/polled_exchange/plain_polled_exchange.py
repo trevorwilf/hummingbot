@@ -22,6 +22,7 @@ from bidict import bidict
 from hummingbot.connector.constants import s_decimal_NaN
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
+from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAuthError, PolledRefusalError
 from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
     PolledBook,
@@ -188,7 +189,12 @@ class PlainPolledExchange(PolledExchangeBase):
             ) for row in answer["quotes"]}
 
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
-        answer = await self._api_get(path_url=PlainDialect.BALANCES_PATH, is_auth_required=True)
+        try:
+            answer = await self._api_get(path_url=PlainDialect.BALANCES_PATH, is_auth_required=True)
+        except PolledRefusalError as error:
+            if error.status == PlainDialect.BAD_SIGNATURE[0]:
+                raise PolledAuthError("The exchange refused the key or the signature.") from None
+            raise
         return {row["token"]: (Decimal(row["total"]), Decimal(row["available"])) for row in answer["balances"]}
 
     # The base class of this phase has the lifecycle only. No test of it places, looks up or cancels an order.

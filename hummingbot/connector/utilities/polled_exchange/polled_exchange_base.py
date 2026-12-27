@@ -4,15 +4,23 @@ import time
 import uuid
 from abc import abstractmethod
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import aiohttp
 
 from hummingbot.connector.constants import s_decimal_NaN
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
-from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
-from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledBook, PolledQuote
+from hummingbot.connector.utilities.polled_exchange.polled_errors import (
+    PolledAnswerIncompleteError,
+    PolledAuthError,
+    PolledRefusalError,
+)
+from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
+    PolledBook,
+    PolledQuote,
+    empty_order_book,
+)
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.utils.async_utils import safe_ensure_future
 
@@ -34,6 +42,8 @@ class PolledExchangeBase(ExchangePyBase):
                  rate_limits_share_pct: Decimal = Decimal("100")):
         self._last_quotes: Dict[str, PolledQuote] = {}
         self._has_read_balances = False
+        self._is_account_refused = False
+        self._pairs_being_added: Set[asyncio.Task] = set()
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     # === What each exchange fills in ===
@@ -51,8 +61,50 @@ class PolledExchangeBase(ExchangePyBase):
 
     @abstractmethod
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
-        """Asks the exchange for the total and the available amount of each token."""
+        """
+        Asks the exchange for the total and the available amount of each token. Raises PolledAuthError if the exchange
+        refuses the signature, the key or the token: the connector is not ready then until the account can be read again.
+        """
         raise NotImplementedError
+
+    # === Start and stop ===
+
+    @property
+    def status_dict(self) -> Dict[str, bool]:
+        status = super().status_dict
+        status["account_balance"] = status["account_balance"] and not self._is_account_refused
+        # Also without trading: get_price rounds to the price step of the pair, and fails without the rules.
+        status["trading_rule_initialized"] = len(self._trading_rules) > 0
+        return status
+
+    async def start_network(self):
+        await super().start_network()
+        if not self.is_trading_required:
+            self._trading_rules_polling_task = safe_ensure_future(self._trading_rules_polling_loop())
+
+    async def stop_network(self):
+        for adding in self._pairs_being_added:
+            adding.cancel()
+        await super().stop_network()
+        # From now on nothing looks at the age of the prices.
+        for order_book in self.order_books.values():
+            empty_order_book(order_book)
+
+    async def add_trading_pair(self, trading_pair: str) -> bool:
+        """
+        False too if the network stops while the first prices are awaited. The tracker would otherwise start a task for the
+        pair after the stop, which nothing ends. After the next start the pair gets its book together with the others.
+        """
+        if trading_pair not in self.order_books:
+            await self.order_book_tracker.wait_ready()
+        adding = asyncio.ensure_future(super().add_trading_pair(trading_pair))
+        self._pairs_being_added.add(adding)
+        try:
+            await asyncio.wait({adding})
+        finally:
+            adding.cancel()  # does something only if this call itself is cancelled
+            self._pairs_being_added.discard(adding)
+        return not adding.cancelled() and adding.result()
 
     # === No stream, no time of the exchange ===
 
@@ -131,10 +183,20 @@ class PolledExchangeBase(ExchangePyBase):
             book = books.get(trading_pair)
             if book is None or not book.is_good:
                 continue
-            age = 0.0 if book.exchange_time is None else max(0.0, clock - book.exchange_time)
-            quote = PolledQuote(book=book, asked_at=asked_at, age_when_asked=age, update_id=int(clock * 1e3))
             last_quote = self._last_quotes.get(trading_pair)
-            if not quote.is_old and (last_quote is None or asked_at >= last_quote.asked_at):
+            if last_quote is not None and asked_at < last_quote.asked_at:
+                continue
+            age = 0.0 if book.exchange_time is None else max(0.0, clock - book.exchange_time)
+            last_time = None if last_quote is None else last_quote.book.exchange_time
+            if book.exchange_time is not None and last_time is not None:
+                # A quote that is too old itself does not count here: one wrong time would keep all later prices away.
+                if book.exchange_time < last_time and not last_quote.is_old:
+                    continue
+                if book.exchange_time == last_time:
+                    # The same prices once more. A clock that was set back does not make them younger.
+                    age = max(age, last_quote.age_at(asked_at))
+            quote = PolledQuote(book=book, asked_at=asked_at, age_when_asked=age, update_id=int(clock * 1e3))
+            if not quote.is_old:
                 self._last_quotes[trading_pair] = quote
 
     async def _get_last_traded_price(self, trading_pair: str) -> float:
@@ -149,10 +211,20 @@ class PolledExchangeBase(ExchangePyBase):
     # === Requests ===
 
     async def _update_balances(self):
-        balances = await self._request_balances()
+        try:
+            # The loop that asks for the orders waits for this too. So it has to be over before the next poll is due.
+            balances = await asyncio.wait_for(self._request_balances(), timeout=self.ORDER_POLL_INTERVAL / 2)
+        except PolledAuthError:
+            self._is_account_refused = True
+            raise
+        except asyncio.TimeoutError as error:
+            raise self._without_details(error) from None
+        if not all(isinstance(amount, Decimal) and amount.is_finite() for row in balances.values() for amount in row):
+            raise PolledAnswerIncompleteError("An amount in the answer about the balances is not a number.")
         self._account_balances = {token: total for token, (total, _) in balances.items()}
         self._account_available_balances = {token: available for token, (_, available) in balances.items()}
         self._has_read_balances = True
+        self._is_account_refused = False
 
     async def _api_request(self, path_url: str, *args, **kwargs) -> Dict[str, Any]:
         """
