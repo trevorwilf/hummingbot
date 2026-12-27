@@ -126,16 +126,24 @@ class ErrorAnswers(RESTPostProcessorBase):
         In the field, or only in the text: a client_error has no field, and an error about several fields together is one of
         non_field_errors. The text is looked at here and goes nowhere.
         """
-        said = f"{item.get('attr') or ''} {item['detail']}"
+        said = f"{item['attr'] or ''} {item['detail']}"
         return re.search(r"client[\W_]*order[\W_]*id", said, re.IGNORECASE) is not None
 
     @staticmethod
     def _is_documented_item(code: str, item: Any) -> bool:
-        """A validation_error has to name its field. Otherwise nobody could tell whether it is about the client order id."""
-        if not isinstance(item, dict) or not isinstance(item.get("detail"), str):
+        """
+        Both fields have to be there. The detail is a text. The attr of a validation_error names a field or is
+        non_field_errors, and that of each other type is null. An empty text says nothing: nobody could tell then whether the
+        error is about the client order id.
+        """
+        if not isinstance(item, dict) or not {"detail", "attr"} <= set(item):
             return False
-        attr = item.get("attr")
-        return isinstance(attr, str) or (attr is None and code != "validation_error")
+        detail, attr = item["detail"], item["attr"]
+        if not isinstance(detail, str) or not detail.strip():
+            return False
+        if code == "validation_error":
+            return isinstance(attr, str) and bool(attr.strip())
+        return attr is None
 
 
 def public_rest_url(path_url: str, domain: Optional[str] = None) -> str:

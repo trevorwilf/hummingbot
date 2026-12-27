@@ -371,15 +371,23 @@ class RobinhoodTestCase(IsolatedAsyncioWrapperTestCase):
         self.stand_in.start()
         self.addCleanup(self.stand_in.stop)
         self.patch(CONSTANTS, "REST_URL", self.stand_in.base_url)
-        # Another test can have left its session behind, which belongs to an event loop that no longer runs.
-        self.patch(ConnectionsFactory, "_instance", None)
-        self.patch(web_utils.RobinhoodConnectionsFactory, "_instance", None)
+        self.forget_connections()
         self.throttler = AsyncThrottler(CONSTANTS.RATE_LIMITS)
         self.auth = RobinhoodAuth(self.dialect.key, self.dialect.private_key)
-        self.factory = web_utils.build_api_factory(self.throttler, self.auth)
-        self.addAsyncCleanup(self.factory.close)
+        # The one of the other connectors comes first, as in a bot that has started another connector before.
         self.plain_factory = WebAssistantsFactory(throttler=self.throttler, auth=self.auth)
         self.addAsyncCleanup(self.plain_factory.close)
+        self.factory = web_utils.build_api_factory(self.throttler, self.auth)
+        self.addAsyncCleanup(self.factory.close)
+
+    def forget_connections(self):
+        """
+        Another test can have left its session behind, which belongs to an event loop that no longer runs. Only a class that
+        has the attribute itself gets it anew: to give it to the one of Robinhood here would hide that it is missing there.
+        """
+        for connections in (ConnectionsFactory, web_utils.RobinhoodConnectionsFactory):
+            if "_instance" in vars(connections):
+                self.patch(connections, "_instance", None)
 
     def patch(self, target, attribute: str, *args, **kwargs):
         patcher = patch.object(target, attribute, *args, **kwargs)

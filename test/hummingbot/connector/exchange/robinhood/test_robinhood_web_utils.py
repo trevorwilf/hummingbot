@@ -26,6 +26,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledRefusalError,
 )
 from hummingbot.core.api_throttler import async_request_context_base, async_throttler
+from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.logger.logger import HummingbotLogger
 
@@ -163,6 +164,19 @@ class TestTheFactory(RobinhoodTestCase):
         self.assertIs(self.factory._connections_factory, connections)
         self.assertNotIsInstance(
             await self.plain_factory._connections_factory.get_rest_connection(), web_utils.RobinhoodConnection)
+
+    async def test_it_does_not_matter_which_connector_of_the_bot_came_first(self):
+        """The class for all connectors keeps its only instance in an attribute that the one of Robinhood could inherit."""
+        for order in (
+            (ConnectionsFactory, web_utils.RobinhoodConnectionsFactory),
+            (web_utils.RobinhoodConnectionsFactory, ConnectionsFactory),
+        ):
+            with self.subTest([connections.__name__ for connections in order]):
+                self.forget_connections()
+                made = [connections() for connections in order]
+                self.assertEqual(list(order), [type(connections) for connections in made])
+                for connections, instance in zip(order, made):  # each still has one instance only
+                    self.assertIs(instance, connections())
 
 
 class TestRedirects(RobinhoodTestCase):
@@ -304,6 +318,30 @@ class TestErrorAnswers(RobinhoodTestCase):
         error = await self.refusal_for(400, {"type": "validation_error", "errors": [good]})
         self.assertEqual("validation_error", error.code)
 
+    async def test_the_fields_of_an_error_have_to_fit_its_type(self):
+        """Only a validation_error names a field. For the other types attr is there and null."""
+        named, not_named = {"detail": "FAKE-DETAIL", "attr": "symbol"}, {"detail": "FAKE-DETAIL", "attr": None}
+        no_field = {"detail": "FAKE-DETAIL", "attr": "non_field_errors"}
+        never = (
+            {"detail": "FAKE-DETAIL"}, {"attr": None}, {"attr": "symbol"}, {"detail": "FAKE-DETAIL", "attr": ""},
+            {"detail": "FAKE-DETAIL", "attr": " "}, {"detail": "FAKE-DETAIL", "attr": 0}, {"detail": "FAKE-DETAIL", "attr": False},
+            {"detail": "FAKE-DETAIL", "attr": []}, {"detail": "", "attr": None}, {"detail": " ", "attr": "symbol"},
+        )
+        for status, code, good, bad in (
+            (400, "validation_error", (named, no_field), (not_named, *never)),
+            (400, "client_error", (not_named,), (named, no_field, *never)),
+            (422, "client_error", (not_named,), (named, no_field, *never)),
+            (503, "server_error", (not_named,), (named, no_field, *never)),
+        ):
+            for errors, is_documented in (
+                *(([item], True) for item in good), *(([item], False) for item in bad),
+                *(([good[0], item], False) for item in bad),  # one wrong item is enough
+            ):
+                with self.subTest(status=status, code=code, errors=errors):
+                    error = await self.refusal_for(status, {"type": code, "errors": errors})
+                    self.assertIs(PolledRefusalError, type(error))
+                    self.assertEqual((status, code if is_documented else ""), (error.status, error.code))
+
     async def test_a_type_belongs_to_its_documented_statuses_only(self):
         for status, code, is_documented in (
             (400, "validation_error", True), (401, "validation_error", False), (422, "validation_error", False),
@@ -311,8 +349,8 @@ class TestErrorAnswers(RobinhoodTestCase):
             (500, "client_error", False), (400, "server_error", False), (403, "server_error", False), (503, "server_error", True),
         ):
             with self.subTest(status=status, code=code):
-                answer = {"type": code, "errors": [{"detail": "FAKE-DETAIL", "attr": "symbol"}]}
-                error = await self.refusal_for(status, answer)
+                attr = "symbol" if code == "validation_error" else None
+                error = await self.refusal_for(status, {"type": code, "errors": [{"detail": "FAKE-DETAIL", "attr": attr}]})
                 self.assertEqual((status, code if is_documented else ""), (error.status, error.code))
 
     async def test_a_client_order_id_that_is_taken_is_told_from_an_order_that_is_refused(self):
@@ -330,10 +368,15 @@ class TestErrorAnswers(RobinhoodTestCase):
         self.assertIs(PolledRefusalError, type(error))
         self.assertEqual((400, "validation_error"), (error.status, error.code))
 
-    async def test_the_client_order_id_is_seen_among_other_fields_and_in_each_type(self):
-        for status, code in ((400, "validation_error"), (400, "client_error"), (409, "client_error"), (500, "server_error")):
+    async def test_the_client_order_id_is_seen_among_other_errors_and_in_each_type(self):
+        for status, code, *errors in (
+            (400, "validation_error", ("FAKE-DETAIL", "symbol"), ("FAKE-DETAIL", "client_order_id")),
+            (400, "client_error", ("FAKE-DETAIL", None), ("FAKE-DETAIL client_order_id", None)),
+            (409, "client_error", ("FAKE-DETAIL", None), ("FAKE-DETAIL client_order_id", None)),
+            (500, "server_error", ("FAKE-DETAIL", None), ("FAKE-DETAIL client_order_id", None)),
+        ):
             with self.subTest(status=status, code=code):
-                errors = [{"detail": "FAKE-DETAIL", "attr": attr} for attr in ("symbol", "client_order_id")]
+                errors = [{"detail": detail, "attr": attr} for detail, attr in errors]
                 error = await self.refusal_for(status, {"type": code, "errors": errors})
                 self.assertIs(web_utils.RobinhoodClientOrderIdError, type(error))
                 self.assertEqual((status, code), (error.status, error.code))
