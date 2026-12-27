@@ -207,7 +207,8 @@ class PolledExchangeBase(ExchangePyBase):
         self._waiting_to_be_sent: Set[str] = set()  # those of them whose request has not left yet
         # The client order ids that the exchange does not have for certain, until the tracker has reported their failure.
         self._refused_orders: Set[str] = set()
-        self._holds: Dict[str, Tuple[str, Decimal]] = {}  # by client order id: the token, and how much of it
+        # By client order id: the token, and how much of it, as it was saved. See _holds_of_today.
+        self._holds: Dict[str, Tuple[str, Decimal]] = {}
         self._available_on_exchange: Dict[str, Decimal] = {}  # as the exchange said it last, without the holds
         self._balances_asked_at = -math.inf  # of time.monotonic()
         self._balance_lock = asyncio.Lock()  # one request for the balances at a time, see _update_balances
@@ -489,8 +490,8 @@ class PolledExchangeBase(ExchangePyBase):
     def _check_before_sending(self, request: RESTRequest):
         """
         For each request, right before it leaves. An order can have waited for the rate limit since it was checked. By now
-        its price can be too old, a new balance can be too low for it, the exchange can have refused the key, the rules can
-        be others, or the order can have ended. So everything is checked once more.
+        its price can be too old, a new balance can be too low for it, the exchange can have refused the key, the rules or
+        the fee can be others, or the order can have ended. So everything is checked once more.
 
         Whatever goes wrong in here, the order was not sent. And once it is sent, no later request of the same placing can
         say so any more.
@@ -509,7 +510,10 @@ class PolledExchangeBase(ExchangePyBase):
             if (order.price, order.amount) != self._price_and_amount_to_send(
                     order.trading_pair, order.order_type, order.price, order.amount):
                 raise OrderNotSentError(f"Price and amount no longer fit the steps of {order.trading_pair}.")
-            self._check_funds(order_id, self._holds[order_id], not_counted=self._waiting_to_be_sent)
+            hold = self._holds[order_id]
+            if self._new_hold(order)[1] > hold[1]:
+                raise OrderNotSentError("The fee has risen, so the order can cost more than its saved hold.")
+            self._check_funds(order_id, hold, not_counted=self._waiting_to_be_sent)
         except OrderNotSentError:
             raise
         except Exception as error:
@@ -541,17 +545,20 @@ class PolledExchangeBase(ExchangePyBase):
 
         What is filled is not in here. The base class counts it in order_filled_balances, for every exchange without its fee.
 
-        An order can come back from the saved state without a usable price or amount. Then only its hold counts, if it has
-        one: see _restored_hold. With a price below zero it would add to the limit otherwise.
+        An order can come back from the saved state without a usable price or amount. If its cost cannot be worked out, its
+        hold says it. Without a hold nobody knows it, and then nothing is left of the limit until the order has ended.
         """
         _, held = self._holds.get(order.client_order_id, (None, Decimal(0)))
-        if not _is_positive(order.amount):
-            return held
-        filled = order.executed_amount_base
-        if filled >= order.amount:
+        if held == 0 and self._was_never_sent(order):
             return Decimal(0)
-        cost = self._highest_cost(order, order.amount - filled) if _is_positive(order.price) else Decimal(0)
-        return max(cost, held - held * filled / order.amount)
+        filled = order.executed_amount_base
+        if _is_positive(order.amount):
+            if filled >= order.amount:
+                return Decimal(0)
+            held -= held * filled / order.amount
+        if self._has_known_cost(order):
+            return max(self._highest_cost(order, order.amount - filled), held)
+        return held if held > 0 else Decimal("Infinity")
 
     def _check_funds(self, order_id: str, hold: Tuple[str, Decimal], not_counted: AbstractSet[str] = frozenset()):
         """
@@ -563,7 +570,7 @@ class PolledExchangeBase(ExchangePyBase):
             this one before it leaves itself. So if a new balance is too low for all of them, those that fit still go.
         """
         token, needed = hold
-        held = sum(amount for other_id, (held_token, amount) in self._holds.items()
+        held = sum(amount for other_id, (held_token, amount) in self._holds_of_today.items()
                    if held_token == token and other_id != order_id and other_id not in not_counted)
         if needed > self._available_on_exchange.get(token, Decimal(0)) - held:
             # Not with the words by which the position executor gives up: the next balance can have enough.
@@ -736,7 +743,7 @@ class PolledExchangeBase(ExchangePyBase):
     def _restored_hold(self, order: InFlightOrder, saved_state: Dict[str, Any]) -> Optional[Tuple[str, Decimal]]:
         """
         Worked out again if the saved one cannot be used, or if there is none although the outcome is unknown. None if the
-        hold has ended, and for an order without a usable price: that one was refused here, and never sent.
+        hold has ended, if the order was never sent, and if nobody can say what the order can cost.
         """
         if self._HOLD_STATE_KEY in saved_state:
             try:
@@ -746,9 +753,9 @@ class PolledExchangeBase(ExchangePyBase):
                 token, amount = None, None
             if _is_positive(amount) and token == self._token_to_hold(order):
                 return token, amount
-        elif self._is_outcome_known(order.client_order_id):
+        elif self._is_outcome_known(order.client_order_id) or self._was_never_sent(order):
             return None
-        return self._new_hold(order) if _is_positive(order.price) and _is_positive(order.amount) else None
+        return self._new_hold(order) if self._has_known_cost(order) else None
 
     # === Holds ===
 
@@ -766,6 +773,38 @@ class PolledExchangeBase(ExchangePyBase):
         fee = self.get_fee(
             order.base_asset, order.quote_asset, order.order_type, order.trade_type, amount, order.price, is_maker=False)
         return order.price * amount * (1 + fee.percent)
+
+    @staticmethod
+    def _has_known_cost(order: InFlightOrder) -> bool:
+        """
+        False only for an order that came back from the saved state without a usable amount, or as a buy order without a
+        usable price. A sell order takes its amount, whatever its price is.
+        """
+        return _is_positive(order.amount) and (order.trade_type is TradeType.SELL or _is_positive(order.price))
+
+    @staticmethod
+    def _was_never_sent(order: InFlightOrder) -> bool:
+        """
+        To be asked only about an order without a hold. Each order gets one before it is sent, and keeps it until the
+        exchange has named it or it has ended. So one without a hold and without any exchange order id, not even UNKNOWN,
+        was refused here. That is believed only if its price or its amount shows the reason.
+        """
+        return order.exchange_order_id in (None, "") and not (_is_positive(order.price) and _is_positive(order.amount))
+
+    @property
+    def _holds_of_today(self) -> Dict[str, Tuple[str, Decimal]]:
+        """
+        What each hold takes from the available balance: as much as was saved with the order, or its full cost with the fee
+        of today if that is more. The fee can have risen since then, also between two starts.
+        """
+        orders = self._order_tracker.all_fillable_orders
+        holds = {}
+        for order_id, (token, amount) in self._holds.items():
+            order = orders.get(order_id)
+            if order is not None and self._has_known_cost(order):
+                amount = max(amount, self._highest_cost(order, order.amount))
+            holds[order_id] = (token, amount)
+        return holds
 
     def _is_outcome_known(self, order_id: str) -> bool:
         """
@@ -801,7 +840,7 @@ class PolledExchangeBase(ExchangePyBase):
     def _show_available_balances(self):
         """To be called after each change of the holds and of what the exchange says."""
         available_balances = dict(self._available_on_exchange)
-        for token, amount in self._holds.values():
+        for token, amount in self._holds_of_today.values():
             if token in available_balances:
                 available_balances[token] -= amount
         self._account_available_balances = {
