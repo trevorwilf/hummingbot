@@ -16,7 +16,11 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAuthError,
     PolledRefusalError,
 )
-from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledBook, PolledQuote
+from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
+    ExchangeClock,
+    PolledBook,
+    PolledQuote,
+)
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.utils.async_utils import safe_ensure_future
 
@@ -37,6 +41,7 @@ class PolledExchangeBase(ExchangePyBase):
                  balance_asset_limit: Optional[Dict[str, Dict[str, Decimal]]] = None,
                  rate_limits_share_pct: Decimal = Decimal("100")):
         self._last_quotes: Dict[str, PolledQuote] = {}
+        self._exchange_clocks: Dict[str, ExchangeClock] = {}
         self._has_read_balances = False
         self._is_account_refused = False
         self._has_read_rules = False
@@ -205,7 +210,12 @@ class PolledExchangeBase(ExchangePyBase):
             book = books.get(trading_pair)
             if book is None or not book.is_good:
                 continue
-            quote = PolledQuote.of_answer(book, self._last_quotes.get(trading_pair), asked_at, took, clock)
+            exchange_clock = ExchangeClock.after_answer(
+                self._exchange_clocks.get(trading_pair), book.exchange_time, asked_at, took, clock)
+            if exchange_clock is None:
+                continue
+            self._exchange_clocks[trading_pair] = exchange_clock
+            quote = PolledQuote.of_answer(book, self._last_quotes.get(trading_pair), exchange_clock, asked_at, clock)
             if quote is not None and not quote.is_old:
                 self._last_quotes[trading_pair] = quote
 

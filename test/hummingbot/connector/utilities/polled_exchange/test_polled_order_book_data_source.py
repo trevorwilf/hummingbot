@@ -15,7 +15,9 @@ from unittest.mock import AsyncMock
 from hummingbot.connector.exchange.paper_trade.paper_trade_exchange import PaperTradeExchange
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
+    ExchangeClock,
     PolledBook,
+    PolledOrderBook,
     PolledOrderBookDataSource,
     PolledQuote,
 )
@@ -58,9 +60,45 @@ class TestTheAgeOfAQuote(unittest.TestCase):
 
     START = 1_700_000_000.0
 
-    def answer(self, last_quote, moment, clock, exchange_time, took=0.0):
+    def setUp(self):
+        self.known_after = []  # each quote with what was known of the clock of the exchange after its answer
+
+    def known_with(self, quote):
+        return next((known for other, known in reversed(self.known_after) if other is quote), None)
+
+    def next_answer(self, last_quote, known, moment, clock, exchange_time, took=0.0):
+        """What the connector does with an answer: the quote, and what is known of the clock of the exchange from then on."""
         book = a_book(exchange_time=None if exchange_time is None else self.START + exchange_time)
-        return PolledQuote.of_answer(book, last_quote, asked_at=moment, took=took, clock=self.START + clock)
+        now_known = ExchangeClock.after_answer(
+            known, book.exchange_time, asked_at=moment, took=took, clock=self.START + clock)
+        if now_known is None:
+            return None, known
+        quote = PolledQuote.of_answer(book, last_quote, now_known, asked_at=moment, clock=self.START + clock)
+        return quote, now_known
+
+    def answer(self, last_quote, moment, clock, exchange_time, took=0.0):
+        """The quote of the answer that comes right after the one of last_quote."""
+        quote, known = self.next_answer(
+            last_quote, self.known_with(last_quote), moment, clock, exchange_time, took)
+        if quote is not None:
+            self.known_after.append((quote, known))
+        return quote
+
+    def ages(self, last_quote, answers):
+        """
+        The age of the prices of each answer, or None if they are not used. Like the connector this keeps what is known of
+        the clock of the exchange also then. An answer is its moment, and how far the clock of this computer and the time
+        that the exchange gives are ahead of it.
+        """
+        known, ages = self.known_with(last_quote), []
+        for moment, clock, exchange_time in answers:
+            quote, known = self.next_answer(last_quote, known, moment, moment + clock, moment + exchange_time)
+            if quote is not None and quote.age_when_asked <= CONSTANTS.PRICE_MAX_AGE:
+                last_quote = quote
+                ages.append(quote.age_when_asked)
+            else:
+                ages.append(None)
+        return ages
 
     def test_a_clock_that_is_set_back_makes_no_prices_young(self):
         first = self.answer(None, 0, clock=0, exchange_time=0)
@@ -154,6 +192,74 @@ class TestTheAgeOfAQuote(unittest.TestCase):
         later = self.answer(without_time, 10, clock=10, exchange_time=10)
         self.assertIsNotNone(later)
         self.assertAlmostEqual(0, later.age_when_asked, delta=0.01)
+
+    def test_a_clock_that_is_back_by_as_much_as_the_prices_lag_never_makes_them_younger(self):
+        """The clock and the exchange show the same time then. But they have already agreed on a later one."""
+        first = self.answer(None, 0, clock=0, exchange_time=0)
+        for silence in (15, 3600):
+            for lag in (5, 10, 14.9, 15.1, 60):
+                with self.subTest(silence=silence, lag=lag):
+                    ages = self.ages(first, [(moment, -lag, -lag) for moment in range(silence, silence + 10000, 5)])
+                    if lag > CONSTANTS.PRICE_MAX_AGE:
+                        self.assertEqual({None}, set(ages))
+                    else:
+                        self.assertNotIn(None, ages)
+                        self.assertAlmostEqual(lag, min(ages), delta=0.001)
+                        self.assertAlmostEqual(lag, max(ages), delta=0.001)
+
+    def test_a_clock_that_goes_back_step_by_step_with_the_prices_never_makes_them_younger(self):
+        """Each step is so small that the clock and the exchange still seem to agree with what they said before."""
+        first = self.answer(None, 0, clock=0, exchange_time=0)
+        for step in (0.1, 0.5, 0.9):
+            with self.subTest(step=step):
+                behind = [(moment, min(14, step * moment / 5)) for moment in range(5, 5000, 5)]
+                ages = self.ages(first, [(moment, -lag, -lag) for moment, lag in behind])
+                self.assertNotIn(None, ages)
+                self.assertLess(max(abs(age - lag) for age, (_, lag) in zip(ages, behind)), 0.1)
+
+    def test_a_clock_that_was_ahead_at_the_first_answer_does_not_keep_prices_away_for_ever(self):
+        """That answer had no time. So only the clock said how late it was, and then the clock is put right."""
+        answers = int(ExchangeClock.TAKEN_BACK_AFTER / 5)
+        for ahead in (20, 60, 3600):
+            with self.subTest(ahead=ahead):
+                first = self.answer(None, 0, clock=ahead, exchange_time=None)
+                ages = self.ages(first, [(moment, 0, 0) for moment in range(5, 1000, 5)])
+                # At first nobody knows which of the two clocks was right.
+                self.assertEqual([None] * (answers - 1), ages[:answers - 1])
+                self.assertEqual({0}, set(ages[answers - 1:]))
+
+    def test_the_first_clock_counts_as_long_as_the_exchange_does_not_agree_with_the_later_one(self):
+        first = self.answer(None, 0, clock=0, exchange_time=None)
+        # The first clock was right. Now it is back by a minute, and the prices lag by half a minute.
+        self.assertEqual({None}, set(self.ages(first, [(moment, -60, -30) for moment in range(35, 2000, 5)])))
+        # The prices of right now are taken, also with this clock.
+        self.assertEqual({0}, set(self.ages(first, [(moment, -60, 0) for moment in range(35, 2000, 5)])))
+
+    def test_only_what_is_heard_counts_as_the_same_time(self):
+        first = self.answer(None, 0, clock=60, exchange_time=None)
+        # A silence of an hour between two answers counts like PRICE_MAX_AGE.
+        answers = int(ExchangeClock.TAKEN_BACK_AFTER / CONSTANTS.PRICE_MAX_AGE)
+        ages = self.ages(first, [(moment, 0, 0) for moment in range(3600, 3600 * 40, 3600)])
+        self.assertEqual([None] * (answers - 1), ages[:answers - 1])
+        self.assertEqual({0}, set(ages[answers - 1:]))
+        # If the clock turns out to be behind in between, it begins again.
+        ages = self.ages(first, [(moment, -5 if moment == 290 else 0, 0) for moment in range(5, 1000, 5)])
+        self.assertEqual(290 + ExchangeClock.TAKEN_BACK_AFTER, 5 * (ages.index(0) + 1))
+        # Prices that lag now and then do not make it begin again.
+        ages = self.ages(first, [(moment, 0, -3 if moment % 10 else 0) for moment in range(5, 1000, 5)])
+        self.assertEqual(2 * ExchangeClock.TAKEN_BACK_AFTER, 5 * (ages.index(0) + 1))
+        self.assertEqual({0, 3}, set(ages[ages.index(0):]))
+
+    def test_a_clock_that_is_far_ahead_for_one_answer_is_not_kept(self):
+        self.assertEqual(
+            [None, 0, None, 0], self.ages(None, [(0, 3600, 0), (5, 0, 0), (10, 3600, 0), (15, 0, 0)]))
+
+    def test_a_monotonic_clock_that_runs_too_fast_makes_no_prices_old(self):
+        first = self.answer(None, 0, clock=0, exchange_time=0)
+        # By 0.1 %, which is far more than any real one. In the end it is ahead by 50 seconds.
+        ages = self.ages(first, [(moment, -moment / 1000, -moment / 1000) for moment in range(5, 50000, 5)])
+        self.assertNotIn(None, ages)
+        self.assertLess(max(ages), 1)
 
 
 class TestListening(PlainExchangeTestCase):
@@ -401,6 +507,25 @@ class TestListening(PlainExchangeTestCase):
         self.assertIs(right, quote.book)
         self.assertFalse(quote.is_old)
 
+    async def test_a_clock_that_was_ahead_at_the_start_keeps_prices_away_only_for_a_while(self):
+        self.patch(ExchangeClock, "TAKEN_BACK_AFTER", 0.5)
+        clock = self.patch(self.connector, "_time", side_effect=lambda: time.time() + 60)
+        without_time = a_book(bid="1", ask="2")
+        self.assertIs(without_time, (await self.quote_after(without_time)).book)
+        clock.side_effect = time.time  # it is put right
+
+        async def is_used():
+            book = a_book(bid="3", ask="4", exchange_time=time.time())
+            return (await self.quote_after(book)).book is book
+
+        self.assertFalse(await is_used())
+        unused = 1
+        while not await is_used():
+            unused += 1
+            self.assertLess(unused, 100, "The prices never come back.")
+            await asyncio.sleep(0.05)
+        self.assertLess(self.connector._last_good_quote(self.PAIR).age, 1.0)
+
     async def test_a_book_that_is_not_good_does_not_replace_the_last_one(self):
         await self.connector._update_quotes([self.PAIR])
         self.stand_in.set_quote(self.PAIR, 102, 101)
@@ -564,6 +689,57 @@ class TestOrderBooks(PlainExchangeTestCase):
         self.assertEqual(200.5, await self.connector._get_last_traded_price(self.PAIR))
         self.assertEqual(201, self.ask_price())
         self.assertEqual(asked + 1, len(self.stand_in.requests_for(PlainDialect.QUOTES_PATH)))  # the poll still waits
+
+    async def test_a_second_book_of_a_pair_does_not_hide_that_the_first_one_is_too_old(self):
+        self.patch(CONSTANTS, "PRICE_MAX_AGE", 1.0)
+        self.patch(CONSTANTS, "QUOTE_REQUEST_TIMEOUT", 5.0)
+        self.patch(PolledOrderBookDataSource, "AGE_CHECK_INTERVAL", 60)  # nothing else looks at the book in time
+        await self.start_until_ready()
+        await self.until(lambda: self.ask_price() == 101)
+        self.stand_in.drop_next_request(PlainDialect.QUOTES_PATH)
+        await self.until(lambda: not self.stand_in._faults)
+        asked = len(self.stand_in.requests_for(PlainDialect.QUOTES_PATH))
+        self.stand_in.set_quote(self.PAIR, 200, 201)
+        await self.until(lambda: self.connector._last_good_quote(self.PAIR).is_old)
+        self.assertEqual(101, self.ask_price())
+        second = await self.connector.order_book_tracker.data_source.get_new_order_book(self.PAIR)
+        self.assertIsNot(second, self.connector.get_order_book(self.PAIR))
+        self.assertEqual(201, second.get_price(True))
+        self.assertEqual(201, self.ask_price())
+        self.assertEqual(asked + 1, len(self.stand_in.requests_for(PlainDialect.QUOTES_PATH)))  # the poll still waits
+        # This one goes too when it is too old.
+        await self.until(lambda: self.connector._last_good_quote(self.PAIR).is_old)
+        self.connector.order_book_tracker.data_source.update_books()
+        self.assertTrue(self.ask_price().is_nan())
+
+    async def test_another_book_that_the_tracker_has_for_a_pair_gets_its_price_without_a_poll(self):
+        self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 60)
+        self.patch(PolledOrderBookDataSource, "AGE_CHECK_INTERVAL", 0.05)
+        await self.start_until_ready()
+        await self.until(lambda: self.ask_price() == 101)
+        self.connector.order_books[self.PAIR] = PolledOrderBook()
+        self.assertTrue(self.ask_price().is_nan())
+        await self.until(lambda: self.ask_price() == 101)
+
+    async def test_a_book_that_was_emptied_by_a_stop_gets_its_price_back_without_a_poll(self):
+        self.patch(CONSTANTS, "QUOTE_REQUEST_TIMEOUT", 5.0)
+        self.patch(PolledOrderBookDataSource, "AGE_CHECK_INTERVAL", 0.05)
+        await self.start_until_ready()
+        await self.until(lambda: self.ask_price(self.OTHER_PAIR) == 6)
+        await self.connector.stop_network()
+        self.assertTrue(self.ask_price(self.OTHER_PAIR).is_nan())
+        # After the start only the first pair has a new book. The other one waits with the one from before the stop.
+        may_go_on = asyncio.Event()
+
+        async def wait(delay):
+            await may_go_on.wait()
+
+        self.patch(OrderBookTracker, "_sleep", AsyncMock(side_effect=wait))
+        self.stand_in.drop_next_request(PlainDialect.QUOTES_PATH)
+        await self.connector.start_network()
+        await self.until(lambda: self.ask_price(self.OTHER_PAIR) == 6, seconds=4)  # the poll waits for longer
+        self.assertFalse(self.connector.order_book_tracker.ready)
+        may_go_on.set()
 
     async def assert_a_pair_without_a_rule_has_no_price(self):
         await self.until(lambda: self.connector.ready and self.last_trade_price() == Decimal("5.25"))
