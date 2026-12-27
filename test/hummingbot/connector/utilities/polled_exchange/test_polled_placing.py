@@ -406,6 +406,63 @@ class TestTheOutcome(PlacingTestCase):
             [order.client_order_id for order in orders], [body["client_order_id"] for body in self.sent_orders()])
         self.assertEqual(4, sum(order.exchange_order_id == UNKNOWN for order in orders))
 
+    async def test_no_error_after_the_placing_was_answered_says_that_there_is_no_order(self):
+        """An exchange class may ask for something else then. Each of these errors would prove it for the placing itself."""
+        send_order, steps = self.connector._send_order, []
+
+        async def send(order):
+            exchange_order_id = await send_order(order)
+            await steps[-1]()
+            return exchange_order_id
+
+        async def ask():
+            await self.connector._api_get(path_url=PlainDialect.PAIRS_PATH)
+
+        async def ask_without_a_connection():
+            self.stand_in.stop()
+            try:
+                await ask()
+            finally:
+                self.stand_in.start()
+
+        async def ask_and_be_refused():
+            self.stand_in.refuse_next(PlainDialect.PAIRS_PATH, 400, "NOT_ENOUGH_FUNDS")
+            await ask()
+
+        async def fail_to_sign():
+            with patch.object(self.connector._auth, "rest_authenticate", side_effect=PolledAuthError("made up")):
+                await self.connector._api_get(path_url=PlainDialect.BALANCES_PATH, is_auth_required=True)
+
+        async def refuse_here():
+            raise OrderNotSentError("made up")
+
+        self.patch(self.connector, "_send_order", send)
+        self.patch(self.connector, "_is_place_refusal", return_value=True)
+        for step, error in (
+                (ask_without_a_connection, "NoConnectionError"), (ask_and_be_refused, "HTTP 400, code NOT_ENOUGH_FUNDS"),
+                (fail_to_sign, "made up"), (refuse_here, "OrderNotSentError")):
+            with self.subTest(step.__name__):
+                steps.append(step)
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    self.assert_unknown(await self.place(amount="0.1"))
+                self.assertIn(error, "\n".join(logs.output))
+
+    async def test_a_request_before_the_placing_does_not_change_what_a_refusal_means(self):
+        send_order = self.connector._send_order
+
+        async def send(order):
+            await self.connector._api_get(path_url=PlainDialect.PAIRS_PATH)
+            return await send_order(order)
+
+        self.patch(self.connector, "_send_order", send)
+        self.stand_in.refuse_next(PLACE_PATH, 400, "NOT_ENOUGH_FUNDS")
+        order = await self.place()
+        self.assertEqual(OrderState.FAILED, order.current_state)
+        self.assertEqual("PolledRefusalError", self.failed.event_log[-1].error_type)
+        self.assertEqual(1, len(self.sent_orders(order.client_order_id)))
+        order = await self.place()
+        self.assertEqual(self.stand_in.orders[order.client_order_id].exchange_order_id, order.exchange_order_id)
+
     async def test_which_errors_prove_that_there_is_no_order(self):
         is_unknown = self.connector._is_creation_outcome_unknown
         for error in (OrderNotSentError("a"), NoConnectionError("a"), PolledRefusalError(400, "NOT_ENOUGH_FUNDS", "a")):

@@ -40,8 +40,22 @@ from hummingbot.core.web_assistant.connections.rest_connection import RESTConnec
 _NO_EXCHANGE_ORDER_ID = (None, "", CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID)
 _FINAL_STATES = (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
 
-# The order that this task is placing, until its request leaves. None in every other task. See _check_before_sending.
-_ORDER_TO_SEND: ContextVar[Optional[InFlightOrder]] = ContextVar("order_to_send", default=None)
+
+class _Placing:
+    """How far the placing of one order has come. The hook that sends it and each task that it starts have the same one."""
+
+    def __init__(self, order: InFlightOrder):
+        self.order = order
+        self.has_left = False  # the request that places the order
+        self.is_followed = False  # whether another request has begun after that one
+
+    def begin_request(self):
+        """For each request, before anything can go wrong with it."""
+        self.is_followed = self.has_left
+
+
+# None in every task that does not place an order. See _check_before_sending.
+_PLACING: ContextVar[Optional[_Placing]] = ContextVar("placing", default=None)
 
 # Errors of a request that never left, because there was no connection to send it on.
 _NOT_SENT_ERRORS = (
@@ -196,11 +210,11 @@ class PolledExchangeBase(ExchangePyBase):
         self._holds: Dict[str, Tuple[str, Decimal]] = {}  # by client order id: the token, and how much of it
         self._available_on_exchange: Dict[str, Decimal] = {}  # as the exchange said it last, without the holds
         self._balances_asked_at = -math.inf  # of time.monotonic()
-        self._balance_requests = 0  # how many there were
-        self._used_balance_request = 0  # the number of the last one that has worked or failed; no earlier one counts
-        self._are_balances_good = False  # whether that one has worked
-        self._answered_balance_request = 0  # the number of the last one that has worked, also if its answer was not used
-        self._refused_balance_request = 0  # the number of the last one whose key or signature the exchange has refused
+        self._balance_lock = asyncio.Lock()  # one request for the balances at a time, see _update_balances
+        self._are_balances_good = False  # whether the last one has worked
+        # True from a refusal of the key or the signature until a later request has worked. Any other error says nothing
+        # about the key.
+        self._is_account_refused = False
         self._balance_task: Optional[asyncio.Task] = None  # see _ask_for_balances_if_a_hold_can_end
         self._has_read_failed = False  # one of the status pass that runs, or of the last one
         self._is_settled = False  # whether the last status pass since the start was complete
@@ -239,7 +253,9 @@ class PolledExchangeBase(ExchangePyBase):
         here before the request leaves has to raise OrderNotSentError. The request itself raises one too, if the order may
         no longer be sent after the wait for the rate limit: that one has to get through.
 
-        The first request in here that is not a GET counts as the one that places the order. See _check_before_sending.
+        The first request in here that is not a GET counts as the one that places the order. See _check_before_sending. No
+        other request may be under way at the same time. One may come later, but from then on every error counts as an
+        unknown outcome, because it can be an error of that one.
         """
         raise OrderNotSentError("This connector does not place orders.")
 
@@ -251,14 +267,6 @@ class PolledExchangeBase(ExchangePyBase):
         return False
 
     # === Start and stop ===
-
-    @property
-    def _is_account_refused(self) -> bool:
-        """
-        True from a refusal of the key or the signature until a later request has worked. Any other error says nothing about
-        the key, whenever it arrives.
-        """
-        return self._refused_balance_request > self._answered_balance_request
 
     @property
     def status_dict(self) -> Dict[str, bool]:
@@ -484,12 +492,16 @@ class PolledExchangeBase(ExchangePyBase):
         its price can be too old, a new balance can be too low for it, the exchange can have refused the key, the rules can
         be others, or the order can have ended. So everything is checked once more.
 
-        Whatever goes wrong in here, the order was not sent. And once it is sent, no later request of the same task can say
-        so any more.
+        Whatever goes wrong in here, the order was not sent. And once it is sent, no later request of the same placing can
+        say so any more.
         """
-        order = _ORDER_TO_SEND.get()
-        if order is None:
+        placing = _PLACING.get()
+        if placing is None:
             return
+        placing.begin_request()
+        if placing.has_left:
+            return
+        order = placing.order
         order_id = order.client_order_id
         try:
             if order.current_state in _FINAL_STATES:
@@ -505,7 +517,23 @@ class PolledExchangeBase(ExchangePyBase):
                 f"The order could not be checked once more before it was sent ({type(error).__name__}).") from None
         if request.method is not RESTMethod.GET:
             self._waiting_to_be_sent.discard(order_id)
-            _ORDER_TO_SEND.set(None)
+            placing.has_left = True
+
+    def in_flight_asset_balances(self, in_flight_orders: Dict[str, InFlightOrder]) -> Dict[str, Decimal]:
+        """
+        What these orders can still take, for the limit that the owner has set. The base class takes the fee of a maker. But
+        each order is checked with the fee of a taker, as in its hold, and has to count for as much when it is there. So the
+        fee is the same here. An order that the exchange does not have for certain takes nothing.
+
+        What is filled is not in here. The base class counts it in order_filled_balances, for every exchange without its fee.
+        """
+        balances: Dict[str, Decimal] = {}
+        for order_id, order in in_flight_orders.items():
+            if not order.is_done and order_id not in self._refused_orders:
+                token = self._token_to_hold(order)
+                still_open = self._highest_cost(order, order.amount - order.executed_amount_base)
+                balances[token] = balances.get(token, Decimal(0)) + still_open
+        return balances
 
     def _check_funds(self, order_id: str, hold: Tuple[str, Decimal], not_counted: AbstractSet[str] = frozenset()):
         """
@@ -526,7 +554,7 @@ class PolledExchangeBase(ExchangePyBase):
         if token not in limits:
             return
         others = {other_id: order for other_id, order in self.in_flight_orders.items()
-                  if other_id != order_id and other_id not in not_counted and other_id not in self._refused_orders}
+                  if other_id != order_id and other_id not in not_counted}
         left = (Decimal(str(limits[token])) - self.in_flight_asset_balances(others).get(token, Decimal(0))
                 + self.order_filled_balances().get(token, Decimal(0)))
         if needed > left:
@@ -590,7 +618,8 @@ class PolledExchangeBase(ExchangePyBase):
             raise OrderNotSentError("The order could not be saved, so it was not sent.")
         self._placing_in_progress.add(order_id)
         self._waiting_to_be_sent.add(order_id)
-        order_to_send = _ORDER_TO_SEND.set(order)
+        placing = _Placing(order)
+        context = _PLACING.set(placing)
         try:
             # The time includes the wait for the rate limit and the reading of the answer.
             exchange_order_id = await asyncio.wait_for(self._send_order(order), timeout=CONSTANTS.PLACE_ORDER_TIMEOUT)
@@ -599,7 +628,7 @@ class PolledExchangeBase(ExchangePyBase):
         except (Exception, asyncio.CancelledError) as error:
             # Also if this task is cancelled: the request can have left. Nothing is awaited any more after this, so the
             # task ends all the same.
-            if not self._is_creation_outcome_unknown(error):
+            if not self._is_creation_outcome_unknown(error, placing):
                 raise
             has_safe_text = isinstance(error, (PolledRefusalError, PolledAuthError, PolledAnswerIncompleteError))
             self.logger().warning(
@@ -609,15 +638,21 @@ class PolledExchangeBase(ExchangePyBase):
         finally:
             self._placing_in_progress.discard(order_id)
             self._waiting_to_be_sent.discard(order_id)
-            _ORDER_TO_SEND.reset(order_to_send)
+            _PLACING.reset(context)
         return exchange_order_id, self._time()
 
-    def _is_creation_outcome_unknown(self, error: BaseException) -> bool:
+    def _is_creation_outcome_unknown(self, error: BaseException, placing: Optional[_Placing] = None) -> bool:
         """
         False only if the request never left, or if the answer is a refusal from the list of the exchange. HTTP 5xx is
         never one, whatever the list says: the exchange can have carried out the request before it failed.
+
+        :param placing: how far the placing had come. Without it the error counts as one of the request that places the order.
         """
-        if isinstance(error, (OrderNotSentError, NoConnectionError)):
+        if placing is not None and placing.is_followed:
+            return True  # it can be an error of the later request, which says nothing about the order
+        if isinstance(error, OrderNotSentError):
+            return placing is not None and placing.has_left  # whoever says so after that is wrong
+        if isinstance(error, NoConnectionError):
             return False
         is_answer = isinstance(error, PolledAuthError) or (isinstance(error, PolledRefusalError) and error.status < 500)
         return not (is_answer and self._is_place_refusal(error))
@@ -704,13 +739,15 @@ class PolledExchangeBase(ExchangePyBase):
         return order.base_asset if order.trade_type is TradeType.SELL else order.quote_asset
 
     def _new_hold(self, order: InFlightOrder) -> Tuple[str, Decimal]:
-        """What the exchange can take or reserve for the whole order at most."""
+        return self._token_to_hold(order), self._highest_cost(order, order.amount)
+
+    def _highest_cost(self, order: InFlightOrder, amount: Decimal) -> Decimal:
+        """What the exchange can take or reserve at most for this amount of the order, in the token that it holds."""
         if order.trade_type is TradeType.SELL:
-            return self._token_to_hold(order), order.amount
+            return amount
         fee = self.get_fee(
-            order.base_asset, order.quote_asset, order.order_type, order.trade_type, order.amount, order.price,
-            is_maker=False)
-        return self._token_to_hold(order), order.price * order.amount * (1 + fee.percent)
+            order.base_asset, order.quote_asset, order.order_type, order.trade_type, amount, order.price, is_maker=False)
+        return order.price * amount * (1 + fee.percent)
 
     def _is_outcome_known(self, order_id: str) -> bool:
         """
@@ -840,50 +877,45 @@ class PolledExchangeBase(ExchangePyBase):
         holds of the orders whose outcome was known when it was asked for. No other answer does: it can be from before the
         exchange had the order.
 
-        Two requests can be under way at once, and be answered in the wrong order. Then only the later one counts for the
-        balances, whether it has worked or failed. Whether the exchange refuses the key is another question, see
-        _is_account_refused.
+        One request at a time. Who comes while one is under way waits for it, and then asks only for what it has left open.
+        So the answers arrive in the order of the requests, and the last one counts for everything: for the balances, for
+        the holds, and for whether the exchange refuses the key.
 
         Also raises if the last request has failed and the next one is not due yet. Otherwise it would look as if the
         balances were good again.
         """
-        ending = self._orders_whose_hold_can_end
-        asked_at = time.monotonic()
-        if not ending and asked_at - self._balances_asked_at < self.BALANCE_POLL_INTERVAL:
-            if not self._are_balances_good:
-                raise PolledAnswerIncompleteError(
-                    "The last request for the balances has failed, and the next one is not due yet.")
-            return
-        self._balances_asked_at = asked_at
-        self._balance_requests += 1
-        request = self._balance_requests
-        try:
-            balances = await self._read_balances()
-        except Exception as error:
-            if isinstance(error, PolledAuthError):
-                self._refused_balance_request = max(self._refused_balance_request, request)
-            if request > self._used_balance_request:
-                self._used_balance_request = request
+        async with self._balance_lock:
+            ending = self._orders_whose_hold_can_end
+            asked_at = time.monotonic()
+            if not ending and asked_at - self._balances_asked_at < self.BALANCE_POLL_INTERVAL:
+                if not self._are_balances_good:
+                    raise PolledAnswerIncompleteError(
+                        "The last request for the balances has failed, and the next one is not due yet.")
+                return
+            self._balances_asked_at = asked_at
+            try:
+                balances = await self._read_balances()
+            except Exception as error:
                 self._are_balances_good = False
-            raise
-        self._answered_balance_request = max(self._answered_balance_request, request)
-        if request < self._used_balance_request:
-            return  # a later request can also have ended holds that this answer knows nothing of
-        self._used_balance_request = request
-        for order_id in ending:
-            self._holds.pop(order_id, None)
-        self._account_balances = {token: total for token, (total, _) in balances.items()}
-        self._available_on_exchange = {token: available for token, (_, available) in balances.items()}
-        self._show_available_balances()
-        self._has_read_balances = True
-        self._are_balances_good = True
-        if ending:
-            self._commit_tracking_states()  # without the holds that have ended
+                if isinstance(error, PolledAuthError):
+                    self._is_account_refused = True
+                raise
+            for order_id in ending:
+                self._holds.pop(order_id, None)
+            self._account_balances = {token: total for token, (total, _) in balances.items()}
+            self._available_on_exchange = {token: available for token, (_, available) in balances.items()}
+            self._show_available_balances()
+            self._has_read_balances = True
+            self._are_balances_good = True
+            self._is_account_refused = False
+            if ending:
+                self._commit_tracking_states()  # without the holds that have ended
         self._ask_for_balances_if_a_hold_can_end()
 
     async def _read_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
         try:
-            # The loop that asks for the orders waits for this too. So it has to be over before the next poll is due.
+            # The loop that asks for the orders waits for this too, and at most for one other request before it. So both
+            # have to be over before the next poll is due.
             balances = await asyncio.wait_for(self._request_balances(), timeout=self.ORDER_POLL_INTERVAL / 2)
         except asyncio.TimeoutError as error:
             raise self._without_details(error) from None
@@ -896,6 +928,9 @@ class PolledExchangeBase(ExchangePyBase):
         The web layer puts the URL with its query and the body of the answer into its errors, and the loops of the base
         class log them. So each of them is replaced here by one that says what happened without these.
         """
+        placing = _PLACING.get()
+        if placing is not None:
+            placing.begin_request()  # here too: a request can also fail before it is about to leave
         try:
             return await super()._api_request(path_url, *args, **kwargs)
         except (IOError, aiohttp.ClientError, ValueError) as error:
