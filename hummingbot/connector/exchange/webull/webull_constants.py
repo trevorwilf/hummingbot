@@ -51,11 +51,13 @@ ORDER_STATE = {
     "FAILED": OrderState.FAILED,
 }
 
-# The only values that this connector works with. A row of an answer with any other one is left out.
+# The only values that this connector works with. A row of an answer with any other one is left out. Only a position with a type
+# that is not documented makes the whole answer unusable: it can be a coin.
 WEBULL_ACCOUNT_CLASS = "CRYPTO"
 WEBULL_CATEGORY = "US_CRYPTO"
 WEBULL_TRADABLE_STATUS = "OC"  # CO can only be sold and NT not be traded at all
 WEBULL_POSITION_TYPE = "CRYPTO"
+WEBULL_OTHER_POSITION_TYPES = ("EQUITY", "OPTION", "FUTURES", "EVENT")
 WEBULL_CURRENCY = "USD"
 
 WEBULL_MIN_ORDER_USD = Decimal("2")

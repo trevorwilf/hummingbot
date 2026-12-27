@@ -1,13 +1,16 @@
 """The prices of Webull: how they are asked for, when they are too old, and what the order books do not answer."""
 
+import asyncio
 import math
 import time
 from decimal import Decimal
 from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import (
+    BUDGETS,
     INSTRUMENTS,
     SNAPSHOTS,
     WebullConnectorTestCase,
 )
+from unittest.mock import patch
 
 from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
 from hummingbot.connector.exchange.webull.webull_api_order_book_data_source import (
@@ -18,9 +21,11 @@ from hummingbot.connector.exchange.webull.webull_exchange import WebullExchange
 from hummingbot.connector.utilities.polled_exchange import polled_constants
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAnswerIncompleteError,
+    PolledAuthError,
     PolledDepthNotAvailableError,
     PolledRefusalError,
 )
+from hummingbot.core.api_throttler.data_types import RateLimit
 
 
 class TestAskingForPrices(WebullConnectorTestCase):
@@ -36,22 +41,61 @@ class TestAskingForPrices(WebullConnectorTestCase):
         self.assertEqual(70.25, book.last_trade_price)
 
     async def test_each_poll_is_one_request_for_all_pairs(self):
-        await self.start_until_ready()
-        asked = self.number_of_requests(SNAPSHOTS)
-        await self.until(lambda: self.number_of_requests(SNAPSHOTS) > asked + 3)
-        for request in self.stand_in.requests_for(SNAPSHOTS)[asked + 1:]:
-            self.assertEqual({"symbols": "BTCUSD,ETHUSD", "category": "US_CRYPTO"}, request.parameters)
+        """Each poll puts one snapshot for each pair. So six of them are three polls, whatever was requested."""
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", 0.5)  # after the third poll there is time to look
+        source, output = self.connector.order_book_tracker.data_source, asyncio.Queue()
+        listener = asyncio.ensure_future(source.listen_for_order_book_snapshots(asyncio.get_running_loop(), output))
+        try:
+            messages = [await asyncio.wait_for(output.get(), timeout=20) for _ in range(6)]
+            asked = [request.parameters for request in self.stand_in.requests_for(SNAPSHOTS)]
+        finally:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
+        self.assertEqual([self.PAIR, self.OTHER_PAIR] * 3, [message.trading_pair for message in messages])
+        self.assertEqual([{"symbols": "BTCUSD,ETHUSD", "category": "US_CRYPTO"}] * 3, asked)
 
     async def test_one_request_is_for_20_symbols_at_most(self):
-        names = [f"C{number}" for number in range(45)]
-        self.dialect.instruments = [self.dialect.instrument(f"{name}USD") for name in names]
-        for number, name in enumerate(names, start=1):
-            self.stand_in.set_quote(f"{name}-USD", number, number + 1)
-        books = await self.connector._request_quotes([f"{name}-USD" for name in names])
+        pairs = self.list_coins(45)
+        await self.connector._update_quotes(pairs)
         self.assertEqual([20, 20, 5], [len(symbols) for symbols in self.symbols_asked_for()])
         self.assertEqual(
-            {f"{name}-USD": Decimal(number) for number, name in enumerate(names, start=1)},
-            {trading_pair: book.bids[0][0] for trading_pair, book in books.items()})
+            {trading_pair: Decimal(bid) for bid, trading_pair in enumerate(pairs, start=1)},
+            {trading_pair: quote.book.bids[0][0] for trading_pair, quote in self.connector._last_quotes.items()})
+
+    async def test_a_poll_for_70_pairs_has_the_time_that_its_requests_need(self):
+        """
+        The budget gives one request every 2 seconds, and an answer may take 5. So the four requests of this poll need longer
+        than one of them may take. The times here have the same proportion.
+        """
+        pairs = self.list_coins(70)
+        real = next(budget for budget in BUDGETS if budget.limit_id == SNAPSHOTS)
+        self.assertEqual((1, 2, 5.0), (real.limit, real.time_interval, polled_constants.QUOTE_REQUEST_TIMEOUT))
+        self.patch(CONSTANTS, "RATE_LIMITS", [
+            RateLimit(limit_id=SNAPSHOTS, limit=1, time_interval=0.8) if budget.limit_id == SNAPSHOTS else budget
+            for budget in CONSTANTS.RATE_LIMITS])
+        self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 2.0)
+        self.connector = self.new_connector(pairs)
+        await self.connector.start_network()
+        await self.until(lambda: len(self.connector._last_quotes) == 70, seconds=15)
+        for bid, trading_pair in enumerate(pairs, start=1):
+            self.assertEqual(bid + 1, self.ask_price(trading_pair))
+        self.assertEqual([20, 20, 20, 10], [len(symbols) for symbols in self.symbols_asked_for()[:4]])
+        # Each quote has the age of its own request.
+        self.assertEqual(4, len({quote.request for quote in self.connector._last_quotes.values()}))
+
+    async def test_an_error_of_one_request_leaves_the_prices_of_the_others(self):
+        pairs = self.list_coins(45)
+        self.stand_in.change_next_answer(SNAPSHOTS)  # the first one of the three is as it has to be
+        self.stand_in.refuse_next(SNAPSHOTS, 500, "SYSTEM_ERROR")
+        with self.assertRaises(PolledRefusalError):
+            await self.connector._update_quotes(pairs)
+        self.assertEqual(pairs[:20] + pairs[40:], list(self.connector._last_quotes))
+        # Credentials that are refused are the same for all: nothing more is asked.
+        asked = self.number_of_requests(SNAPSHOTS)
+        self.stand_in.refuse_next(SNAPSHOTS, 401, "INVALID_TOKEN")
+        with self.assertRaises(PolledAuthError):
+            await self.connector._update_quotes(pairs)
+        self.assertEqual(asked + 1, self.number_of_requests(SNAPSHOTS))
 
     async def test_a_pair_that_webull_does_not_list_is_not_asked_for(self):
         books = await self.connector._request_quotes([self.PAIR, "NONE-USD"])
@@ -135,14 +179,16 @@ class TestWhichPricesCount(WebullConnectorTestCase):
     async def test_the_last_traded_price_is_the_field_price(self):
         self.stand_in.set_quote(self.OTHER_PAIR, 5, 6)  # without a last trade
         pairs = [self.PAIR, self.OTHER_PAIR]
-        self.assertEqual({self.PAIR: 70.25, self.OTHER_PAIR: 5.5}, await self.connector.get_last_traded_prices(pairs))
-        source = self.connector.order_book_tracker.data_source
-        prices = await source.get_last_traded_prices(pairs)
-        self.assertEqual(70.25, prices[self.PAIR])
-        self.assertTrue(math.isnan(prices[self.OTHER_PAIR]))  # the middle of bid and ask is no trade
+        for place in (self.connector, self.connector.order_book_tracker.data_source):
+            with self.subTest(place=type(place).__name__):
+                prices = await place.get_last_traded_prices(pairs)
+                self.assertEqual(pairs, list(prices))
+                self.assertEqual(70.25, prices[self.PAIR])
+                self.assertTrue(math.isnan(prices[self.OTHER_PAIR]))  # the middle of bid and ask is no trade
         for price in ("0", "-1", "", None, 70.25):
             with self.subTest(price=price):
                 self.assertIsNone((await self.quote_after(price=price)).book.last_price)
+                self.assertTrue(math.isnan(await self.connector._get_last_traded_price(self.PAIR)))
 
 
 class TestOldPrices(WebullConnectorTestCase):
@@ -185,6 +231,41 @@ class TestOldPrices(WebullConnectorTestCase):
             book.get_price(True)
         self.assertEqual([], list(book.bid_entries()))
         self.assertTrue(math.isnan(book.last_trade_price))
+
+    async def test_who_asks_for_a_price_with_an_old_quote_time_gets_a_new_one_at_once(self):
+        """Nothing polls here. By the time that has passed since its request the quote is good for many seconds more."""
+        async def last_price():
+            return await self.connector._get_last_traded_price(self.PAIR)
+
+        async def last_price_of_a_new_book():
+            source = self.connector.order_book_tracker.data_source
+            return (await source.get_new_order_book(self.PAIR)).last_trade_price
+
+        for read in (last_price, last_price_of_a_new_book):
+            with self.subTest(read=read.__name__):
+                self.connector._last_quotes.clear()
+                self.stand_in.set_quote(self.PAIR, 70, 71, last="70.25", age_seconds=50)
+                self.assertEqual(70.25, await read())
+                asked = self.number_of_requests(SNAPSHOTS)
+                self.stand_in.set_quote(self.PAIR, 80, 81, last="80.5")
+                self.assertEqual(70.25, await read())
+                self.assertEqual(asked, self.number_of_requests(SNAPSHOTS))
+                with patch.object(CONSTANTS, "WEBULL_QUOTE_MAX_AGE", 40.0):
+                    self.assertFalse(self.connector._last_good_quote(self.PAIR).is_old)
+                    self.assertEqual(80.5, await read())
+                self.assertEqual(asked + 1, self.number_of_requests(SNAPSHOTS))
+
+    async def test_a_new_answer_with_an_old_quote_time_too_gives_no_price_after_one_request(self):
+        self.stand_in.set_quote(self.PAIR, 70, 71, last="70.25", age_seconds=50)
+        await self.connector._update_quotes([self.PAIR])
+        asked = self.number_of_requests(SNAPSHOTS)
+        self.patch(CONSTANTS, "WEBULL_QUOTE_MAX_AGE", 40.0)
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.connector._get_last_traded_price(self.PAIR)
+        self.assertEqual(asked + 1, self.number_of_requests(SNAPSHOTS))
+        book = await self.connector.order_book_tracker.data_source.get_new_order_book(self.PAIR)
+        self.assertEqual(([], []), (list(book.bid_entries()), list(book.ask_entries())))
+        self.assertEqual(asked + 2, self.number_of_requests(SNAPSHOTS))
 
     async def test_an_old_answer_empties_the_book(self):
         self.patch(polled_constants, "PRICE_MAX_AGE", 1.0)

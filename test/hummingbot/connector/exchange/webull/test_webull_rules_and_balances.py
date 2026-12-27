@@ -73,6 +73,14 @@ class WebullConnectorTestCase(IsolatedAsyncioWrapperTestCase):
             self.dialect.app_key, self.dialect.app_secret, self.dialect.access_token,
             trading_pairs=trading_pairs or [self.PAIR, self.OTHER_PAIR], **kwargs)
 
+    def list_coins(self, number: int) -> List[str]:
+        """Webull lists this many other coins from now on. The best bid of each one is its place in the list, from 1 on."""
+        names = [f"C{index}" for index in range(1, number + 1)]
+        self.dialect.instruments = [self.dialect.instrument(f"{name}USD") for name in names]
+        for bid, name in enumerate(names, start=1):
+            self.stand_in.set_quote(f"{name}-USD", bid, bid + 1)
+        return [f"{name}-USD" for name in names]
+
     def patch(self, target, attribute: str, *args, **kwargs):
         patcher = patch.object(target, attribute, *args, **kwargs)
         self.addCleanup(patcher.stop)
@@ -143,11 +151,12 @@ class TestTheAccount(WebullConnectorTestCase):
                     await self.one_status_pass()
                 self.assertIn(
                     f"exactly one crypto account, and Webull lists {classes.count('CRYPTO')}.", "\n".join(logs.output))
-                await self.until(
-                    lambda: self.what_is_not_ready() == ["account_balance", "user_stream_initialized"])
+                # The account comes first, so nothing else has been read either.
+                await self.until(lambda: self.what_is_not_ready() == [
+                    "account_balance", "symbols_mapping_initialized", "trading_rule_initialized", "user_stream_initialized"])
                 self.assertFalse(self.connector.ready)
                 self.assertEqual({}, self.connector.get_all_balances())
-                self.assertEqual(0, self.number_of_requests(BALANCES, POSITIONS))
+                self.assertEqual({ACCOUNTS}, {request.path for request in self.stand_in.requests})
                 await self.connector.stop_network()
         # Nothing but the account was missing.
         self.dialect.account_classes = ["INDIVIDUAL_CASH", "CRYPTO", "FUTURES"]
@@ -170,17 +179,72 @@ class TestTheAccount(WebullConnectorTestCase):
         with self.assertNoLogs(self.connector.logger(), level="WARNING"):
             self.assertEqual(NetworkStatus.CONNECTED, await self.connector.check_network())
 
-    async def test_the_account_that_was_found_stays_the_one_of_the_connector(self):
-        """Its orders are there. A list that says something else later must not send their lookups to another account."""
+    async def ready_after_a_start(self):
+        """The network check starts the network here."""
+        await self.until(lambda: self.connector.order_book_tracker.ready)
+        await self.one_status_pass()
+        await self.until(lambda: self.connector.ready)
+
+    async def test_another_list_ends_nothing_while_the_network_runs_and_counts_at_the_next_start(self):
+        """The orders of the connector are in the account that was found first. So it never asks for another one."""
+        account_id = self.dialect.account_id
+        self.connector.check_network_interval = 0.05
+        self.connector.check_network_timeout = 20.0
+        checks = asyncio.ensure_future(self.connector._check_network_loop())
+        try:
+            await self.ready_after_a_start()
+            self.dialect.account_classes = ["CRYPTO", "CRYPTO"]
+            asked = self.number_of_requests(ACCOUNTS)
+            await self.until(lambda: self.number_of_requests(ACCOUNTS) > asked + 3)
+            await self.one_status_pass()
+            self.assertEqual(NetworkStatus.CONNECTED, self.connector.network_status)
+            self.assertTrue(self.connector.ready)
+            with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                self.stand_in.refuse_next(ACCOUNTS, 500, "SYSTEM_ERROR")
+                await self.until(lambda: any("Webull lists 2." in line for line in logs.output))
+                self.dialect.account_id, self.dialect.account_classes = "FAKE-ACCOUNT-another-one", ["CRYPTO"]
+                await self.until(lambda: any("another crypto account" in line for line in logs.output))
+                asked = self.number_of_requests(ACCOUNTS)
+                await self.until(lambda: self.number_of_requests(ACCOUNTS) > asked + 3)
+                self.assertEqual(NetworkStatus.NOT_CONNECTED, self.connector.network_status)
+                self.assertFalse(self.connector.ready)
+            for value in (account_id, "FAKE-ACCOUNT"):
+                self.assertNotIn(value, "\n".join(logs.output))
+            self.dialect.account_id = account_id
+            await self.ready_after_a_start()
+        finally:
+            checks.cancel()
+            await asyncio.gather(checks, return_exceptions=True)
+        asked_for = self.stand_in.requests_for(BALANCES) + self.stand_in.requests_for(POSITIONS)
+        self.assertEqual({account_id}, {request.parameters["account_id"] for request in asked_for})
+
+    async def test_a_start_reads_the_account_again_also_without_a_network_check(self):
+        await self.start_until_ready()
+        await self.connector.stop_network()
+        self.dialect.account_classes = ["CRYPTO", "CRYPTO"]
+        await self.connector.start_network()
+        await self.one_status_pass()
+        await self.until(lambda: self.connector.order_book_tracker.ready)
+        # The trading rules and the balances from before are still there.
+        self.assertEqual(["account_balance", "user_stream_initialized"], self.what_is_not_ready())
+        self.dialect.account_classes = ["CRYPTO"]
+        await self.one_status_pass()
+        await self.until(lambda: self.connector.ready)
+
+    async def test_a_new_start_is_not_ready_with_the_balances_from_before(self):
+        await self.start_until_ready()
+        await self.connector.stop_network()
+        self.stand_in.set_balance("BTC", 1, 1)
+        self.stand_in.refuse_next(BALANCES, 500, "SYSTEM_ERROR")
+        self.stand_in.refuse_next(POSITIONS, 500, "SYSTEM_ERROR")
         self.assertEqual(NetworkStatus.CONNECTED, await self.connector.check_network())
-        account_id, self.dialect.account_classes = self.connector._account_id, ["CRYPTO", "CRYPTO"]
-        self.assertEqual(self.dialect.account_id, account_id)
-        self.stand_in.change_next_answer(ACCOUNTS, account_id="FAKE-ACCOUNT-another-one")
-        self.assertEqual(NetworkStatus.CONNECTED, await self.connector.check_network())
-        await self.connector._update_balances()
-        self.assertEqual(2, self.number_of_requests(ACCOUNTS))
-        asked = self.stand_in.requests_for(BALANCES) + self.stand_in.requests_for(POSITIONS)
-        self.assertEqual([{"account_id": account_id}] * 2, [request.parameters for request in asked])
+        await self.connector.start_network()
+        for _ in range(3):  # before the first pass, and after each of the two that fail
+            await self.until(lambda: self.what_is_not_ready() == ["user_stream_initialized"])
+            self.assertEqual(Decimal(3), self.connector.get_balance("BTC"))
+            await self.one_status_pass()
+        await self.until(lambda: self.connector.ready)
+        self.assertEqual(Decimal(1), self.connector.get_balance("BTC"))
 
     async def test_a_crypto_account_without_an_id_is_none(self):
         for account_id in ("", None, 5):
@@ -190,11 +254,19 @@ class TestTheAccount(WebullConnectorTestCase):
                     await self.connector._update_balances()
         self.assertEqual(0, self.number_of_requests(BALANCES, POSITIONS))
 
-    async def test_without_trading_no_account_is_needed(self):
+    async def test_without_trading_the_account_is_needed_too(self):
         self.dialect.account_classes = []
         self.connector = self.new_connector(trading_required=False)
-        self.assertEqual(NetworkStatus.CONNECTED, await self.connector.check_network())
-        await self.connector.start_network()
+        self.assertEqual(NetworkStatus.NOT_CONNECTED, await self.connector.check_network())
+        # The market data provider starts it like this, without a check.
+        with self.assertLogs(self.connector.logger(), level=1) as logs:
+            await self.connector.start_network()
+            await self.until(lambda: any("Webull lists 0." in line for line in logs.output))
+        await self.until(lambda: self.connector.order_book_tracker.ready)
+        self.assertFalse(self.connector.ready)
+        self.assertTrue(self.ask_price().is_nan())
+        self.assertEqual({ACCOUNTS}, {request.path for request in self.stand_in.requests})
+        self.dialect.account_classes = ["CRYPTO"]
         await self.until(lambda: self.connector.ready and self.ask_price() == 71)
         self.assertEqual(0, self.number_of_requests(BALANCES, POSITIONS))
 
@@ -274,6 +346,44 @@ class TestRefusedCredentials(WebullConnectorTestCase):
                 self.assertFalse(self.is_account_good())
                 await read()
                 self.assertTrue(self.is_account_good())
+
+    async def test_a_refusal_ends_only_when_everything_could_be_read(self):
+        """All 21 coins need two pages of instruments, and two requests for their prices."""
+        pairs = self.list_coins(21)
+        self.dialect.page_size = 20
+        await self.connector._update_trading_rules()
+        await self.connector._update_balances()
+        for path, read in (
+            (INSTRUMENTS, self.connector._update_trading_rules), (SNAPSHOTS, lambda: self.connector._update_quotes(pairs)),
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(self.is_account_good())
+                asked = self.number_of_requests(path)
+                for status, error in ((401, PolledAuthError), (500, PolledRefusalError)):
+                    self.stand_in.change_next_answer(path)  # the first one of the two is as it has to be
+                    self.stand_in.refuse_next(path, status, "ANY_CODE")
+                    with self.assertRaises(error):
+                        await read()
+                    self.assertFalse(self.is_account_good())
+                await read()
+                self.assertTrue(self.is_account_good())
+                self.assertEqual(asked + 6, self.number_of_requests(path))
+
+    async def test_a_refusal_of_the_prices_stays_if_nothing_was_asked(self):
+        """For pairs that Webull does not list no request is sent. So nothing shows that the credentials are good."""
+        await self.read_everything()
+        self.stand_in.refuse_next(SNAPSHOTS, 401, "UNAUTHORIZED")
+        with self.assertRaises(PolledAuthError):
+            await self.connector._update_quotes([self.PAIR])
+        asked = self.number_of_requests(SNAPSHOTS)
+        for pairs in (["NONE-USD"], []):
+            with self.subTest(pairs=pairs):
+                await self.connector._update_quotes(pairs)
+                self.assertFalse(self.is_account_good())
+        self.assertEqual(asked, self.number_of_requests(SNAPSHOTS))
+        await self.connector._update_quotes(["NONE-USD", self.PAIR])
+        self.assertTrue(self.is_account_good())
+        self.assertEqual(asked + 1, self.number_of_requests(SNAPSHOTS))
 
     async def test_a_refusal_of_a_path_that_nobody_polls_ends_when_the_account_can_be_read(self):
         """Otherwise no order would be sent, because one was refused, and nothing would ever end that."""
@@ -400,6 +510,23 @@ class TestTradingRules(WebullConnectorTestCase):
         await self.connector._update_trading_rules()
         self.assertEqual(["NEW-USD", "BTC-USD"], list(self.connector.trading_rules))
 
+    async def test_only_a_missing_key_or_a_null_is_the_end_of_the_pages(self):
+        await self.connector._update_trading_rules()
+        before = dict(self.connector.trading_rules)
+        self.dialect.page_size = 1
+        self.dialect.instruments = [self.dialect.instrument("NEWUSD"), self.dialect.instrument("BTCUSD")]
+        for key in (False, 0, "", [], {}, True, 7, ["MADE-UP"]):
+            with self.subTest(key=key):
+                self.stand_in.change_next_answer(INSTRUMENTS, pagination_key=key)  # of the first page
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.connector._update_trading_rules()
+                self.assertEqual(before, self.connector.trading_rules)
+                self.assertEqual(["BTC-USD", "ETH-USD"], await self.connector.all_trading_pairs())
+        self.dialect.page_size = 2
+        self.stand_in.change_next_answer(INSTRUMENTS, pagination_key=None)
+        await self.connector._update_trading_rules()
+        self.assertEqual(["NEW-USD", "BTC-USD"], list(self.connector.trading_rules))
+
 
 class TestBalances(WebullConnectorTestCase):
     async def asyncSetUp(self):
@@ -440,6 +567,30 @@ class TestBalances(WebullConnectorTestCase):
         self.stand_in.set_quote(self.PAIR, 75, 76)
         await self.read_everything()
         self.assertEqual(Decimal("2.97"), self.connector.get_available_balance("BTC"))
+
+    async def test_the_reserve_follows_the_best_bid_without_a_new_answer_about_the_balances(self):
+        def assert_available(amount: str):
+            self.assertEqual(Decimal(amount), self.connector.available_balances["BTC"])
+            self.assertEqual((Decimal(3), Decimal(amount)), self.balance("BTC"))
+            self.assertEqual((Decimal(1000), Decimal(900)), self.balance("USD"))
+
+        await self.read_everything()
+        assert_available("2.967")
+        asked = self.number_of_requests(BALANCES, POSITIONS)
+        for bid, available in ((75, "2.97"), (45, "2.95"), (1, "0.75"), ("0.5", "0"), (70, "2.967")):
+            with self.subTest(bid=bid):
+                self.stand_in.set_quote(self.PAIR, bid, 76)
+                await self.connector._update_quotes([self.PAIR])
+                assert_available(available)
+        for module, name in ((polled_constants, "PRICE_MAX_AGE"), (CONSTANTS, "WEBULL_QUOTE_MAX_AGE")):
+            with self.subTest(name):
+                with patch.object(module, name, -1.0):  # each price is too old
+                    assert_available("0")
+                assert_available("2.967")
+        self.dialect.instruments[0]["status"] = "CO"
+        await self.connector._update_trading_rules()
+        assert_available("0")
+        self.assertEqual(asked, self.number_of_requests(BALANCES, POSITIONS))
 
     async def test_what_is_left_of_its_own_sells_is_taken_off_too(self):
         self.track("A", TradeType.SELL, "1", filled="0.25")
@@ -510,7 +661,9 @@ class TestBalances(WebullConnectorTestCase):
             (BALANCES, {"account_currency_assets": [{**usd, "buying_power": "a lot"}]}),
             (POSITIONS, {"quantity": None}), (POSITIONS, {"quantity": 1.5}), (POSITIONS, {"quantity": "NaN"}),
             (POSITIONS, {"symbol": "BTC"}), (POSITIONS, {"symbol": None}), (POSITIONS, {"currency": "EUR"}),
-            (POSITIONS, {"symbol": "USDUSD"}),
+            (POSITIONS, {"symbol": "USDUSD"}), (POSITIONS, {"instrument_type": None}), (POSITIONS, {"instrument_type": ""}),
+            (POSITIONS, {"instrument_type": "crypto"}), (POSITIONS, {"instrument_type": ["CRYPTO"]}),
+            (POSITIONS, {"instrument_type": 5}), (POSITIONS, {"instrument_type": "MADE_UP"}),
         ):
             with self.subTest(path=path, change=change):
                 self.stand_in.change_next_answer(path, **change)
@@ -526,9 +679,14 @@ class TestBalances(WebullConnectorTestCase):
         self.assertEqual({"USD": Decimal(1000), "BTC": Decimal(9), "ETH": Decimal(1)}, self.connector.get_all_balances())
 
     async def test_a_position_that_is_no_coin_is_left_out(self):
-        self.stand_in.change_next_answer(POSITIONS, instrument_type="EQUITY")
-        await self.connector._update_balances()
-        self.assertEqual({"USD": Decimal(1000)}, self.connector.get_all_balances())
+        for instrument_type in ("EQUITY", "OPTION", "FUTURES", "EVENT"):  # the other documented ones
+            with self.subTest(instrument_type=instrument_type):
+                await self.connector._update_balances()
+                self.assertEqual({"USD": Decimal(1000), "BTC": Decimal(3)}, self.connector.get_all_balances())
+                self.stand_in.change_next_answer(POSITIONS, instrument_type=instrument_type)
+                await self.connector._update_balances()
+                self.assertEqual({"USD": Decimal(1000)}, self.connector.get_all_balances())
+                self.assertEqual({"USD": Decimal(900)}, self.connector.available_balances)
 
     async def test_the_balances_alone_can_be_read_without_a_start(self):
         for _ in range(2):

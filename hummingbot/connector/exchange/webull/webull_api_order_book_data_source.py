@@ -10,6 +10,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_sourc
     PolledOrderBookDataSource,
     PolledQuote,
 )
+from hummingbot.core.data_type.order_book_message import OrderBookMessage
 
 if TYPE_CHECKING:
     from hummingbot.connector.exchange.webull.webull_exchange import WebullExchange
@@ -53,3 +54,10 @@ class WebullAPIOrderBookDataSource(PolledOrderBookDataSource):
         """The quote_time of a quote can become too old while the quote is shown, before its own age is too high."""
         quote = super().quote_to_show(trading_pair)
         return None if quote is None or has_old_quote_time(quote.book) else quote
+
+    async def _order_book_snapshot(self, trading_pair: str) -> OrderBookMessage:
+        """The base class asks if there is no quote or if its own age is too high. Here an old quote_time is a reason too."""
+        quote = self._connector._last_good_quote(trading_pair)
+        if quote is not None and not quote.is_old and has_old_quote_time(quote.book):
+            await self._ask_for_quotes([trading_pair])
+        return await super()._order_book_snapshot(trading_pair)

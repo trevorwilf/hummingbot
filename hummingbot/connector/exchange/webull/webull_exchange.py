@@ -27,6 +27,7 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TradeFeeBase
+from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
@@ -108,7 +109,10 @@ class WebullExchange(PolledExchangeBase):
         self._trading_pairs = trading_pairs or []
         self._trading_required = trading_required
         self._account_id: Optional[str] = None  # in memory only, and in no text
-        self._refused_paths: Set[str] = set()  # the ones whose last answer refused the credentials
+        self._is_account_confirmed = False  # since the last start, or right before it
+        self._refused_paths: Set[str] = set()  # the ones that refused the credentials and could not be read since
+        self._snapshot_answers = 0  # how many good answers about the prices there were
+        self._before_reserve: Dict[str, Decimal] = {}  # what could be sold of each coin if nothing had to be left
         self._logged_problem = ""  # of the network check
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -159,7 +163,8 @@ class WebullExchange(PolledExchangeBase):
     @property
     def status_dict(self) -> Dict[str, bool]:
         status = super().status_dict
-        status["account_balance"] = status["account_balance"] and not self._refused_paths
+        status["account_balance"] = (
+            status["account_balance"] and self._is_account_confirmed and not self._refused_paths)
         return status
 
     def supported_order_types(self) -> List[OrderType]:
@@ -171,22 +176,35 @@ class WebullExchange(PolledExchangeBase):
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
         return WebullAPIOrderBookDataSource(trading_pairs=self._trading_pairs, connector=self)
 
+    # === Start and stop ===
+
+    async def start_network(self):
+        """It begins with a stop, which must not take back what the network check has found right before."""
+        is_account_confirmed = self._is_account_confirmed
+        await super().start_network()
+        self._is_account_confirmed = is_account_confirmed
+
+    async def stop_network(self):
+        """The next start has to read the account and the balances again: the ones from before can be wrong by then."""
+        await super().stop_network()
+        self._is_account_confirmed = False
+        self._has_read_balances = False
+
     # === Requests ===
 
     async def _api_request(self, path_url: str, *args, **kwargs) -> Any:
         """
         Each HTTP 401 is about the credentials: the documentation gives it for nothing else. The connector is not ready
-        until the same path gives another answer. For one that nobody asks regularly see _request_balances.
+        until the same path could be read again, with all its pages or symbols. So whoever reads them ends the refusal and
+        not this method. For a path that nobody asks regularly see _request_balances.
         """
         try:
-            answer = await super()._api_request(path_url, *args, **kwargs)
+            return await super()._api_request(path_url, *args, **kwargs)
         except PolledRefusalError as error:
             if error.status != 401:
                 raise
             self._refused_paths.add(path_url)
             raise PolledAuthError(CONSTANTS.WEBULL_REFUSED_CREDENTIALS_MESSAGE) from None
-        self._refused_paths.discard(path_url)
-        return answer
 
     async def _signed_get(self, path_url: str, **params: str) -> Any:
         return await self._api_get(path_url=path_url, params=params, is_auth_required=True)
@@ -198,12 +216,12 @@ class WebullExchange(PolledExchangeBase):
         Without exactly one crypto account the network does not start. check_network drops the error, so the log says here
         why, once for each reason.
 
-        An account that was found stays the one of this connector, whatever the list says later: its orders are there.
+        While the network runs, the list does not matter: a stop would only end the polls for the account in use.
         """
         try:
-            accounts = await self._signed_get(self.check_network_request_path)
-            if self.is_trading_required and self._account_id is None:
-                self._account_id = self._only_crypto_account(accounts)
+            accounts = await self._list_accounts()
+            if self.network_status is not NetworkStatus.CONNECTED:  # if this check is good, a start comes next
+                self._confirm_account(accounts)
         except (PolledAuthError, PolledAnswerIncompleteError) as error:
             if str(error) != self._logged_problem:
                 self._logged_problem = str(error)
@@ -212,10 +230,27 @@ class WebullExchange(PolledExchangeBase):
         self._logged_problem = ""
 
     async def _get_account_id(self) -> str:
-        """The network check has read it already, unless somebody asks for the balances only."""
-        if self._account_id is None:
-            self._account_id = self._only_crypto_account(await self._signed_get(CONSTANTS.ACCOUNTS_PATH_URL))
+        """The network check has confirmed it already, unless nobody has made one."""
+        if not self._is_account_confirmed:
+            self._confirm_account(await self._list_accounts())
         return self._account_id
+
+    async def _list_accounts(self) -> Any:
+        accounts = await self._signed_get(self.check_network_request_path)
+        self._refused_paths.discard(self.check_network_request_path)
+        return accounts
+
+    def _confirm_account(self, accounts: Any):
+        """
+        Raises if the list does not have exactly one crypto account, or if that is not the one from before. The account that
+        was found first stays the one of this connector: its orders are there.
+        """
+        self._is_account_confirmed = False
+        account_id = self._only_crypto_account(accounts)
+        if self._account_id not in (None, account_id):
+            raise PolledAnswerIncompleteError(
+                "Webull lists another crypto account than the one that this connector has worked with since it was made.")
+        self._account_id, self._is_account_confirmed = account_id, True
 
     @staticmethod
     def _only_crypto_account(accounts: Any) -> str:
@@ -230,10 +265,18 @@ class WebullExchange(PolledExchangeBase):
 
     # === Trading rules ===
 
+    async def _update_trading_rules(self):
+        """
+        The account comes first at each start. Without trading nobody asks for the balances, and the market data provider
+        starts a connector without a network check. So it is read here if nobody has confirmed it yet.
+        """
+        await self._get_account_id()
+        await super()._update_trading_rules()
+
     async def _make_trading_rules_request(self) -> Dict[str, WebullTradingRule]:
         """
         Asks for all pages, and gives the trading rule of each symbol that can be traded. If a page is missing it raises, so
-        the rules from before stay.
+        the rules from before stay. Only a missing key or a null says that a page is the last one.
         """
         rows: List[Dict[str, Any]] = []
         params = {"category": CONSTANTS.WEBULL_CATEGORY}
@@ -242,10 +285,12 @@ class WebullExchange(PolledExchangeBase):
             answer = await self._signed_get(self.trading_rules_request_path, **params)
             rows += _rows_in(answer, "data")
             key = answer.get("pagination_key")
-            if not key:
+            if key is None:
+                self._refused_paths.discard(self.trading_rules_request_path)
                 return self._rules_by_symbol(rows)
-            if not isinstance(key, str) or key in keys:
-                raise PolledAnswerIncompleteError("The pages of the instruments of Webull do not come to an end.")
+            if not isinstance(key, str) or not key or key in keys:
+                raise PolledAnswerIncompleteError(
+                    "The key for the next page of the instruments of Webull cannot be used, or came before.")
             keys.add(key)
             params["pagination_key"] = key
 
@@ -307,9 +352,6 @@ class WebullExchange(PolledExchangeBase):
         account_id = await self._get_account_id()
         answer = await self._signed_get(CONSTANTS.BALANCES_PATH_URL, account_id=account_id)
         positions = _rows(await self._signed_get(CONSTANTS.POSITIONS_PATH_URL, account_id=account_id))
-        # The account could be read, so the credentials are good. A path that nobody asks regularly, like the ones for the
-        # orders, would keep its refusal for ever otherwise. The prices and the rules are asked for again anyway.
-        self._refused_paths &= {CONSTANTS.SNAPSHOTS_PATH_URL, CONSTANTS.INSTRUMENTS_PATH_URL}
 
         currencies = [row for row in _rows_in(answer, "account_currency_assets")
                       if row.get("currency") == CONSTANTS.WEBULL_CURRENCY]
@@ -320,18 +362,41 @@ class WebullExchange(PolledExchangeBase):
             _number(currencies[0], name) for name in ("cash_balance", "frozen_amount", "buying_power"))
         balances = {CONSTANTS.WEBULL_CURRENCY: (cash, min(cash - frozen, buying_power))}
 
-        open_sells = {**self._open_sells(), **open_sells_before}
+        open_sells, before_reserve = {**self._open_sells(), **open_sells_before}, {}
         for row in positions:
-            if row.get("instrument_type") != CONSTANTS.WEBULL_POSITION_TYPE:
+            # Of a coin without its type or its name an amount would be missing in the balances, and nobody would notice.
+            if row.get("instrument_type") in CONSTANTS.WEBULL_OTHER_POSITION_TYPES:
                 continue
             token = _base_token(row)
-            # Without the name of its coin an amount would be missing in the balances, and nobody would notice.
-            if not token or token in balances:
-                raise PolledAnswerIncompleteError("A position of Webull has no name of a coin, or its coin comes twice.")
+            if row.get("instrument_type") != CONSTANTS.WEBULL_POSITION_TYPE or not token or token in balances:
+                raise PolledAnswerIncompleteError(
+                    "A position of Webull has no known type or no name of a coin, or its coin comes twice.")
             quantity = _number(row, "quantity")
             in_orders = sum((amount for base, amount in open_sells.values() if base == token), s_decimal_0)
-            balances[token] = quantity, self._sellable(token, quantity - in_orders)
+            before_reserve[token] = quantity - in_orders
+            balances[token] = quantity, self._sellable(token, before_reserve[token])
+        self._before_reserve = before_reserve
+        # The account could be read, so the credentials are good. A path that nobody asks regularly, like the ones for the
+        # orders, would keep its refusal for ever otherwise. The prices and the rules are asked for again anyway.
+        self._refused_paths &= {CONSTANTS.SNAPSHOTS_PATH_URL, CONSTANTS.INSTRUMENTS_PATH_URL}
         return balances
+
+    def get_available_balance(self, currency: str) -> Decimal:
+        self._take_reserves_off_again()
+        return super().get_available_balance(currency)
+
+    @property
+    def available_balances(self) -> Dict[str, Decimal]:
+        self._take_reserves_off_again()
+        return super().available_balances
+
+    def _take_reserves_off_again(self):
+        """
+        The best bid falls or gets too old between two answers about the balances, and more has to be left then. So the
+        reserve is the one of this moment each time somebody asks what is available.
+        """
+        for token, amount in self._before_reserve.items():
+            self._account_available_balances[token] = self._sellable(token, amount)
 
     def _open_sells(self) -> Dict[str, Tuple[str, Decimal]]:
         """The coin and what is left of each sell that this connector tracks, also of one that it thinks is lost."""
@@ -355,23 +420,57 @@ class WebullExchange(PolledExchangeBase):
 
     # === Prices ===
 
-    async def _request_quotes(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
+    async def _update_quotes(self, trading_pairs: List[str]):
+        """
+        One request for each 20 pairs, and each has its own timeout and its own age. The budget gives one every 2 seconds, so
+        four of them would never fit into the time that the base class has for one. An error takes the prices of its own
+        request away and no others. But refused credentials are the same for all, so nothing more is asked then.
+        """
         if self._awaits_trading_rules:
             # Their answer brings the symbols too. Asking for these here would list all instruments twice at each start, and
             # the budget for that is small.
-            return {}
+            return
+        size, problem, answers_before = CONSTANTS.WEBULL_MAX_SYMBOLS_PER_SNAPSHOT, None, self._snapshot_answers
+        for start in range(0, len(trading_pairs), size):
+            try:
+                await super()._update_quotes(trading_pairs[start:start + size])
+            except PolledAuthError:
+                raise
+            except Exception as error:
+                problem = problem or error
+        if problem is not None:
+            raise problem
+        if self._snapshot_answers > answers_before:  # nothing is asked if Webull lists none of the pairs
+            self._refused_paths.discard(CONSTANTS.SNAPSHOTS_PATH_URL)
+
+    async def _request_quotes(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
+        """For 20 pairs at most: see _update_quotes."""
         symbols = (await self.trading_pair_symbol_map()).inverse
         pairs = {symbols[trading_pair]: trading_pair for trading_pair in trading_pairs if trading_pair in symbols}
+        if not pairs:
+            return {}
         names, books = list(pairs), {}
-        for start in range(0, len(names), CONSTANTS.WEBULL_MAX_SYMBOLS_PER_SNAPSHOT):
-            some = names[start:start + CONSTANTS.WEBULL_MAX_SYMBOLS_PER_SNAPSHOT]
-            answer = await self._signed_get(
-                CONSTANTS.SNAPSHOTS_PATH_URL, symbols=",".join(some), category=CONSTANTS.WEBULL_CATEGORY)
-            for row in _rows(answer):
-                book = self._book(row)
-                if row.get("symbol") in some and book is not None:
-                    books[pairs[row["symbol"]]] = book
+        rows = _rows(await self._signed_get(
+            CONSTANTS.SNAPSHOTS_PATH_URL, symbols=",".join(names), category=CONSTANTS.WEBULL_CATEGORY))
+        self._snapshot_answers += 1
+        for row in rows:
+            book = self._book(row)
+            if row.get("symbol") in names and book is not None:
+                books[pairs[row["symbol"]]] = book
         return books
+
+    async def _get_last_traded_price(self, trading_pair: str) -> float:
+        """
+        The field price and nothing else: the middle of bid and ask is no trade. Not a number if a good quote comes without
+        it. The base class would also wait with a new request until the quote is too old by its own age.
+        """
+        if self._orderbook_ds.quote_to_show(trading_pair) is None:
+            await self._update_quotes([trading_pair])
+            self._orderbook_ds.update_books()  # the book must not go on showing the quote that was too old
+        quote = self._orderbook_ds.quote_to_show(trading_pair)
+        if quote is None:
+            raise PolledAnswerIncompleteError(f"There is no good price for {trading_pair}.")
+        return float("nan") if quote.book.last_price is None else float(quote.book.last_price)
 
     @staticmethod
     def _book(row: Dict[str, Any]) -> Optional[PolledBook]:
