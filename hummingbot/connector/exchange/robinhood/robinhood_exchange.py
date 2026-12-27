@@ -70,6 +70,7 @@ class RobinhoodExchange(PolledExchangeBase):
         self._account_number: Optional[str] = None
         self._balances_asked_at = -math.inf  # the last time with a good answer, by time.monotonic()
         self._refused_paths = set()  # those that refused the key or the signature, and could not be read since
+        self._orders_of_unknown_account = set()  # their client order ids: see restore_tracking_states
         self._network_problem = ""  # what the log says already
         self._has_logged_estimate = False
         super().__init__(balance_asset_limit, rate_limits_share_pct)
@@ -166,13 +167,29 @@ class RobinhoodExchange(PolledExchangeBase):
             if not self._has_read_balances:
                 await self._sleep(self.ORDER_POLL_INTERVAL)
 
+    def restore_tracking_states(self, saved_states: Dict[str, Any]):
+        """
+        The number of the account is not saved, so nothing tells whose orders these are: the key can be one of another account
+        by now. They are tracked as always, but the USD total leaves them out. Only a list of orders of this account that shows
+        such an order can prove that it belongs here. The part that reads orders has to take it out of
+        _orders_of_unknown_account then. As long as there is no such part the total stays too low, and never gets too high.
+        """
+        started_here = set(self._order_tracker.all_updatable_orders) - self._orders_of_unknown_account
+        super().restore_tracking_states(saved_states)
+        self._orders_of_unknown_account.update(set(saved_states) - started_here)
+        if any(self._is_open_buy(order) for order_id, order in self.in_flight_orders.items()
+               if order_id in self._orders_of_unknown_account):
+            self.logger().info(
+                "The USD total of Robinhood leaves out what the open buy orders from before this start hold: nothing shows yet"
+                " that they belong to the account of this key.")
+
     # === Requests ===
 
     async def _signed_get(self, path_url: str, query: str = "") -> Any:
         """
         If Robinhood refuses the key or the signature, the connector is not ready until this path could be read again. That
-        another path still can says nothing about this one. An answer alone is not enough: whoever has looked at all of it takes
-        the path out of _refused_paths.
+        another path still can says nothing about this one. An answer alone is not enough, and one with the documented form
+        neither: only who has found in it what was asked for takes the path out of _refused_paths.
 
         :param query: with its question mark. It stands in the URL, because it is signed too.
         """
@@ -208,7 +225,6 @@ class RobinhoodExchange(PolledExchangeBase):
             rows.extend(answer["results"])
             next_page = answer.get("next", "")
             if next_page is None:
-                self._refused_paths.discard(path_url)
                 return rows
             query = next_page.partition("?")[2] if isinstance(next_page, str) else ""
             cursor = parse_qs(query).get("cursor", [""])[-1]
@@ -228,16 +244,17 @@ class RobinhoodExchange(PolledExchangeBase):
     @classmethod
     def _price(cls, value: Any) -> Decimal:
         """
-        A price with the digits that an order book keeps, which has floats. get_price rounds that one down to the step of the
-        pair, so each check has to look at that one too. NaN or infinite if it cannot be used.
+        A price with each digit that came: rounded to a float, a bid above the ask could look the same as the ask. NaN if it is
+        no price, or if an order book, which has floats, would have zero or infinity for it.
         """
         price = cls._decimal(value)
-        return Decimal(str(float(price))) if price.is_finite() else s_decimal_NaN
+        return price if price.is_finite() and 0 < float(price) < math.inf else s_decimal_NaN
 
     async def _make_network_check_request(self):
         """
         Without this request nothing else starts, and check_network drops its error. So the reason is logged here, once until
-        it is another one. What the accounts are like is looked at where the balances are read.
+        it is another one. What the accounts are like is looked at where the balances are read. So a good answer here does not
+        give the readiness back after a refusal: the next balances do, and each start reads them.
         """
         try:
             await self._request_all_rows(self.check_network_request_path)
@@ -265,7 +282,10 @@ class RobinhoodExchange(PolledExchangeBase):
             and row.get("symbol") == f"{row.get('asset_code')}-USD"}
 
     def _initialize_trading_pair_symbols_from_exchange_info(self, exchange_info: List[Dict[str, Any]]):
-        self._set_trading_pair_symbol_map(bidict({symbol: symbol for symbol in self._tradable_rows(exchange_info)}))
+        symbols = bidict({symbol: symbol for symbol in self._tradable_rows(exchange_info)})
+        if symbols:
+            self._refused_paths.discard(CONSTANTS.TRADING_PAIRS_PATH_URL)
+        self._set_trading_pair_symbol_map(symbols)
 
     async def _format_trading_rules(self, exchange_info_dict: List[Dict[str, Any]]) -> List[TradingRule]:
         rules = []
@@ -379,11 +399,13 @@ class RobinhoodExchange(PolledExchangeBase):
         money of another one can be in the buying power or in a coin already, so the total would be too high. A fill that the
         bot has not read yet still counts as open money, until it is read.
 
-        All orders in here belong to the account of the first good answer. So another account is refused for as long as this
-        connector exists, also after a stop: its money would be added up with the orders of the first one. After a new start of
-        the bot nothing here can tell the two apart, because the number of the account is not saved.
+        All orders that were started in here belong to the account of the first good answer. So another account is refused for as
+        long as this connector exists, also after a stop: its money would be added up with the orders of the first one. Orders
+        from before the start of the bot do not count: see restore_tracking_states.
         """
-        open_buys = [order for order in self.in_flight_orders.values() if self._is_open_buy(order)]
+        open_buys = [
+            order for order_id, order in self.in_flight_orders.items()
+            if self._is_open_buy(order) and order_id not in self._orders_of_unknown_account]
         account = await self._request_account()
         account_number = account["account_number"]
         holdings = await self._request_all_rows(CONSTANTS.HOLDINGS_PATH_URL, account_number=account_number)
@@ -406,7 +428,9 @@ class RobinhoodExchange(PolledExchangeBase):
                 "The USD total of Robinhood is an estimate while buy orders are open: the buying power, and for each of these"
                 " orders its price times the amount that is not filled, with the fee at the standard rate.")
         balances["USD"] = (buying_power + held, buying_power)
-        self._account_number = account_number  # not before all of its balances are good
+        # Neither of the two before all of the balances are good.
+        self._account_number = account_number
+        self._refused_paths -= {CONSTANTS.ACCOUNTS_PATH_URL, CONSTANTS.HOLDINGS_PATH_URL}
         return balances
 
     # === Prices ===
@@ -423,12 +447,14 @@ class RobinhoodExchange(PolledExchangeBase):
         if not known:
             return {}
         answer = await self._request_page(CONSTANTS.BEST_BID_ASK_PATH_URL, {"symbol": list(known)})
-        self._refused_paths.discard(CONSTANTS.BEST_BID_ASK_PATH_URL)  # this answer has one page only
-        return {
+        books = {
             known[row["symbol"]]: PolledBook(
                 bids=[(self._price(row.get("bid")), POLLED_CONSTANTS.BEST_PRICES_LEVEL_AMOUNT)],
                 asks=[(self._price(row.get("ask")), POLLED_CONSTANTS.BEST_PRICES_LEVEL_AMOUNT)],
             ) for row in answer["results"] if isinstance(row.get("symbol"), str) and row["symbol"] in known}
+        if any(book.is_good for book in books.values()):
+            self._refused_paths.discard(CONSTANTS.BEST_BID_ASK_PATH_URL)
+        return books
 
     async def _get_last_traded_price(self, trading_pair: str) -> float:
         """Robinhood tells no price of a trade, and the middle of bid and ask is none. So it is not known for any pair."""
@@ -473,10 +499,11 @@ class RobinhoodExchange(PolledExchangeBase):
                 trade_type=trade_type, order_id=order_id, trading_pair=trading_pair, amount=amount, order_type=order_type,
                 price=price, **kwargs)
             return
-        # The tracker compares the amount with the fills, and that fails if it is no number.
+        # Never with its amount. The tracker compares that with the fills, of which there are none: this fails if it is no number,
+        # and takes the order for filled if it is so small that a float has zero for it.
         self.start_tracking_order(
             order_id=order_id, exchange_order_id=None, trading_pair=trading_pair, trade_type=trade_type, price=price,
-            amount=amount if amount.is_finite() and amount > 0 else s_decimal_0, order_type=order_type, **kwargs)
+            amount=s_decimal_0, order_type=order_type, **kwargs)
         self._update_order_after_failure(
             order_id=order_id, trading_pair=trading_pair, exception=OrderNotSentError(problem))
 

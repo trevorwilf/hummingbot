@@ -1,6 +1,7 @@
 """The prices: one request for all pairs, the best bid and the best ask only, and no answer to a question about a volume."""
 
 import asyncio
+import json
 import math
 import time
 from decimal import Decimal
@@ -108,6 +109,7 @@ class TestQuotes(PricesTestCase):
             None, {}, {"bid": 7}, {"bid": None, "ask": 8}, {"bid": "FAKE", "ask": 8}, {"bid": 0, "ask": 8},
             {"bid": -7, "ask": 8}, {"bid": 8.5, "ask": 8}, {"bid": True, "ask": 8}, {"bid": "sNaN", "ask": 8},
             {"bid": "1E-400", "ask": 8}, {"bid": 7, "ask": "1E+400"},  # zero and infinite for an order book, which has floats
+            {"bid": "8.000000000000000001", "ask": 8},  # above the ask, and the same as the ask for a float
         ), start=1):
             with self.subTest(wrong):
                 rows = [{"symbol": symbol, "bid": 1, "ask": 2} for symbol in ("NO-USD", ["BTC-USD"], {"BTC-USD": 1}, None, 5)]
@@ -240,22 +242,31 @@ class TestOrderBooks(PricesTestCase):
         self.assert_no_public_price("DOGE-USD")
         self.assertEqual((100, 101), self.public_prices("BTC-USD"))
 
-    async def test_a_bid_that_is_below_the_price_step_only_as_a_float_is_no_price_either(self):
-        """The step has the 18 decimal places that are documented. A float has fewer digits, so the book has 0.1 for this bid."""
-        step = Decimal("0.100000000000000001")
-        self.dialect.pair_changes["DOGE-USD"] = {"quote_increment": str(step)}
+    async def test_prices_that_cannot_be_rounded_to_the_price_step_are_none(self):
+        """
+        A step can have 18 decimal places, and a float has fewer digits. The book has 0.1 for the first bid, which is below the
+        step then, and 1 for the third one, which is below the step only as it came.
+        """
         self.connector = self.new_connector("BTC-USD", "DOGE-USD")
         await self.start_with_prices()
-        for bid, prices in ((str(step), None), ("0.1000000000000001", (step, 2 * step))):
-            with self.subTest(bid):
-                self.stand_in.change_next_answer(
-                    CONSTANTS.BEST_BID_ASK_PATH_URL, results=[{"symbol": "DOGE-USD", "bid": bid, "ask": "0.25"}])
-                await self.connector._update_quotes(["BTC-USD", "DOGE-USD"])
-                self.assertIsNotNone(self.best_prices("DOGE-USD"))
-                if prices is None:
-                    self.assert_no_public_price("DOGE-USD")
-                else:
-                    self.assertEqual(prices, self.public_prices("DOGE-USD"))
+        fine = "0.100000000000000001"
+        for step, quotes in (
+            (fine, ((fine, "0.25", None), ("0.1000000000000001", "0.25", (Decimal(fine), 2 * Decimal(fine))))),
+            ("1", (("0.999999999999999999", "1.5", None), ("1", "1.5", (1, 1)))),
+            ("0.01", (("0.25", "1E+30", None), ("0.25", "0.26", (Decimal("0.25"), Decimal("0.26"))))),
+        ):
+            self.dialect.pair_changes["DOGE-USD"] = {"quote_increment": step}
+            await self.connector._update_trading_rules()
+            for bid, ask, prices in quotes:
+                with self.subTest(step=step, bid=bid, ask=ask):
+                    self.stand_in.change_next_answer(
+                        CONSTANTS.BEST_BID_ASK_PATH_URL, results=[{"symbol": "DOGE-USD", "bid": bid, "ask": ask}])
+                    await self.connector._update_quotes(["BTC-USD", "DOGE-USD"])
+                    self.assertEqual((Decimal(bid), Decimal(ask)), self.best_prices("DOGE-USD"))  # with each digit
+                    if prices is None:
+                        self.assert_no_public_price("DOGE-USD")
+                    else:
+                        self.assertEqual(prices, self.public_prices("DOGE-USD"))
 
     async def test_the_connector_has_the_source_and_the_books_of_robinhood(self):
         self.assertIsInstance(self.source, RobinhoodAPIOrderBookDataSource)
@@ -266,8 +277,8 @@ class TestOrderBooks(PricesTestCase):
         self.assertTrue(self.connector.get_price_by_type("BTC-USD", PriceType.LastTrade).is_nan())
         book = self.connector.get_order_book("BTC-USD")
         for rows, frame, price in zip((book.bid_entries(), book.ask_entries()), book.snapshot, (100.0, 101.0)):
-            row, = rows
-            self.assertEqual((price, price, 1.0), (row.price, *row[:2]))
+            row, = json.loads(json.dumps(list(rows)))  # what the recorder of market data saves
+            self.assertEqual([price, 1.0], row[:2])
             self.assertEqual([[price, 1.0]], frame[["price", "amount"]].values.tolist())  # what the client shows
 
     async def test_a_question_about_a_volume_is_refused_by_the_connector_and_by_the_book(self):
@@ -298,25 +309,39 @@ class TestOrderBooks(PricesTestCase):
         """
         await self.start_with_prices()
         book = self.connector.get_order_book("BTC-USD")
+        for row in (*book.bid_entries(), *book.ask_entries()):
+            for field in ("price", "amount"):
+                with self.assertRaises(PolledDepthNotAvailableError):
+                    getattr(row, field)
+        self.assert_compiled_code_is_refused(book)
+        self.assertEqual((100, 101), self.public_prices("BTC-USD"))
+
+        # Without a price too: that nothing is on offer is as little known as how much is.
+        self.let_time_pass(polled_constants.PRICE_MAX_AGE + 1)
+        self.assert_no_public_price("BTC-USD")
+        self.assertIs(book, self.connector.get_order_book("BTC-USD"))
+        self.assert_compiled_code_is_refused(book)
+        self.assertEqual([True, True], [side.empty for side in book.snapshot])  # it can still be shown
+
+    def assert_compiled_code_is_refused(self, book):
         for name in (
             "get_price_for_volume", "get_vwap_for_volume", "get_price_for_quote_volume", "get_quote_volume_for_base_amount",
             "get_volume_for_price", "get_quote_volume_for_price",
         ):
             for is_buy in (True, False):
-                # Less than the placeholder, or a price at which something is on offer.
-                value = Decimal(200 if is_buy else 50) if name.endswith("for_price") else Decimal("0.5")
-                with self.subTest(name=name, is_buy=is_buy):
-                    with self.assertRaises(PolledDepthNotAvailableError):
-                        getattr(ExchangeBase, name)(self.connector, "BTC-USD", is_buy, value)
-                    with self.assertRaises(PolledDepthNotAvailableError):
-                        getattr(OrderBook, name)(book, is_buy, float(value))
+                # Less and more than the placeholder, or prices below, at and above the only one that is known.
+                for value in (50, 100, 101, 200) if name.endswith("for_price") else ("0", "0.5", "5000"):
+                    with self.subTest(name=name, is_buy=is_buy, value=value):
+                        with self.assertRaises(PolledDepthNotAvailableError):
+                            getattr(ExchangeBase, name)(self.connector, "BTC-USD", is_buy, Decimal(value))
+                        with self.assertRaises(PolledDepthNotAvailableError):
+                            getattr(OrderBook, name)(book, is_buy, float(value))
         for entries in (self.connector.order_book_bid_entries, self.connector.order_book_ask_entries):
             with self.assertRaises(PolledDepthNotAvailableError):
                 list(entries("BTC-USD"))
-        for row in (*book.bid_entries(), *book.ask_entries()):
+        for simulate in (OrderBook.simulate_buy, OrderBook.simulate_sell):
             with self.assertRaises(PolledDepthNotAvailableError):
-                row.amount
-        self.assertEqual((100, 101), self.public_prices("BTC-USD"))
+                simulate(book, 0.5)
 
     async def test_the_age_of_a_price_counts_here_and_an_old_one_is_gone(self):
         await self.start_with_prices()

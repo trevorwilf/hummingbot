@@ -1,5 +1,8 @@
 import asyncio
-from typing import TYPE_CHECKING, Dict, Iterator, List, Optional
+from decimal import Decimal, InvalidOperation
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
+
+import pandas as pd
 
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledDepthNotAvailableError
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
@@ -22,19 +25,20 @@ def refuse_depth(*_, **__):
 
 class RobinhoodOrderBookRow(OrderBookRow):
     """
-    A row of the book. The placeholder is still in it for what only shows or saves a row as it is, but nobody can ask for it as
-    an amount.
+    A row of the book. What only shows or saves a row as it is still gets all of it. But nobody can ask for its amount, and not
+    for its price either: who goes through the rows up to a price adds up amounts. The price alone is in get_price.
     """
 
-    amount = property(refuse_depth)
+    price = amount = property(refuse_depth)
 
 
 class RobinhoodOrderBook(PolledOrderBook):
     """
     One price on each side. It gives these two prices, and refuses each question about a volume.
 
-    Compiled code calls c_get_vwap_for_volume and its like, past the methods below. But these read the rows from bid_entries
-    and ask_entries, and ask each row that they count for its amount. So they are refused there.
+    Compiled code calls c_get_vwap_for_volume and its like, past the methods below. But all of these go through the rows from
+    bid_entries or ask_entries, and ask the first one for its price or its amount. So they are refused there. Without a row
+    they would answer that nothing is on offer, which nobody knows either. So an empty side is refused as a whole.
     """
 
     get_price_for_volume = refuse_depth
@@ -47,10 +51,24 @@ class RobinhoodOrderBook(PolledOrderBook):
     simulate_sell = refuse_depth
 
     def bid_entries(self) -> Iterator[OrderBookRow]:
-        return map(RobinhoodOrderBookRow._make, super().bid_entries())
+        return self._guarded(super().bid_entries())
 
     def ask_entries(self) -> Iterator[OrderBookRow]:
-        return map(RobinhoodOrderBookRow._make, super().ask_entries())
+        return self._guarded(super().ask_entries())
+
+    @staticmethod
+    def _guarded(entries: Iterator[OrderBookRow]) -> Iterator[OrderBookRow]:
+        rows = [RobinhoodOrderBookRow._make(row) for row in entries]
+        if not rows:
+            refuse_depth()
+        return iter(rows)
+
+    @property
+    def snapshot(self) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """What the client shows. An empty side is an empty table here, as in each other book."""
+        sides = super().bid_entries(), super().ask_entries()
+        bids, asks = (pd.DataFrame(data=list(rows), columns=OrderBookRow._fields, dtype="float64") for rows in sides)
+        return bids, asks
 
 
 class RobinhoodAPIOrderBookDataSource(PolledOrderBookDataSource):
@@ -72,13 +90,21 @@ class RobinhoodAPIOrderBookDataSource(PolledOrderBookDataSource):
 
     def quote_to_show(self, trading_pair: str) -> Optional[PolledQuote]:
         """
-        None too if the bid is below the price step of the pair. get_price rounds down to this step, so it would say zero.
+        None too if get_price could not round the prices to the step of the pair. It rounds down what the book keeps, a float:
+        below the step that gives zero, and very far above it an error. A float can be a little larger than the bid that came,
+        so the bid itself has to reach the step too.
+
         Paper trading reads no trading rules, and rounds by steps of its own.
         """
         quote, rule = super().quote_to_show(trading_pair), self._connector.trading_rules.get(trading_pair)
-        if quote is not None and rule is not None and quote.book.bids[0][0] < rule.min_price_increment:
-            return None
-        return quote
+        if quote is None or rule is None:
+            return quote
+        bid, ask, step = quote.book.bids[0][0], quote.book.asks[0][0], rule.min_price_increment
+        try:
+            can_be_rounded = bid >= step and all(Decimal(str(float(price))) // step >= 1 for price in (bid, ask))
+        except InvalidOperation:  # so far above the step that Decimal cannot tell
+            can_be_rounded = False
+        return quote if can_be_rounded else None
 
     async def _ask_for_quotes(self, trading_pairs: List[str]):
         await super()._ask_for_quotes(trading_pairs)

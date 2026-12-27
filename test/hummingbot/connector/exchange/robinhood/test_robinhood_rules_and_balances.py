@@ -162,6 +162,15 @@ class TestStart(RobinhoodExchangeTestCase):
         await self.until(lambda: self.connector.ready)
         await self.until(lambda: self.connector._status_polling_task.done())  # one good answer is enough
         await self.until(lambda: self.connector.get_price("BTC-USD", True) == 101)
+        # A network check that fails stops the network, and the start after it looks at the account again.
+        self.stand_in.refuse_next(CONSTANTS.ACCOUNTS_PATH_URL, 401, "client_error")
+        self.assertEqual(NetworkStatus.NOT_CONNECTED, await self.connector.check_network())
+        self.assertIn("account_balance", self.not_ready())
+        await self.connector.stop_network()
+        self.assertEqual(NetworkStatus.CONNECTED, await self.connector.check_network())
+        self.assertIn("account_balance", self.not_ready())
+        await self.connector.start_network()
+        await self.until(lambda: self.connector.ready)
 
     async def test_a_refused_key_takes_the_readiness_away_until_the_same_request_works_again(self):
         self.patch(RobinhoodExchange, "QUOTE_POLL_INTERVAL", 60)  # no poll in between
@@ -183,11 +192,13 @@ class TestStart(RobinhoodExchangeTestCase):
                     self.assertEqual({"account_balance"}, self.not_ready())
                     await request()
                     self.assertTrue(self.connector.ready)
-        # The network check is a request like the others.
+        # The network check is a request like the others, but it does not look at the account. The balances do.
         self.stand_in.refuse_next(CONSTANTS.ACCOUNTS_PATH_URL, 401, "client_error")
         self.assertEqual(NetworkStatus.NOT_CONNECTED, await self.connector.check_network())
         self.assertEqual({"account_balance"}, self.not_ready())
         self.assertEqual(NetworkStatus.CONNECTED, await self.connector.check_network())
+        self.assertEqual({"account_balance"}, self.not_ready())
+        await self.connector._update_balances()
         self.assertTrue(self.connector.ready)
         # Another error says nothing about the key.
         self.stand_in.refuse_next(CONSTANTS.BEST_BID_ASK_PATH_URL, 429, "client_error")
@@ -196,28 +207,41 @@ class TestStart(RobinhoodExchangeTestCase):
         self.assertTrue(self.connector.ready)
 
     async def test_an_answer_that_cannot_be_used_does_not_give_the_readiness_back(self):
-        """HTTP 200 alone does not say that the request works again."""
+        """HTTP 200 alone does not say that the request works again, and neither do rows without what was asked for."""
         self.patch(RobinhoodExchange, "QUOTE_POLL_INTERVAL", 60)  # no poll in between
         await self.start_until_ready()
         await self.until(lambda: self.connector._last_good_quote("BTC-USD") is not None)
-        no_rows = ({"results": None}, {"results": [None]})
-        for path, request, faults in (
-            (CONSTANTS.BEST_BID_ASK_PATH_URL, lambda: self.connector._update_quotes(["BTC-USD", "ETH-USD"]), no_rows),
-            (CONSTANTS.TRADING_PAIRS_PATH_URL, self.connector._update_trading_rules, (*no_rows, {"next": False}, {"next": "?"})),
-            (CONSTANTS.ACCOUNTS_PATH_URL, self.connector._make_network_check_request, (*no_rows, {"next": ""})),
+
+        async def ask_for_quotes():
+            await self.connector._update_quotes(["BTC-USD", "ETH-USD"])
+
+        ask_for_rules, no_rows = self.connector._update_trading_rules, ({"results": None}, {"results": [None]})
+        for path, request, wrong_forms, useless_rows, recover in (
+            (CONSTANTS.BEST_BID_ASK_PATH_URL, ask_for_quotes, no_rows, (
+                [], [{}], [{"symbol": "BTC-USD"}], [{"symbol": "BTC-USD", "bid": 8, "ask": 7}],
+                [{"symbol": "NO-USD", "bid": 1, "ask": 2}]), ask_for_quotes),
+            (CONSTANTS.TRADING_PAIRS_PATH_URL, ask_for_rules, (*no_rows, {"next": False}, {"next": "?"}), (
+                [], [{}]), ask_for_rules),
+            (CONSTANTS.ACCOUNTS_PATH_URL, self.connector._make_network_check_request, (*no_rows, {"next": ""}), (
+                [], [{}]), self.connector._update_balances),
         ):
             with self.subTest(path):
+                self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                 self.assertTrue(self.connector.ready)
                 self.stand_in.refuse_next(path, 403, "client_error")
                 with self.assertRaises(PolledAuthError):
                     await request()
-                for fault in faults:
+                for fault in wrong_forms:
                     self.assertEqual({"account_balance"}, self.not_ready())
                     self.stand_in.change_next_answer(path, **fault)
                     with self.assertRaises(PolledAnswerIncompleteError):
                         await request()
-                self.assertEqual({"account_balance"}, self.not_ready())
-                await request()
+                for rows in useless_rows:
+                    self.assertIn("account_balance", self.not_ready())
+                    self.stand_in.change_next_answer(path, results=rows, next=None)
+                    await request()
+                self.assertIn("account_balance", self.not_ready())
+                await recover()
                 self.assertTrue(self.connector.ready)
 
     async def test_a_failed_network_check_is_explained_once(self):
@@ -326,6 +350,11 @@ class TestStart(RobinhoodExchangeTestCase):
             ("BTC-USD", "-1", OrderType.LIMIT, "100", "cannot be used"),
             ("BTC-USD", "0.000001", OrderType.LIMIT, "100", "lower than minimum order size"),  # by the base class
             ("NO-USD", "1", OrderType.LIMIT, "100", "has no trading rule"),
+            # So small that a float has zero for it. An order over it is not filled, although nothing of it is missing then.
+            ("BTC-USD", "1E-400", OrderType.LIMIT, "0.0099", "zero in the steps"),
+            ("BTC-USD", "1E-400", OrderType.MARKET, "NaN", "not in the list of supported order types"),
+            ("NO-USD", "1E-400", OrderType.LIMIT, "100", "has no trading rule"),
+            ("BTC-USD", "1E-400", OrderType.LIMIT, "100", "lower than minimum order size"),
         ):
             for place in (self.connector.buy, self.connector.sell):
                 with self.subTest(f"{place.__name__} {amount} {trading_pair}, {order_type} at {price}"):
@@ -642,6 +671,38 @@ class TestBalances(RobinhoodExchangeTestCase):
         await self.connector._update_balances()
         self.assertTrue(self.connector.status_dict["account_balance"])
         self.assertEqual({"BTC": 5, "USD": 50}, self.connector.get_all_balances())
+
+    async def test_a_restored_order_is_not_in_the_total_because_nothing_tells_its_account(self):
+        """After a new start the key can be one of another account. Its money must not be added up with an order of the first."""
+        restored = self.track(OrderState.OPEN, price=100, amount=2)
+        self.track(OrderState.OPEN, trade_type=TradeType.SELL)
+        await self.connector._update_balances()
+        self.assertEqual(Decimal("900.5") + Decimal("201.9"), self.connector.get_balance("USD"))
+        saved_states = json.loads(json.dumps(self.connector.tracking_states))
+        accounts = (SECOND_ACCOUNT, self.dialect.account)
+        for account in accounts:
+            with self.subTest(is_the_same=account != SECOND_ACCOUNT):
+                self.dialect.account = account
+                self.connector = self.new_connector()
+                with self.assertLogs(self.connector.logger(), level="INFO") as logs:
+                    self.connector.restore_tracking_states(saved_states)
+                self.assertEqual(1, len(logs.output), logs.output)
+                self.assertIn("leaves out what the open buy orders from before this start hold", logs.output[0])
+                await self.connector._update_balances()
+                self.assertEqual(Decimal("900.5"), self.connector.get_balance("USD"))
+                self.assertIn(restored.client_order_id, self.connector.in_flight_orders)  # it is tracked all the same
+
+                # An order that is started here counts, also after the strategy has started once more with the same connector.
+                self.track(OrderState.OPEN, price=10, amount=1)
+                for _ in range(2):
+                    await self.connector._update_balances()
+                    self.assertEqual(Decimal("900.5") + Decimal("10.095"), self.connector.get_balance("USD"))
+                    self.connector.restore_tracking_states(json.loads(json.dumps(self.connector.tracking_states)))
+        # Without an open buy order nothing is left out.
+        self.connector = self.new_connector()
+        with self.assertNoLogs(self.connector.logger(), level="INFO"):
+            self.connector.restore_tracking_states(
+                {order_id: state for order_id, state in saved_states.items() if order_id != restored.client_order_id})
 
     async def test_a_list_that_ends_in_an_undocumented_way_changes_no_balance(self):
         await self.connector._update_balances()
