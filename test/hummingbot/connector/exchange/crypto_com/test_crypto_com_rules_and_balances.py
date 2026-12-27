@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 
 from hummingbot.connector.exchange.crypto_com import (
     crypto_com_constants as CONSTANTS,
+    crypto_com_exchange,
     crypto_com_web_utils as web_utils,
 )
 from hummingbot.connector.exchange.crypto_com.crypto_com_exchange import CryptoComExchange
@@ -120,6 +121,14 @@ class TestRules(CryptoComExchangeTestCase):
             with self.subTest(changes=changes):
                 await self.assert_no_rule(spot_instrument("COIN", **changes))
 
+    async def test_an_instrument_that_lacks_a_field_gets_no_rule(self):
+        """Not the same as a field that is null: nothing may be made up for what the exchange does not say."""
+        for name in ("symbol", "inst_type", "tradable", "base_ccy", "quote_ccy", "price_tick_size", "qty_tick_size"):
+            instrument = spot_instrument("COIN")
+            del instrument[name]
+            with self.subTest(name=name):
+                await self.assert_no_rule(instrument)
+
     async def test_the_name_of_a_pair_comes_from_its_currencies_and_the_symbol_is_sent_as_given(self):
         symbol = "X/Y.USDT_EUR"  # whoever cuts it gets another pair
         self.stand_in.set_quote(symbol, 7, 8, last="7.5")
@@ -176,6 +185,19 @@ class TestRules(CryptoComExchangeTestCase):
         # The same one twice is clear. Two pages of a list can overlap.
         self.assertEqual(["COIN-USD"], list(await self.rules_of(spot_instrument("COIN"), spot_instrument("COIN"))))
 
+    async def test_a_symbol_whose_rows_say_different_things_gets_no_rule(self):
+        for changes in (
+            {"tradable": False}, {"inst_type": "PERPETUAL_SWAP"}, {"quote_ccy": "USDT"}, {"price_tick_size": "0.05"},
+            {"qty_tick_size": "0.002"}, {"price_tick_size": None},
+        ):
+            rows = spot_instrument("COIN"), spot_instrument("COIN", **changes)
+            for one, other in (rows, reversed(rows)):
+                with self.subTest(changes=changes, first=one):
+                    self.assertEqual(["GOOD-USD"], list(await self.rules_of(one, spot_instrument("GOOD"), other)))
+        # The same steps in other words, and a field that this connector does not use, are no difference.
+        again = spot_instrument("COIN", price_tick_size="0.010", last_updated_time=7)
+        self.assertEqual(["COIN-USD"], list(await self.rules_of(spot_instrument("COIN"), again)))
+
     async def test_all_pages_of_the_list_are_read(self):
         self.dialect.page_size = 1
         self.assertEqual(
@@ -193,6 +215,8 @@ class TestRules(CryptoComExchangeTestCase):
         for result, requests in (
             ({"data": [spot_instrument("NEW")], "next_cursor": "again"}, 3), ({"data": None}, 1), ({"data": ["COIN_USD"]}, 1),
             ({}, 1), (None, 1), ([], 1),
+            # The documentation has a text as the cursor. None of these says that there is no other page.
+            *(({"data": [spot_instrument("NEW")], "next_cursor": cursor}, 1) for cursor in (False, True, 0, 7, [], {})),
         ):
             with self.subTest(result=result):
                 self.dialect.results[INSTRUMENTS_PATH] = result
@@ -206,6 +230,29 @@ class TestRules(CryptoComExchangeTestCase):
         with self.assertRaises(PolledRefusalError):
             await self.connector._update_trading_rules()
         self.assertEqual([self.PAIR, self.OTHER_PAIR], list(self.connector.trading_rules))
+
+    async def test_a_later_page_that_fails_changes_no_rule_and_no_symbol(self):
+        await self.connector._update_trading_rules()
+        symbols = dict(await self.connector.trading_pair_symbol_map())
+        self.dialect.instruments = [spot_instrument("COIN", price_tick_size="0.5"), spot_instrument("NEW")]
+        self.dialect.page_size = 1
+        for expected, make_fault in (
+            (PolledAnswerIncompleteError, lambda: self.stand_in.truncate_next_list(INSTRUMENTS_PATH)),
+            (PolledRefusalError, lambda: self.stand_in.refuse_next(INSTRUMENTS_PATH, 500, "50001")),
+        ):
+            with self.subTest(expected=expected):
+                self.stand_in.requests.clear()
+                self.stand_in.change_next_answer(INSTRUMENTS_PATH)  # the first page comes as it is
+                make_fault()
+                with self.assertRaises(expected):
+                    await self.connector._update_trading_rules()
+                self.assertEqual([{}, {"cursor": "1"}], [request.parameters for request in self.stand_in.requests])
+                self.assertEqual([self.PAIR, self.OTHER_PAIR], list(self.connector.trading_rules))
+                self.assertEqual(Decimal("0.01"), self.connector.trading_rules[self.PAIR].min_price_increment)
+                self.assertEqual(symbols, dict(await self.connector.trading_pair_symbol_map()))
+        await self.connector._update_trading_rules()  # without a fault the same pages are taken
+        self.assertEqual([self.PAIR, "NEW-USD"], list(self.connector.trading_rules))
+        self.assertEqual(Decimal("0.5"), self.connector.trading_rules[self.PAIR].min_price_increment)
 
     async def test_a_pair_that_is_no_longer_tradable_loses_its_rule_and_is_not_asked_for(self):
         await self.connector._update_trading_rules()
@@ -316,6 +363,31 @@ class TestBalances(CryptoComExchangeTestCase):
                 self.assertEqual((status, code), (caught.exception.status, caught.exception.code))
                 self.assertTrue(self.connector.ready)
                 self.assertEqual(Decimal(900), self.connector.get_available_balance("USD"))
+
+    async def test_the_status_loop_reads_the_balances_every_30_seconds_or_after_a_failure(self):
+        self.moment = 100.0
+        self.patch(crypto_com_exchange, "time", SimpleNamespace(monotonic=lambda: self.moment))
+
+        async def reads_in(passes):
+            """The time between two passes is never exactly the interval."""
+            before = len(self.stand_in.requests_for(BALANCES_PATH))
+            for _ in range(passes):
+                self.moment += self.connector.ORDER_POLL_INTERVAL - 0.01
+                await self.one_status_pass()
+            return len(self.stand_in.requests_for(BALANCES_PATH)) - before
+
+        await self.start_until_ready()
+        self.assertEqual(1, len(self.stand_in.requests_for(BALANCES_PATH)))
+        self.assertEqual([0, 1, 0, 1], [await reads_in(passes) for passes in (5, 1, 5, 1)])
+        self.stand_in.refuse_next(BALANCES_PATH, 500, "50001")
+        self.stand_in.set_balance("USD", 1000, 800)
+        self.assertEqual([0, 1], [await reads_in(passes) for passes in (5, 1)])
+        self.assertEqual(Decimal(900), self.connector.get_available_balance("USD"))  # this read has failed
+        self.assertEqual([1, 0], [await reads_in(passes) for passes in (1, 5)])
+        self.assertEqual(Decimal(800), self.connector.get_available_balance("USD"))
+        # Whoever asks for the balances without the loop gets them at once.
+        await self.connector._update_balances()
+        self.assertEqual(6, len(self.stand_in.requests_for(BALANCES_PATH)))
 
     async def test_the_request_is_signed_and_has_no_parameters(self):
         await self.connector._update_balances()

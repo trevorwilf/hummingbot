@@ -7,8 +7,8 @@ below whose names begin with DOCUMENTED.
 
 Made up: the keys, and the text of the error message, which has the key and an account in it, so that a test sees whether
 somebody repeats it. That a private method has to be a POST is not written there either; it only shows a JSON body. Made up
-are also all spot instruments, as the only example is a perpetual, the levels of a book below the best one, and what a cursor
-looks like.
+are also all spot instruments, as the only example is a perpetual, the levels of a book below the best one, what a cursor looks
+like, and an answer that lacks its list.
 
 Of the methods for orders only the placing of an order and the look at one order are carried out, with the few fields that the
 phases so far know. A test can give the result of any other method itself, see `results`.
@@ -228,7 +228,11 @@ class CryptoComDialect:
 
     @staticmethod
     def truncated(answer: Dict[str, Any]) -> Dict[str, Any]:
-        raise NotImplementedError("No list is known here yet. It comes with the phase that reads the lists.")
+        """
+        Made up: the list is missing altogether. The documentation has nothing that says how many rows there should be, so nobody
+        could tell an empty list from a complete one.
+        """
+        return {**answer, "result": {name: value for name, value in answer["result"].items() if name != "data"}}
 
     def secrets(self) -> List[str]:
         """With the signature of each request that came. Empty texts are left out by the stand-in."""

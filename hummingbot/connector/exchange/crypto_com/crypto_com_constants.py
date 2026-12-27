@@ -58,9 +58,10 @@ CRYPTO_COM_HISTORY_MARGIN = 60
 # The only currency that this connector trades against.
 QUOTE_CURRENCY = "USD"
 
-# Each request of a poll for prices has this long, in seconds. It has to be shorter than QUOTE_REQUEST_TIMEOUT of the shared
-# base, which ends the whole poll: one request without an answer would then take the prices of all other pairs with it.
-CRYPTO_COM_QUOTE_REQUEST_TIMEOUT = 3.0
+# Each request of a poll for prices has this long, in seconds. A poll is over when its last request is, and the next one waits
+# for it. So this is shorter than CRYPTO_COM_BOOK_POLL_INTERVAL: a book without an answer does not make the others wait. It is
+# also far below QUOTE_REQUEST_TIMEOUT of the shared base, which ends the whole poll and takes the prices of all pairs with it.
+CRYPTO_COM_QUOTE_REQUEST_TIMEOUT = 1.8
 
 # The list of the instruments can come in pages. One that does not end after so many of them is not taken.
 MAX_INSTRUMENT_PAGES = 100

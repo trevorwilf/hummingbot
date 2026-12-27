@@ -10,6 +10,7 @@ from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import (
     CryptoComExchangeTestCase,
     spot_instrument,
 )
+from unittest.mock import AsyncMock
 
 from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
 from hummingbot.connector.exchange.crypto_com.crypto_com_api_order_book_data_source import (
@@ -21,6 +22,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledA
 from hummingbot.core.network_iterator import NetworkStatus
 
 BOOK_PATH, TICKERS_PATH = CryptoComDialect.BOOK_PATH, CryptoComDialect.TICKERS_PATH
+INSTRUMENTS_PATH = CryptoComDialect.INSTRUMENTS_PATH
 
 
 class TestRequests(CryptoComExchangeTestCase):
@@ -63,10 +65,10 @@ class TestRequests(CryptoComExchangeTestCase):
     async def test_the_requests_of_a_poll_go_out_side_by_side(self):
         for path in (BOOK_PATH, BOOK_PATH, TICKERS_PATH):
             self.stand_in.drop_next_request(path)
+        self.patch(CONSTANTS, "CRYPTO_COM_QUOTE_REQUEST_TIMEOUT", 60)
         asking = asyncio.ensure_future(self.connector._request_quotes(self.pairs))
         try:
             # None of them is answered. One after another, the second one would come only when the first one has timed out.
-            self.assertGreater(CONSTANTS.CRYPTO_COM_QUOTE_REQUEST_TIMEOUT, 2)
             await self.until(lambda: len(self.stand_in.requests) == 3, seconds=2)
             self.assertFalse(asking.done())
         finally:
@@ -74,7 +76,8 @@ class TestRequests(CryptoComExchangeTestCase):
             await asyncio.gather(asking, return_exceptions=True)
 
     async def test_a_book_request_that_never_answers_does_not_stop_the_other_pairs(self):
-        # With the real times, too, the poll is over before the shared base gives up all of it.
+        # With the real times, too, the poll is over before the next one is due, and before the shared base gives up all of it.
+        self.assertLess(CONSTANTS.CRYPTO_COM_QUOTE_REQUEST_TIMEOUT, CryptoComExchange.QUOTE_POLL_INTERVAL)
         self.assertLess(CONSTANTS.CRYPTO_COM_QUOTE_REQUEST_TIMEOUT, POLLED_CONSTANTS.QUOTE_REQUEST_TIMEOUT)
         self.patch(CONSTANTS, "CRYPTO_COM_QUOTE_REQUEST_TIMEOUT", 0.5)
         self.dialect.instruments.append(spot_instrument("THIRD"))
@@ -107,6 +110,71 @@ class TestRequests(CryptoComExchangeTestCase):
         self.assertEqual([], self.stand_in.requests)
         self.assertEqual([self.PAIR], list(await self.connector._request_quotes(["UNKNOWN-USD", self.PAIR])))
 
+    async def test_a_pair_that_gets_another_symbol_keeps_nothing_of_the_old_one(self):
+        """Neither the price that is known, nor the one in an answer that was asked for with the old symbol."""
+        await self.connector._update_trading_rules()
+        await self.quotes()
+        source, may_go_on = self.connector._orderbook_ds, asyncio.Event()
+        request_book = source._request_book
+
+        async def request_book_and_wait(symbol):
+            sides = await request_book(symbol)
+            await may_go_on.wait()
+            return sides
+
+        self.patch(source, "_request_book", request_book_and_wait)
+        self.stand_in.requests.clear()
+        asking = asyncio.ensure_future(self.connector._update_quotes(self.pairs))
+        await self.until(lambda: len(self.stand_in.requests_for(BOOK_PATH)) == 2)
+        self.dialect.instruments[0] = spot_instrument("COIN", symbol="COIN_USD_2")
+        self.stand_in.set_quote("COIN_USD_2", 50, 51, last="50.5")
+        await self.connector._update_trading_rules()
+        self.assertIsNone(self.connector._last_good_quote(self.PAIR))
+        self.assertEqual(1, self.connector._last_good_quote(self.OTHER_PAIR).request)
+        may_go_on.set()
+        await asking
+        self.assertIsNone(self.connector._last_good_quote(self.PAIR))
+        self.assertEqual(2, self.connector._last_good_quote(self.OTHER_PAIR).request)
+        one, _ = await self.quotes()
+        self.assertEqual((Decimal(51), Decimal("50.5")), (one.book.asks[0][0], one.book.last_price))
+
+
+class TestLastTradedPrices(CryptoComExchangeTestCase):
+    """The method that others call for a few pairs, polled or not."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.connector = self.new_connector([])
+        self.pairs = [self.PAIR, self.OTHER_PAIR]
+
+    def asked(self):
+        """The symbols whose books were asked for, and how often the last prices were."""
+        books = [request.parameters["instrument_name"] for request in self.stand_in.requests_for(BOOK_PATH)]
+        return sorted(books), len(self.stand_in.requests_for(TICKERS_PATH))
+
+    async def test_all_pairs_without_a_fresh_price_are_asked_for_together(self):
+        both = {self.PAIR: 100.25, self.OTHER_PAIR: 5.25}
+        self.assertEqual(both, await self.connector.get_last_traded_prices(self.pairs))
+        self.assertEqual(([self.SYMBOL, self.OTHER_SYMBOL], 1), self.asked())
+        self.assertEqual(both, await self.connector.get_last_traded_prices(self.pairs))  # these are fresh
+        self.assertEqual(([self.SYMBOL, self.OTHER_SYMBOL], 1), self.asked())
+        self.patch(POLLED_CONSTANTS, "PRICE_MAX_AGE", -1)  # and now they are not. Nor is any other one
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.connector.get_last_traded_prices(self.pairs)
+        self.assertEqual((sorted([self.SYMBOL, self.OTHER_SYMBOL] * 2), 2), self.asked())
+        self.assertEqual({}, await self.connector.get_last_traded_prices([]))
+
+    async def test_a_pair_without_a_price_takes_none_from_the_others(self):
+        quote = self.stand_in.quotes.pop(self.SYMBOL)
+        for _ in range(2):  # the second time the other price is fresh, and all that is asked for fails
+            self.assertEqual({self.OTHER_PAIR: 5.25}, await self.connector.get_last_traded_prices(self.pairs))
+        self.assertEqual(([self.SYMBOL, self.SYMBOL, self.OTHER_SYMBOL], 2), self.asked())
+        with self.assertRaises(PolledRefusalError):
+            await self.connector.get_last_traded_prices([self.PAIR])
+        self.stand_in.quotes[self.SYMBOL] = quote
+        self.assertEqual(
+            {self.PAIR: 100.25, self.OTHER_PAIR: 5.25}, await self.connector.get_last_traded_prices(self.pairs))
+
 
 class TestAnswers(CryptoComExchangeTestCase):
     def book(self, bids=(("100", "1", "1"),), asks=(("101", "1", "1"),), **changes):
@@ -121,6 +189,9 @@ class TestAnswers(CryptoComExchangeTestCase):
             self.book(data=[{"bids": side["bids"]}]), self.book(asks=None), self.book(asks={}), self.book(asks=["101"]),
             self.book(asks=[["101"]]), *(self.book(asks=[[value, "1", "1"]]) for value in (None, "", "abc", "NaN", "Infinity")),
             self.book(bids=[["100", None, "1"]]), {}, None,
+            # Good numbers, but zero or infinite as the floats that the order books of the bot are made of.
+            *(self.book(bids=[[price, amount, "1"]]) for price, amount in (("1e-400", "1"), ("100", "1e-400"), ("100", "1e400"))),
+            self.book(asks=[["1e400", "1", "1"]]),
         ):
             with self.subTest(result=result):
                 self.dialect.results[BOOK_PATH] = result
@@ -143,7 +214,7 @@ class TestAnswers(CryptoComExchangeTestCase):
                 self.assertIsNone(self.connector._last_good_quote(self.PAIR))
 
     async def test_a_last_price_that_is_missing_is_not_known_and_takes_none_from_the_others(self):
-        for value in (None, "", "abc", "NaN", "0", "-1", True, []):
+        for value in (None, "", "abc", "NaN", "0", "-1", True, [], "1e-400", "1e400"):
             with self.subTest(value=value):
                 self.dialect.results[TICKERS_PATH] = {"data": [
                     {}, {"i": []}, {**DOCUMENTED_TICKER, "i": self.SYMBOL, "a": value},
@@ -209,12 +280,21 @@ class TestOrderBooks(CryptoComExchangeTestCase):
             {request.path for request in self.stand_in.requests})
 
     async def test_a_stale_book_is_emptied(self):
-        self.patch(POLLED_CONSTANTS, "PRICE_MAX_AGE", 1.0)
+        self.patch(POLLED_CONSTANTS, "PRICE_MAX_AGE", 2.0)
         await self.start_until_there_are_prices()
         book = self.connector.get_order_book(self.PAIR)
         del self.stand_in.quotes[self.SYMBOL]  # from now on the exchange refuses to show this book
-        self.assertEqual(101, self.ask_price())  # one missed poll is no reason
+        # The other book still comes with each poll. So a later request of that one shows that these polls are over.
+        polls = self.connector._quote_requests
+        await self.until(lambda: self.connector._last_good_quote(self.OTHER_PAIR).request > polls + 1)
+        quote = self.connector._last_good_quote(self.PAIR)
+        self.assertLessEqual(quote.request, polls)
+        # A missed poll is no reason to empty the book. It shows the last good quote, with the age that this has.
+        self.assertEqual(101, self.ask_price())
+        self.assertIs(quote, book.quote)
         await self.until(lambda: self.ask_price().is_nan(), seconds=5)
+        self.assertGreater(quote.age, 2.0)
+        self.assertIs(quote, self.connector._last_good_quote(self.PAIR))  # so it was its age that ended it
         self.assertEqual([True, True], [side.empty for side in book.snapshot])
         self.assertTrue(math.isnan(book.last_trade_price))
         with self.assertRaises(PolledRefusalError):
@@ -247,8 +327,38 @@ class TestOrderBooks(CryptoComExchangeTestCase):
 
     async def test_the_network_check_asks_the_exchange(self):
         self.assertEqual(NetworkStatus.CONNECTED, await self.connector.check_network())
-        self.stand_in.refuse_next(TICKERS_PATH, 500, "50001")
+        self.stand_in.refuse_next(INSTRUMENTS_PATH, 500, "50001")
         self.assertEqual(NetworkStatus.NOT_CONNECTED, await self.connector.check_network())
+        self.assertEqual([INSTRUMENTS_PATH] * 2, [request.path for request in self.stand_in.requests])
+
+    async def test_one_method_that_fails_does_not_stop_the_books(self):
+        """With the loop that starts and stops the network by itself."""
+        self.patch(POLLED_CONSTANTS, "PRICE_MAX_AGE", 2.0)
+        start_network = self.patch(self.connector, "start_network", AsyncMock(wraps=self.connector.start_network))
+        stop_network = self.patch(self.connector, "stop_network", AsyncMock(wraps=self.connector.stop_network))
+        self.connector.check_network_interval = 0.05
+        self.connector.check_network_timeout = 20.0
+        make_network_check_request = self.patch(
+            self.connector, "_make_network_check_request", AsyncMock(wraps=self.connector._make_network_check_request))
+        for _ in range(500):  # more than this test asks for: the last prices are missing from the start to the end
+            self.stand_in.refuse_next(TICKERS_PATH, 500, "50001")
+        checks = asyncio.ensure_future(self.connector._check_network_loop())
+        try:
+            await self.until(lambda: self.PAIR in self.connector.order_books and self.ask_price() == 101)
+            book = self.connector.get_order_book(self.PAIR)
+            stops, checked = stop_network.await_count, make_network_check_request.await_count
+            self.stand_in.refuse_next(INSTRUMENTS_PATH, 500, "50001")
+            await self.until(lambda: make_network_check_request.await_count > checked + 5)
+            self.stand_in.set_quote(self.SYMBOL, 110, 111)
+            await self.until(lambda: self.ask_price() == 111)
+            self.assertEqual((1, stops), (start_network.await_count, stop_network.await_count))
+            # Without a fresh book the check asks the exchange, and gets the error that was waiting for it.
+            self.stand_in.quotes.clear()
+            await self.until(lambda: stop_network.await_count > stops)
+            self.assertTrue(book.snapshot[1].empty)
+        finally:
+            checks.cancel()
+            await asyncio.gather(checks, return_exceptions=True)
 
     async def test_no_log_line_has_a_key_a_signature_or_a_query(self):
         for path in (CryptoComDialect.INSTRUMENTS_PATH, BOOK_PATH, TICKERS_PATH, CryptoComDialect.BALANCES_PATH):

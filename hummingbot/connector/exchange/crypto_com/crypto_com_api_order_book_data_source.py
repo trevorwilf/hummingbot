@@ -1,4 +1,5 @@
 import asyncio
+import math
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -32,6 +33,18 @@ def read_number(value: Any) -> Decimal:
     return number
 
 
+def read_market_number(value: Any) -> Decimal:
+    """
+    For prices and amounts of the market. The order books of the bot count with floats, and there a number that is far too small
+    would be zero, and one that is far too large would be infinite.
+    """
+    number = read_number(value)
+    as_float = float(number)
+    if math.isinf(as_float) or (as_float == 0 and number != 0):
+        raise PolledAnswerIncompleteError("A number in the answer of the exchange is too small or too large for an order book.")
+    return number
+
+
 class CryptoComAPIOrderBookDataSource(PolledOrderBookDataSource):
     """Knows how to ask for the prices. When to ask, and how long a price is good, is the matter of the parent class."""
 
@@ -44,6 +57,8 @@ class CryptoComAPIOrderBookDataSource(PolledOrderBookDataSource):
 
         A pair whose book fails or takes too long is left out, and the others keep theirs. If no book could be read, that is the
         error of the first one. The exchange gives no time with a book, so the books have none.
+
+        A pair can get another symbol while the answers are awaited. Its book is left out then, as it is the one of the old symbol.
         """
         symbols = (await self._connector.trading_pair_symbol_map()).inverse
         known = [trading_pair for trading_pair in trading_pairs if trading_pair in symbols]
@@ -61,7 +76,8 @@ class CryptoComAPIOrderBookDataSource(PolledOrderBookDataSource):
             last_prices = {}
         return {
             trading_pair: PolledBook(bids=bids, asks=asks, last_price=last_prices.get(symbols[trading_pair]))
-            for trading_pair, (bids, asks) in good.items()}
+            for trading_pair, (bids, asks) in good.items()
+            if self._connector.symbol_by_pair.get(trading_pair) == symbols[trading_pair]}
 
     async def _ask(self, method: str, parameters: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         return await asyncio.wait_for(
@@ -81,7 +97,7 @@ class CryptoComAPIOrderBookDataSource(PolledOrderBookDataSource):
         """A level is a list of price, quantity and number of orders."""
         if not isinstance(levels, list) or not all(isinstance(level, list) and len(level) >= 2 for level in levels):
             raise PolledAnswerIncompleteError("A side of the order book cannot be read.")
-        return [(read_number(level[0]), read_number(level[1])) for level in levels]
+        return [(read_market_number(level[0]), read_market_number(level[1])) for level in levels]
 
     async def _request_last_prices(self, symbols: List[str]) -> Dict[str, Decimal]:
         """Without a parameter the exchange gives all instruments. One without a trade has null as its price."""
@@ -89,7 +105,7 @@ class CryptoComAPIOrderBookDataSource(PolledOrderBookDataSource):
         for row in read_rows(await self._ask(CONSTANTS.TICKERS_METHOD)):
             if row.get("i") in symbols:
                 try:
-                    last_prices[row["i"]] = read_number(row.get("a"))
+                    last_prices[row["i"]] = read_market_number(row.get("a"))
                 except PolledAnswerIncompleteError:
                     continue  # it says nothing about the other pairs
         return last_prices
