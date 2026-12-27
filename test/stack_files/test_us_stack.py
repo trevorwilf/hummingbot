@@ -141,7 +141,7 @@ class TestTheFirstSettings(unittest.TestCase):
             self.assertEqual(0, done.returncode, done.stderr)
             client = base / "api" / "data" / "bots" / "credentials" / "master_account" / "conf_client.yml"
             settings = yaml.safe_load(client.read_text(encoding="utf-8"))
-            self.assertLessEqual({settings["rate_oracle_source"]["name"], *settings["paper_trade"]["paper_trade_exchanges"]}, set(us_gate.EXCHANGES))
+            self.assertLessEqual(({settings["rate_oracle_source"]["name"]} - {"us_local"}) | set(settings["paper_trade"]["paper_trade_exchanges"]), set(us_gate.EXCHANGES))
             login = yaml.safe_load((base / "dashboard" / "credentials.yml").read_text(encoding="utf-8"))
             self.assertEqual({}, login["credentials"]["usernames"])
             self.assertEqual(64, len(str(login["cookie"]["key"])))

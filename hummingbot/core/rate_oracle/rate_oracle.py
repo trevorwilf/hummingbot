@@ -34,6 +34,7 @@ from hummingbot.core.rate_oracle.sources.mexc_rate_source import MexcRateSource
 from hummingbot.core.rate_oracle.sources.nonkyc_rate_source import NonkycRateSource
 from hummingbot.core.rate_oracle.sources.pacifica_perpetual_rate_source import PacificaPerpetualRateSource
 from hummingbot.core.rate_oracle.sources.rate_source_base import RateSourceBase
+from hummingbot.core.rate_oracle.sources.us_local_rate_source import UsLocalRateSource
 from hummingbot.core.rate_oracle.utils import combined_rate, find_inverted_rate, find_rate, usable_rate
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.logger import HummingbotLogger
@@ -58,6 +59,7 @@ RATE_ORACLE_SOURCES = {
     "pacifica_perpetual": PacificaPerpetualRateSource,
     "decibel_perpetual": DecibelPerpetualRateSource,
     "failover": FailoverRateSource,
+    "us_local": UsLocalRateSource,
 }
 
 

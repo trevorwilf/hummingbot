@@ -784,6 +784,14 @@ class FailoverRateSourceMode(RateSourceModeBase):
         return value
 
 
+class UsLocalRateSourceMode(RateSourceModeBase):
+    name: str = Field(default="us_local")
+    model_config = ConfigDict(title="us_local")
+
+    def build_rate_source(self) -> RateSourceBase:
+        return RATE_ORACLE_SOURCES[self.model_config["title"]]()
+
+
 RATE_SOURCE_MODES = {
     BinanceRateSourceMode.model_config["title"]: BinanceRateSourceMode,
     CoinGeckoRateSourceMode.model_config["title"]: CoinGeckoRateSourceMode,
@@ -801,6 +809,7 @@ RATE_SOURCE_MODES = {
     DeriveRateSourceMode.model_config["title"]: DeriveRateSourceMode,
     MexcRateSourceMode.model_config["title"]: MexcRateSourceMode,
     FailoverRateSourceMode.model_config["title"]: FailoverRateSourceMode,
+    UsLocalRateSourceMode.model_config["title"]: UsLocalRateSourceMode,
 }
 
 
