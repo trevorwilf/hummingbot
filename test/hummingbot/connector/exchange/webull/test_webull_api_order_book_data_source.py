@@ -143,7 +143,8 @@ class TestAskingForPrices(WebullConnectorTestCase):
                 first.cancel()
                 self.assertEqual(5.25, await second)
                 self.assertTrue(first.cancelled())
-                self.assertEqual([["BTCUSD", "ETHUSD"]] * (1 + is_sent), self.symbols_asked_for()[asked:])
+                # The last request is only for the one who still waits.
+                self.assertEqual([["BTCUSD", "ETHUSD"]] * is_sent + [["ETHUSD"]], self.symbols_asked_for()[asked:])
 
     def ask_for_each(self, pairs: list) -> asyncio.Future:
         """Many who ask for one price each at the same time. Its result has the price or the error of each one."""
@@ -154,27 +155,43 @@ class TestAskingForPrices(WebullConnectorTestCase):
         return asyncio.ensure_future(ask())
 
     async def test_a_request_that_nobody_waits_for_any_more_is_never_sent(self):
-        """Three requests are needed. All give up while the first one is under way."""
+        """Three requests are needed. All give up while the first one is under way, with and without a stop of the network."""
         pairs = self.list_coins(45)
+        for has_stopped in (True, False):
+            with self.subTest(has_stopped=has_stopped):
+                self.connector = self.new_connector(pairs)
+                await self.connector._update_trading_rules()
+                asked = self.number_of_requests(SNAPSHOTS)
+                with patch.object(polled_constants, "QUOTE_REQUEST_TIMEOUT", 1.0):
+                    self.stand_in.lose_next_answer(SNAPSHOTS)
+                    lookup = self.ask_for_each(pairs)
+                    await self.until(lambda: self.number_of_requests(SNAPSHOTS) == asked + 1)
+                    lookup.cancel()
+                    await asyncio.gather(lookup, return_exceptions=True)
+                    self.assertTrue(lookup.cancelled())
+                    if has_stopped:
+                        await self.connector.stop_network()
+                    await asyncio.sleep(1.5)  # long enough for the timeout of the first request and for the next one
+                self.assertEqual(asked + 1, self.number_of_requests(SNAPSHOTS))
+                # Nothing of it stands in the way of the next ones who ask: they get one request, for their own pairs only.
+                await self.ask_for_each(pairs[:4])
+                self.assertEqual([["C1USD", "C2USD", "C3USD", "C4USD"]], self.symbols_asked_for()[asked + 1:])
+                self.assertEqual(pairs[:4], list(self.connector._last_quotes))
+
+    async def make_connector(self, pairs: list, has_started: bool):
+        """One that knows the trading rules, whether its network runs or not."""
         self.connector = self.new_connector(pairs)
-        await self.connector._update_trading_rules()
-        with patch.object(polled_constants, "QUOTE_REQUEST_TIMEOUT", 1.0):
-            self.stand_in.lose_next_answer(SNAPSHOTS)
-            lookup = self.ask_for_each(pairs)
-            await self.until(lambda: self.number_of_requests(SNAPSHOTS) == 1)
-            lookup.cancel()
-            await asyncio.gather(lookup, return_exceptions=True)
-            self.assertTrue(lookup.cancelled())
-            await self.connector.stop_network()
-            await asyncio.sleep(1.5)  # long enough for the timeout of the first request and for the next one
-        self.assertEqual(1, self.number_of_requests(SNAPSHOTS))
-        # Nothing of it stands in the way of the next one who asks.
-        await self.connector._update_quotes(pairs[:1])
-        self.assertEqual(2, self.number_of_requests(SNAPSHOTS))
-        self.assertIsNotNone(self.connector._last_good_quote(pairs[0]))
+        if has_started:
+            await self.connector.start_network()
+            await self.until(lambda: self.connector.order_book_tracker.ready and self.connector.trading_rules)
+        else:
+            await self.connector._update_trading_rules()
 
     async def test_after_a_stop_of_the_network_no_request_that_had_to_wait_is_sent(self):
-        """Those who asked for these prices still wait. Each gets an error at once, also for the request under way."""
+        """
+        Those who asked for these prices still wait. Each gets an error at once, also for the request under way. The market
+        data provider asks connectors that were never started too.
+        """
         self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", 60)  # no poll in between
         self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 60.0)  # so nothing here ends by it
         pairs = self.list_coins(45)
@@ -185,11 +202,11 @@ class TestAskingForPrices(WebullConnectorTestCase):
         async def one_by_one() -> list:
             return await self.ask_for_each(pairs)
 
-        for ask, number_of_answers in ((all_at_once, 1), (one_by_one, 45)):
-            with self.subTest(ask=ask.__name__):
-                self.connector = self.new_connector(pairs[:1])
-                await self.connector.start_network()
-                await self.until(lambda: self.connector.order_book_tracker.ready and self.connector.trading_rules)
+        for ask, number_of_answers, has_started in (
+            (all_at_once, 1, True), (one_by_one, 45, True), (all_at_once, 1, False), (one_by_one, 45, False),
+        ):
+            with self.subTest(ask=ask.__name__, has_started=has_started):
+                await self.make_connector(pairs[:1], has_started)
                 self.connector._last_quotes.clear()
                 asked = self.number_of_requests(SNAPSHOTS)
                 self.stand_in.lose_next_answer(SNAPSHOTS)
@@ -208,17 +225,32 @@ class TestAskingForPrices(WebullConnectorTestCase):
             for budget in CONSTANTS.RATE_LIMITS])
         self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", 60)  # no poll in between
         pairs = self.list_coins(21)
-        self.connector = self.new_connector(pairs[:1])
+        for has_started in (True, False):
+            with self.subTest(has_started=has_started):
+                asked = self.number_of_requests(SNAPSHOTS)
+                await self.make_connector(pairs[:1], has_started)
+                self.assertEqual(asked, self.number_of_requests(SNAPSHOTS))
+                lookup = asyncio.ensure_future(self.connector.get_last_traded_prices(pairs))
+                await self.until(lambda: len(self.connector._last_quotes) == 20)
+                await self.connector.stop_network()
+                with self.assertRaises(ConnectionError):
+                    await lookup
+                await asyncio.sleep(interval * 1.2)
+                self.assertEqual(asked + 1, self.number_of_requests(SNAPSHOTS))
+
+    async def test_a_second_start_of_the_network_ends_a_request_from_before(self):
+        """It begins with a stop, and here there is something to stop."""
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", 60)  # no poll in between
+        self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 60.0)  # so nothing here ends by it
+        await self.make_connector([self.PAIR], has_started=True)
+        self.connector._last_quotes.clear()
+        asked = self.number_of_requests(SNAPSHOTS)
+        self.stand_in.lose_next_answer(SNAPSHOTS)
+        lookup = asyncio.ensure_future(self.connector._get_last_traded_price(self.PAIR))
+        await self.until(lambda: self.number_of_requests(SNAPSHOTS) == asked + 1)
         await self.connector.start_network()
-        await self.until(lambda: self.connector.order_book_tracker.ready and self.connector.trading_rules)
-        self.assertEqual(0, self.number_of_requests(SNAPSHOTS))
-        lookup = asyncio.ensure_future(self.connector.get_last_traded_prices(pairs))
-        await self.until(lambda: len(self.connector._last_quotes) == 20)
-        await self.connector.stop_network()
         with self.assertRaises(ConnectionError):
-            await lookup
-        await asyncio.sleep(interval * 1.2)
-        self.assertEqual(1, self.number_of_requests(SNAPSHOTS))
+            await asyncio.wait_for(lookup, timeout=20)
 
     async def test_the_first_start_of_the_network_does_not_end_a_request_from_before(self):
         """It begins with a stop too, but there was nothing to stop."""

@@ -2,6 +2,7 @@
 
 import asyncio
 import secrets
+import threading
 import time
 from decimal import Decimal
 from test.hummingbot.connector.exchange.webull.webull_dialect import WebullDialect
@@ -24,6 +25,8 @@ from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
+from hummingbot.core.event.event_logger import EventLogger
+from hummingbot.core.event.events import MarketEvent, MarketOrderFailureEvent
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 
@@ -117,6 +120,16 @@ class WebullConnectorTestCase(IsolatedAsyncioWrapperTestCase):
 
     def number_of_requests(self, *paths: str) -> int:
         return sum(len(self.stand_in.requests_for(path)) for path in paths)
+
+    def listen_to_orders(self) -> EventLogger:
+        """Has every event about an order from now on, for as long as the test holds it."""
+        events = EventLogger()
+        for tag in (
+            MarketEvent.OrderFailure, MarketEvent.OrderCancelled, MarketEvent.OrderFilled, MarketEvent.BuyOrderCreated,
+            MarketEvent.SellOrderCreated, MarketEvent.BuyOrderCompleted, MarketEvent.SellOrderCompleted,
+        ):
+            self.connector.add_listener(tag, events)
+        return events
 
     def what_is_not_ready(self) -> List[str]:
         return sorted(name for name, is_ready in self.connector.status_dict.items() if not is_ready)
@@ -441,6 +454,77 @@ class TestRefusedCredentials(WebullConnectorTestCase):
                 self.assertFalse(self.is_account_good())
                 await self.connector._update_quotes(pairs[20:])  # the only one that is still missing
                 self.assertTrue(self.is_account_good())
+
+    async def test_an_answer_that_does_not_name_a_refused_pair_does_not_end_the_refusal(self):
+        """The second request for the 21 pairs was refused. Then it gets HTTP 200, but nothing about its only pair."""
+        pairs = self.list_coins(21)
+        self.connector = self.new_connector(pairs)
+        await self.connector._update_trading_rules()
+        await self.connector._update_balances()
+        self.stand_in.change_next_answer(SNAPSHOTS)  # the first one of the two is as it has to be
+        self.stand_in.refuse_next(SNAPSHOTS, 401, "UNAUTHORIZED")
+        with self.assertRaises(PolledAuthError):
+            await self.connector._update_quotes(pairs)
+        for name, make_fault in (
+            ("no row", lambda: self.stand_in.truncate_next_list(SNAPSHOTS)),
+            ("another symbol", lambda: self.stand_in.change_next_answer(SNAPSHOTS, symbol="MADEUPUSD")),
+            ("no symbol", lambda: self.stand_in.change_next_answer(SNAPSHOTS, symbol=None)),
+        ):
+            with self.subTest(name):
+                self.stand_in.change_next_answer(SNAPSHOTS)
+                make_fault()
+                asked = self.number_of_requests(SNAPSHOTS)
+                await self.connector._update_quotes(pairs)
+                self.assertEqual(asked + 2, self.number_of_requests(SNAPSHOTS))
+                self.assertFalse(self.is_account_good())
+        # Prices that are not good are an answer about this pair all the same.
+        self.stand_in.change_next_answer(SNAPSHOTS, bid=None)
+        await self.connector._update_quotes(pairs[20:])
+        self.assertTrue(self.is_account_good())
+        self.assertIsNone(self.connector._last_good_quote(pairs[20]))
+
+    async def test_a_refusal_stays_for_the_one_pair_that_an_answer_leaves_out(self):
+        await self.read_everything()
+        both = [self.PAIR, self.OTHER_PAIR]
+        self.stand_in.refuse_next(SNAPSHOTS, 401, "UNAUTHORIZED")
+        with self.assertRaises(PolledAuthError):
+            await self.connector._update_quotes(both)
+        quote = self.stand_in.quotes.pop(self.OTHER_PAIR)
+        await self.connector._update_quotes(both)
+        self.assertFalse(self.is_account_good())
+        self.stand_in.quotes[self.OTHER_PAIR] = quote
+        await self.connector._update_quotes([self.PAIR])
+        self.assertFalse(self.is_account_good())
+        await self.connector._update_quotes([self.OTHER_PAIR])
+        self.assertTrue(self.is_account_good())
+
+    async def test_a_refusal_counts_for_a_pair_too_whose_reader_has_given_up(self):
+        """Two share a request, and the second one gives up before the answer comes."""
+        await self.read_everything()
+        refusal, may_answer = self.dialect.refusal, threading.Event()
+        self.addCleanup(may_answer.set)
+
+        def refuse_late(*args):
+            may_answer.wait(20)
+            return refusal(*args)
+
+        self.patch(self.dialect, "refusal", refuse_late)
+        self.stand_in.refuse_next(SNAPSHOTS, 401, "UNAUTHORIZED")
+        asked = self.number_of_requests(SNAPSHOTS)
+        first, second = (
+            asyncio.ensure_future(self.connector._update_quotes([trading_pair]))
+            for trading_pair in (self.PAIR, self.OTHER_PAIR))
+        await self.until(lambda: self.number_of_requests(SNAPSHOTS) == asked + 1)
+        self.assertEqual("BTCUSD,ETHUSD", self.stand_in.requests_for(SNAPSHOTS)[-1].parameters["symbols"])
+        second.cancel()
+        await asyncio.gather(second, return_exceptions=True)
+        may_answer.set()
+        with self.assertRaises(PolledAuthError):
+            await first
+        await self.connector._update_quotes([self.PAIR])
+        self.assertFalse(self.is_account_good())
+        await self.connector._update_quotes([self.OTHER_PAIR])
+        self.assertTrue(self.is_account_good())
 
     async def test_the_next_poll_reads_a_refused_pair_again_that_is_none_of_the_connector(self):
         """Maybe nobody else ever asks for it again. Without that the connector would not get ready any more."""
@@ -831,12 +915,17 @@ class TestBalances(WebullConnectorTestCase):
         assert_available("2.967")
 
     async def test_a_sell_whose_amount_is_refused_never_adds_to_what_is_available(self):
-        """The order is tracked before its amount is looked at. Nothing reads the balances anew here."""
+        """Nothing reads the balances anew here."""
         await self.read_everything()
+        events = self.listen_to_orders()
         for amount in ("-1", "-0.002", "0", "NaN", "Infinity"):
             with self.subTest(amount=amount):
+                events.clear()
                 order_id = self.connector.sell(self.PAIR, Decimal(amount), OrderType.LIMIT, Decimal(75))
-                await self.until(lambda: self.connector._order_tracker.fetch_order(order_id) is not None)
+                await self.until(lambda: events.event_log)
+                self.assertEqual(
+                    [(MarketOrderFailureEvent, order_id)], [(type(event), event.order_id) for event in events.event_log])
+                self.assertEqual({}, self.connector.tracking_states)
                 self.assertEqual((Decimal(3), Decimal("2.967")), self.balance("BTC"))
                 self.assertEqual(Decimal("2.967"), self.connector.available_balances["BTC"])
         await self.connector._update_balances()
@@ -945,17 +1034,53 @@ class TestWhatTheConnectorSays(WebullConnectorTestCase):
 
     async def test_an_order_is_refused_here_and_nothing_is_sent(self):
         await self.read_everything()
-        asked = len(self.stand_in.requests)
-        for place, order_type in (
-            (self.connector.buy, OrderType.LIMIT), (self.connector.sell, OrderType.LIMIT),
-            (self.connector.buy, OrderType.MARKET),
-        ):
-            with self.subTest(place=place.__name__, order_type=order_type):
-                order_id = place(self.PAIR, Decimal(1), order_type, Decimal(70))
+        events, asked = self.listen_to_orders(), len(self.stand_in.requests)
+        for place in (self.connector.buy, self.connector.sell):
+            with self.subTest(place=place.__name__):
+                events.clear()
+                order_id = place(self.PAIR, Decimal(1), OrderType.LIMIT, Decimal(70))
                 await self.until(lambda: self.connector._order_tracker.fetch_cached_order(order_id) is not None)
                 order = self.connector._order_tracker.fetch_cached_order(order_id)
                 self.assertEqual(OrderState.FAILED, order.current_state)
+                self.assertEqual(
+                    [(MarketOrderFailureEvent, order_id)], [(type(event), event.order_id) for event in events.event_log])
         self.assertEqual({}, self.connector.in_flight_orders)
+        self.assertEqual(asked, len(self.stand_in.requests))
+
+    async def test_an_order_that_makes_no_sense_fails_with_an_event_and_is_never_tracked(self):
+        """
+        There are no order books here, so nothing can take the place of a price that is missing. Nobody may wait for such an
+        order for ever, take it for filled, or find it among the saved ones after a restart.
+        """
+        await self.read_everything()
+        events, asked = self.listen_to_orders(), len(self.stand_in.requests)
+        order = {"trading_pair": self.PAIR, "amount": Decimal(1), "order_type": OrderType.LIMIT, "price": Decimal(70)}
+        unusable = "cannot be used"
+        for change, text in (
+            ({"amount": Decimal(-1)}, "is lower than minimum order size"),
+            ({"amount": Decimal("NaN")}, unusable), ({"amount": Decimal("Infinity")}, unusable),
+            ({"amount": Decimal("1E+40")}, unusable), ({"amount": 1.0}, unusable), ({"amount": None}, unusable),
+            ({"price": Decimal("NaN")}, unusable), ({"price": Decimal("Infinity")}, unusable),
+            ({"price": Decimal(0)}, unusable), ({"price": Decimal(-70)}, unusable), ({"price": None}, unusable),
+            ({"price": Decimal("0.001")}, unusable),  # less than one step
+            ({"trading_pair": "NONE-USD"}, "no trading rule"),
+            ({"order_type": OrderType.MARKET}, "is not in the list of supported order types"),
+            ({"order_type": OrderType.MARKET, "price": Decimal("NaN")}, "is not in the list of supported order types"),
+        ):
+            for place in (self.connector.buy, self.connector.sell):
+                with self.subTest(place=place.__name__, change=change):
+                    events.clear()
+                    order_id = place(**{**order, **change})
+                    self.connector.set_order_provenance(order_id, executor_id="made up")
+                    await self.until(lambda: events.event_log)
+                    self.assertEqual(
+                        [(MarketOrderFailureEvent, order_id, "OrderNotSentError")],
+                        [(type(event), event.order_id, event.error_type) for event in events.event_log])
+                    self.assertIn(text, events.event_log[0].error_message)
+                    self.assertIsNone(self.connector._order_tracker.fetch_order(order_id))
+        self.assertEqual({}, self.connector.tracking_states)
+        self.assertEqual({}, self.connector._held_sells)
+        self.assertEqual({}, self.connector._pending_order_provenance)
         self.assertEqual(asked, len(self.stand_in.requests))
 
     async def test_the_fee_is_the_estimate_of_the_settings(self):
