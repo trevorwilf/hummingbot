@@ -1,0 +1,423 @@
+"""How the connector starts, which account it takes, the trading rules and the balances."""
+
+import json
+import math
+from decimal import Decimal
+from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodExchangeTestCase
+from types import SimpleNamespace
+
+from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_exchange
+from hummingbot.connector.utilities.polled_exchange.polled_errors import (
+    PolledAnswerIncompleteError,
+    PolledAuthError,
+    PolledRefusalError,
+)
+from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase
+from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, DeductedFromReturnsTradeFee
+from hummingbot.core.network_iterator import NetworkStatus
+from hummingbot.logger.logger import HummingbotLogger
+
+SECOND_ACCOUNT = "FAKE-ACCOUNT-second"
+
+
+class TestStart(RobinhoodExchangeTestCase):
+    def not_ready(self):
+        return {name for name, is_ready in self.connector.status_dict.items() if not is_ready}
+
+    async def test_it_becomes_ready_and_each_request_has_a_valid_signature(self):
+        self.assertEqual(NetworkStatus.CONNECTED, await self.connector.check_network())
+        self.assertFalse(self.connector.ready)
+        await self.start_until_ready()
+        self.assertEqual(
+            {("GET", path) for path in (
+                CONSTANTS.ACCOUNTS_PATH_URL, CONSTANTS.TRADING_PAIRS_PATH_URL, CONSTANTS.HOLDINGS_PATH_URL,
+                CONSTANTS.BEST_BID_ASK_PATH_URL)},
+            {(request.method, request.path) for request in self.stand_in.requests})
+        self.assertEqual({True}, {self.dialect.is_signed(request) for request in self.stand_in.requests})
+
+    async def test_the_start_up_requests_ask_for_a_signature_themselves(self):
+        """The web layer of Robinhood signs each request, whatever it is told. This one signs only what it is told to."""
+        self.connector._web_assistants_factory = self.plain_factory
+        for name, path in (
+            ("_make_network_check_request", CONSTANTS.ACCOUNTS_PATH_URL),
+            ("_make_trading_rules_request", CONSTANTS.TRADING_PAIRS_PATH_URL),
+            ("_make_trading_pairs_request", CONSTANTS.TRADING_PAIRS_PATH_URL),
+        ):
+            with self.subTest(name):
+                asked = len(self.stand_in.requests)
+                await getattr(self.connector, name)()
+                requests = self.stand_in.requests[asked:]
+                self.assertEqual({path}, {request.path for request in requests})
+                self.assertEqual({True}, {self.dialect.is_signed(request) for request in requests})
+
+    async def test_an_account_that_cannot_be_used_keeps_it_not_ready_and_the_log_says_why(self):
+        for accounts, reason in (
+            ([], "0 accounts"),
+            ([{}, {"account_number": SECOND_ACCOUNT}], "2 accounts"),
+            ([{}, {"account_number": SECOND_ACCOUNT, "is_api_tradable": False}], "2 accounts"),
+            ([{"is_api_tradable": False}], "cannot be traded through the API"),
+            ([{"is_api_tradable": None}], "cannot be traded through the API"),
+            ([{"is_api_tradable": "true"}], "cannot be traded through the API"),
+            ([{"buying_power_currency": "EUR"}], "not in USD"),
+            ([{"account_number": None}], "does not tell the number"),
+            ([{"account_number": ""}], "does not tell the number"),
+        ):
+            with self.subTest(accounts):
+                self.dialect.account_changes = accounts
+                self.connector = self.new_connector()
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    await self.connector.start_network()
+                    await self.one_status_pass()
+                self.assertIn(reason, "\n".join(logs.output))
+                for secret in (*self.dialect.secrets(), SECOND_ACCOUNT):
+                    self.assertNotIn(secret, "\n".join(logs.output))
+                account = {"account_balance", "user_stream_initialized"}
+                await self.until(lambda: self.not_ready() == account)  # all the rest is there
+                self.assertFalse(self.connector.ready)
+                self.assertEqual([], self.stand_in.requests_for(CONSTANTS.HOLDINGS_PATH_URL))
+                await self.connector.stop_network()
+
+    async def test_it_becomes_ready_as_soon_as_the_account_can_be_used(self):
+        self.dialect.account_changes = [{"is_api_tradable": False}]
+        await self.connector.start_network()
+        await self.one_status_pass()
+        self.assertIn("account_balance", self.not_ready())
+        self.dialect.account_changes = [{}]
+        await self.one_status_pass()
+        await self.until(lambda: self.connector.ready)
+
+    async def test_an_account_that_can_no_longer_be_used_takes_the_readiness_away(self):
+        await self.start_until_ready()
+        for account_changes, refusal in (([{"is_api_tradable": False}], None), ([{}], 401), ([{}], 403)):
+            with self.subTest(account_changes=account_changes, refusal=refusal):
+                self.dialect.account_changes = account_changes
+                if refusal is not None:
+                    self.stand_in.refuse_next(CONSTANTS.ACCOUNTS_PATH_URL, refusal, "client_error")
+                with self.assertRaises(PolledAuthError):
+                    await self.connector._update_balances()
+                self.assertEqual({"account_balance"}, self.not_ready())
+                self.assertEqual(Decimal("900.5"), self.connector.get_balance("USD"))  # what was read stays
+                self.dialect.account_changes = [{}]
+                await self.connector._update_balances()
+                self.assertTrue(self.connector.ready)
+
+    async def test_another_error_says_nothing_about_the_account(self):
+        await self.start_until_ready()
+        for status in (429, 500):
+            for path in (CONSTANTS.ACCOUNTS_PATH_URL, CONSTANTS.HOLDINGS_PATH_URL):
+                with self.subTest(status=status, path=path):
+                    self.stand_in.refuse_next(path, status, "client_error" if status < 500 else "server_error")
+                    with self.assertRaises(PolledRefusalError):
+                        await self.connector._update_balances()
+                    self.assertTrue(self.connector.ready)
+                    self.assertEqual(Decimal(3), self.connector.get_balance("BTC"))
+
+    async def test_without_trading_it_needs_no_account(self):
+        self.connector = self.new_connector(trading_required=False)
+        await self.connector.start_network()
+        await self.until(lambda: self.connector.ready)
+        self.assertEqual([], self.stand_in.requests_for(CONSTANTS.ACCOUNTS_PATH_URL))
+        await self.until(lambda: self.connector.get_price("BTC-USD", True) == 101)
+
+    async def test_a_failed_network_check_is_explained_once(self):
+        """Nothing else starts then. So this is the only place that can tell that a key is wrong."""
+        self.connector = self.new_connector(robinhood_api_key="")
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            for _ in range(3):
+                self.assertEqual(NetworkStatus.NOT_CONNECTED, await self.connector.check_network())
+        self.assertEqual(1, len(logs.output), logs.output)
+        self.assertIn("robinhood_api_key is empty", logs.output[0])
+        self.assertEqual([], self.stand_in.requests)
+
+        self.connector = self.new_connector()
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            for status in (503, 503, 401, None, 401):  # the same reason counts anew after it had worked
+                if status is not None:
+                    code = "server_error" if status == 503 else "client_error"
+                    self.stand_in.refuse_next(CONSTANTS.ACCOUNTS_PATH_URL, status, code)
+                expected = NetworkStatus.CONNECTED if status is None else NetworkStatus.NOT_CONNECTED
+                self.assertEqual(expected, await self.connector.check_network())
+        self.assertEqual(
+            ["HTTP 503", "HTTP 401", "HTTP 401"], [line.split("failed: ")[1].split(",")[0] for line in logs.output])
+
+    async def test_no_log_line_has_the_number_of_the_account_or_another_secret(self):
+        self.patch(PolledExchangeBase, "QUOTE_POLL_INTERVAL", 0.5)
+        with self.assertLogs(level=1) as logs:
+            # The stand-in puts a key and the number of the account into the text of each error.
+            for path in (
+                CONSTANTS.ACCOUNTS_PATH_URL, CONSTANTS.HOLDINGS_PATH_URL, CONSTANTS.TRADING_PAIRS_PATH_URL,
+                CONSTANTS.BEST_BID_ASK_PATH_URL,
+            ):
+                self.stand_in.refuse_next(path, 500, "server_error")
+            await self.connector.check_network()
+            await self.connector.start_network()
+            for _ in range(3):
+                await self.one_status_pass()
+            await self.until(lambda: self.connector.ready and not self.stand_in._faults)
+            self.connector._balances_asked_at = -math.inf  # so each of the next calls asks, as none of them gets a good answer
+            for fault in (
+                {"results": [{"account_number": self.dialect.account, "asset_code": None}]},
+                {"results": self.dialect.account},
+                {"next": f"https://other.invalid/{self.dialect.account}"},
+            ):
+                self.stand_in.change_next_answer(CONSTANTS.HOLDINGS_PATH_URL, **fault)
+                await self.connector._update_all_balances()
+            self.stand_in.refuse_next(CONSTANTS.HOLDINGS_PATH_URL, 403, "client_error")
+            await self.connector._update_all_balances()
+        text = "\n".join(logs.output)
+        self.assertEqual(5, text.count("Failed to update balances"), text)
+        self.assertIn("Traceback", text)  # the errors are logged with all that led to them
+        self.assertTrue(any(self.dialect.account in request.target for request in self.stand_in.requests))
+        self.assertIn(self.dialect.account, self.stand_in.secrets())
+        for secret in self.stand_in.secrets():
+            self.assertNotIn(secret, text)
+
+    async def test_what_the_connector_says_of_itself(self):
+        self.assertEqual("robinhood", self.connector.name)
+        self.assertEqual([OrderType.LIMIT], self.connector.supported_order_types())
+        self.assertEqual((True, True, True, False), (
+            self.connector.ORDER_BOOK_IS_BEST_PRICES_ONLY, self.connector.MARKET_DATA_NEEDS_KEYS,
+            self.connector.ONLY_NOT_FOUND_LOSES_AN_ORDER, self.connector.RECOGNIZES_NOT_FOUND_ORDERS))
+        self.assertFalse(self.connector.CAN_CANCEL_BY_CLIENT_ORDER_ID)
+        self.assertNotIn(self.dialect.private_key, repr(vars(self.connector)))
+
+    async def test_a_fee_is_an_estimate_at_the_standard_rate(self):
+        for side, fee_class in ((TradeType.BUY, AddedToCostTradeFee), (TradeType.SELL, DeductedFromReturnsTradeFee)):
+            for is_maker in (True, False, None):
+                fee = self.connector.get_fee(
+                    "BTC", "USD", OrderType.LIMIT, side, Decimal(1), Decimal(100), is_maker=is_maker)
+                self.assertEqual((fee_class, Decimal("0.0095")), (type(fee), fee.percent))
+
+    async def test_an_order_is_refused_and_nothing_is_sent(self):
+        await self.connector._update_trading_rules()
+        with self.assertLogs(level="INFO") as logs:
+            order_id = self.connector.buy("BTC-USD", Decimal(1), OrderType.LIMIT, Decimal(100))
+            await self.until(lambda: any(order_id in line and "has failed" in line for line in logs.output))
+        self.assertIn("OrderNotSentError", "\n".join(logs.output))
+        self.assertEqual({}, self.connector.in_flight_orders)
+        self.assertEqual({"GET"}, {request.method for request in self.stand_in.requests})
+
+
+class TestTradingRules(RobinhoodExchangeTestCase):
+    async def rule_for(self, **changes):
+        """The rule for a row of the answer with other values. None if there is no rule."""
+        if not hasattr(self, "row"):
+            self.row = (await self.connector._make_trading_rules_request())[0]
+        rules = await self.connector._format_trading_rules([{**self.row, **changes}])
+        return rules[0] if rules else None
+
+    async def test_each_number_has_its_place(self):
+        self.dialect.pair_changes["BTC-USD"] = {
+            "asset_increment": "0.0001", "quote_increment": "0.05", "max_order_size": "250", "min_order_amount": "5"}
+        await self.connector._update_trading_rules()
+        rule = self.connector.trading_rules["BTC-USD"]
+        self.assertEqual(
+            tuple(Decimal(number) for number in ("0.0001", "0.0001", "0.05", "250", "5")),
+            (rule.min_base_amount_increment, rule.min_order_size, rule.min_price_increment, rule.max_order_size,
+             rule.min_notional_size))
+        self.assertEqual((True, False), (rule.supports_limit_orders, rule.supports_market_orders))
+        self.assertEqual(Decimal("1.2345"), self.connector.quantize_order_amount("BTC-USD", Decimal("1.23459")))
+        self.assertEqual(Decimal("99.95"), self.connector.quantize_order_price("BTC-USD", Decimal("99.99")))
+
+    async def test_only_pairs_against_usd_that_the_api_can_trade_get_a_rule(self):
+        self.dialect.pairs = ["BTC-USD", "ETH-BTC", "SOL-USD", "XRP-USD", "ADA-USD", "ETH-USD", "BTC-USDC", "LTC-USD"]
+        self.dialect.pair_changes = {
+            "SOL-USD": {"is_api_tradable": False}, "XRP-USD": {"is_api_tradable": "true"},
+            "ADA-USD": {"is_api_tradable": None}, "LTC-USD": {"asset_code": "BTC"}}
+        await self.connector._update_trading_rules()
+        self.assertEqual(["BTC-USD", "ETH-USD"], list(self.connector.trading_rules))
+        self.assertEqual(["BTC-USD", "ETH-USD"], await self.connector.all_trading_pairs())
+
+    async def test_a_pair_that_can_no_longer_be_traded_loses_its_rule(self):
+        await self.connector._update_trading_rules()
+        self.assertEqual(self.dialect.pairs, list(self.connector.trading_rules))
+        self.dialect.pair_changes["ETH-USD"] = {"is_api_tradable": False}
+        await self.connector._update_trading_rules()
+        self.assertEqual(["BTC-USD", "DOGE-USD"], list(self.connector.trading_rules))
+
+    async def test_the_amount_step_fits_the_exchange_and_the_order_tracker(self):
+        for increment, step in (
+            ("1", "1"), ("0.00001", "0.00001"), ("0.00000001", "0.00000001"), ("0.000000010000000000", "0.00000001"),
+            ("0.000000001", "0.00000001"), ("0.000000000000000001", "0.00000001"), ("0.000000005", "0.00000001"),
+            ("0.000000003", None), ("0.000000015", None), ("1E-60", None),
+        ):
+            with self.subTest(increment):
+                rule = await self.rule_for(asset_increment=increment)
+                if step is None:
+                    self.assertIsNone(rule)
+                else:
+                    self.assertEqual(Decimal(step), rule.min_base_amount_increment)
+                    self.assertEqual(Decimal(step), rule.min_order_size)
+
+    async def test_a_number_that_cannot_be_used_gives_no_rule_and_takes_no_other_one_away(self):
+        unusable = ("-1", "NaN", "sNaN", "Infinity", "", "FAKE", None, True, [])
+        for name in ("asset_increment", "quote_increment", "max_order_size", "min_order_amount"):
+            for wrong in unusable if name == "min_order_amount" else (*unusable, "0"):
+                with self.subTest(name=name, wrong=wrong):
+                    self.assertIsNone(await self.rule_for(**{name: wrong}))
+        self.assertEqual(0, (await self.rule_for(min_order_amount="0")).min_notional_size)
+        self.dialect.pair_changes = {"BTC-USD": {"asset_increment": "0"}, "DOGE-USD": {"asset_increment": "0"}}
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            await self.connector._update_trading_rules()
+        self.assertEqual(["ETH-USD"], list(self.connector.trading_rules))
+        self.assertEqual(1, len(logs.output))  # nobody here trades the other one
+        self.assertIn("BTC-USD gets no trading rule", logs.output[0])
+
+    async def test_the_address_of_the_next_page_gives_its_cursor_and_nothing_else(self):
+        self.stand_in.change_next_answer(
+            CONSTANTS.TRADING_PAIRS_PATH_URL, next="https://other.invalid/another/path/?cursor=2&symbol=BTC-USD")
+        rows = await self.connector._make_trading_rules_request()
+        self.assertEqual(self.dialect.pairs, [row["symbol"] for row in rows])
+        path = CONSTANTS.TRADING_PAIRS_PATH_URL
+        self.assertEqual([path, f"{path}?cursor=2"], [request.target for request in self.stand_in.requests])
+
+    async def test_a_list_that_does_not_tell_where_it_goes_on_is_not_complete(self):
+        await self.connector._update_trading_rules()
+        for next_pages in (["https://other.invalid/page/2"], ["?cursor="], [5], ["?cursor=0", "?cursor=0"]):
+            with self.subTest(next_pages):
+                for next_page in next_pages:
+                    self.stand_in.change_next_answer(CONSTANTS.TRADING_PAIRS_PATH_URL, next=next_page)
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.connector._update_trading_rules()
+                self.assertEqual([], self.stand_in._faults)
+                self.assertEqual(self.dialect.pairs, list(self.connector.trading_rules))  # the last good ones stay
+
+    async def test_an_answer_of_another_form_changes_no_rule(self):
+        await self.connector._update_trading_rules()
+        for results in (None, {}, "FAKE", [None], [["BTC-USD"]]):
+            with self.subTest(results):
+                self.stand_in.change_next_answer(CONSTANTS.TRADING_PAIRS_PATH_URL, results=results)
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.connector._update_trading_rules()
+                self.assertEqual(self.dialect.pairs, list(self.connector.trading_rules))
+
+    async def test_trading_pairs_that_are_asked_for_again_and_again_leave_reads_for_the_rest(self):
+        self.patch(HummingbotLogger, "notify")  # it would start the application to show that a limit is reached
+
+        async def taken(limit_id):
+            count = 0
+            while self.connector.throttler.execute_task(limit_id).within_capacity():
+                await self.connector.throttler.execute_task(limit_id).acquire()
+                count += 1
+            return count
+
+        self.assertEqual(15, await taken(CONSTANTS.TRADING_PAIRS_PATH_URL))
+        self.assertEqual(25, await taken(CONSTANTS.ACCOUNTS_PATH_URL))
+
+
+class TestBalances(RobinhoodExchangeTestCase):
+    def track(self, state, trade_type=TradeType.BUY, price=100, amount=2, filled=0):
+        order_id = f"FAKE-ORDER-{len(self.connector.in_flight_orders)}"
+        self.connector.start_tracking_order(
+            order_id=order_id, exchange_order_id=f"E-{order_id}", trading_pair="BTC-USD", trade_type=trade_type,
+            price=Decimal(price), amount=Decimal(amount), order_type=OrderType.LIMIT)
+        order = self.connector.in_flight_orders[order_id]
+        order.current_state, order.executed_amount_base = state, Decimal(filled)
+        return order
+
+    async def test_the_coins_and_the_buying_power(self):
+        await self.connector._update_balances()
+        self.assertEqual({"BTC": Decimal(3), "USD": Decimal("900.5")}, self.connector.get_all_balances())
+        self.assertEqual({"BTC": Decimal(2), "USD": Decimal("900.5")}, self.connector.available_balances)
+
+    async def test_the_holdings_of_all_pages_are_read_for_the_one_account(self):
+        for amount, token in enumerate(("ETH", "DOGE", "SOL", "XRP"), start=1):
+            self.stand_in.set_balance(token, amount, 0)
+        await self.connector._update_balances()
+        self.assertEqual(
+            {"BTC": 3, "ETH": 1, "DOGE": 2, "SOL": 3, "XRP": 4, "USD": Decimal("900.5")}, self.connector.get_all_balances())
+        requests = self.stand_in.requests_for(CONSTANTS.HOLDINGS_PATH_URL)
+        self.assertEqual(3, len(requests))
+        self.assertEqual({self.dialect.account}, {request.parameters["account_number"] for request in requests})
+        # A coin that was sold is no longer in the list.
+        del self.stand_in.balances["SOL"]
+        await self.connector._update_balances()
+        self.assertEqual(0, self.connector.get_balance("SOL"))
+
+    async def test_the_usd_total_has_what_the_open_buy_orders_can_still_cost(self):
+        self.track(OrderState.OPEN, price=100, amount=2)
+        self.track(OrderState.PARTIALLY_FILLED, price=5, amount=10, filled=4)
+        self.track(OrderState.OPEN, trade_type=TradeType.SELL)
+        for state in (OrderState.PENDING_CREATE, OrderState.CANCELED, OrderState.FAILED, OrderState.FILLED):
+            self.track(state)
+        await self.connector._update_balances()
+        # 200 and 30 USD with 0.95 percent
+        self.assertEqual(Decimal("900.5") + Decimal("201.9") + Decimal("30.285"), self.connector.get_balance("USD"))
+        self.assertEqual(Decimal("900.5"), self.connector.get_available_balance("USD"))
+        self.assertEqual(Decimal(3), self.connector.get_balance("BTC"))
+
+    async def test_the_estimate_is_called_one_in_the_log(self):
+        with self.assertNoLogs(self.connector.logger(), level="INFO"):
+            await self.connector._update_balances()
+        self.track(OrderState.OPEN)
+        with self.assertLogs(self.connector.logger(), level="INFO") as logs:
+            for _ in range(3):
+                await self.connector._update_balances()
+        self.assertEqual(1, len(logs.output), logs.output)
+        self.assertIn("The USD total of Robinhood is an estimate", logs.output[0])
+        for number in ("900", "200", "201"):  # the log is no place for the money of the owner
+            self.assertNotIn(number, logs.output[0])
+
+    async def test_an_order_that_changes_during_the_request_does_not_make_the_total_too_high(self):
+        ended, opened, filled = (
+            self.track(state) for state in (OrderState.OPEN, OrderState.PENDING_CREATE, OrderState.OPEN))
+        request_account = self.connector._request_account
+
+        async def slow_request_account():
+            account = await request_account()
+            ended.current_state, opened.current_state = OrderState.CANCELED, OrderState.OPEN
+            filled.current_state, filled.executed_amount_base = OrderState.PARTIALLY_FILLED, Decimal(1)
+            return account
+
+        self.patch(self.connector, "_request_account", slow_request_account)
+        await self.connector._update_balances()
+        self.assertEqual(Decimal("900.5") + Decimal("100.95"), self.connector.get_balance("USD"))
+        # With the next answer the new order counts too.
+        await self.connector._update_balances()
+        self.assertEqual(Decimal("900.5") + Decimal("302.85"), self.connector.get_balance("USD"))
+
+    async def test_an_amount_that_cannot_be_read_changes_no_balance(self):
+        await self.connector._update_balances()
+        self.stand_in.set_balance("USD", 0, 1)
+        good = {"asset_code": "BTC", "total_quantity": "7", "quantity_available_for_trading": "6"}
+        for wrong in ("NaN", "Infinity", "FAKE", "", None, True, []):
+            for name in ("total_quantity", "quantity_available_for_trading", "buying_power"):
+                with self.subTest(name=name, wrong=wrong):
+                    # Without the limits of the real exchange, which would make this test wait.
+                    self.connector._throttler._task_logs.clear()
+                    if name == "buying_power":
+                        self.dialect.account_changes = [{name: wrong}]
+                    else:
+                        self.stand_in.change_next_answer(CONSTANTS.HOLDINGS_PATH_URL, results=[{**good, name: wrong}])
+                    with self.assertRaises(PolledAnswerIncompleteError):
+                        await self.connector._update_balances()
+                    self.dialect.account_changes = [{}]
+                    self.assertEqual({"BTC": Decimal(3), "USD": Decimal("900.5")}, self.connector.get_all_balances())
+        self.stand_in.change_next_answer(CONSTANTS.HOLDINGS_PATH_URL, results=[{**good, "asset_code": None}])
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.connector._update_balances()
+        self.assertEqual(Decimal("900.5"), self.connector.get_balance("USD"))
+
+    async def test_an_amount_keeps_each_digit(self):
+        long = "123456789.123456789012345678"
+        self.assertNotEqual(long, str(json.loads(long)))  # a float would not
+        self.stand_in.set_balance("BTC", long, "0.000000000000000001")
+        await self.connector._update_balances()
+        self.assertEqual(Decimal(long), self.connector.get_balance("BTC"))
+        self.assertEqual(Decimal("1E-18"), self.connector.get_available_balance("BTC"))
+
+    async def test_the_balances_are_read_every_30_seconds_and_after_an_error_at_the_next_poll(self):
+        clock = SimpleNamespace(now=5000.0)
+        self.patch(robinhood_exchange, "time", SimpleNamespace(monotonic=lambda: clock.now))
+        reads = []
+        for seconds in range(0, 150, 10):
+            clock.now = 5000.0 + seconds + (0.4 if seconds % 20 else 0)  # a poll does not come at the very second
+            asked = len(self.stand_in.requests_for(CONSTANTS.ACCOUNTS_PATH_URL))
+            if seconds == 90:
+                self.stand_in.refuse_next(CONSTANTS.HOLDINGS_PATH_URL, 503, "server_error")
+            await self.connector._update_all_balances()
+            if len(self.stand_in.requests_for(CONSTANTS.ACCOUNTS_PATH_URL)) > asked:
+                reads.append(seconds)
+        self.assertEqual([0, 30, 60, 90, 100, 130], reads)

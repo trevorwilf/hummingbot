@@ -1,4 +1,4 @@
-"""How Robinhood talks, for the stand-in exchange, and a test case with both.
+"""How Robinhood talks, for the stand-in exchange, a test case with both, and one with the connector too.
 
 From the documentation (docs/robinhood/openapi.json.txt and docs/robinhood/api_docs_page.txt): the paths with their parameters,
 the fields of the answers and whether they are numbers or texts, the words for the states, the form of an error, what is signed,
@@ -18,8 +18,11 @@ Not shown, because the stand-in does not have it:
 - each single fill: "executions" has one row for all of them, with their average price
 
 An order is refused if an amount or a price is no plain text. The definition calls them numbers, the sample program sends texts.
+
+A test can change the rows of the accounts and of the pairs. Orders and prices follow what the row of the pair says then.
 """
 
+import asyncio
 import base64
 import json
 import math
@@ -35,8 +38,8 @@ from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import 
     StandInRequest,
 )
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
-from typing import Any, Dict, List, Optional, Tuple
-from unittest.mock import patch
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlencode
 
 from cryptography.exceptions import InvalidSignature
@@ -44,7 +47,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_web_utils as web_utils
 from hummingbot.connector.exchange.robinhood.robinhood_auth import RobinhoodAuth
+from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
@@ -115,6 +120,9 @@ class RobinhoodDialect:
         self.public_key = Ed25519PrivateKey.from_private_bytes(seed).public_key()
         self.account = f"FAKE-ACCOUNT-{secrets.token_hex(4)}"
         self.pairs = ["BTC-USD", "ETH-USD", "DOGE-USD"]
+        # What a test changes: one item for each account, and one for a pair, with the fields that differ from the usual ones.
+        self.account_changes: List[Dict[str, Any]] = [{}]
+        self.pair_changes: Dict[str, Dict[str, Any]] = {}
 
     # -- What the stand-in uses ---------------------------------------------------
 
@@ -204,8 +212,9 @@ class RobinhoodDialect:
         client_order_id = order["client_order_id"]
         if not isinstance(client_order_id, str) or not re.fullmatch(self.UUID_FORM, client_order_id):
             raise _Invalid("client_order_id", "Must be a valid UUID.")
-        if order["symbol"] not in self.pairs:
+        if not self._is_tradable(order["symbol"]):
             raise _Invalid("symbol", "This pair cannot be traded.")
+        pair = self._pair_row(order["symbol"])
         if order["side"] not in ("buy", "sell"):
             raise _Invalid("side", "Not a side.")
         config = order["limit_order_config"]
@@ -214,14 +223,14 @@ class RobinhoodDialect:
         self._check_fields(config, {"asset_quantity", "limit_price"}, {"time_in_force"})
         if config.get("time_in_force", "gtc") not in ("gtc", "gfd", "gfw", "gfm"):
             raise _Invalid("time_in_force", "Not a time in force.")
-        for name, step in (("asset_quantity", self.ASSET_INCREMENT), ("limit_price", self.QUOTE_INCREMENT)):
+        for name, step in (("asset_quantity", pair["asset_increment"]), ("limit_price", pair["quote_increment"])):
             value = config[name]
             if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(\.[0-9]+)?", value):
                 raise _Invalid(name, "Not a plain number as text.")
-            if Decimal(value) == 0 or Decimal(value) % step != 0:
+            if Decimal(value) == 0 or Decimal(value) % Decimal(step) != 0:
                 raise _Invalid(name, "Zero, or not a multiple of the increment.")
-        quantity = Decimal(config["asset_quantity"])
-        if quantity > self.MAX_ORDER_SIZE or quantity * Decimal(config["limit_price"]) < self.MIN_ORDER_AMOUNT:
+        quantity, value = Decimal(config["asset_quantity"]), Decimal(config["asset_quantity"]) * Decimal(config["limit_price"])
+        if quantity > Decimal(pair["max_order_size"]) or value < Decimal(pair["min_order_amount"]):
             raise _Invalid("asset_quantity", "Outside of the limits of this pair.")
         placed = stand_in.place_order(
             order["client_order_id"], order["symbol"], order["side"], order["type"], config["limit_price"],
@@ -245,7 +254,7 @@ class RobinhoodDialect:
         return 200, self._order_row(order)
 
     def _quotes(self, stand_in: PolledStandIn, symbols: List[str]) -> Tuple[int, Any]:
-        if not set(symbols) <= set(self.pairs):
+        if not all(self._is_tradable(symbol) for symbol in symbols):
             raise _Invalid("symbol", "This pair cannot be traded.")
         quotes = [(symbol, stand_in.quotes[symbol]) for symbol in symbols if symbol in stand_in.quotes]
         return 200, {"results": [
@@ -276,16 +285,23 @@ class RobinhoodDialect:
             "fee_tier_status": {
                 "fee_ratio": float(self.FEE_RATIO), "thirty_day_volume": 0.0, "next_fee_tier_ratio": 0.0075,
                 "next_fee_tier_threshold": 10000.0},
-            "is_subject_to_tax_withholding": False, "tax_withholding_status": "none",
-        }]
+            "is_subject_to_tax_withholding": False, "tax_withholding_status": "none", **changes,
+        } for changes in self.account_changes]
 
     def _pair_rows(self, _: PolledStandIn, query: Query) -> List[Dict[str, Any]]:
-        return [{
+        return [self._pair_row(pair) for pair in self.pairs if pair in query.get("symbol", self.pairs)]
+
+    def _pair_row(self, pair: str) -> Dict[str, Any]:
+        return {
             "symbol": pair, "asset_code": pair.split("-")[0], "quote_code": pair.split("-")[1],
             "asset_increment": f"{self.ASSET_INCREMENT:f}", "quote_increment": f"{self.QUOTE_INCREMENT:f}",
             "max_order_size": f"{self.MAX_ORDER_SIZE:f}", "min_order_amount": f"{self.MIN_ORDER_AMOUNT:f}",
-            "status": "tradable", "is_api_tradable": True,
-        } for pair in self.pairs if pair in query.get("symbol", self.pairs)]
+            "status": "tradable", "is_api_tradable": True, **self.pair_changes.get(pair, {}),
+        }
+
+    def _is_tradable(self, symbol: Any) -> bool:
+        """For orders and for prices the documentation takes USD symbols only, and only with is_api_tradable=true."""
+        return symbol in self.pairs and symbol.endswith("-USD") and self._pair_row(symbol)["is_api_tradable"] is True
 
     def _holding_rows(self, stand_in: PolledStandIn, query: Query) -> List[Dict[str, Any]]:
         return [{
@@ -435,3 +451,46 @@ class RobinhoodTestCase(IsolatedAsyncioWrapperTestCase):
                 return rows
             path = answer["next"].removeprefix(self.stand_in.base_url)
         self.fail("The list has no end.")
+
+
+class RobinhoodExchangeTestCase(RobinhoodTestCase):
+    """
+    The connector itself, and a stand-in with two prices and some money. The real limits count here too: a connector sends no
+    more than 40 reads in a minute, and 15 of them for the trading pairs. A test that needs more of them would wait.
+    """
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.stand_in.set_quote("BTC-USD", 100, 101)
+        self.stand_in.set_quote("ETH-USD", 5, 6)
+        self.stand_in.set_balance("USD", 0, "900.5")  # Robinhood shows no total, so the first number is seen by nobody
+        self.stand_in.set_balance("BTC", 3, 2)
+        self.patch(OrderBookTracker, "_sleep", AsyncMock())
+        self.now = 1_000_000.0
+        self.connector = self.new_connector()
+
+    async def asyncTearDown(self):
+        await self.connector.stop_network()
+        await super().asyncTearDown()
+
+    def new_connector(self, *trading_pairs: str, **kwargs) -> RobinhoodExchange:
+        keys = {"robinhood_api_key": self.dialect.key, "robinhood_private_key": self.dialect.private_key}
+        return RobinhoodExchange(**{**keys, **kwargs}, trading_pairs=list(trading_pairs or ("BTC-USD", "ETH-USD")))
+
+    async def until(self, condition: Callable[[], Any], seconds: float = 20):
+        end = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), end, "It never happened.")
+            await asyncio.sleep(0.01)
+
+    async def one_status_pass(self):
+        """The clock of the bot moves on by one interval, and the connector asks for what is due."""
+        notifier = self.connector._poll_notifier
+        self.now += self.connector.ORDER_POLL_INTERVAL
+        self.connector.tick(self.now)
+        await self.until(lambda: self.connector._poll_notifier is not notifier)
+
+    async def start_until_ready(self):
+        await self.connector.start_network()
+        await self.one_status_pass()
+        await self.until(lambda: self.connector.ready)
