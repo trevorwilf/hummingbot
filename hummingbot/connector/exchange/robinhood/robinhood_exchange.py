@@ -28,6 +28,7 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
+from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
@@ -65,8 +66,10 @@ class RobinhoodExchange(PolledExchangeBase):
         self._signer = RobinhoodAuth(robinhood_api_key, robinhood_private_key)  # the keys are kept nowhere else
         self._trading_pairs = trading_pairs or []
         self._trading_required = trading_required
-        self._account_number: Optional[str] = None  # in memory only. No log line, error or event may have it
+        # The one that the balances are of. In memory only: no log line, error or event may have it.
+        self._account_number: Optional[str] = None
         self._balances_asked_at = -math.inf  # the last time with a good answer, by time.monotonic()
+        self._refused_paths = set()  # those whose last answer refused the key or the signature
         self._network_problem = ""  # what the log says already
         self._has_logged_estimate = False
         super().__init__(balance_asset_limit, rate_limits_share_pct)
@@ -132,21 +135,61 @@ class RobinhoodExchange(PolledExchangeBase):
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
         return RobinhoodAPIOrderBookDataSource(trading_pairs=self._trading_pairs, connector=self)
 
+    # === Start and stop ===
+
+    @property
+    def status_dict(self) -> Dict[str, bool]:
+        status = super().status_dict
+        status["account_balance"] = status["account_balance"] and not self._refused_paths
+        return status
+
+    def _is_user_stream_initialized(self) -> bool:
+        """Also without trading: each start needs one good answer about the account first."""
+        return self._has_read_balances
+
+    async def start_network(self):
+        """Without trading nothing else reads the account. The stop of the network ends this task as it ends the usual one."""
+        await super().start_network()
+        if not self.is_trading_required:
+            self._status_polling_task = safe_ensure_future(self._read_the_account_once())
+
+    async def stop_network(self):
+        """What the account was like before says nothing about the next start. So that has to look at it again."""
+        await super().stop_network()
+        self._has_read_balances = False
+        self._balances_asked_at = -math.inf
+
+    async def _read_the_account_once(self):
+        """The reason for each failure is logged where the balances are read."""
+        while not self._has_read_balances:
+            await self._update_all_balances()
+            if not self._has_read_balances:
+                await self._sleep(self.ORDER_POLL_INTERVAL)
+
     # === Requests ===
 
-    async def _request_page(self, path_url: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
+    async def _signed_get(self, path_url: str, query: str = "") -> Any:
         """
-        One signed GET. The query stands in the URL, because it is signed too.
+        If Robinhood refuses the key or the signature, the connector is not ready until this path gives a good answer. That
+        another path still does says nothing about this one.
 
-        :param parameters: a list as a value gives its name once for each of its items
+        :param query: with its question mark. It stands in the URL, because it is signed too.
         """
-        query = f"?{urlencode(parameters, doseq=True)}" if parameters else ""
         try:
             answer = await self._api_get(path_url=path_url + query, limit_id=path_url, is_auth_required=True)
         except PolledRefusalError as error:
-            if error.status in (401, 403):
-                raise PolledAuthError(f"Robinhood refused the key or the signature ({error}).") from None
-            raise
+            if error.status not in (401, 403):
+                raise
+            self._refused_paths.add(path_url)
+            raise PolledAuthError(f"Robinhood refused the key or the signature ({error}).") from None
+        self._refused_paths.discard(path_url)
+        return answer
+
+    async def _request_page(self, path_url: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        :param parameters: a list as a value gives its name once for each of its items
+        """
+        answer = await self._signed_get(path_url, f"?{urlencode(parameters, doseq=True)}" if parameters else "")
         rows = answer.get("results") if isinstance(answer, dict) else None
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise PolledAnswerIncompleteError("An answer of Robinhood does not have the documented form.")
@@ -156,15 +199,19 @@ class RobinhoodExchange(PolledExchangeBase):
         """
         The rows of all pages of a list. Only the cursor is taken from the address of the next page: so no answer decides where
         a signed request goes.
+
+        The list ends where the documentation says so, with null. Anything else that names no page, also a missing field, can
+        hide that rows are missing.
         """
         rows, cursors = [], set()
         while True:
             answer = await self._request_page(path_url, parameters)
             rows.extend(answer["results"])
-            next_page = answer.get("next")
-            if not next_page:
+            next_page = answer.get("next", "")
+            if next_page is None:
                 return rows
-            cursor = parse_qs(str(next_page).partition("?")[2]).get("cursor", [""])[-1]
+            query = next_page.partition("?")[2] if isinstance(next_page, str) else ""
+            cursor = parse_qs(query).get("cursor", [""])[-1]
             if not cursor or cursor in cursors:
                 raise PolledAnswerIncompleteError("A list of Robinhood does not tell where it goes on.")
             cursors.add(cursor)
@@ -184,7 +231,7 @@ class RobinhoodExchange(PolledExchangeBase):
         it is another one.
         """
         try:
-            await self._api_get(path_url=self.check_network_request_path, is_auth_required=True)
+            await self._signed_get(self.check_network_request_path)
         except (PolledAuthError, PolledRefusalError) as error:
             if str(error) != self._network_problem:
                 self.logger().warning(f"The network check of Robinhood failed: {error}")
@@ -287,8 +334,25 @@ class RobinhoodExchange(PolledExchangeBase):
         account_number = account.get("account_number")
         if not isinstance(account_number, str) or not account_number:
             raise PolledAnswerIncompleteError("Robinhood does not tell the number of the account.")
-        self._account_number = account_number
         return account
+
+    def _coins(self, holdings: List[Dict[str, Any]], account_number: str) -> Dict[str, Tuple[Decimal, Decimal]]:
+        """The total and the available amount of each coin. If one row cannot be right, none of them is taken."""
+        coins = {}
+        for row in holdings:
+            token = row.get("asset_code")
+            if not isinstance(token, str) or not token:
+                raise PolledAnswerIncompleteError("A holding at Robinhood has no name.")
+            if row.get("account_number") != account_number:
+                raise PolledAnswerIncompleteError("A holding at Robinhood is not one of this account.")
+            total, available = (
+                self._decimal(row.get(name)) for name in ("total_quantity", "quantity_available_for_trading"))
+            if not total.is_finite() or not available.is_finite() or not 0 <= available <= total:
+                raise PolledAnswerIncompleteError("The amounts of a holding at Robinhood cannot be right.")
+            if token in coins:
+                raise PolledAnswerIncompleteError("Robinhood shows a holding twice.")
+            coins[token] = total, available
+        return coins
 
     @staticmethod
     def _is_open_buy(order: InFlightOrder) -> bool:
@@ -300,11 +364,20 @@ class RobinhoodExchange(PolledExchangeBase):
         Robinhood tells the USD that can be spent, and not those that open orders hold. So the total is an estimate: what the
         open buy orders can still cost is added, with the fee at the standard rate.
 
-        Only an order counts that was open before the request and still is after it. The money of another one can be in the
-        buying power, so the total would be too high.
+        Only an order counts that was open before the first request and still is after the last one, with what it lacks then. The
+        money of another one can be in the buying power or in a coin already, so the total would be too high. A fill that the
+        bot has not read yet still counts as open money, until it is read.
         """
         open_buys = [order for order in self.in_flight_orders.values() if self._is_open_buy(order)]
         account = await self._request_account()
+        account_number = account["account_number"]
+        holdings = await self._request_all_rows(CONSTANTS.HOLDINGS_PATH_URL, account_number=account_number)
+
+        # From here on nothing is awaited, so no order changes in between.
+        balances = self._coins(holdings, account_number)
+        buying_power = self._decimal(account.get("buying_power"))
+        if not buying_power.is_finite():
+            raise PolledAnswerIncompleteError("The buying power of the account at Robinhood is not a number.")
         held = sum(
             (order.price * (order.amount - order.executed_amount_base) for order in open_buys if self._is_open_buy(order)),
             s_decimal_0) * (1 + CONSTANTS.DEFAULT_FEES.taker_percent_fee_decimal)
@@ -313,16 +386,8 @@ class RobinhoodExchange(PolledExchangeBase):
             self.logger().info(
                 "The USD total of Robinhood is an estimate while buy orders are open: the buying power, and for each of these"
                 " orders its price times the amount that is not filled, with the fee at the standard rate.")
-
-        balances = {}
-        for row in await self._request_all_rows(CONSTANTS.HOLDINGS_PATH_URL, account_number=self._account_number):
-            token = row.get("asset_code")
-            if not isinstance(token, str) or not token:
-                raise PolledAnswerIncompleteError("A holding at Robinhood has no name.")
-            balances[token] = (
-                self._decimal(row.get("total_quantity")), self._decimal(row.get("quantity_available_for_trading")))
-        buying_power = self._decimal(account.get("buying_power"))
         balances["USD"] = (buying_power + held, buying_power)
+        self._account_number = account_number  # not before all of its balances are good
         return balances
 
     # === Prices ===
@@ -343,7 +408,11 @@ class RobinhoodExchange(PolledExchangeBase):
             known[row["symbol"]]: PolledBook(
                 bids=[(self._decimal(row.get("bid")), POLLED_CONSTANTS.BEST_PRICES_LEVEL_AMOUNT)],
                 asks=[(self._decimal(row.get("ask")), POLLED_CONSTANTS.BEST_PRICES_LEVEL_AMOUNT)],
-            ) for row in answer["results"] if row.get("symbol") in known}
+            ) for row in answer["results"] if isinstance(row.get("symbol"), str) and row["symbol"] in known}
+
+    async def _get_last_traded_price(self, trading_pair: str) -> float:
+        """Robinhood tells no price of a trade, and the middle of bid and ask is none. So it is not known for any pair."""
+        return float("nan")
 
     # === Fees ===
 
