@@ -15,6 +15,8 @@ class UsLocalRateSource(RateSourceBase):
     price of a market and never renews one that something else has stored: a caller of RateOracle.set_price, such as the
     rate task of MarketDataProvider, or another source that was in use earlier in the same process. Such a price is not
     used for a pair that a registered connector carries. If the book of that pair has no price, the pair has no rate.
+    Gateway has no order books, so with this source the oracle has no rate for the trading pairs of a registered Gateway
+    connector, unless the book of another connector gives one.
 
     Deliberately not handled: a stored price of a pair that no registered connector carries is still used, and it has no
     age, so it stays when its updates stop.

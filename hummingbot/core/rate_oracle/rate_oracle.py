@@ -3,7 +3,7 @@ import logging
 import typing
 from decimal import Decimal
 from operator import truediv
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import hummingbot.client.settings  # noqa
 from hummingbot.connector.utils import combine_to_hb_trading_pair, split_hb_trading_pair, validate_trading_pair
@@ -106,43 +106,43 @@ class RateOracle(NetworkBase):
         """
         self._connectors.pop(connector_name, None)
 
-    def _get_rate_from_connectors(self, pair: str) -> Optional[Decimal]:
+    def _get_rate_from_connectors(self, pair: str) -> Tuple[Optional[Decimal], bool]:
         """
         Iterates over registered connectors (sorted by name for determinism) and returns
         the first usable mid price found for the requested pair, trying the reverse pair
         on each connector when the direct one is unavailable.
+
+        The second value tells whether a registered connector carries the pair or its reverse pair, with or without a
+        usable price. It comes from the same single reading of the order books as the rate. The trading pairs of a
+        connector count as well as its books: a book is missing while the connector starts and for as long as its first
+        snapshot fails, and Gateway has no order books at all.
+
+        A pair with a hyphen inside a token symbol does not split into two tokens. Only the pair itself is looked for.
         """
-        base, quote = split_hb_trading_pair(pair)
-        reverse_pair = combine_to_hb_trading_pair(base=quote, quote=base)
+        reverse_pair = None
+        if validate_trading_pair(pair):
+            base, quote = split_hb_trading_pair(pair)
+            reverse_pair = combine_to_hb_trading_pair(base=quote, quote=base)
+        is_carried = False
         for name in sorted(self._connectors):
             connector = self._connectors[name]
             order_books = self._get_order_books(connector)
             if pair in order_books:
+                is_carried = True
                 rate = self._get_mid_price(connector, pair)
                 if rate is not None:
-                    return rate
+                    return rate, True
             if reverse_pair in order_books:
+                is_carried = True
                 rate = combined_rate(truediv, Decimal("1"), self._get_mid_price(connector, reverse_pair))
                 if rate is not None:
-                    return rate
-        return None
-
-    def _is_carried_by_a_connector(self, pair: str) -> bool:
-        """
-        Tells whether a registered connector carries the pair or its reverse pair, with or without a usable price. The
-        trading pairs of a connector count as well as its order books: a book is missing while the connector starts, and
-        for as long as its first snapshot fails. A connector whose class has no order books, such as Gateway, carries no
-        pair, because the stored prices are the only ones it has.
-        """
-        base, quote = split_hb_trading_pair(pair)
-        pairs = {pair, combine_to_hb_trading_pair(base=quote, quote=base)}
-        for connector in self._connectors.values():
-            carried = set(self._get_order_books(connector))
-            if hasattr(type(connector), "order_books"):
-                carried.update(getattr(connector, "trading_pairs", None) or [])
-            if pairs & carried:
-                return True
-        return False
+                    return rate, True
+            try:
+                trading_pairs = getattr(connector, "trading_pairs", None) or ()
+                is_carried = is_carried or pair in trading_pairs or reverse_pair in trading_pairs
+            except Exception as e:
+                self.logger().debug(f"Could not read the trading pairs of {connector.name}: {e!r}")
+        return None, is_carried
 
     def _get_order_books(self, connector: "ConnectorBase") -> Dict[str, "OrderBook"]:
         """
@@ -281,21 +281,24 @@ class RateOracle(NetworkBase):
 
         When the class of the configured rate source sets ORDER_BOOKS_FIRST, the order books come before all of this. For
         a pair that a registered connector carries, directly or reversed, they alone decide: a book without a usable
-        price means that the price is not known, so the answer is ``None`` and no stored price is used. Only a pair that
-        no registered connector carries is looked up in the order above.
+        price means that the price is not known, so the answer is ``None`` and no stored price is used. The same holds
+        for a connector that names the pair among its trading pairs and has no book of it. Gateway never has a book.
+        Only a pair that no registered connector carries is looked up in the stored prices, in the order above.
         Deliberately not handled: a stored price of such a pair still has no age, and is used however old it is.
 
         :param pair: A trading pair, e.g. BTC-USDT
         :return A finite, positive conversion rate, or ``None`` if no rate is available
         """
-        if getattr(type(self._source), "ORDER_BOOKS_FIRST", False) and validate_trading_pair(pair):
-            rate = self._get_rate_from_connectors(pair)
-            if rate is not None or self._is_carried_by_a_connector(pair):
+        order_books_first = getattr(type(self._source), "ORDER_BOOKS_FIRST", False)
+        if order_books_first:
+            rate, is_carried = self._get_rate_from_connectors(pair)
+            if is_carried:
                 return rate
         rate = find_rate(self._prices, pair, usd_equivalence=False)
         if rate is not None or not validate_trading_pair(pair):
             return rate
-        rate = self._get_rate_from_connectors(pair)
+        if not order_books_first:
+            rate, _ = self._get_rate_from_connectors(pair)
         if rate is None:
             rate = find_rate(self._prices, pair)
         if rate is None:

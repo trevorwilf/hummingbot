@@ -5,7 +5,12 @@ import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
-from test.hummingbot.core.rate_oracle.sources.test_us_local_rate_source import no_network, running_oracle, set_book
+from test.hummingbot.core.rate_oracle.sources.test_us_local_rate_source import (
+    CountingPaperExchange,
+    no_network,
+    running_oracle,
+    set_book,
+)
 from test.stack_files.stand_ins import BASH, REPO_ROOT
 from unittest.mock import patch
 
@@ -22,7 +27,6 @@ from hummingbot.client.config.client_config_map import (
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from hummingbot.client.config.fee_overrides_config_map import fee_overrides_config_map
 from hummingbot.client.settings import AllConnectorSettings
-from hummingbot.connector.test_support.mock_paper_exchange import MockPaperExchange
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.core.rate_oracle.sources.coinbase_advanced_trade_rate_source import CoinbaseAdvancedTradeRateSource
 from hummingbot.core.rate_oracle.sources.us_local_rate_source import UsLocalRateSource
@@ -120,7 +124,7 @@ class TestTheChangeToUsLocalInARunningBot(SettingsTestCase):
             with no_network() as tried:
                 settings = ClientConfigAdapter(
                     ClientConfigMap(rate_oracle_source="coinbase_advanced_trade", global_token={"global_token_name": "USD"}))
-                connector = MockPaperExchange()
+                connector = CountingPaperExchange()
                 async with running_oracle(RateOracle.get_instance()) as oracle:
                     self.assertIs(CoinbaseAdvancedTradeRateSource, type(oracle.source))
                     self.assertEqual({"BTC-USD": Decimal("61000")}, oracle.prices)
@@ -136,14 +140,18 @@ class TestTheChangeToUsLocalInARunningBot(SettingsTestCase):
     def test_the_order_book_comes_before_the_price_of_the_source_before(self):
         def check(settings, oracle, connector):
             set_book(connector, "BTC-USD", 60000)
+            connector.reads = 0
             self.assertEqual(Decimal("61000"), oracle.get_pair_rate("BTC-USD"))
+            self.assertEqual(0, connector.reads)    # the other source has a stored price and reads no book
             settings.rate_oracle_source = "us_local"
             self.assertIs(UsLocalRateSource, type(oracle.source))
             self.assertEqual(Decimal("61000"), oracle.prices["BTC-USD"])
             self.assertEqual(Decimal("60000"), oracle.get_pair_rate("BTC-USD"))
             self.assertEqual(Decimal("1") / Decimal("60000"), oracle.get_pair_rate("USD-BTC"))
+            self.assertEqual(2, connector.reads)
             settings.rate_oracle_source = "coinbase_advanced_trade"
             self.assertEqual(Decimal("61000"), oracle.get_pair_rate("BTC-USD"))
+            self.assertEqual(2, connector.reads)
 
         self.run_a_bot_with_another_source(check)
 

@@ -4,6 +4,7 @@ import contextlib
 import socket
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -13,6 +14,7 @@ from hummingbot.client.config.fee_overrides_config_map import fee_overrides_conf
 from hummingbot.client.settings import AllConnectorSettings
 from hummingbot.connector.gateway.gateway import Gateway
 from hummingbot.connector.test_support.mock_paper_exchange import MockPaperExchange
+from hummingbot.core.data_type.common import PriceType
 from hummingbot.core.data_type.order_book_row import OrderBookRow
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.rate_oracle.rate_oracle import RATE_ORACLE_SOURCES, RateOracle
@@ -31,6 +33,46 @@ class SecondPaperExchange(MockPaperExchange):
     @property
     def name(self) -> str:
         return "second_paper_exchange"
+
+
+class CountingPaperExchange(MockPaperExchange):
+    """Counts how often its order books are read."""
+    reads = 0
+
+    @property
+    def order_books(self):
+        self.reads += 1
+        return super().order_books
+
+
+class ForgetfulPaperExchange(CountingPaperExchange):
+    """Names no trading pairs and gives its order books once. After that they cannot be read."""
+
+    @property
+    def order_books(self):
+        order_books = super().order_books
+        if self.reads > 1:
+            raise NotImplementedError
+        return order_books
+
+    @property
+    def trading_pairs(self):
+        return []
+
+
+class PaperExchangeWithoutPairs(MockPaperExchange):
+    """Its trading pairs cannot be read."""
+
+    @property
+    def trading_pairs(self):
+        raise NotImplementedError
+
+
+class HyphenPaperExchange(MockPaperExchange):
+    """Takes a pair whose base token has a hyphen in its symbol."""
+
+    def split_trading_pair(self, trading_pair):
+        return trading_pair.rsplit("-", 1)
 
 
 @contextlib.contextmanager
@@ -274,6 +316,60 @@ class UsLocalRateSourceTest(IsolatedAsyncioWrapperTestCase):
             set_book(connector, "BTC-USD", 60000)
             self.assertEqual(Decimal("60000"), oracle.get_pair_rate("BTC-USD"))
 
+    async def test_the_trading_pairs_count_wherever_the_connector_keeps_its_order_books(self):
+        # The class of this connector says nothing about order books. Only the object has them.
+        for carried in ("BTC-USD", "USD-BTC"):
+            with self.subTest(carried=carried):
+                async with running_oracle() as oracle:
+                    oracle.set_price("BTC-USD", Decimal("61000"))
+                    oracle.register_connector(SimpleNamespace(name="starting", order_books={}, trading_pairs=None))
+                    self.assertEqual(Decimal("61000"), oracle.get_pair_rate("BTC-USD"))
+                    oracle.register_connector(SimpleNamespace(name="starting", order_books={}, trading_pairs=[carried]))
+                    self.assertIsNone(oracle.get_pair_rate("BTC-USD"))
+                    self.assertIsNone(oracle.get_pair_rate("USD-BTC"))
+
+    async def test_a_book_that_was_seen_without_a_price_counts_although_it_cannot_be_read_again(self):
+        for carried in ("BTC-USD", "USD-BTC"):
+            with self.subTest(carried=carried):
+                connector = ForgetfulPaperExchange()
+                connector.new_empty_order_book(carried)
+                async with running_oracle() as oracle:
+                    oracle.set_price("BTC-USD", Decimal("61000"))
+                    oracle.register_connector(connector)
+                    connector.reads = 0
+                    self.assertIsNone(oracle.get_pair_rate("BTC-USD"))
+                    self.assertEqual(1, connector.reads)
+
+    async def test_trading_pairs_that_cannot_be_read_do_not_end_the_search(self):
+        connector = PaperExchangeWithoutPairs()
+        connector.new_empty_order_book("BTC-USD")
+        async with running_oracle() as oracle:
+            oracle.register_connector(connector)
+            oracle.set_price("BTC-USD", Decimal("61000"))
+            oracle.set_price("ETH-USD", Decimal("3000"))
+            self.assertIsNone(oracle.get_pair_rate("BTC-USD"))
+            self.assertEqual(Decimal("3000"), oracle.get_pair_rate("ETH-USD"))
+
+    async def test_the_book_of_a_token_with_a_hyphen_comes_before_its_stored_price(self):
+        connector = HyphenPaperExchange()
+        async with running_oracle() as oracle:
+            oracle.set_price("HBOT-X-USDT", Decimal("7"))
+            oracle.register_connector(connector)
+            self.assertEqual(Decimal("7"), oracle.get_pair_rate("HBOT-X-USDT"))     # no connector carries it yet
+            set_book(connector, "HBOT-X-USDT", 8)
+            self.assertAlmostEqual(Decimal("8"), oracle.get_pair_rate("HBOT-X-USDT"), 10)
+            connector.new_empty_order_book("HBOT-X-USDT")
+            self.assertIsNone(oracle.get_pair_rate("HBOT-X-USDT"))
+
+    async def test_with_another_source_a_token_with_a_hyphen_still_has_only_its_stored_price(self):
+        connector = HyphenPaperExchange()
+        set_book(connector, "HBOT-X-USDT", 8)
+        oracle = RateOracle(source=CoinbaseAdvancedTradeRateSource(), quote_token="USD")
+        oracle.register_connector(connector)
+        self.assertIsNone(oracle.get_pair_rate("HBOT-X-USDT"))
+        oracle.set_price("HBOT-X-USDT", Decimal("7"))
+        self.assertEqual(Decimal("7"), oracle.get_pair_rate("HBOT-X-USDT"))
+
     async def test_a_second_connector_with_a_price_answers_for_a_book_without_one(self):
         empty, second = MockPaperExchange(), SecondPaperExchange()
         empty.new_empty_order_book("BTC-USD")
@@ -295,6 +391,7 @@ class UsLocalRateSourceTest(IsolatedAsyncioWrapperTestCase):
             "USD-ETH": Decimal("1") / Decimal("3000"),
             "SOL-USD": Decimal("70"),   # USDT stands in for USD
             "HBOT-GBP": Decimal("75"),  # over USDT
+            "GBP-HBOT": Decimal("1") / Decimal("75"),   # only over the routes of the reverse pair
             "ADA-USD": None,
         }
         async with running_oracle() as oracle:
@@ -321,16 +418,22 @@ class UsLocalRateSourceTest(IsolatedAsyncioWrapperTestCase):
                     self.assertEqual(Decimal("61000"), oracle.get_pair_rate("BTC-USD"))
                     self.assertEqual(Decimal("1") / Decimal("61000"), oracle.get_pair_rate("USD-BTC"))
 
-    async def test_a_connector_without_order_books_leaves_its_pairs_to_the_stored_prices(self):
-        # The rate task stores the prices of Gateway, which has no order books and reads them from the oracle itself.
+    async def test_the_pairs_of_a_connector_without_order_books_get_no_stored_price(self):
+        # Gateway has no order books and asks the oracle for its prices. The rate task stores them, without an age.
         gateway = Gateway("solana-mainnet-beta", chain="solana", network="mainnet-beta", trading_pairs=["SOL-USD"])
         async with running_oracle() as oracle:
-            with patch.object(RateOracle, "_shared_instance", oracle):
+            with patch.object(RateOracle, "_shared_instance", oracle), \
+                    patch.object(gateway, "get_quote_price", AsyncMock(return_value=Decimal("71"))):
+                oracle.set_price("SOL-USD", Decimal("70"))
+                oracle.set_price("ETH-USD", Decimal("3000"))
                 oracle.register_connector(gateway)
                 self.assertIsNone(oracle.get_pair_rate("SOL-USD"))
-                oracle.set_price("SOL-USD", Decimal("70"))
+                self.assertIsNone(oracle.get_pair_rate("USD-SOL"))
+                self.assertTrue(gateway.get_price_by_type("SOL-USD", PriceType.MidPrice).is_nan())
+                self.assertEqual(71.0, await gateway._get_last_traded_price("SOL-USD"))     # a new quote, not the 70
+                self.assertEqual(Decimal("3000"), oracle.get_pair_rate("ETH-USD"))  # not a pair of this connector
+                oracle.unregister_connector(gateway.name)
                 self.assertEqual(Decimal("70"), oracle.get_pair_rate("SOL-USD"))
-                self.assertEqual(70.0, await gateway._get_last_traded_price("SOL-USD"))
 
     async def test_with_another_source_a_stored_price_still_wins_over_the_order_book(self):
         # This oracle is not started, so its source asks nobody.
@@ -351,3 +454,17 @@ class UsLocalRateSourceTest(IsolatedAsyncioWrapperTestCase):
                 # Without a stored price in USD the book comes before the USDT market, which stands in for an empty book.
                 oracle.set_price("ETH-USDT", Decimal("3100"))
                 self.assertEqual(Decimal("3000" if has_a_price else "3100"), oracle.get_pair_rate("ETH-USD"))
+
+    async def test_with_another_source_no_order_book_is_read_when_a_price_is_stored(self):
+        oracle = RateOracle(source=CoinbaseAdvancedTradeRateSource(), quote_token="USD")
+        oracle.set_price("BTC-USD", Decimal("61000"))
+        connector = CountingPaperExchange()
+        set_book(connector, "BTC-USD", 60000)
+        set_book(connector, "ETH-USD", 3000)
+        oracle.register_connector(connector)
+        connector.reads = 0
+        self.assertEqual(Decimal("61000"), oracle.get_pair_rate("BTC-USD"))
+        self.assertEqual(Decimal("1") / Decimal("61000"), oracle.get_pair_rate("USD-BTC"))
+        self.assertEqual(0, connector.reads)
+        self.assertEqual(Decimal("3000"), oracle.get_pair_rate("ETH-USD"))  # nothing stored, so the book is read
+        self.assertEqual(1, connector.reads)
