@@ -1,3 +1,4 @@
+import asyncio
 import math
 import time
 from decimal import Decimal, InvalidOperation
@@ -69,7 +70,10 @@ class RobinhoodExchange(PolledExchangeBase):
         # The one that the balances are of, and no other one after it. In memory only: no log line, error or event may have it.
         self._account_number: Optional[str] = None
         self._balances_asked_at = -math.inf  # the last time with a good answer, by time.monotonic()
-        self._refused_paths = set()  # those that refused the key or the signature, and could not be read since
+        self._balances_lock = asyncio.Lock()
+        # Those that refused the key or the signature, and could not be read since. Each with the number of its last refusal.
+        self._refused_paths: Dict[str, int] = {}
+        self._refusals = 0  # how many there were
         self._orders_of_unknown_account = set()  # their client order ids: see restore_tracking_states
         self._network_problem = ""  # what the log says already
         self._has_logged_estimate = False
@@ -189,7 +193,7 @@ class RobinhoodExchange(PolledExchangeBase):
         """
         If Robinhood refuses the key or the signature, the connector is not ready until this path could be read again. That
         another path still can says nothing about this one. An answer alone is not enough, and one with the documented form
-        neither: only who has found in it what was asked for takes the path out of _refused_paths.
+        neither: only who has found in it what was asked for calls _forget_refusals.
 
         :param query: with its question mark. It stands in the URL, because it is signed too.
         """
@@ -198,8 +202,20 @@ class RobinhoodExchange(PolledExchangeBase):
         except PolledRefusalError as error:
             if error.status not in (401, 403):
                 raise
-            self._refused_paths.add(path_url)
+            self._refusals += 1
+            self._refused_paths[path_url] = self._refusals
             raise PolledAuthError(f"Robinhood refused the key or the signature ({error}).") from None
+
+    def _forget_refusals(self, refused_before: Dict[str, int], *path_urls: str):
+        """
+        For a read that has found what it asked for. Another request can have been refused while it was under way. That is newer
+        than what this read shows, so it stays.
+
+        :param refused_before: a copy of _refused_paths from before the first request of the read
+        """
+        for path_url in path_urls:
+            if self._refused_paths.get(path_url) == refused_before.get(path_url):
+                self._refused_paths.pop(path_url, None)
 
     async def _request_page(self, path_url: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -266,10 +282,21 @@ class RobinhoodExchange(PolledExchangeBase):
         self._network_problem = ""
 
     async def _make_trading_rules_request(self) -> List[Dict[str, Any]]:
-        return await self._request_all_rows(self.trading_rules_request_path)
+        return await self._request_pairs(self.trading_rules_request_path)
 
     async def _make_trading_pairs_request(self) -> List[Dict[str, Any]]:
-        return await self._request_all_rows(self.trading_pairs_request_path)
+        return await self._request_pairs(self.trading_pairs_request_path)
+
+    async def _request_pairs(self, path_url: str) -> List[Dict[str, Any]]:
+        """After a refusal the list has to give a trading rule for a pair of this bot, or any rule if the bot has no pair."""
+        refused_before = dict(self._refused_paths)
+        rows = await self._request_all_rows(path_url)
+        with_rule = {
+            trading_pair for trading_pair, row in self._tradable_rows(rows).items()
+            if self._trading_rule(trading_pair, row) is not None}
+        if with_rule.intersection(self._trading_pairs or with_rule):
+            self._forget_refusals(refused_before, path_url)
+        return rows
 
     # === Trading rules ===
 
@@ -282,10 +309,7 @@ class RobinhoodExchange(PolledExchangeBase):
             and row.get("symbol") == f"{row.get('asset_code')}-USD"}
 
     def _initialize_trading_pair_symbols_from_exchange_info(self, exchange_info: List[Dict[str, Any]]):
-        symbols = bidict({symbol: symbol for symbol in self._tradable_rows(exchange_info)})
-        if symbols:
-            self._refused_paths.discard(CONSTANTS.TRADING_PAIRS_PATH_URL)
-        self._set_trading_pair_symbol_map(symbols)
+        self._set_trading_pair_symbol_map(bidict({symbol: symbol for symbol in self._tradable_rows(exchange_info)}))
 
     async def _format_trading_rules(self, exchange_info_dict: List[Dict[str, Any]]) -> List[TradingRule]:
         rules = []
@@ -345,9 +369,14 @@ class RobinhoodExchange(PolledExchangeBase):
             await super()._update_all_balances()
 
     async def _update_balances(self):
-        asked_at = time.monotonic()
-        await super()._update_balances()
-        self._balances_asked_at = asked_at
+        """
+        One read at a time, because others than the poll can ask too. Of two reads the earlier one could be over last. Then its
+        older balances would count, and so would an account that the later one has found to be refused.
+        """
+        async with self._balances_lock:
+            asked_at = time.monotonic()
+            await super()._update_balances()
+            self._balances_asked_at = asked_at
 
     async def _request_account(self) -> Dict[str, Any]:
         """
@@ -403,6 +432,7 @@ class RobinhoodExchange(PolledExchangeBase):
         long as this connector exists, also after a stop: its money would be added up with the orders of the first one. Orders
         from before the start of the bot do not count: see restore_tracking_states.
         """
+        refused_before = dict(self._refused_paths)
         open_buys = [
             order for order_id, order in self.in_flight_orders.items()
             if self._is_open_buy(order) and order_id not in self._orders_of_unknown_account]
@@ -430,10 +460,21 @@ class RobinhoodExchange(PolledExchangeBase):
         balances["USD"] = (buying_power + held, buying_power)
         # Neither of the two before all of the balances are good.
         self._account_number = account_number
-        self._refused_paths -= {CONSTANTS.ACCOUNTS_PATH_URL, CONSTANTS.HOLDINGS_PATH_URL}
+        self._forget_refusals(refused_before, CONSTANTS.ACCOUNTS_PATH_URL, CONSTANTS.HOLDINGS_PATH_URL)
         return balances
 
     # === Prices ===
+
+    async def _update_quotes(self, trading_pairs: List[str]):
+        """
+        After a refusal one of the prices that came now has to be one that the bot can use, as quote_to_show says. While the
+        trading rules are not there yet none is, so then a later poll gives the readiness back.
+        """
+        refused_before, request = dict(self._refused_paths), self._quote_requests + 1  # the base class counts it so
+        await super()._update_quotes(trading_pairs)
+        quotes = [self._orderbook_ds.quote_to_show(trading_pair) for trading_pair in trading_pairs]
+        if any(quote is not None and quote.request == request for quote in quotes):
+            self._forget_refusals(refused_before, CONSTANTS.BEST_BID_ASK_PATH_URL)
 
     async def _request_quotes(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
         """
@@ -447,14 +488,11 @@ class RobinhoodExchange(PolledExchangeBase):
         if not known:
             return {}
         answer = await self._request_page(CONSTANTS.BEST_BID_ASK_PATH_URL, {"symbol": list(known)})
-        books = {
+        return {
             known[row["symbol"]]: PolledBook(
                 bids=[(self._price(row.get("bid")), POLLED_CONSTANTS.BEST_PRICES_LEVEL_AMOUNT)],
                 asks=[(self._price(row.get("ask")), POLLED_CONSTANTS.BEST_PRICES_LEVEL_AMOUNT)],
             ) for row in answer["results"] if isinstance(row.get("symbol"), str) and row["symbol"] in known}
-        if any(book.is_good for book in books.values()):
-            self._refused_paths.discard(CONSTANTS.BEST_BID_ASK_PATH_URL)
-        return books
 
     async def _get_last_traded_price(self, trading_pair: str) -> float:
         """Robinhood tells no price of a trade, and the middle of bid and ask is none. So it is not known for any pair."""

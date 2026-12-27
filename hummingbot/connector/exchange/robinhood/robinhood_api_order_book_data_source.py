@@ -25,8 +25,9 @@ def refuse_depth(*_, **__):
 
 class RobinhoodOrderBookRow(OrderBookRow):
     """
-    A row of the book. What only shows or saves a row as it is still gets all of it. But nobody can ask for its amount, and not
-    for its price either: who goes through the rows up to a price adds up amounts. The price alone is in get_price.
+    A row of the book. What saves a row as it is, like the recorder of market data, gets the price, and None for the amount.
+    But nobody can ask for the amount, and not for the price either: who goes through the rows up to a price adds up amounts.
+    The price alone is in get_price.
     """
 
     price = amount = property(refuse_depth)
@@ -58,16 +59,22 @@ class RobinhoodOrderBook(PolledOrderBook):
 
     @staticmethod
     def _guarded(entries: Iterator[OrderBookRow]) -> Iterator[OrderBookRow]:
-        rows = [RobinhoodOrderBookRow._make(row) for row in entries]
+        rows = [RobinhoodOrderBookRow(row.price, None, row.update_id) for row in entries]
         if not rows:
             refuse_depth()
         return iter(rows)
 
     @property
     def snapshot(self) -> Tuple[pd.DataFrame, pd.DataFrame]:
-        """What the client shows. An empty side is an empty table here, as in each other book."""
+        """
+        What the client shows. The amount is NaN, because the placeholder would look like a volume on offer. An empty side is an
+        empty table here, as in each other book.
+        """
         sides = super().bid_entries(), super().ask_entries()
-        bids, asks = (pd.DataFrame(data=list(rows), columns=OrderBookRow._fields, dtype="float64") for rows in sides)
+        bids, asks = (
+            pd.DataFrame(
+                data=[(row.price, float("nan"), row.update_id) for row in rows], columns=OrderBookRow._fields, dtype="float64")
+            for rows in sides)
         return bids, asks
 
 
@@ -90,21 +97,23 @@ class RobinhoodAPIOrderBookDataSource(PolledOrderBookDataSource):
 
     def quote_to_show(self, trading_pair: str) -> Optional[PolledQuote]:
         """
-        None too if get_price could not round the prices to the step of the pair. It rounds down what the book keeps, a float:
-        below the step that gives zero, and very far above it an error. A float can be a little larger than the bid that came,
-        so the bid itself has to reach the step too.
+        None too if get_price would tell another price than the one that came, rounded down to the step of the pair. It rounds
+        what the book keeps, a float, and that can be a little higher or lower: a bid just below a step would get to that step.
+        A price below the first step would be zero, and one very far above it an error.
 
         Paper trading reads no trading rules, and rounds by steps of its own.
         """
         quote, rule = super().quote_to_show(trading_pair), self._connector.trading_rules.get(trading_pair)
         if quote is None or rule is None:
             return quote
-        bid, ask, step = quote.book.bids[0][0], quote.book.asks[0][0], rule.min_price_increment
+        step = rule.min_price_increment
         try:
-            can_be_rounded = bid >= step and all(Decimal(str(float(price))) // step >= 1 for price in (bid, ask))
+            is_told_right = all(
+                price // step == Decimal(str(float(price))) // step >= 1
+                for price in (quote.book.bids[0][0], quote.book.asks[0][0]))
         except InvalidOperation:  # so far above the step that Decimal cannot tell
-            can_be_rounded = False
-        return quote if can_be_rounded else None
+            is_told_right = False
+        return quote if is_told_right else None
 
     async def _ask_for_quotes(self, trading_pairs: List[str]):
         await super()._ask_for_quotes(trading_pairs)

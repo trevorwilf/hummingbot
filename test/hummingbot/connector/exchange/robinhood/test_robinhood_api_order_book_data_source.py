@@ -7,7 +7,9 @@ import time
 from decimal import Decimal
 from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodExchangeTestCase
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+from hummingbot.client.tab.order_book_tab import OrderBookTab
 from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS
 from hummingbot.connector.exchange.robinhood.robinhood_api_order_book_data_source import (
     RobinhoodAPIOrderBookDataSource,
@@ -245,7 +247,8 @@ class TestOrderBooks(PricesTestCase):
     async def test_prices_that_cannot_be_rounded_to_the_price_step_are_none(self):
         """
         A step can have 18 decimal places, and a float has fewer digits. The book has 0.1 for the first bid, which is below the
-        step then, and 1 for the third one, which is below the step only as it came.
+        step then, and 1 for the third one, which is below the step only as it came. At a step of 0.01 it has 100 for a bid that
+        is worth 99.99, so the connector would tell a bid that nobody makes. The same goes for an ask.
         """
         self.connector = self.new_connector("BTC-USD", "DOGE-USD")
         await self.start_with_prices()
@@ -253,7 +256,11 @@ class TestOrderBooks(PricesTestCase):
         for step, quotes in (
             (fine, ((fine, "0.25", None), ("0.1000000000000001", "0.25", (Decimal(fine), 2 * Decimal(fine))))),
             ("1", (("0.999999999999999999", "1.5", None), ("1", "1.5", (1, 1)))),
-            ("0.01", (("0.25", "1E+30", None), ("0.25", "0.26", (Decimal("0.25"), Decimal("0.26"))))),
+            ("0.01", (
+                ("0.25", "1E+30", None), ("0.25", "0.26", (Decimal("0.25"), Decimal("0.26"))),
+                ("99.999999999999999999", "100.02", None), ("99.5", "99.999999999999999999", None),
+                # Digits that a float has not are no harm as long as the step stays the same.
+                ("99.991234567890123456789", "100.02", (Decimal("99.99"), Decimal("100.02"))))),
         ):
             self.dialect.pair_changes["DOGE-USD"] = {"quote_increment": step}
             await self.connector._update_trading_rules()
@@ -275,11 +282,26 @@ class TestOrderBooks(PricesTestCase):
         self.assertEqual(Decimal(100), self.connector.get_price("BTC-USD", False))
         self.assertEqual(Decimal("5.5"), self.connector.get_mid_price("ETH-USD"))
         self.assertTrue(self.connector.get_price_by_type("BTC-USD", PriceType.LastTrade).is_nan())
+
+    async def test_what_is_shown_or_saved_of_a_book_has_its_prices_and_no_amount(self):
+        """The placeholder would look like a volume on offer. So it does not leave the book."""
+        await self.start_with_prices()
         book = self.connector.get_order_book("BTC-USD")
-        for rows, frame, price in zip((book.bid_entries(), book.ask_entries()), book.snapshot, (100.0, 101.0)):
+        for rows, price in ((book.bid_entries(), 100.0), (book.ask_entries(), 101.0)):
             row, = json.loads(json.dumps(list(rows)))  # what the recorder of market data saves
-            self.assertEqual([price, 1.0], row[:2])
-            self.assertEqual([[price, 1.0]], frame[["price", "amount"]].values.tolist())  # what the client shows
+            self.assertEqual([price, None], row[:2])
+        for bids, asks in (book.snapshot, self.connector.order_book_tracker.snapshot["BTC-USD"]):
+            for frame, price in ((bids, 100.0), (asks, 101.0)):
+                self.assertEqual([price], frame["price"].tolist())
+                self.assertEqual([True], frame["amount"].isna().tolist())
+        output = Mock()
+        await OrderBookTab.display(output, SimpleNamespace(markets={"robinhood": self.connector}), market="BTC-USD")
+        header, titles, row = output.log.call_args.args[0].splitlines()
+        self.assertEqual("market: robinhood BTC-USD", header)
+        self.assertEqual(["bid_price", "bid_volume", "ask_price", "ask_volume"], titles.split())
+        bid, bid_volume, ask, ask_volume = row.split()
+        self.assertEqual((100, 101), (float(bid), float(ask)))  # the client has a number format of its own
+        self.assertEqual(("NaN", "NaN"), (bid_volume, ask_volume))
 
     async def test_a_question_about_a_volume_is_refused_by_the_connector_and_by_the_book(self):
         await self.start_with_prices()

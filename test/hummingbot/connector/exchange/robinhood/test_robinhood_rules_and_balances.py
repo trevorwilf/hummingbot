@@ -216,12 +216,17 @@ class TestStart(RobinhoodExchangeTestCase):
             await self.connector._update_quotes(["BTC-USD", "ETH-USD"])
 
         ask_for_rules, no_rows = self.connector._update_trading_rules, ({"results": None}, {"results": [None]})
+        without_step = {**self.dialect._pair_row("BTC-USD"), "asset_increment": "0"}
         for path, request, wrong_forms, useless_rows, recover in (
             (CONSTANTS.BEST_BID_ASK_PATH_URL, ask_for_quotes, no_rows, (
                 [], [{}], [{"symbol": "BTC-USD"}], [{"symbol": "BTC-USD", "bid": 8, "ask": 7}],
-                [{"symbol": "NO-USD", "bid": 1, "ask": 2}]), ask_for_quotes),
+                [{"symbol": "NO-USD", "bid": 1, "ask": 2}],
+                # Good prices, but the bot cannot round them to the step of the pair, which is 0.01.
+                [{"symbol": "BTC-USD", "bid": 0.25, "ask": "1E+30"}], [{"symbol": "BTC-USD", "bid": "0.0099", "ask": 8}],
+            ), ask_for_quotes),
             (CONSTANTS.TRADING_PAIRS_PATH_URL, ask_for_rules, (*no_rows, {"next": False}, {"next": "?"}), (
-                [], [{}]), ask_for_rules),
+                # The last two: a pair of this bot that gets no rule, and a rule for a pair that this bot does not have.
+                [], [{}], [without_step], [self.dialect._pair_row("DOGE-USD")]), ask_for_rules),
             (CONSTANTS.ACCOUNTS_PATH_URL, self.connector._make_network_check_request, (*no_rows, {"next": ""}), (
                 [], [{}]), self.connector._update_balances),
         ):
@@ -243,6 +248,69 @@ class TestStart(RobinhoodExchangeTestCase):
                 self.assertIn("account_balance", self.not_ready())
                 await recover()
                 self.assertTrue(self.connector.ready)
+
+    async def test_a_read_does_not_undo_a_refusal_that_came_while_it_was_under_way(self):
+        """What was answered before the key was refused does not show that the key is good again."""
+        self.patch(RobinhoodExchange, "QUOTE_POLL_INTERVAL", 60)  # no poll in between
+        await self.start_until_ready()
+        await self.until(lambda: self.connector._last_good_quote("BTC-USD") is not None)
+
+        async def ask_for_quotes():
+            await self.connector._update_quotes(["BTC-USD", "ETH-USD"])
+
+        signed_get = self.connector._signed_get
+        for path, read, refused_path, refused_request in (
+            # The accounts are read already, and the holdings are still awaited, when the network check is refused.
+            (CONSTANTS.HOLDINGS_PATH_URL, self.connector._update_balances,
+             CONSTANTS.ACCOUNTS_PATH_URL, self.connector._make_network_check_request),
+            (CONSTANTS.TRADING_PAIRS_PATH_URL, self.connector._update_trading_rules,
+             CONSTANTS.TRADING_PAIRS_PATH_URL, self.connector._make_trading_pairs_request),
+            (CONSTANTS.BEST_BID_ASK_PATH_URL, ask_for_quotes, CONSTANTS.BEST_BID_ASK_PATH_URL, ask_for_quotes),
+        ):
+            with self.subTest(path):
+                refusals = []
+
+                async def refused_meanwhile(path_url, query=""):
+                    answer = await signed_get(path_url, query)
+                    if path_url == path and not refusals:
+                        refusals.append(refused_path)
+                        self.stand_in.refuse_next(refused_path, 401, "client_error")
+                        with self.assertRaises(PolledAuthError):
+                            await refused_request()
+                    return answer
+
+                self.assertTrue(self.connector.ready)
+                with patch.object(self.connector, "_signed_get", refused_meanwhile):
+                    await read()
+                self.assertEqual([refused_path], refusals)
+                self.assertEqual({"account_balance"}, self.not_ready())
+                await read()
+                self.assertTrue(self.connector.ready)
+
+    async def test_two_reads_of_the_balances_do_not_overlap(self):
+        """The first one could be over last, and would then call an account good that the second one has found to be refused."""
+        await self.start_until_ready()
+        request_all_rows, may_go_on, asked = self.connector._request_all_rows, asyncio.Event(), []
+
+        async def slow_request(path_url, **parameters):
+            asked.append(path_url)
+            rows = await request_all_rows(path_url, **parameters)
+            if path_url == CONSTANTS.HOLDINGS_PATH_URL:
+                await may_go_on.wait()
+            return rows
+
+        with patch.object(self.connector, "_request_all_rows", slow_request):
+            first = asyncio.ensure_future(self.connector._update_balances())
+            await self.until(lambda: CONSTANTS.HOLDINGS_PATH_URL in asked)
+            self.dialect.account_changes = [{"is_api_tradable": False}]
+            second = asyncio.ensure_future(self.connector._update_balances())
+            await asyncio.sleep(0.05)
+            self.assertEqual([CONSTANTS.ACCOUNTS_PATH_URL, CONSTANTS.HOLDINGS_PATH_URL], asked)
+            may_go_on.set()
+            await first
+            with self.assertRaises(PolledAuthError):
+                await second
+        self.assertEqual({"account_balance"}, self.not_ready())
 
     async def test_a_failed_network_check_is_explained_once(self):
         """Nothing else starts then. So this is the only place that can tell that a key is wrong."""
