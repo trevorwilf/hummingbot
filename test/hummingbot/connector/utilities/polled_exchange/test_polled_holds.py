@@ -30,9 +30,18 @@ PLACE_PATH = PlainDialect.PLACE_PATH
 class HoldsTestCase(PlacingTestCase):
     """The exchange has 900 USD and 2 COIN available. A buy order for 1 COIN at 100 USD holds 101 USD."""
 
+    limits = None  # those of the owner
+
     @property
     def available(self):
         return self.connector.get_available_balance("USD")
+
+    async def restart_with(self, saved_order, **changes):
+        """As after a crash, if this order had been saved with these changes, and no other one."""
+        self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR], balance_asset_limit=self.limits)
+        self.start_recorder(self.connector)
+        self.connector.restore_tracking_states({saved_order["client_order_id"]: {**saved_order, **changes}})
+        await self.prepare()
 
     def balance_requests(self):
         return len(self.stand_in.requests_for(BALANCES_PATH))
@@ -181,7 +190,17 @@ class TestWhatAnOrderHolds(HoldsTestCase):
         await self.connector._update_balances()
         first = await self.place_with_unknown_outcome()
         self.assertEqual(Decimal(102), self.available)
-        self.patch(self.connector, "_get_fee", return_value=AddedToCostTradeFee(percent=Decimal("0.02")))
+        get_fee, requests = self.patch(self.connector, "_get_fee"), self.balance_requests()
+        # Whoever asks hears of it at once, in both ways to ask. If the fee falls, the saved hold still counts.
+        for percent, left in (("0.02", 101), ("0.03", 100), ("0.005", 102), ("0.02", 101)):
+            with self.subTest(percent=percent):
+                get_fee.return_value = AddedToCostTradeFee(percent=Decimal(percent))
+                self.assertEqual(Decimal(left), self.available)
+        for percent, left in (("0.03", 100), ("0.02", 101)):
+            with self.subTest(percent=percent):
+                get_fee.return_value = AddedToCostTradeFee(percent=Decimal(percent))
+                self.assertEqual({"USD": Decimal(left), "COIN": Decimal(2)}, self.connector.available_balances)
+        self.assertEqual(requests, self.balance_requests())
         refused = await self.place()
         self.assertEqual(OrderState.FAILED, refused.current_state)
         self.assertEqual([], self.sent_orders(refused.client_order_id))
@@ -250,13 +269,6 @@ class TestTheLimitOfTheOwner(HoldsTestCase):
         self.limits["plain_polled"]["USD"] = Decimal(204)
         self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
         self.assertEqual(Decimal(0), self.available)
-
-    async def restart_with(self, saved_order, **changes):
-        """As after a crash, if this order had been saved with these changes, and no other one."""
-        self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR], balance_asset_limit=self.limits)
-        self.start_recorder(self.connector)
-        self.connector.restore_tracking_states({saved_order["client_order_id"]: {**saved_order, **changes}})
-        await self.prepare()
 
     async def test_an_order_counts_with_its_hold_or_with_the_fee_of_today_whichever_is_more(self):
         """By a fee of 2 percent a buy order for 1 COIN at 100 USD costs 102 USD, and by one of 1 percent 101."""
@@ -368,18 +380,31 @@ class TestTheLimitOfTheOwner(HoldsTestCase):
         self.assertEqual({}, self.connector._holds)
         self.assertEqual(Decimal("199.5"), self.available)
 
-    async def test_a_saved_order_without_a_usable_price_does_not_change_what_is_left(self):
-        """It was never sent. With its price below zero it would add to the limit."""
+    async def test_a_saved_order_without_a_usable_price_never_adds_to_what_is_left(self):
+        """
+        With its price below zero it would, if it counted with that. Nobody can say what the buy order costs, and the sell
+        order takes its 1 COIN. So nothing is left for another one of the same side until the order has ended.
+        """
         order_id = (await self.place_with_unknown_outcome()).client_order_id
         saved = self.saved_orders()[order_id]
         del saved["polled_hold"]
-        for trade_type in ("BUY", "SELL"):
+        for trade_type, left, reason in (
+                (TradeType.BUY, (0, 1), "The available balance of USD is lower"),
+                (TradeType.SELL, (300, 0), "The limit that is set for COIN")):
             for price in ("-100", "0", "NaN"):
                 with self.subTest(trade_type=trade_type, price=price):
                     await self.restart_with(
-                        saved, trade_type=trade_type, price=price, exchange_order_id=None,
+                        saved, trade_type=trade_type.name, price=price, exchange_order_id=None,
                         last_state=str(OrderState.PENDING_CREATE.value))
                     self.assertEqual([order_id], list(self.connector.in_flight_orders))
+                    self.assertEqual([order_id], list(self.connector._holds))
+                    self.assertEqual(left, (self.available, self.connector.get_available_balance("COIN")))
+                    refused = await self.place(trade_type, "0.1")
+                    self.assertEqual(OrderState.FAILED, refused.current_state)
+                    self.assertEqual([], self.sent_orders(refused.client_order_id))
+                    self.assertIn(reason, self.failed.event_log[-1].error_message)
+                    await self.update(order_id, OrderState.CANCELED)
+                    await self.connector._update_balances()
                     self.assertEqual({}, self.connector._holds)
                     self.assertEqual(Decimal(300), self.available)
                     self.assertEqual(Decimal(1), self.connector.get_available_balance("COIN"))
@@ -389,6 +414,31 @@ class TestTheLimitOfTheOwner(HoldsTestCase):
                     self.assertIn("The limit that is set for USD", self.failed.event_log[-1].error_message)
                     self.assertEqual(OrderState.OPEN, (await self.place(TradeType.BUY, "2.9")).current_state)
                     self.assertEqual(OrderState.OPEN, (await self.place(TradeType.SELL, "1")).current_state)
+
+    async def test_a_partly_filled_sell_order_counts_even_without_an_id_a_hold_and_a_usable_price(self):
+        """A fill can be known before the exchange order id. The order holds its 0.75 COIN, and 0.5 of them are open."""
+        order_id = (await self.place(TradeType.SELL, "0.75")).client_order_id
+        saved = self.saved_orders()[order_id]
+        del saved["polled_hold"]
+        saved.update(exchange_order_id=None, last_state=str(OrderState.PARTIALLY_FILLED.value),
+                     executed_amount_base="0.25", executed_amount_quote="25")
+        for price in ("NaN", "-100", "0"):
+            with self.subTest(price=price):
+                self.stand_in.set_balance("COIN", 3, "1.25")
+                await self.restart_with(saved, price=price)
+                self.assertEqual({order_id: ("COIN", Decimal("0.75"))}, self.connector._holds)
+                self.assertEqual(Decimal("0.5"), self.connector.get_available_balance("COIN"))
+                refused = [await self.place(TradeType.SELL, "1")]
+                self.assertIn("The available balance of COIN is lower", self.failed.event_log[-1].error_message)
+                self.stand_in.set_balance("COIN", 3, 3)
+                await self.connector._update_balances()
+                self.assertEqual(Decimal("0.5"), self.connector.get_available_balance("COIN"))
+                refused.append(await self.place(TradeType.SELL, "0.5001"))
+                self.assertIn("The limit that is set for COIN", self.failed.event_log[-1].error_message)
+                for order in refused:
+                    self.assertEqual(OrderState.FAILED, order.current_state)
+                    self.assertEqual([], self.sent_orders(order.client_order_id))
+                self.assertEqual(OrderState.OPEN, (await self.place(TradeType.SELL, "0.5")).current_state)
 
     async def test_a_saved_hold_counts_even_if_the_price_or_the_amount_cannot_be_used(self):
         order_id = (await self.place_with_unknown_outcome()).client_order_id
@@ -849,21 +899,45 @@ class TestHoldsAfterARestart(HoldsTestCase):
         connector.restore_tracking_states({order_id: saved})
         self.assertEqual({order_id: ("USD", Decimal(101))}, connector._holds)
 
-    async def test_a_saved_order_without_a_usable_price_holds_nothing(self):
-        """It was refused before it was sent, and its end could not be saved."""
+    async def test_an_order_whose_cost_nobody_knows_holds_everything_until_its_outcome_is_known(self):
+        """
+        Neither its hold nor its price or amount can be used. That does not say that it was never sent: an order that was
+        refused here is not saved. The owner has set no limit, 203 USD are there, and the order can have taken them all.
+        """
         order_id = (await self.place_with_unknown_outcome()).client_order_id
         saved = self.saved_orders()[order_id]
         del saved["polled_hold"]
-        for price in ("NaN", "-100", "0"):
-            for state in (OrderState.FAILED, OrderState.PENDING_CREATE):
-                with self.subTest(price=price, state=state):
-                    connector = self.new_connector([self.PAIR])
-                    connector.restore_tracking_states({order_id: {
-                        **saved, "price": price, "exchange_order_id": None, "last_state": str(state.value)}})
-                    self.assertEqual({}, connector._holds)
+        self.stand_in.set_balance("USD", 1000, 203)
+        everything = {order_id: ("USD", Decimal("Infinity"))}
+        for known in (
+                {"exchange_order_id": UNKNOWN}, {"exchange_order_id": UNKNOWN, "polled_hold": ["USD", "NaN"]},
+                {"exchange_order_id": None, "last_state": str(OrderState.PENDING_CREATE.value)},
+                {"exchange_order_id": None, "last_state": str(OrderState.FAILED.value)}):
+            for useless in ({"price": "NaN"}, {"price": "-100"}, {"price": "0"}, {"amount": "0"}):
+                with self.subTest(**known, **useless):
+                    with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                        await self.restart_with(saved, **known, **useless)
+                    self.assertIn(f"Nobody can say what order {order_id} can cost", "\n".join(logs.output))
+                    self.assertEqual(everything, self.connector._holds)
+                    self.assertEqual({"USD": Decimal(0), "COIN": Decimal(2)}, self.connector.available_balances)
+                    self.assertEqual(Decimal(0), self.available)
+                    refused = await self.place(amount="0.1")
+                    self.assertEqual(OrderState.FAILED, refused.current_state)
+                    self.assertEqual([], self.sent_orders(refused.client_order_id))
+                    self.assertIn("The available balance of USD is lower", self.failed.event_log[-1].error_message)
+                    self.assertEqual(OrderState.OPEN, (await self.place(TradeType.SELL, "0.1")).current_state)
+                    await self.restart()  # it was saved together with the sell order
+                    self.assertEqual(everything, self.connector._holds)
+                    self.assertEqual(Decimal(0), self.available)
+                    await self.update(order_id, OrderState.CANCELED)
+                    self.assertEqual(Decimal(0), self.available)
+                    await self.connector._update_balances()
+                    self.assertEqual({}, self.connector._holds)
+                    self.assertEqual(Decimal(203), self.available)
+        self.assertEqual(OrderState.OPEN, (await self.place(amount="2")).current_state)
 
     async def test_a_sell_order_needs_no_usable_price_for_its_hold(self):
-        """It has none only if its hold has ended, or if it was never sent: then it has neither a hold nor any id."""
+        """It has none only if its hold has ended: then the exchange has named the order."""
         self.stand_in.refuse_next(PLACE_PATH, 503, "BUSY", is_carried_out=True)
         order_id = (await self.place(TradeType.SELL)).client_order_id
         saved = self.saved_orders()[order_id]
@@ -871,7 +945,7 @@ class TestHoldsAfterARestart(HoldsTestCase):
         useless = {"polled_hold": ["COIN", "NaN"]}
         for changes, has_hold in (
                 ({"exchange_order_id": UNKNOWN}, True), ({"exchange_order_id": UNKNOWN, **useless}, True),
-                ({"exchange_order_id": None, **useless}, True), ({"exchange_order_id": None}, False),
+                ({"exchange_order_id": None, **useless}, True), ({"exchange_order_id": None}, True),
                 ({"exchange_order_id": "E-real"}, False)):
             for price in ("NaN", "-100", "0"):
                 with self.subTest(price=price, **changes):
