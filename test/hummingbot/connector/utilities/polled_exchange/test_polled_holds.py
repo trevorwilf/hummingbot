@@ -127,6 +127,83 @@ class TestWhatAnOrderHolds(HoldsTestCase):
         for order_id in orders:
             await self.outcome_of(order_id)
 
+    async def test_orders_that_wait_are_sent_only_as_far_as_the_newest_balance_goes(self):
+        """All of them can be paid when they are placed. Then they wait for the rate limit, and a lower balance comes in."""
+        for trade_type, amounts, token, available, states in (
+                (TradeType.BUY, ("5",), "USD", 100, (OrderState.FAILED,)),
+                (TradeType.BUY, ("5", "3"), "USD", 600, (OrderState.OPEN, OrderState.FAILED)),
+                (TradeType.SELL, ("1.2", "0.7"), "COIN", "1.5", (OrderState.OPEN, OrderState.FAILED))):
+            with self.subTest(trade_type=trade_type, amounts=amounts):
+                self.stand_in.set_balance("USD", 1000, 900)
+                await self.connector._update_balances()
+                self.assertEqual({}, self.connector._holds)
+                waiting, may_go_on = self.hold_the_rate_limit()
+                orders = [self.start_order(trade_type, amount) for amount in amounts]
+                await self.until(lambda: len(waiting) == len(orders))
+                self.stand_in.set_balance(token, 1000, available)
+                await self.connector._update_balances()
+                self.assertEqual(orders, list(self.connector._holds))
+                may_go_on.set()
+                self.assertEqual(states, tuple([(await self.outcome_of(order_id)).current_state for order_id in orders]))
+                self.assertEqual(
+                    [int(state is OrderState.OPEN) for state in states],
+                    [len(self.sent_orders(order_id)) for order_id in orders])
+                failure = self.failed.event_log[-1]
+                self.assertEqual((orders[-1], "OrderNotSentError"), (failure.order_id, failure.error_type))
+                self.assertIn(f"The available balance of {token} is lower", failure.error_message)
+        self.assertEqual(set(), self.connector._waiting_to_be_sent)
+
+
+class TestTheLimitOfTheOwner(HoldsTestCase):
+    """The owner lets the bot use only 1 COIN and 300 USD of what is there."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.limits = {"plain_polled": {"COIN": Decimal(1), "USD": Decimal(300)}}
+        self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR], balance_asset_limit=self.limits)
+        # For the orders that are there already. The real one knows only the exchanges that are in the settings.
+        self.patch(self.connector, "estimate_fee_pct", return_value=Decimal("0.01"))
+        self.start_recorder(self.connector)
+        await self.prepare()
+
+    async def test_orders_placed_at_once_cannot_cost_more_than_the_limit(self):
+        for trade_type, amount, token, left in (
+                (TradeType.SELL, "0.75", "COIN", Decimal("0.25")), (TradeType.BUY, "2", "USD", Decimal(98))):
+            with self.subTest(trade_type):
+                first, second = self.start_order(trade_type, amount), self.start_order(trade_type, amount)
+                self.assertEqual(OrderState.OPEN, (await self.outcome_of(first)).current_state)
+                self.assertEqual(OrderState.FAILED, (await self.outcome_of(second)).current_state)
+                self.assertEqual((1, 0), (len(self.sent_orders(first)), len(self.sent_orders(second))))
+                failure = self.failed.event_log[-1]
+                self.assertEqual((second, "OrderNotSentError"), (failure.order_id, failure.error_type))
+                self.assertIn(f"The limit that is set for {token}", failure.error_message)
+                self.assertEqual(left, self.connector.get_available_balance(token))
+        # What is left can be used to the last bit, so no order counts twice.
+        self.assertEqual(OrderState.FAILED, (await self.place(TradeType.SELL, "0.2501")).current_state)
+        self.assertEqual(OrderState.OPEN, (await self.place(TradeType.SELL, "0.25")).current_state)
+        self.assertEqual(Decimal(0), self.connector.get_available_balance("COIN"))
+
+    async def test_what_is_filled_counts_once(self):
+        self.fill(await self.place(TradeType.SELL, "0.75"), "0.5")
+        self.assertEqual(OrderState.FAILED, (await self.place(TradeType.SELL, "0.2501")).current_state)
+        self.assertEqual(OrderState.OPEN, (await self.place(TradeType.SELL, "0.25")).current_state)
+
+    async def test_an_order_that_was_refused_here_uses_nothing_of_the_limit(self):
+        """The second one is placed before the end of the first one is reported."""
+        refused, placed = self.start_order(TradeType.SELL, "1.5"), self.start_order(TradeType.SELL, "1")
+        self.assertEqual(OrderState.FAILED, (await self.outcome_of(refused)).current_state)
+        self.assertEqual(OrderState.OPEN, (await self.outcome_of(placed)).current_state)
+
+    async def test_a_limit_that_is_lowered_while_orders_wait_counts_for_them(self):
+        waiting, may_go_on = self.hold_the_rate_limit()
+        first, second = self.start_order(TradeType.SELL, "0.4"), self.start_order(TradeType.SELL, "0.4")
+        await self.until(lambda: len(waiting) == 2)
+        self.limits["plain_polled"]["COIN"] = Decimal("0.5")
+        may_go_on.set()
+        self.assertEqual(OrderState.OPEN, (await self.outcome_of(first)).current_state)
+        self.assertEqual(OrderState.FAILED, (await self.outcome_of(second)).current_state)
+        self.assertEqual([first], [body["client_order_id"] for body in self.sent_orders()])
+
 
 class TestTheEndOfAHold(HoldsTestCase):
     async def test_the_hold_of_a_placed_order_ends_with_the_next_answer(self):
@@ -247,6 +324,31 @@ class TestTheEndOfAHold(HoldsTestCase):
         self.assertTrue(self.connector._are_balances_good)
         self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
 
+    async def ask_with_faults_and_answer_the_later_request_first(self, arrivals, *faults):
+        """One request for each fault, or for None. All of them are under way before the first answer arrives."""
+        requests = []
+        for fault in faults:
+            if fault is not None:
+                self.stand_in.refuse_next(BALANCES_PATH, *fault)
+            requests.append(await self.ask_for_the_balances(arrivals))
+        for request, may_arrive in zip(reversed(requests), reversed(arrivals)):
+            may_arrive.set()
+            await asyncio.gather(request, return_exceptions=True)
+
+    async def test_an_error_of_the_server_says_nothing_about_the_key_in_whatever_order_the_answers_arrive(self):
+        arrivals, server_error = self.hold_the_balances(), (500, "INTERNAL")
+        await self.ask_with_faults_and_answer_the_later_request_first(
+            arrivals, PlainDialect.BAD_SIGNATURE, server_error)
+        self.assertFalse(self.connector.status_dict["account_balance"])
+        self.assertEqual(OrderState.FAILED, (await self.place()).current_state)
+        self.assertIn("refuses the key", self.failed.event_log[-1].error_message)
+        self.assertEqual([], self.sent_orders())
+        # The same with a request that works. Its balances are not used any more, but it proves that the key is good.
+        await self.ask_with_faults_and_answer_the_later_request_first(arrivals, None, server_error)
+        self.assertTrue(self.connector.status_dict["account_balance"])
+        self.assertFalse(self.connector._are_balances_good)
+        self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
+
 
 class TestWhenTheBalancesAreAskedFor(HoldsTestCase):
     async def asyncSetUp(self):
@@ -298,6 +400,35 @@ class TestWhenTheBalancesAreAskedFor(HoldsTestCase):
                 asked += 1
                 self.assertEqual(asked, self.balance_requests())
 
+    async def test_a_hold_that_can_end_while_a_request_is_under_way_leads_to_another_one(self):
+        asked, arrivals = await self.start_with_one_pass(), self.hold_the_balances()
+        await self.place()
+        await self.until(lambda: len(arrivals) == 1)
+        second = await self.place()
+        arrivals[0].set()
+        await self.until(lambda: len(arrivals) == 2, seconds=5)
+        self.assertEqual([second.client_order_id], list(self.connector._holds))
+        arrivals[1].set()
+        await self.until(lambda: not self.connector._holds, seconds=5)
+        self.assertEqual(asked + 2, self.balance_requests())
+
+    async def test_so_does_one_that_can_end_while_the_pass_after_a_failed_request_asks(self):
+        asked = await self.start_with_one_pass()
+        self.stand_in.refuse_next(BALANCES_PATH, 500, "INTERNAL")
+        await self.place()
+        await self.until(lambda: not self.connector._are_balances_good, seconds=5)
+        arrivals = self.hold_the_balances()
+        passing = asyncio.ensure_future(self.one_status_pass())
+        await self.until(lambda: len(arrivals) == 1)
+        second = await self.place()
+        arrivals[0].set()
+        await passing
+        await self.until(lambda: len(arrivals) == 2, seconds=5)
+        self.assertEqual([second.client_order_id], list(self.connector._holds))
+        arrivals[1].set()
+        await self.until(lambda: not self.connector._holds, seconds=5)
+        self.assertEqual(asked + 3, self.balance_requests())
+
     async def test_after_a_failed_request_only_the_next_pass_asks_again(self):
         asked = await self.start_with_one_pass()
         self.stand_in.refuse_next(BALANCES_PATH, 500, "INTERNAL")
@@ -329,6 +460,28 @@ class TestWhenTheBalancesAreAskedFor(HoldsTestCase):
         await self.connector._update_balances()
         await self.connector._update_balances()
         self.assertEqual(3, self.balance_requests())
+
+    async def test_another_request_does_not_make_up_for_the_failed_one_of_a_pass(self):
+        order, may_end = await self.place(), asyncio.Event()
+
+        async def ask_for_fills(order):
+            await may_end.wait()
+            return []
+
+        self.patch(self.connector, "_all_trade_updates_for_order", ask_for_fills)
+        self.patch(self.connector, "_request_order_status", AsyncMock(return_value=OrderUpdate(
+            client_order_id=order.client_order_id, exchange_order_id=order.exchange_order_id, trading_pair=self.PAIR,
+            update_timestamp=self.now, new_state=OrderState.OPEN)))
+        self.stand_in.refuse_next(BALANCES_PATH, 500, "INTERNAL")
+        passing = asyncio.ensure_future(self.connector._status_polling_loop_fetch_updates())
+        await self.until(lambda: not self.connector._are_balances_good)
+        await self.connector._update_balances()  # as for a hold that can end, while the pass still asks for the orders
+        self.assertTrue(self.connector._are_balances_good)
+        may_end.set()
+        await passing
+        self.assertTrue(self.connector.is_balance_settling)
+        await self.connector._status_polling_loop_fetch_updates()
+        self.assertFalse(self.connector.is_balance_settling)
 
     async def test_the_balance_is_settling_until_a_complete_pass_and_while_one_fails(self):
         async def is_settling_after_a_pass():

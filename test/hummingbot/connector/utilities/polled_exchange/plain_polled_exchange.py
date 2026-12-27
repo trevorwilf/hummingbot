@@ -9,6 +9,7 @@ import hmac
 import json
 import sys
 import time
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect, PolledStandIn
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
@@ -95,12 +96,13 @@ class PlainPolledExchange(PolledExchangeBase):
 
     web_utils = SimpleNamespace(public_rest_url=rest_url, private_rest_url=rest_url)
 
-    def __init__(self, key: str, secret: str, trading_pairs: List[str], trading_required: bool = True):
+    def __init__(self, key: str, secret: str, trading_pairs: List[str], trading_required: bool = True,
+                 balance_asset_limit: Optional[Dict[str, Dict[str, Decimal]]] = None):
         self._key = key
         self._secret = secret
         self._trading_pairs = trading_pairs
         self._trading_required = trading_required
-        super().__init__()
+        super().__init__(balance_asset_limit)
 
     @property
     def name(self) -> str:
@@ -395,6 +397,32 @@ class PlacingTestCase(PlainExchangeTestCase):
         await self.connector._order_tracker.process_order_update(OrderUpdate(
             client_order_id=order_id, exchange_order_id=exchange_order_id, trading_pair=self.PAIR,
             update_timestamp=self.now, new_state=new_state))
+
+    def fill(self, order: InFlightOrder, amount: str):
+        """The connector hears of this fill, as from a status request. There is no fee."""
+        self.connector._order_tracker.process_trade_update(TradeUpdate(
+            trade_id=f"{order.client_order_id}-{amount}", client_order_id=order.client_order_id,
+            exchange_order_id=order.exchange_order_id, trading_pair=order.trading_pair, fill_timestamp=self.now,
+            fill_price=order.price, fill_base_amount=Decimal(amount), fill_quote_amount=Decimal(amount) * order.price,
+            fee=AddedToCostTradeFee()))
+
+    def hold_the_rate_limit(self) -> Tuple[List[str], asyncio.Event]:
+        """
+        Each request that places an order waits for this event before it leaves, as for the rate limit. The list has one
+        entry for each of them that has come so far. No other request waits.
+        """
+        execute_task, waiting, may_go_on = self.connector._throttler.execute_task, [], asyncio.Event()
+
+        @asynccontextmanager
+        async def wait_for_capacity(limit_id):
+            if limit_id == PlainDialect.PLACE_PATH:
+                waiting.append(limit_id)
+                await may_go_on.wait()
+            async with execute_task(limit_id=limit_id):
+                yield
+
+        self.patch(self.connector._throttler, "execute_task", wait_for_capacity)
+        return waiting, may_go_on
 
     def hold_the_answers(self) -> asyncio.Event:
         """

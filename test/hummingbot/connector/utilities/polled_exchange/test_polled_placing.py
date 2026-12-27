@@ -3,7 +3,6 @@
 import asyncio
 import json
 import math
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import PlacingTestCase
@@ -29,6 +28,8 @@ from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import 
 )
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.event.event_logger import EventLogger
+from hummingbot.core.event.events import BuyOrderCompletedEvent, MarketEvent
 
 UNKNOWN = CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID
 PLACE_PATH = PlainDialect.PLACE_PATH
@@ -135,30 +136,82 @@ class TestBeforeTheRequest(PlacingTestCase):
         self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
 
     async def test_a_price_that_becomes_too_old_during_the_wait_for_the_rate_limit_stops_the_order(self):
-        waiting, may_go_on = [], asyncio.Event()
-
-        @asynccontextmanager
-        async def wait_for_capacity(limit_id):
-            waiting.append(limit_id)
-            await may_go_on.wait()
-            yield
-
-        with patch.object(self.connector._throttler, "execute_task", wait_for_capacity):
-            in_time = self.start_order()
-            too_late = self.start_order(amount="20", price="5", trading_pair=self.OTHER_PAIR)
-            await self.until(lambda: len(waiting) == 2)
-            self.assertEqual({in_time, too_late}, set(self.saved_orders()))
-            quotes = self.connector._last_quotes
-            quotes[self.OTHER_PAIR] = replace(quotes[self.OTHER_PAIR], asked_at=-math.inf)
-            may_go_on.set()
-            self.assertEqual(OrderState.OPEN, (await self.outcome_of(in_time)).current_state)
-            self.assertEqual(OrderState.FAILED, (await self.outcome_of(too_late)).current_state)
+        waiting, may_go_on = self.hold_the_rate_limit()
+        in_time = self.start_order()
+        too_late = self.start_order(amount="20", price="5", trading_pair=self.OTHER_PAIR)
+        await self.until(lambda: len(waiting) == 2)
+        self.assertEqual({in_time, too_late}, set(self.saved_orders()))
+        quotes = self.connector._last_quotes
+        quotes[self.OTHER_PAIR] = replace(quotes[self.OTHER_PAIR], asked_at=-math.inf)
+        may_go_on.set()
+        self.assertEqual(OrderState.OPEN, (await self.outcome_of(in_time)).current_state)
+        self.assertEqual(OrderState.FAILED, (await self.outcome_of(too_late)).current_state)
         self.assertEqual([PLACE_PATH] * 2, waiting)
         self.assertEqual([in_time], [body["client_order_id"] for body in self.sent_orders()])
         [failure] = self.failed.event_log
         self.assertEqual((too_late, "OrderNotSentError"), (failure.order_id, failure.error_type))
         self.assertIn("There is no good price", failure.error_message)
         self.assertEqual({in_time}, set(self.saved_orders()))
+
+    async def test_the_key_and_the_rules_are_checked_once_more_after_that_wait(self):
+        async def refuse_the_key():
+            self.stand_in.refuse_next(PlainDialect.BALANCES_PATH, *PlainDialect.BAD_SIGNATURE)
+            with self.assertRaises(PolledAuthError):
+                await self.connector._update_balances()
+
+        async def change_the_step():
+            self.connector._trading_rules[self.PAIR].min_base_amount_increment = Decimal("0.3")
+
+        async def take_the_rule_away():
+            self.connector._trading_rules.pop(self.PAIR)
+
+        async def make_the_step_useless():
+            self.connector._trading_rules[self.PAIR].min_base_amount_increment = Decimal(0)
+
+        for change, text in (
+                (refuse_the_key, "refuses the key"), (change_the_step, "no longer fit the steps"),
+                (take_the_rule_away, "There is no trading rule"), (make_the_step_useless, "could not be checked once more")):
+            with self.subTest(change.__name__):
+                await self.connector._update_trading_rules()
+                await self.connector._update_balances()
+                waiting, may_go_on = self.hold_the_rate_limit()
+                order_id = self.start_order()
+                await self.until(lambda: waiting)
+                await change()
+                may_go_on.set()
+                self.assertEqual(OrderState.FAILED, (await self.outcome_of(order_id)).current_state)
+                failure = self.failed.event_log[-1]
+                self.assertEqual((order_id, "OrderNotSentError"), (failure.order_id, failure.error_type))
+                self.assertIn(text, failure.error_message)
+                self.assertNotIn(order_id, self.saved_orders())
+        self.assertEqual([], self.sent_orders())
+
+    async def test_an_order_that_ends_during_that_wait_is_not_sent(self):
+        waiting, may_go_on = self.hold_the_rate_limit()
+        order_id = self.start_order()
+        await self.until(lambda: waiting)
+        await self.update(order_id, OrderState.CANCELED)
+        may_go_on.set()
+        await self.until(lambda: not self.connector._placing_in_progress and not self.connector._refused_orders)
+        self.assertEqual(OrderState.CANCELED, self.connector._order_tracker.all_orders[order_id].current_state)
+        self.assertEqual([], self.sent_orders())
+        self.assertEqual({}, self.saved_orders())
+
+    async def test_once_the_order_has_left_no_later_request_can_say_that_it_was_not_sent(self):
+        """An exchange class may ask for something else after the placing. Here the price is too old by then."""
+        send_order = self.connector._send_order
+
+        async def send(order):
+            exchange_order_id = await send_order(order)
+            with patch.object(CONSTANTS, "PRICE_MAX_AGE", -1.0):
+                await self.connector._api_get(path_url=PlainDialect.PAIRS_PATH)
+            return exchange_order_id
+
+        self.patch(self.connector, "_send_order", send)
+        order = await self.place()
+        self.assertEqual(
+            (OrderState.OPEN, self.stand_in.orders[order.client_order_id].exchange_order_id),
+            (order.current_state, order.exchange_order_id))
 
     async def test_an_order_that_was_refused_here_is_not_saved_with_the_next_one(self):
         """It is still tracked when the next one is saved, because its end is reported a moment later."""
@@ -455,6 +508,30 @@ class TestTheOrderTracker(PlacingTestCase):
                     await self.update(order.client_order_id, later, "E-real")
                     self.assertEqual((end, "E-real"), (order.current_state, order.exchange_order_id))
                 self.assertNotIn(order.client_order_id, self.connector.in_flight_orders)
+
+    async def test_an_order_that_waits_for_its_last_fill_ends_only_once(self):
+        """The base class waits for the fill. What it hears of the order meanwhile waits too, except for the id."""
+        ended = EventLogger()
+        for event_tag in (MarketEvent.BuyOrderCompleted, MarketEvent.OrderCancelled, MarketEvent.OrderFailure):
+            self.connector.add_listener(event_tag, ended)
+        for is_filled, timeout in ((True, 20), (False, 0.5)):
+            for later in (OrderState.CANCELED, OrderState.FAILED, OrderState.PARTIALLY_FILLED):
+                with self.subTest(is_filled=is_filled, later=later):
+                    self.patch(ClientOrderTracker, "TRADE_FILLS_WAIT_TIMEOUT", timeout)
+                    ended.clear()
+                    order = await self.place_with_unknown_outcome()
+                    updates = asyncio.gather(
+                        self.update(order.client_order_id, OrderState.FILLED),
+                        self.update(order.client_order_id, later, "E-real"))
+                    await self.until(lambda: order.exchange_order_id == "E-real")
+                    self.assertEqual(OrderState.OPEN, order.current_state)
+                    self.assertEqual([], ended.event_log)
+                    if is_filled:
+                        self.fill(order, "1")
+                    await updates
+                    self.assertEqual(OrderState.FILLED, order.current_state)
+                    self.assertEqual([BuyOrderCompletedEvent], [type(end) for end in ended.event_log])
+                    self.assertNotIn(order.client_order_id, self.connector.in_flight_orders)
 
     async def test_no_order_is_found_by_the_text_for_an_unknown_id(self):
         order = await self.place_with_unknown_outcome()
