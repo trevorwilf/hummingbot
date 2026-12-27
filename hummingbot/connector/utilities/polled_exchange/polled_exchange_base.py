@@ -16,11 +16,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAuthError,
     PolledRefusalError,
 )
-from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
-    ExchangeClock,
-    PolledBook,
-    PolledQuote,
-)
+from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledBook, PolledQuote
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.utils.async_utils import safe_ensure_future
 
@@ -40,8 +36,7 @@ class PolledExchangeBase(ExchangePyBase):
     def __init__(self,
                  balance_asset_limit: Optional[Dict[str, Dict[str, Decimal]]] = None,
                  rate_limits_share_pct: Decimal = Decimal("100")):
-        self._last_quotes: Dict[str, PolledQuote] = {}
-        self._exchange_clocks: Dict[str, ExchangeClock] = {}
+        self._last_quotes: Dict[str, PolledQuote] = {}  # each price of a pair comes from the one quote it has here
         self._has_read_balances = False
         self._is_account_refused = False
         self._has_read_rules = False
@@ -57,7 +52,7 @@ class PolledExchangeBase(ExchangePyBase):
     async def _request_quotes(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
         """
         Asks the exchange for the prices of these pairs. A pair that the exchange does not know or gives no prices for is
-        left out, so that the others keep theirs.
+        left out, so that the others keep theirs. So is one whose prices the exchange class itself finds too old.
         """
         raise NotImplementedError
 
@@ -108,6 +103,15 @@ class PolledExchangeBase(ExchangePyBase):
             adding.add_done_callback(lambda _: self._pairs_being_added.pop(trading_pair, None))
         await asyncio.wait({adding})
         return not adding.cancelled() and adding.result()
+
+    async def remove_trading_pair(self, trading_pair: str) -> bool:
+        """Nothing looks at the age of its price any more. So the book is emptied for those who still hold it."""
+        order_book = self.order_books.get(trading_pair)
+        is_removed = await super().remove_trading_pair(trading_pair)
+        if is_removed:
+            self._last_quotes.pop(trading_pair, None)
+            self._orderbook_ds.empty_book(order_book)
+        return is_removed
 
     async def _update_trading_rules(self):
         try:
@@ -202,21 +206,19 @@ class PolledExchangeBase(ExchangePyBase):
         return self._last_quotes.get(trading_pair)
 
     async def _update_quotes(self, trading_pairs: List[str]):
-        """Asks once. What comes too late, is not good or is already too old does not replace the last good quote."""
-        asked_at, clock = time.monotonic(), self._time()
+        """
+        Asks once. The last good quote of a pair stays, with its age, if the answer comes too late, is not good or may not
+        replace it. A pair that was removed while the answer was awaited gets none.
+        """
+        asked_at, listed = time.monotonic(), set(self.trading_pairs)
         books = await asyncio.wait_for(self._request_quotes(trading_pairs), timeout=CONSTANTS.QUOTE_REQUEST_TIMEOUT)
-        took = time.monotonic() - asked_at
+        removed = listed.difference(self.trading_pairs)
         for trading_pair in trading_pairs:
             book = books.get(trading_pair)
-            if book is None or not book.is_good:
+            if trading_pair in removed or book is None or not book.is_good:
                 continue
-            exchange_clock = ExchangeClock.after_answer(
-                self._exchange_clocks.get(trading_pair), book.exchange_time, asked_at, took, clock)
-            if exchange_clock is None:
-                continue
-            self._exchange_clocks[trading_pair] = exchange_clock
-            quote = PolledQuote.of_answer(book, self._last_quotes.get(trading_pair), exchange_clock, asked_at, clock)
-            if quote is not None and not quote.is_old:
+            quote = PolledQuote(book, asked_at)
+            if quote.may_replace(self._last_quotes.get(trading_pair)):
                 self._last_quotes[trading_pair] = quote
 
     async def _get_last_traded_price(self, trading_pair: str) -> float:

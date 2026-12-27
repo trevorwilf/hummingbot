@@ -308,6 +308,11 @@ class TestLastTradedPrice(PlainExchangeTestCase):
         self.assertEqual(201.0, await self.connector._get_last_traded_price(self.PAIR))
         self.assertEqual([{"pairs": self.PAIR}], [request.parameters for request in self.stand_in.requests[asked:]])
 
+    async def test_a_pair_that_nobody_polls_has_a_price_too(self):
+        self.connector = self.new_connector([self.PAIR])
+        self.assertEqual(5.25, await self.connector._get_last_traded_price(self.OTHER_PAIR))
+        self.assertEqual({"pairs": self.OTHER_PAIR}, self.stand_in.requests[-1].parameters)
+
     async def test_a_price_that_is_not_known_is_neither_zero_nor_the_old_one(self):
         self.patch(CONSTANTS, "PRICE_MAX_AGE", 1.0)
         await self.connector._update_quotes([self.PAIR])
