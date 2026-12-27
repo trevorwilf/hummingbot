@@ -139,8 +139,8 @@ def command(options, ask=input):
             if allowed.pop(name, None) is None:
                 return f"{name} was not allowed. Nothing was changed."
             write_list(options.list, allowed)
-        time.sleep(options.wait)
-        print(f"{name} is not allowed any more. The gate has ended its connections.")
+            time.sleep(options.wait)  # still locked: the gate has to see this list before there can be another one
+        print(f"{name} is not allowed any more. The gate ends its connections at once.")
         return None
     if name in allowed:
         return f"{name} is allowed already. Nothing was changed."
@@ -158,7 +158,7 @@ def command(options, ask=input):
         allowed = read_list(options.list)
         allowed[name] = {"when": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "how": how}
         write_list(options.list, allowed)
-    time.sleep(options.wait)
+        time.sleep(options.wait)
     print(f"{name} is allowed now.")
     return None
 
@@ -407,15 +407,20 @@ class Gate:
             self.open[task] = (name, writer)
             upstream = await self.connect(name)
             self.open[task] = (name, writer, upstream[1])
+            self.look_at_the_list()  # it can have changed since
+            if not self.is_allowed(name):
+                return
             upstream[1].write(first)
             await self.both_ways((reader, writer), upstream)
         except (OSError, EOFError, asyncio.TimeoutError) as error:
             if task in self.open and upstream is None:
                 self.log("not reached:", self.open[task][0], type(error).__name__)
         finally:
-            self.coming -= 1
-            self.open.pop(task, None)
-            await self.end(writer, upstream and upstream[1])
+            try:
+                await self.end(writer, upstream and upstream[1])
+            finally:
+                self.coming -= 1
+                self.open.pop(task, None)
 
     @staticmethod
     async def both_ways(one, other):
@@ -446,11 +451,16 @@ class Gate:
 
     @staticmethod
     async def end(*writers):
+        writers = [writer for writer in writers if writer]
         for writer in writers:
-            if writer:
-                writer.close()
+            writer.close()
+        try:
+            for writer in writers:
                 with contextlib.suppress(OSError, asyncio.TimeoutError):
                     await asyncio.wait_for(writer.wait_closed(), 5)
+        finally:
+            for writer in writers:
+                writer.transport.abort()  # nothing to do if it is closed
 
     def into(self, host, port):
         """A connection from the owner's PC to a page of the stack. The firewall of the NAS lets no other computer get here."""

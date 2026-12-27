@@ -1,13 +1,17 @@
 """The stack without a VPN: only its gate has a way out, NonKYC and MEXC exist nowhere in it, and it is as strict as the stack with the VPN."""
+import contextlib
 import importlib.util
+import io
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from test.stack_files.test_stack_invariants import BASH, NO_VPN_STACK, REPO_ROOT, VPN_STACK, env_map, load_stack, read_text
 from test.stack_files.test_us_gate import us_gate
+from unittest.mock import MagicMock, patch
 
 import yaml
 
@@ -152,7 +156,8 @@ class TestTheToolForTheNas(unittest.TestCase):
     def setUpClass(cls):
         spec = importlib.util.spec_from_file_location("us_stack_tool", US / "us_stack.py")
         cls.tool = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.tool)
+        with patch.dict(sys.modules, {} if os.name == "posix" else {"fcntl": MagicMock()}):
+            spec.loader.exec_module(cls.tool)
 
     def test_the_firewall_takes_the_pc_out_of_the_one_in_use(self):
         template = read_text(US / "hummingbot-us-guard.nft.template")
@@ -171,6 +176,38 @@ class TestTheToolForTheNas(unittest.TestCase):
         mounted = {volume.split(":")[0] for service in load_stack(NO_VPN_STACK)["services"].values() for volume in service.get("volumes") or [] if volume.startswith(OWN)}
         installed = {f"{OWN}/{name}" for name in self.tool.FILES.values()}
         self.assertEqual({f"{OWN}/whitelist", f"{OWN}/socket-policy/autoheal", f"{OWN}/api-socket-policy/run"}, mounted - installed)
+
+    def start(self, up=0, check=0, stops=True):
+        """Runs `start` with stand-ins for Docker and the firewall: (how it ended, whether the gate was closed, whether it comes back after a restart)."""
+        with tempfile.TemporaryDirectory() as folder:
+            wanted, closed = Path(folder) / "wanted", []
+            wanted.write_text("before")
+
+            def run(*command, **_):
+                if command[:2] == ("docker", "stop"):
+                    closed.append(command[-1])
+                return "" if stops else "still running"
+            with patch.multiple(self.tool, WANTED=wanted, run=run, of_this_stack=lambda only_running: {}, firewall=lambda: None, docker_filter=lambda: None, at_boot=lambda _: None,
+                                check=check if callable(check) else lambda _: check, write=lambda path, text, _mode: path.write_text(text)), \
+                    patch.object(self.tool.subprocess, "run", MagicMock(return_value=MagicMock(returncode=up, stderr=""))), \
+                    contextlib.redirect_stdout(io.StringIO()) as said:
+                try:
+                    ended = self.tool.start(None)
+                except (SystemExit, OSError) as error:
+                    ended = type(error).__name__
+            self.assertEqual(bool(closed), "THE GATE" in said.getvalue())
+            self.assertEqual(not stops, "DANGER" in said.getvalue())
+            return ended, bool(closed), wanted.exists()
+
+    def test_whatever_goes_wrong_at_the_start_closes_the_gate(self):
+        def broken(_):
+            raise OSError("docker is gone")
+        self.assertEqual((0, False, True), self.start())
+        self.assertEqual((1, False, True), self.start(check=1))  # for example a page that is not ready yet: nothing is open
+        self.assertEqual((2, True, False), self.start(check=2))
+        self.assertEqual(("SystemExit", True, False), self.start(up=1))
+        self.assertEqual(("OSError", True, False), self.start(check=broken))
+        self.assertEqual((2, True, False), self.start(check=2, stops=False))
 
     def test_it_uses_the_names_of_the_stack(self):
         services = load_stack(NO_VPN_STACK)["services"]
