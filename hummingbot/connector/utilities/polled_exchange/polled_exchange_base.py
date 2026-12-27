@@ -43,6 +43,19 @@ _FINAL_STATES = (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
 _UNKNOWN_COST = Decimal("Infinity")
 
 
+def _saved_number(value: Any) -> Optional[Decimal]:
+    """
+    A number of a saved order, or None if no order can work with it: below zero, or not to be compared with eight decimals.
+    That is what an order does with its numbers, and it is an error for NaN, for infinity and for one with too many digits.
+    """
+    try:
+        number = Decimal(value)
+        number.quantize(CONSTANTS.MIN_AMOUNT_STEP)
+        return number if number >= 0 else None
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+
+
 class _Placing:
     """How far the placing of one order has come. The hook that sends it and each task that it starts have the same one."""
 
@@ -245,6 +258,9 @@ class PolledExchangeBase(ExchangePyBase):
         """
         Asks the exchange for the total and the available amount of each token. Raises PolledAuthError if the exchange
         refuses the signature, the key or the token: the connector is not ready then until the account can be read again.
+
+        The available amount is a part of the total. An answer in which it is more counts for nothing, for no token. So a
+        class whose exchange has another meaning for one of the two, or rounds them differently, has to settle that here.
         """
         raise NotImplementedError
 
@@ -732,7 +748,15 @@ class PolledExchangeBase(ExchangePyBase):
         return states
 
     def restore_tracking_states(self, saved_states: Dict[str, Any]):
-        """Each hold that was saved is back, also that of an order with an exchange order id: the next balance ends it."""
+        """
+        Each hold that was saved is back, also that of an order with an exchange order id: the next balance ends it.
+
+        A wrong number keeps no order from coming back. But a saved order that cannot be read at all, for example because
+        its side is missing, is an error. The bot does not start then, and what is saved stays as it is. If it went on
+        without that order, the next save would lose it, and it can be on the exchange.
+        """
+        saved_states = {
+            order_id: self._with_usable_numbers(order_id, saved_state) for order_id, saved_state in saved_states.items()}
         super().restore_tracking_states(saved_states)
         for order_id, order in self._order_tracker.all_updatable_orders.items():
             hold = self._restored_hold(order, saved_states[order_id]) if order_id in saved_states else None
@@ -742,6 +766,30 @@ class PolledExchangeBase(ExchangePyBase):
                     self.logger().warning(
                         f"Nobody can say what order {order_id} can cost, because it was not saved as it should be. No "
                         f"{hold[0]} is available until its outcome is known and the balances were read after that.")
+
+    def _with_usable_numbers(self, order_id: str, saved_state: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        An order compares its amount with what is filled of it as soon as it is made from the saved state. A number that
+        cannot be compared would be an error there, and no other order would come back with its hold either.
+
+        So such a number is replaced. The amount becomes zero and the price NaN: nobody knows them, see _has_known_cost.
+        What is filled is the sum of the saved fills, as it always is, without those whose own amount cannot be used.
+        """
+        fills = (saved_state.get("order_fills") or {}).values()
+
+        def filled(name: str) -> Decimal:
+            return sum((_saved_number(fill.get(name)) or Decimal(0) for fill in fills), Decimal(0))
+
+        replacements = {
+            "amount": Decimal(0), "price": s_decimal_NaN,
+            "executed_amount_base": filled("fill_base_amount"), "executed_amount_quote": filled("fill_quote_amount")}
+        wrong = {name: str(number) for name, number in replacements.items()
+                 if _saved_number(saved_state.get(name)) is None}
+        if wrong:
+            self.logger().warning(
+                f"Order {order_id} was not saved as it should be. These numbers of it cannot be used: {', '.join(wrong)}. "
+                f"It is kept all the same.")
+        return {**saved_state, **wrong}
 
     def _restored_hold(self, order: InFlightOrder, saved_state: Dict[str, Any]) -> Optional[Tuple[str, Decimal]]:
         """
@@ -989,6 +1037,9 @@ class PolledExchangeBase(ExchangePyBase):
             raise self._without_details(error) from None
         if not all(isinstance(amount, Decimal) and amount.is_finite() for row in balances.values() for amount in row):
             raise PolledAnswerIncompleteError("An amount in the answer about the balances is not a number.")
+        # One of the two is wrong then, and nobody knows which. Zero available is never too much, whatever the total is.
+        if any(available > max(total, Decimal(0)) for total, available in balances.values()):
+            raise PolledAnswerIncompleteError("The answer about the balances has more available of a token than in total.")
         return balances
 
     async def _api_request(self, path_url: str, *args, **kwargs) -> Dict[str, Any]:
