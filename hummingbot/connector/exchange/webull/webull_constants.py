@@ -51,10 +51,25 @@ ORDER_STATE = {
     "FAILED": OrderState.FAILED,
 }
 
+# The only values that this connector works with. A row of an answer with any other one is left out.
+WEBULL_ACCOUNT_CLASS = "CRYPTO"
+WEBULL_CATEGORY = "US_CRYPTO"
+WEBULL_TRADABLE_STATUS = "OC"  # CO can only be sold and NT not be traded at all
+WEBULL_POSITION_TYPE = "CRYPTO"
+WEBULL_CURRENCY = "USD"
+
 WEBULL_MIN_ORDER_USD = Decimal("2")
+# After a sell this much of the coin has to be left. The margin is for a price that falls until the order arrives.
 WEBULL_MIN_REMAINING_USD = Decimal("2")
 WEBULL_RESIDUAL_MARGIN = Decimal("0.25")
 WEBULL_QUOTE_MAX_AGE = 60.0
+WEBULL_MAX_SYMBOLS_PER_SNAPSHOT = 20
+
+# The first of these two can mean the second one: question 19 of docs/webull/trade-api_faq.md.
+WEBULL_REFUSED_CREDENTIALS_MESSAGE = (
+    "Webull refused the credentials of a request (HTTP 401). There are two possible causes, and the answer does not tell"
+    " which one it is. The token: webull_access_token is missing, not confirmed in the app or no longer valid. The"
+    " signature: webull_app_key or webull_app_secret is wrong, or the clock of this computer is.")
 
 # The codes of an HTTP 417 that prove that an order was not placed. Empty until the phase that places orders fills it from the
 # documentation: with any other code the order stays tracked and is looked up.

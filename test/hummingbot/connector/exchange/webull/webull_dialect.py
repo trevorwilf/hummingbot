@@ -3,14 +3,18 @@ signature stand here once more, so that a mistake in the connector is noticed.
 
 From the documentation (docs/webull) are the paths, the words for the states, the signature, HTTP 401 for refused credentials,
 the code INVALID_TOKEN for a wrong signature, the answers "Order not present." and "Invalid account or insufficient
-permissions", and that an order is looked up and cancelled by account_id and client_order_id.
+permissions", and that an order is looked up and cancelled by account_id and client_order_id. So are the names of the fields of
+the accounts, the balances, the positions, the instruments and the prices, that their numbers are texts, their parameters, and
+that one request gives the prices of 20 symbols at most.
 
 Made up are the keys and the account of each test, the text of every other error, how far the clock may be off, and what a
-cancel of an order that has ended is answered.
+cancel of an order that has ended is answered. So are all amounts and prices, how many instruments are on a page, the form of
+the key for the next page, that the answer about the prices leaves out a symbol without any, and the code for a wrong category.
 
 Not here yet are the other paths, among them the one that places an order, and all fields of the answers about an order but its
-two ids: the pages that describe them were not part of the phase that made this file. A request for one of these paths gets
-HTTP 501 with a made-up code. A test puts an order into the stand-in with place_order.
+two ids. A request for one of these paths gets HTTP 501 with a made-up code. So does a read with a parameter that is not in
+READ_PARAMETERS: the documentation does not have it for this path, or no test needs it. A test puts an order into the stand-in
+with place_order.
 """
 
 import base64
@@ -23,6 +27,7 @@ import time
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import (
     PolledStandIn,
     StandInOrder,
+    StandInQuote,
     StandInRequest,
 )
 from typing import Any, Dict, List, Optional, Tuple
@@ -43,6 +48,11 @@ class WebullDialect:
     PATHS = (
         ACCOUNTS_PATH, BALANCES_PATH, POSITIONS_PATH, PLACE_PATH, CANCEL_PATH, ORDER_PATH, OPEN_ORDERS_PATH, PAST_ORDERS_PATH,
         INSTRUMENTS_PATH, SNAPSHOTS_PATH)
+    READ_PARAMETERS = {
+        ACCOUNTS_PATH: set(), BALANCES_PATH: {"account_id"}, POSITIONS_PATH: {"account_id"},
+        INSTRUMENTS_PATH: {"category", "pagination_key"}, SNAPSHOTS_PATH: {"category", "symbols"}}
+    CATEGORY = "US_CRYPTO"
+    MAX_SYMBOLS = 20
 
     PENDING, OPEN, PARTIALLY_FILLED = "PENDING", "SUBMITTED", "PARTIAL_FILLED"
     FILLED, CANCELED, FAILED = "FILLED", "CANCELLED", "FAILED"
@@ -50,6 +60,7 @@ class WebullDialect:
     BAD_SIGNATURE = (401, "INVALID_TOKEN")
     NOT_FOUND = (417, "OPENAPI_PARAM_ERR", "Order not present.")
     NO_ACCESS = (403, "ACCOUNT_ACCESS_DENIED", "Invalid account or insufficient permissions")
+    WRONG_PARAMETER = (417, "INVALID_PARAMETER")
     HAS_ENDED = (417, "MADE_UP_ORDER_HAS_ENDED")
     NOT_IN_THIS_DIALECT = (501, "MADE_UP_NOT_IN_THIS_DIALECT")
 
@@ -65,6 +76,18 @@ class WebullDialect:
         self.app_secret = f"FAKE-SECRET-{secrets.token_hex(16)}"
         self.account_id = f"FAKE-ACCOUNT-{secrets.token_hex(4)}"
         self.access_token = ""  # a test that sets it has two-factor authentication: each request needs the token then
+        self.account_classes = ["INDIVIDUAL_CASH", "CRYPTO"]  # of the accounts that the key gives access to
+        self.instruments = [self.instrument("BTCUSD"), self.instrument("ETHUSD")]
+        self.page_size = 100  # of the instruments
+        self.bid_size, self.ask_size = "3.5", "4.25"
+
+    @classmethod
+    def instrument(cls, symbol: Any, **changes) -> Dict[str, Any]:
+        """One that can be traded, unless a change says something else."""
+        return {
+            "name": symbol, "instrument_id": "951007842", "exchange_code": "CCC", "category": cls.CATEGORY, "symbol": symbol,
+            "status": "OC", "min_trade_amt": "1.0", "max_trade_amt": "100000", "min_trade_qty": "0.0001",
+            "max_trade_qty": "5000", "price_step": "0.01", "lot_size": "0.0001", "currency": "USD", **changes}
 
     def is_signed(self, request: StandInRequest) -> bool:
         """
@@ -108,13 +131,16 @@ class WebullDialect:
 
     @staticmethod
     def truncated(answer: Any) -> Any:
-        raise NotImplementedError("The lists of Webull are not in this dialect yet.")
+        """Nothing tells that rows are missing: Webull gives no total. The key for the next page is still there."""
+        return [] if isinstance(answer, list) else {**answer, "data": []}
 
     def secrets(self) -> List[str]:
         return [self.app_key, self.app_secret, self.account_id, self.access_token]
 
     def answer(self, stand_in: PolledStandIn, request: StandInRequest) -> Tuple[int, Any]:
         route = (request.method, request.path)
+        if request.method == "GET" and request.path in self.READ_PARAMETERS:
+            return self._read(stand_in, request.path, request.parameters)
         if route == ("GET", self.ORDER_PATH):
             sent = request.parameters
         elif route == ("POST", self.CANCEL_PATH):
@@ -135,6 +161,85 @@ class WebullDialect:
             return self.refusal(*self.HAS_ENDED)
         stand_in.end_order(order.client_order_id, self.CANCELED)
         return 200, self._order_row(order)
+
+    def _read(self, stand_in: PolledStandIn, path: str, sent: Dict[str, str]) -> Tuple[int, Any]:
+        known = self.READ_PARAMETERS[path]
+        if not set(sent) <= known:
+            return self.refusal(*self.NOT_IN_THIS_DIALECT)
+        if "account_id" in known and sent.get("account_id") != self.account_id:
+            return self.refusal(*self.NO_ACCESS)
+        if "category" in known and sent.get("category") != self.CATEGORY:
+            return self.refusal(*self.WRONG_PARAMETER)
+        if path == self.ACCOUNTS_PATH:
+            return 200, self._accounts()
+        if path == self.BALANCES_PATH:
+            return 200, self._balances(stand_in)
+        if path == self.POSITIONS_PATH:
+            return 200, [self.position(token, total) for token, (total, _) in stand_in.balances.items() if token != "USD"]
+        if path == self.INSTRUMENTS_PATH:
+            return self._page_of_instruments(sent.get("pagination_key"))
+        symbols = sent.get("symbols", "").split(",")
+        if len(symbols) > self.MAX_SYMBOLS:
+            return self.refusal(*self.WRONG_PARAMETER)
+        quotes = {pair.replace("-", ""): quote for pair, quote in stand_in.quotes.items()}
+        return 200, [self.snapshot(symbol, quotes[symbol]) for symbol in symbols if symbol in quotes]
+
+    def _accounts(self) -> List[Dict[str, str]]:
+        """
+        The first crypto account has the account_id. The names of all others begin with it, so a check of the log lines for
+        the account_id finds them too.
+        """
+        rows, first = [], self.account_classes.index("CRYPTO") if "CRYPTO" in self.account_classes else None
+        for index, account_class in enumerate(self.account_classes):
+            account_id = self.account_id if index == first else f"{self.account_id}-{index}"
+            rows.append({
+                "user_id": f"{self.account_id}-USER", "account_id": account_id, "account_number": f"{account_id}-NUMBER",
+                "account_type": "CASH", "account_label": account_class.replace("_", " ").title(),
+                "account_class": account_class})
+        return rows
+
+    @staticmethod
+    def _balances(stand_in: PolledStandIn) -> Dict[str, Any]:
+        total, available = stand_in.balances["USD"]
+        return {
+            "total_asset_currency": "USD", "total_cash_balance": f"{total:f}", "total_market_value": "0.0",
+            "total_unrealized_profit_loss": "0.0", "total_net_liquidation_value": f"{total:f}", "total_day_profit_loss": "0.0",
+            "account_currency_assets": [WebullDialect.currency(total, total - available, available)]}
+
+    @staticmethod
+    def currency(cash_balance, frozen_amount, buying_power, **changes) -> Dict[str, Any]:
+        return {
+            "currency": "USD", "cash_balance": f"{cash_balance}", "frozen_amount": f"{frozen_amount}",
+            "buying_power": f"{buying_power}", "market_value": "0.0", "unrealized_profit_loss": "0.0", **changes}
+
+    @staticmethod
+    def position(token: str, quantity, **changes) -> Dict[str, Any]:
+        return {
+            "position_id": f"MADE-UP-{token}", "currency": "USD", "quantity": f"{quantity}", "symbol": f"{token}USD",
+            "option_strategy": "SINGLE", "instrument_type": "CRYPTO", "last_price": "1.0", "cost_price": "1.0",
+            "unrealized_profit_loss": "0.0", **changes}
+
+    def _page_of_instruments(self, key: Optional[str]) -> Tuple[int, Any]:
+        """The made-up keys have signs that are encoded in a query."""
+        keys = {self.page_key(start): start for start in range(self.page_size, len(self.instruments), self.page_size)}
+        if key is not None and key not in keys:
+            return self.refusal(*self.WRONG_PARAMETER)
+        start = keys.get(key, 0)
+        answer, following = {"data": self.instruments[start:start + self.page_size]}, start + self.page_size
+        return 200, {**answer, "pagination_key": self.page_key(following)} if following < len(self.instruments) else answer
+
+    @staticmethod
+    def page_key(start: int) -> str:
+        return f"MADE-UP+{start}/=="
+
+    def snapshot(self, symbol: str, quote_of_symbol: StandInQuote) -> Dict[str, Any]:
+        bid, ask, age_seconds, last = quote_of_symbol
+        quoted_at = int((time.time() - age_seconds) * 1000)
+        row = {
+            "instrument_id": "913256135", "symbol": symbol, "pre_close": "101.0", "last_trade_time": quoted_at,
+            "quote_time": str(quoted_at), "bid": f"{bid:f}", "bid_size": self.bid_size, "ask": f"{ask:f}",
+            "ask_size": self.ask_size}
+        return row if last is None else {**row, "price": f"{last:f}"}
 
     def _is_recent(self, text: str) -> bool:
         try:
