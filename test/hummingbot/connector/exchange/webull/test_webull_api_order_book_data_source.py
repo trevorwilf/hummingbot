@@ -32,6 +32,18 @@ class TestAskingForPrices(WebullConnectorTestCase):
     def symbols_asked_for(self) -> list:
         return [request.parameters["symbols"].split(",") for request in self.stand_in.requests_for(SNAPSHOTS)]
 
+    def shorten_the_times(self):
+        """
+        For the next connector. The real budget gives one request every 2 seconds, and an answer may take 5. Here it is one
+        every 0.8 seconds, and an answer may take 2.
+        """
+        real = next(budget for budget in BUDGETS if budget.limit_id == SNAPSHOTS)
+        self.assertEqual((1, 2, 5.0), (real.limit, real.time_interval, polled_constants.QUOTE_REQUEST_TIMEOUT))
+        self.patch(CONSTANTS, "RATE_LIMITS", [
+            RateLimit(limit_id=SNAPSHOTS, limit=1, time_interval=0.8) if budget.limit_id == SNAPSHOTS else budget
+            for budget in CONSTANTS.RATE_LIMITS])
+        self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 2.0)
+
     async def test_the_book_has_the_best_prices_with_their_sizes(self):
         await self.start_until_ready()
         book = self.connector.get_order_book(self.PAIR)
@@ -63,17 +75,9 @@ class TestAskingForPrices(WebullConnectorTestCase):
             {trading_pair: quote.book.bids[0][0] for trading_pair, quote in self.connector._last_quotes.items()})
 
     async def test_a_poll_for_70_pairs_has_the_time_that_its_requests_need(self):
-        """
-        The budget gives one request every 2 seconds, and an answer may take 5. So the four requests of this poll need longer
-        than one of them may take. The times here have the same proportion.
-        """
+        """The four requests of this poll need longer than one of them may take."""
         pairs = self.list_coins(70)
-        real = next(budget for budget in BUDGETS if budget.limit_id == SNAPSHOTS)
-        self.assertEqual((1, 2, 5.0), (real.limit, real.time_interval, polled_constants.QUOTE_REQUEST_TIMEOUT))
-        self.patch(CONSTANTS, "RATE_LIMITS", [
-            RateLimit(limit_id=SNAPSHOTS, limit=1, time_interval=0.8) if budget.limit_id == SNAPSHOTS else budget
-            for budget in CONSTANTS.RATE_LIMITS])
-        self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 2.0)
+        self.shorten_the_times()
         self.connector = self.new_connector(pairs)
         await self.connector.start_network()
         await self.until(lambda: len(self.connector._last_quotes) == 70, seconds=15)
@@ -82,6 +86,64 @@ class TestAskingForPrices(WebullConnectorTestCase):
         self.assertEqual([20, 20, 20, 10], [len(symbols) for symbols in self.symbols_asked_for()[:4]])
         # Each quote has the age of its own request.
         self.assertEqual(4, len({quote.request for quote in self.connector._last_quotes.values()}))
+
+    async def test_who_asks_for_one_pair_each_at_the_same_time_shares_one_request(self):
+        """With one request for each pair the fourth one would not get its turn in time."""
+        pairs = self.list_coins(6)
+        for last, trading_pair in enumerate(pairs, start=1):
+            self.stand_in.set_quote(trading_pair, last, last + 1, last=last)
+        self.shorten_the_times()
+
+        async def last_prices():
+            return await self.connector.get_last_traded_prices(pairs)
+
+        async def last_prices_of_new_books():
+            source = self.connector.order_book_tracker.data_source
+            books = await asyncio.gather(*(source.get_new_order_book(trading_pair) for trading_pair in pairs))
+            return {trading_pair: book.last_trade_price for trading_pair, book in zip(pairs, books)}
+
+        for read in (last_prices, last_prices_of_new_books):
+            with self.subTest(read=read.__name__):
+                self.connector = self.new_connector(pairs)
+                asked = self.number_of_requests(SNAPSHOTS)
+                self.assertEqual({trading_pair: last for last, trading_pair in enumerate(pairs, start=1)}, await read())
+                self.assertEqual([["C1USD", "C2USD", "C3USD", "C4USD", "C5USD", "C6USD"]], self.symbols_asked_for()[asked:])
+
+    async def test_70_who_ask_for_one_pair_each_get_four_requests_that_wait_for_each_other(self):
+        """All four together need longer than one of them may take. So the time of each one counts from its own turn on."""
+        pairs = self.list_coins(70)
+        self.shorten_the_times()
+        self.connector = self.new_connector()
+        await self.connector._update_trading_rules()
+        await asyncio.gather(*(self.connector._update_quotes([trading_pair]) for trading_pair in pairs))
+        self.assertEqual([20, 20, 20, 10], [len(symbols) for symbols in self.symbols_asked_for()])
+        self.assertEqual(
+            {trading_pair: Decimal(bid) for bid, trading_pair in enumerate(pairs, start=1)},
+            {trading_pair: quote.book.bids[0][0] for trading_pair, quote in self.connector._last_quotes.items()})
+
+    async def test_who_gives_up_does_not_take_the_price_of_another_one_away(self):
+        await self.connector._update_trading_rules()
+        first, second = (
+            asyncio.ensure_future(self.connector._get_last_traded_price(trading_pair))
+            for trading_pair in (self.PAIR, self.OTHER_PAIR))
+        await asyncio.sleep(0)  # from now on both wait for the same request
+        first.cancel()
+        self.assertEqual(5.25, await second)
+        self.assertTrue(first.cancelled())
+        self.assertEqual([["BTCUSD", "ETHUSD"]], self.symbols_asked_for())
+
+    async def test_an_error_of_a_shared_request_reaches_all_who_wait_for_it_and_not_the_next_ones(self):
+        async def ask_for_both() -> list:
+            return await asyncio.gather(
+                *(self.connector._update_quotes([trading_pair]) for trading_pair in (self.PAIR, self.OTHER_PAIR)),
+                return_exceptions=True)
+
+        self.stand_in.refuse_next(SNAPSHOTS, 500, "SYSTEM_ERROR")
+        self.assertEqual([PolledRefusalError] * 2, [type(result) for result in await ask_for_both()])
+        self.assertEqual({}, self.connector._last_quotes)
+        self.assertEqual([None, None], await ask_for_both())
+        self.assertEqual([self.PAIR, self.OTHER_PAIR], list(self.connector._last_quotes))
+        self.assertEqual([["BTCUSD", "ETHUSD"]] * 2, self.symbols_asked_for())
 
     async def test_an_error_of_one_request_leaves_the_prices_of_the_others(self):
         pairs = self.list_coins(45)
