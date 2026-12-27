@@ -1,9 +1,14 @@
 """The constants, the addresses, and what becomes of an answer that is not a success."""
 
+import asyncio
 import json
 import logging
+import math
 import re
+import traceback
 import unittest
+from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComDialect, CryptoComStandInTestCase
 from types import SimpleNamespace
@@ -21,11 +26,18 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAuthError,
     PolledRefusalError,
 )
+from hummingbot.core.api_throttler import async_request_context_base, async_throttler
 from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.web_assistant.connections.data_types import RESTResponse
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 CREATE, DETAIL = CONSTANTS.CREATE_ORDER_METHOD, CONSTANTS.ORDER_DETAIL_METHOD
 PLACE_PATH, ORDER_PATH = CryptoComDialect.PLACE_PATH, CryptoComDialect.ORDER_PATH
+
+# All codes that docs/crypto_com/common_reference.md has under HTTP 500, and 50001, which it has under HTTP 400.
+CODES_OF_HTTP_500 = set("""
+    201 203 205 206 210 211 212 214 215 216 217 219 301 302 303 304 305 306 307 309 310 311 312 313 316 317 320 321 406 407 409
+    410 411 412 415 501 604 605 606 613 614 615 616 617 618 619 620 43003 43004 43005 50001 120009 130008""".split())
 
 
 class TestConstants(unittest.TestCase):
@@ -79,6 +91,7 @@ class TestConstants(unittest.TestCase):
         for code in ("0", "204", "205", "224", "40006", "40401", "40801", "42901", "43012", "50001", "120009", "130008"):
             with self.subTest(code=code):
                 self.assertNotIn(code, refusals)
+        self.assertEqual(set(), refusals & CODES_OF_HTTP_500)
         self.assertEqual(set(), refusals - set(CONSTANTS.CODE_NAMES))
 
 
@@ -114,6 +127,22 @@ class TestCheckAnswer(unittest.TestCase):
             self.assertEqual(str(code), caught.exception.code)
             self.assertNotIn("FAKE-KEY", str(caught.exception))
 
+    def test_a_code_can_have_as_many_digits_as_an_int(self):
+        for code in (1000000000, "1000000000", 2147483647, -2147483648):
+            for status in (200, 400):
+                with self.subTest(code=code, status=status), self.assertRaises(PolledRefusalError) as caught:
+                    web_utils.check_answer(status, {"code": code})
+                self.assertEqual((status, str(code)), (caught.exception.status, caught.exception.code))
+        # A longer one is no int. It can be anything, so no text has it.
+        with self.assertRaises(PolledAnswerIncompleteError) as caught:
+            web_utils.check_answer(200, {"code": "12345678901"})
+        self.assertNotIn("12345678901", str(caught.exception))
+
+    def test_a_redirect_says_nothing_whatever_its_code_is(self):
+        for answer in (None, {"code": 0}, {"code": "213"}):
+            with self.subTest(answer=answer), self.assertRaises(PolledAnswerIncompleteError):
+                web_utils.check_answer(307, answer)
+
     def test_a_success_with_the_http_status_of_an_error_is_none(self):
         for status in (400, 500):
             for code in (0, "0"):
@@ -124,7 +153,7 @@ class TestCheckAnswer(unittest.TestCase):
 
 class TestAnswerThatCannotBeRead(CryptoComStandInTestCase):
     async def error_of(self, status, **text) -> Exception:
-        response = SimpleNamespace(status=status, text=AsyncMock(**text))
+        response = web_utils.CryptoComResponse(SimpleNamespace(status=status, text=AsyncMock(**text)))
         with self.assertRaises((PolledAnswerIncompleteError, PolledRefusalError)) as caught:
             await web_utils.CryptoComAnswerCheck().post_process(response)
         return caught.exception
@@ -149,6 +178,51 @@ class TestAnswerThatCannotBeRead(CryptoComStandInTestCase):
 
 
 class TestAnswersOnTheWire(CryptoComStandInTestCase):
+    def factory_without_this_connector(self) -> WebAssistantsFactory:
+        """What the web layer does by itself. A test needs it to show that it can fail."""
+        return WebAssistantsFactory(
+            throttler=web_utils.create_throttler(), auth=CryptoComAuth(self.dialect.key, self.dialect.secret))
+
+    async def test_a_fraction_is_not_rounded_on_its_way(self):
+        self.dialect.results[CryptoComDialect.BALANCES_PATH] = {"available": 0.1}
+        available = (await self.ask(CONSTANTS.USER_BALANCE_METHOD))["result"]["available"]
+        self.assertEqual((Decimal, Decimal("0.1")), (type(available), available))
+        # The stand-in cannot write more digits than a float has, so this text does not come from it.
+        text = '{"code": 0, "result": {"available": 0.99999999999999999}}'
+        self.assertEqual(1, json.loads(text)["result"]["available"])  # a float is more than there is
+        response = web_utils.CryptoComResponse(SimpleNamespace(status=200, text=AsyncMock(return_value=text)))
+        answer = await (await web_utils.CryptoComAnswerCheck().post_process(response)).json()
+        self.assertEqual(Decimal("0.99999999999999999"), answer["result"]["available"])
+
+    async def test_a_redirect_is_not_followed(self):
+        self.stand_in.redirect_to = self.stand_in.base_url + PLACE_PATH
+        for number, (status, code) in enumerate(((301, "0"), (302, "0"), (303, "0"), (307, "0"), (308, "213")), start=1):
+            with self.subTest(status=status):
+                self.stand_in.refuse_next(PLACE_PATH, status, code)
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.place("A")
+                self.assertEqual(number, len(self.stand_in.requests))
+                self.assertEqual({}, self.stand_in.orders)
+
+    async def test_without_this_connector_a_redirect_would_place_the_order_with_a_second_request(self):
+        """So the test above looks at a redirect that somebody can follow."""
+        self.stand_in.redirect_to = self.stand_in.base_url + PLACE_PATH
+        self.stand_in.refuse_next(PLACE_PATH, 307, "0")
+        await self.place("A", factory=self.factory_without_this_connector())
+        self.assertEqual(["POST", "POST"], [request.method for request in self.stand_in.requests_for(PLACE_PATH)])
+        self.assertEqual(["A"], list(self.stand_in.orders))
+
+    async def test_an_http_500_is_never_a_refusal_because_the_order_can_exist(self):
+        for code in ("306", "309", "312", "313", "321", "415", "43005"):
+            with self.subTest(code=code):
+                self.stand_in.refuse_next(PLACE_PATH, 500, code, is_carried_out=True)
+                with self.assertRaises(PolledRefusalError) as caught:
+                    # Each with a budget of its own, so that none has to wait.
+                    await self.place(f"A{code}", factory=web_utils.build_api_factory(auth=self.factory.auth))
+                self.assertEqual((500, code), (caught.exception.status, caught.exception.code))
+                self.assertIn(f"A{code}", self.stand_in.orders)
+                self.assertNotIn(caught.exception.code, CONSTANTS.CRYPTO_COM_PLACE_REFUSAL_CODES)
+
     async def test_the_code_0_is_a_success_as_number_and_as_text(self):
         await self.place("A")
         for code in (0, "0"):
@@ -177,13 +251,41 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
 
     async def test_without_the_check_the_web_layer_would_repeat_key_and_signature(self):
         """So the test above looks at an answer that has them, and it can fail."""
-        unchecked = WebAssistantsFactory(
-            throttler=web_utils.create_throttler(), auth=CryptoComAuth(self.dialect.key, self.dialect.secret))
         self.stand_in.refuse_next(PLACE_PATH, 401, "40101")
         with self.assertRaises(IOError) as caught:
-            await self.ask(CREATE, {"client_oid": "A"}, factory=unchecked)
+            await self.ask(CREATE, {"client_oid": "A"}, factory=self.factory_without_this_connector())
         self.assertIn(self.dialect.key, str(caught.exception))
         self.assertIn(json.loads(self.stand_in.requests[-1].body)["sig"], str(caught.exception))
+
+    async def test_the_traceback_of_an_error_does_not_lead_to_the_answer(self):
+        """
+        assertRaises takes the traceback away, so the error is caught by hand. The account is in the text of the answer and
+        never in a request: the web layer itself keeps the request that it sent, and that one has key and signature too.
+        """
+        self.stand_in.refuse_next(PLACE_PATH, 401, "40101")
+        self.stand_in.refuse_next(PLACE_PATH, 200, "40401")
+        self.stand_in.change_next_answer(PLACE_PATH, code=None, message=self.dialect.account)
+        for expected in (PolledRefusalError, PolledRefusalError, PolledAnswerIncompleteError):
+            caught = None
+            try:
+                await self.place("A")
+            except (PolledRefusalError, PolledAnswerIncompleteError) as error:
+                caught = error
+            with self.subTest(expected=expected):
+                self.assertIs(expected, type(caught))
+                frames = {
+                    frame.f_code.co_name: dict(frame.f_locals) for frame, _ in traceback.walk_tb(caught.__traceback__)
+                    if frame.f_globals["__name__"].startswith("hummingbot.")}
+                self.assertIn("check_answer", frames)
+                # The frames do keep what they had, so there is something to look at.
+                self.assertIsInstance(frames["post_process"]["response"], web_utils.CryptoComResponse)
+                for function, values in frames.items():
+                    for name, value in values.items():
+                        with self.subTest(function=function, name=name):
+                            if isinstance(value, RESTResponse):
+                                self.assertIsNone(value._aiohttp_response)
+                            else:
+                                self.assertNotIn(self.dialect.account, repr(value))
 
     async def test_an_answer_that_is_lost_is_not_a_refusal(self):
         self.stand_in.lose_next_answer(PLACE_PATH, is_closed=True)
@@ -211,9 +313,12 @@ class TestRequestsOnTheWire(CryptoComStandInTestCase):
         self.assertEqual(["application/json"] * 2, [request.headers["Content-Type"] for request in self.stand_in.requests])
 
     async def test_without_keys_no_private_request_leaves(self):
-        with self.assertRaises(PolledAuthError):
-            await self.ask(
-                CONSTANTS.USER_BALANCE_METHOD, factory=web_utils.build_api_factory(auth=CryptoComAuth("", "")))
+        for name, factory in (
+            ("empty keys", web_utils.build_api_factory(auth=CryptoComAuth("", ""))),
+            ("no authenticator", web_utils.build_api_factory()),
+        ):
+            with self.subTest(name), self.assertRaises(PolledAuthError):
+                await self.ask(CONSTANTS.USER_BALANCE_METHOD, factory=factory)
         self.assertEqual([], self.stand_in.requests)
 
     async def test_a_method_that_this_connector_does_not_call_does_not_leave_either(self):
@@ -221,3 +326,54 @@ class TestRequestsOnTheWire(CryptoComStandInTestCase):
             with self.subTest(method=method), self.assertRaises(Exception):
                 await self.ask(method)
         self.assertEqual([], self.stand_in.requests)
+
+
+class TestBudgetsOnTheWire(CryptoComStandInTestCase):
+    """The clock of the budgets stands still until a test moves it. So a budget that is used up stays so."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.now = 1_000_000.0
+        for module in (async_request_context_base, async_throttler):
+            self.patch(module, "time", SimpleNamespace(time=lambda: self.now))
+        # The throttler tells the window of the bot about a budget that is used up. There is no window here.
+        self.patch(async_request_context_base.AsyncRequestContextBase, "_last_max_cap_warning_ts", math.inf)
+        for limit in CONSTANTS.RATE_LIMITS:
+            self.dialect.results[f"{CryptoComDialect.ROOT}/{limit.limit_id}"] = {"made up": "by this test"}
+
+    def sent(self):
+        return dict(Counter(request.path.removeprefix(f"{CryptoComDialect.ROOT}/") for request in self.stand_in.requests))
+
+    async def assert_held_back(self, requests):
+        done, _ = await asyncio.wait(requests, timeout=0.2)  # a request to this computer takes a few milliseconds
+        self.assertEqual(set(), done)
+
+    async def test_a_used_up_budget_holds_back_its_own_method_and_never_a_cancel(self):
+        cancel = CONSTANTS.CANCEL_ORDER_METHOD
+        others = {limit.limit_id: limit.limit for limit in CONSTANTS.RATE_LIMITS
+                  if limit.limit_id.startswith("private/") and limit.limit_id != cancel}
+        for method, number in others.items():
+            for _ in range(number):
+                await asyncio.wait_for(self.ask(method), timeout=5)
+        held_back = [asyncio.ensure_future(self.ask(method)) for method in others]
+        await self.assert_held_back(held_back)
+        for _ in range(5):
+            await asyncio.wait_for(self.ask(cancel), timeout=5)
+        self.assertEqual({**others, cancel: 5}, self.sent())
+        self.now += 3  # longer than any of the intervals
+        await asyncio.wait_for(asyncio.gather(*held_back), timeout=5)
+        self.assertEqual({**{method: number + 1 for method, number in others.items()}, cancel: 5}, self.sent())
+
+    async def test_factories_with_the_same_throttler_share_its_budgets(self):
+        balance = CONSTANTS.USER_BALANCE_METHOD
+        throttler = web_utils.create_throttler()
+        one, other = (web_utils.build_api_factory(throttler=throttler, auth=self.factory.auth) for _ in range(2))
+        await self.ask(balance, factory=one)
+        held_back = asyncio.ensure_future(self.ask(balance, factory=other))
+        await self.assert_held_back([held_back])
+        self.assertEqual({balance: 1}, self.sent())
+        await asyncio.wait_for(self.ask(balance), timeout=5)  # with a throttler of its own, and so with a budget of its own
+        self.assertEqual({balance: 2}, self.sent())
+        self.now += 3
+        await asyncio.wait_for(held_back, timeout=5)
+        self.assertEqual({balance: 3}, self.sent())

@@ -3,7 +3,9 @@
 import json
 import time
 import unittest
+from test.hummingbot.connector.exchange.crypto_com import crypto_com_dialect
 from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComDialect, CryptoComStandInTestCase
+from types import SimpleNamespace
 
 from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledRefusalError
@@ -69,14 +71,32 @@ class TestSignatureCheck(DialectTestCase):
         self.assertEqual((401, "40101"), (caught.exception.status, caught.exception.code))
         self.assertEqual({}, self.stand_in.orders)
 
-    async def test_a_nonce_can_be_off_by_60_seconds(self):
-        for seconds, is_taken in ((-120, False), (120, False), (-30, True), (30, True)):
-            with self.subTest(seconds=seconds):
-                nonce = str(int((time.time() + seconds) * 1000))
+    async def test_a_nonce_can_be_off_by_60_seconds_and_not_by_more(self):
+        now = 1587846358253  # the clock of the stand-in stands still
+        self.patch(crypto_com_dialect, "time", SimpleNamespace(time_ns=lambda: now * 1_000_000))
+        for milliseconds, is_taken in (
+            (-120_000, False), (-60_001, False), (-60_000, True), (-30_000, True), (0, True), (30_000, True), (60_000, True),
+            (60_001, False), (120_000, False),
+        ):
+            with self.subTest(milliseconds=milliseconds):
                 await self.assert_answer(
                     (200, "0") if is_taken else CryptoComDialect.INVALID_NONCE, PLACE_PATH,
-                    self.signed(client_order_id=f"A{seconds}", nonce=nonce))
-                self.assertEqual(is_taken, f"A{seconds}" in self.stand_in.orders)
+                    self.signed(client_order_id=f"A{milliseconds}", nonce=str(now + milliseconds)))
+                self.assertEqual(is_taken, f"A{milliseconds}" in self.stand_in.orders)
+
+    async def test_an_envelope_that_cannot_be_read_gets_an_answer_too(self):
+        """The id of the answer is -1 then, as for a request that has none."""
+        sent = self.signed()
+        for unreadable in (None, "seven", "", "²", -1, 7.5, True, [], {}, "1" * 20):
+            with self.subTest(id=unreadable):
+                status, answer = await self.send_as_it_is(PLACE_PATH, {**sent, "id": unreadable})
+                self.assertEqual((401, 40101, -1), (status, answer["code"], answer["id"]))
+                status, answer = await self.send_as_it_is(PLACE_PATH, self.signed(id=unreadable))
+                self.assertEqual((400, 40003, -1), (status, answer["code"], answer["id"]))
+        for changes in ({"nonce": "²"}, {"nonce": None}, {"params": []}):
+            with self.subTest(changes=changes):
+                await self.assert_answer(CryptoComDialect.INVALID_REQUEST, PLACE_PATH, self.signed(**changes))
+        self.assertEqual({}, self.stand_in.orders)
 
     async def test_a_number_that_is_no_text_is_refused_with_a_good_signature(self):
         for envelope in (

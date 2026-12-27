@@ -17,6 +17,7 @@ import json
 import re
 import secrets
 import time
+from http.server import BaseHTTPRequestHandler
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PolledStandIn, StandInRequest
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from typing import Any, Dict, List, Tuple
@@ -31,6 +32,23 @@ from hummingbot.connector.exchange.crypto_com import (
 from hummingbot.connector.exchange.crypto_com.crypto_com_auth import CryptoComAuth
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
+
+
+class CryptoComStandIn(PolledStandIn):
+    """PolledStandIn cannot say where a redirect leads to, so the header for it is added here. No redirect is documented."""
+
+    redirect_to = ""  # goes with every answer, and means something only with an HTTP status of 3xx, see refuse_next()
+
+    def _handle(self, handler: BaseHTTPRequestHandler):
+        if self.redirect_to:
+            end_headers = handler.end_headers
+
+            def end_headers_with_the_address():
+                handler.send_header("Location", self.redirect_to)
+                end_headers()
+
+            handler.end_headers = end_headers_with_the_address
+        super()._handle(handler)
 
 
 class CryptoComDialect:
@@ -62,6 +80,7 @@ class CryptoComDialect:
 
     SECRET_HEADERS = ()
     MAX_CLOCK_DIFFERENCE = 60
+    WHOLE_NUMBER = re.compile(r"[0-9]{1,19}")  # an id goes up to 9,223,372,036,854,775,807
 
     def __init__(self):
         self.key = f"FAKE-KEY-{secrets.token_hex(8)}"
@@ -71,8 +90,8 @@ class CryptoComDialect:
         self.requests: List[StandInRequest] = []
 
     @classmethod
-    def new_stand_in(cls) -> PolledStandIn:
-        stand_in = PolledStandIn(cls())
+    def new_stand_in(cls) -> CryptoComStandIn:
+        stand_in = CryptoComStandIn(cls())
         stand_in.dialect.requests = stand_in.requests  # the same list: the last one is the request that is being answered
         return stand_in
 
@@ -114,12 +133,17 @@ class CryptoComDialect:
 
     # -- Answers --------------------------------------------------------------------
 
+    def _id_of(self, envelope: Dict[str, Any]) -> int:
+        """The documentation has -1 for an id that is missing. One that cannot be read is treated the same here."""
+        text = str(envelope.get("id"))
+        return int(text) if self.WHOLE_NUMBER.fullmatch(text) else -1
+
     def refusal(self, status: int, code: str) -> Tuple[int, Dict[str, Any]]:
         """The field `original` is the request as a text, with key and signature: that is how the exchange does it."""
         request = self.requests[-1]
         envelope = self._envelope(request)
         return status, {
-            "id": int(envelope.get("id", -1)),
+            "id": self._id_of(envelope),
             "method": envelope.get("method", "ERROR"),
             "code": int(code),
             "message": f"key {self.key} of account {self.account} is refused",
@@ -141,7 +165,8 @@ class CryptoComDialect:
         if self._method(request).startswith("private/"):
             if request.method != "POST" or not self._has_texts_only(envelope):
                 return self.refusal(*self.INVALID_REQUEST)
-            if abs(int(envelope["nonce"]) / 1000 - time.time()) > self.MAX_CLOCK_DIFFERENCE:
+            # In whole milliseconds: with fractions of seconds the limit itself would be a matter of rounding.
+            if abs(int(envelope["nonce"]) - time.time_ns() // 1_000_000) > self.MAX_CLOCK_DIFFERENCE * 1000:
                 return self.refusal(*self.INVALID_NONCE)
         if request.path in self.results:
             return self._success(request, self.results[request.path])
@@ -157,13 +182,15 @@ class CryptoComDialect:
                 "cumulative_quantity": f"{order.filled_base:f}"})
         return self.refusal(*self.METHOD_NOT_FOUND)
 
-    @staticmethod
-    def _has_texts_only(envelope: Dict[str, Any]) -> bool:
+    def _has_texts_only(self, envelope: Dict[str, Any]) -> bool:
         """The documentation: all numbers must be strings."""
-        values = [envelope["id"], envelope["nonce"]]
+        numbers = [envelope["id"], envelope["nonce"]]
+        if not isinstance(envelope["params"], dict) or not all(isinstance(number, str) for number in numbers):
+            return False
+        values = []
         for value in envelope["params"].values():
             values.extend(value if isinstance(value, list) else [value])
-        return all(isinstance(value, str) for value in values) and envelope["id"].isdigit() and envelope["nonce"].isdigit()
+        return all(isinstance(value, str) for value in values) and all(map(self.WHOLE_NUMBER.fullmatch, numbers))
 
     def _place(self, stand_in: PolledStandIn, request: StandInRequest, parameters: Dict[str, Any]) -> Tuple[int, Any]:
         names = ("client_oid", "instrument_name", "side", "type", "price", "quantity")
@@ -179,7 +206,7 @@ class CryptoComDialect:
 
     def _success(self, request: StandInRequest, result: Any) -> Tuple[int, Dict[str, Any]]:
         return 200, {
-            "id": int(self._envelope(request).get("id", -1)), "method": self._method(request), "code": 0, "result": result}
+            "id": self._id_of(self._envelope(request)), "method": self._method(request), "code": 0, "result": result}
 
 
 class CryptoComStandInTestCase(IsolatedAsyncioWrapperTestCase):
@@ -194,10 +221,12 @@ class CryptoComStandInTestCase(IsolatedAsyncioWrapperTestCase):
         self.patch(CONSTANTS, "REST_URL", self.stand_in.base_url + CryptoComDialect.ROOT)
         # Another test can have left its session behind, which belongs to an event loop that no longer runs.
         self.patch(ConnectionsFactory, "_instance", None)
+        self.patch(web_utils.CryptoComConnectionsFactory, "_instance", None)
         self.factory = web_utils.build_api_factory(auth=CryptoComAuth(self.dialect.key, self.dialect.secret))
 
     async def asyncTearDown(self):
         await self.factory.close()
+        await ConnectionsFactory().close()  # of a test that shows what the web layer does without this connector
         await super().asyncTearDown()
 
     def patch(self, target, attribute: str, *args, **kwargs):
@@ -217,10 +246,10 @@ class CryptoComStandInTestCase(IsolatedAsyncioWrapperTestCase):
             data=(parameters or {}) if is_private else None,
             is_auth_required=is_private)
 
-    async def place(self, client_order_id: str, **changes) -> Dict[str, Any]:
+    async def place(self, client_order_id: str, factory=None, **changes) -> Dict[str, Any]:
         return await self.ask(CONSTANTS.CREATE_ORDER_METHOD, {
             "client_oid": client_order_id, "instrument_name": "COIN_USD", "side": "BUY", "type": "LIMIT", "price": "100",
-            "quantity": "2", **changes})
+            "quantity": "2", **changes}, factory=factory)
 
     async def send_as_it_is(self, path: str, envelope: Any) -> Tuple[int, Dict[str, Any]]:
         """Not through the connector: any body, and the answer as it came."""

@@ -110,11 +110,11 @@ CODE_NAMES = {
     "130008": "NON_APPLICABLE",
 }
 
-# The codes that say that an order was refused, so that none exists: something in the request is wrong, the money or a limit
-# does not allow it, or the sender is not let in. Each other code leaves it open whether the order exists. Left out on purpose:
-# a duplicate id (the order may be there), too many requests, a timeout, an internal error, and what the matching engine or
-# another service says about an order that had already reached it. The documentation has some of these codes under HTTP 500, so
-# the code counts and not the status.
+# The codes that say that an order was refused, so that none exists: something in the request is wrong, a limit does not allow
+# it, or the sender is not let in. Each other code leaves it open whether the order exists. Left out on purpose: a duplicate id
+# (the order may be there), too many requests, a timeout, what the matching engine says about an order that had already reached
+# it, and every code that the documentation has under HTTP 500. The last ones sound clear in part, like 306 for too little
+# money, but after an HTTP 5xx the outcome of an order is unknown, and it is looked up. That goes for the codes below too, if
+# one of them ever comes with an HTTP 5xx: whoever uses this list has to look at the status as well.
 CRYPTO_COM_PLACE_REFUSAL_CODES = frozenset({
-    "208", "209", "213", "218", "220", "221", "306", "308", "309", "312", "313", "314", "315", "318", "321", "415",
-    "40004", "40101", "40102", "40103", "40104", "43005"})
+    "208", "209", "213", "218", "220", "221", "308", "314", "315", "318", "40004", "40101", "40102", "40103", "40104"})
