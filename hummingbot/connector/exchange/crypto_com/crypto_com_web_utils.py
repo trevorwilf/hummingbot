@@ -1,6 +1,6 @@
 import json
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
@@ -110,7 +110,7 @@ class CryptoComAnswerCheck(RESTPostProcessorBase):
     async def post_process(self, response: RESTResponse) -> RESTResponse:
         try:
             answer = await response.json()  # the text stays in the response, so it can be read again
-        except (LookupError, ValueError):
+        except (InvalidOperation, LookupError, ValueError):  # the first one: a number that is too large for a Decimal
             answer = None
         # Not in the except clause: the error for a text that cannot be parsed has the whole text, and would be kept.
         try:

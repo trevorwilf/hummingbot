@@ -55,6 +55,18 @@ CRYPTO_COM_BOOK_DEPTH = 20
 CRYPTO_COM_HISTORY_LIMIT = 100
 CRYPTO_COM_HISTORY_MARGIN = 60
 
+# The only currency that this connector trades against.
+QUOTE_CURRENCY = "USD"
+
+# Each request of a poll for prices has this long, in seconds. It has to be shorter than QUOTE_REQUEST_TIMEOUT of the shared
+# base, which ends the whole poll: one request without an answer would then take the prices of all other pairs with it.
+CRYPTO_COM_QUOTE_REQUEST_TIMEOUT = 3.0
+
+# The list of the instruments can come in pages. One that does not end after so many of them is not taken.
+MAX_INSTRUMENT_PAGES = 100
+
+MAX_CLIENT_ORDER_ID_LENGTH = 36
+
 # Codes are compared as texts: the documentation has them as numbers, and a text has to mean the same.
 SUCCESS_CODE = "0"
 CRYPTO_COM_NOT_FOUND_CODE = "40401"
@@ -109,6 +121,10 @@ CODE_NAMES = {
     "120009": "REJECTED",
     "130008": "NON_APPLICABLE",
 }
+
+# The codes that say that the sender is not let in: key or signature, time of the request, internet address, kind of user. No
+# other private request would get through either.
+AUTH_REFUSAL_CODES = frozenset({"40101", "40102", "40103", "40104"})
 
 # The codes that say that an order was refused, so that none exists: something in the request is wrong, a limit does not allow
 # it, or the sender is not let in. Each other code leaves it open whether the order exists. Left out on purpose: a duplicate id

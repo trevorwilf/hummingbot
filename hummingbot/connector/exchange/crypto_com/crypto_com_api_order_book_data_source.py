@@ -1,0 +1,104 @@
+import asyncio
+from decimal import Decimal, InvalidOperation
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
+from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
+from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
+    PolledBook,
+    PolledOrderBookDataSource,
+)
+
+
+def read_rows(answer: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The list `data` in the result of an answer."""
+    result = answer.get("result")
+    rows = result.get("data") if isinstance(result, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise PolledAnswerIncompleteError("The answer of the exchange lacks the list of its data.")
+    return rows
+
+
+def read_number(value: Any) -> Decimal:
+    """The documentation shows each number as a text. One without quotes came as an int or as a Decimal."""
+    number = None
+    if isinstance(value, (str, int, Decimal)) and not isinstance(value, bool):
+        try:
+            number = Decimal(value)
+        except InvalidOperation:
+            pass
+    if number is None or not number.is_finite():
+        raise PolledAnswerIncompleteError("A number in the answer of the exchange is missing or cannot be read.")
+    return number
+
+
+class CryptoComAPIOrderBookDataSource(PolledOrderBookDataSource):
+    """Knows how to ask for the prices. When to ask, and how long a price is good, is the matter of the parent class."""
+
+    _has_last_prices = True  # what the log says
+
+    async def request_books(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
+        """
+        One request for each book and one for the last prices of all pairs, all side by side. So each price in a quote is as old
+        as the quote says.
+
+        A pair whose book fails or takes too long is left out, and the others keep theirs. If no book could be read, that is the
+        error of the first one. The exchange gives no time with a book, so the books have none.
+        """
+        symbols = (await self._connector.trading_pair_symbol_map()).inverse
+        known = [trading_pair for trading_pair in trading_pairs if trading_pair in symbols]
+        if not known:
+            return {}
+        last_prices, *books = await asyncio.gather(
+            self._request_last_prices([symbols[trading_pair] for trading_pair in known]),
+            *(self._request_book(symbols[trading_pair]) for trading_pair in known),
+            return_exceptions=True)
+        good = {pair: book for pair, book in zip(known, books) if not isinstance(book, BaseException)}
+        if not good:
+            raise books[0]
+        self._log_change_of_last_prices(last_prices)
+        if isinstance(last_prices, BaseException):
+            last_prices = {}
+        return {
+            trading_pair: PolledBook(bids=bids, asks=asks, last_price=last_prices.get(symbols[trading_pair]))
+            for trading_pair, (bids, asks) in good.items()}
+
+    async def _ask(self, method: str, parameters: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        return await asyncio.wait_for(
+            self._connector._api_get(path_url=method, params=parameters), timeout=CONSTANTS.CRYPTO_COM_QUOTE_REQUEST_TIMEOUT)
+
+    async def _request_book(self, symbol: str) -> List[List[Tuple[Decimal, Decimal]]]:
+        """Bids and asks."""
+        answer = await self._ask(
+            CONSTANTS.BOOK_METHOD, {"instrument_name": symbol, "depth": str(CONSTANTS.CRYPTO_COM_BOOK_DEPTH)})
+        rows = read_rows(answer)
+        if len(rows) != 1 or answer["result"].get("instrument_name") != symbol:
+            raise PolledAnswerIncompleteError("The answer is not the one order book that was asked for.")
+        return [self._read_side(rows[0].get(side)) for side in ("bids", "asks")]
+
+    @staticmethod
+    def _read_side(levels: Any) -> List[Tuple[Decimal, Decimal]]:
+        """A level is a list of price, quantity and number of orders."""
+        if not isinstance(levels, list) or not all(isinstance(level, list) and len(level) >= 2 for level in levels):
+            raise PolledAnswerIncompleteError("A side of the order book cannot be read.")
+        return [(read_number(level[0]), read_number(level[1])) for level in levels]
+
+    async def _request_last_prices(self, symbols: List[str]) -> Dict[str, Decimal]:
+        """Without a parameter the exchange gives all instruments. One without a trade has null as its price."""
+        last_prices = {}
+        for row in read_rows(await self._ask(CONSTANTS.TICKERS_METHOD)):
+            if row.get("i") in symbols:
+                try:
+                    last_prices[row["i"]] = read_number(row.get("a"))
+                except PolledAnswerIncompleteError:
+                    continue  # it says nothing about the other pairs
+        return last_prices
+
+    def _log_change_of_last_prices(self, last_prices: Union[Dict[str, Decimal], BaseException]):
+        """The books are good without them. So it stops nothing, but nobody would see why there is no last price."""
+        had_last_prices, self._has_last_prices = self._has_last_prices, not isinstance(last_prices, BaseException)
+        if had_last_prices and not self._has_last_prices:
+            has_safe_text = isinstance(last_prices, (PolledRefusalError, PolledAnswerIncompleteError))
+            self.logger().warning(
+                f"The last traded prices could not be read ({last_prices if has_safe_text else type(last_prices).__name__})."
+                f" The order books go on without them. This is not logged again until it works.")
