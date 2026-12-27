@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import threading
 import time
 from decimal import Decimal
 from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import (
@@ -97,12 +98,17 @@ class TestAskingForPrices(WebullConnectorTestCase):
         async def last_prices():
             return await self.connector.get_last_traded_prices(pairs)
 
+        async def last_prices_one_by_one():
+            """Like the market data provider."""
+            prices = await asyncio.gather(*(self.connector._get_last_traded_price(trading_pair) for trading_pair in pairs))
+            return dict(zip(pairs, prices))
+
         async def last_prices_of_new_books():
             source = self.connector.order_book_tracker.data_source
             books = await asyncio.gather(*(source.get_new_order_book(trading_pair) for trading_pair in pairs))
             return {trading_pair: book.last_trade_price for trading_pair, book in zip(pairs, books)}
 
-        for read in (last_prices, last_prices_of_new_books):
+        for read in (last_prices, last_prices_one_by_one, last_prices_of_new_books):
             with self.subTest(read=read.__name__):
                 self.connector = self.new_connector(pairs)
                 asked = self.number_of_requests(SNAPSHOTS)
@@ -123,14 +129,114 @@ class TestAskingForPrices(WebullConnectorTestCase):
 
     async def test_who_gives_up_does_not_take_the_price_of_another_one_away(self):
         await self.connector._update_trading_rules()
-        first, second = (
-            asyncio.ensure_future(self.connector._get_last_traded_price(trading_pair))
-            for trading_pair in (self.PAIR, self.OTHER_PAIR))
-        await asyncio.sleep(0)  # from now on both wait for the same request
-        first.cancel()
-        self.assertEqual(5.25, await second)
-        self.assertTrue(first.cancelled())
-        self.assertEqual([["BTCUSD", "ETHUSD"]], self.symbols_asked_for())
+        for is_sent in (False, True):
+            with self.subTest(is_sent=is_sent):
+                self.connector._last_quotes.clear()
+                asked = self.number_of_requests(SNAPSHOTS)
+                first, second = (
+                    asyncio.ensure_future(self.connector._get_last_traded_price(trading_pair))
+                    for trading_pair in (self.PAIR, self.OTHER_PAIR))
+                await asyncio.sleep(0)  # from now on both wait for the same request
+                if is_sent:  # by the first one, who gets no answer
+                    self.stand_in.lose_next_answer(SNAPSHOTS)
+                    await self.until(lambda: self.number_of_requests(SNAPSHOTS) == asked + 1)
+                first.cancel()
+                self.assertEqual(5.25, await second)
+                self.assertTrue(first.cancelled())
+                self.assertEqual([["BTCUSD", "ETHUSD"]] * (1 + is_sent), self.symbols_asked_for()[asked:])
+
+    def ask_for_each(self, pairs: list) -> asyncio.Future:
+        """Many who ask for one price each at the same time. Its result has the price or the error of each one."""
+        async def ask() -> list:
+            return await asyncio.gather(
+                *(self.connector._get_last_traded_price(trading_pair) for trading_pair in pairs), return_exceptions=True)
+
+        return asyncio.ensure_future(ask())
+
+    async def test_a_request_that_nobody_waits_for_any_more_is_never_sent(self):
+        """Three requests are needed. All give up while the first one is under way."""
+        pairs = self.list_coins(45)
+        self.connector = self.new_connector(pairs)
+        await self.connector._update_trading_rules()
+        with patch.object(polled_constants, "QUOTE_REQUEST_TIMEOUT", 1.0):
+            self.stand_in.lose_next_answer(SNAPSHOTS)
+            lookup = self.ask_for_each(pairs)
+            await self.until(lambda: self.number_of_requests(SNAPSHOTS) == 1)
+            lookup.cancel()
+            await asyncio.gather(lookup, return_exceptions=True)
+            self.assertTrue(lookup.cancelled())
+            await self.connector.stop_network()
+            await asyncio.sleep(1.5)  # long enough for the timeout of the first request and for the next one
+        self.assertEqual(1, self.number_of_requests(SNAPSHOTS))
+        # Nothing of it stands in the way of the next one who asks.
+        await self.connector._update_quotes(pairs[:1])
+        self.assertEqual(2, self.number_of_requests(SNAPSHOTS))
+        self.assertIsNotNone(self.connector._last_good_quote(pairs[0]))
+
+    async def test_after_a_stop_of_the_network_no_request_that_had_to_wait_is_sent(self):
+        """Those who asked for these prices still wait. Each gets an error at once, also for the request under way."""
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", 60)  # no poll in between
+        self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 60.0)  # so nothing here ends by it
+        pairs = self.list_coins(45)
+
+        async def all_at_once() -> list:
+            return await asyncio.gather(self.connector.get_last_traded_prices(pairs), return_exceptions=True)
+
+        async def one_by_one() -> list:
+            return await self.ask_for_each(pairs)
+
+        for ask, number_of_answers in ((all_at_once, 1), (one_by_one, 45)):
+            with self.subTest(ask=ask.__name__):
+                self.connector = self.new_connector(pairs[:1])
+                await self.connector.start_network()
+                await self.until(lambda: self.connector.order_book_tracker.ready and self.connector.trading_rules)
+                self.connector._last_quotes.clear()
+                asked = self.number_of_requests(SNAPSHOTS)
+                self.stand_in.lose_next_answer(SNAPSHOTS)
+                lookup = asyncio.ensure_future(ask())
+                await self.until(lambda: self.number_of_requests(SNAPSHOTS) == asked + 1)
+                await self.connector.stop_network()
+                results = await asyncio.wait_for(lookup, timeout=20)
+                self.assertEqual([ConnectionError] * number_of_answers, [type(result) for result in results])
+                self.assertEqual(asked + 1, self.number_of_requests(SNAPSHOTS))
+
+    async def test_a_request_that_waits_for_the_budget_is_not_sent_after_a_stop_of_the_network(self):
+        """The first of two requests has used the budget up. So the second one has its turn, and still has to wait."""
+        interval = 1.5
+        self.patch(CONSTANTS, "RATE_LIMITS", [
+            RateLimit(limit_id=SNAPSHOTS, limit=1, time_interval=interval) if budget.limit_id == SNAPSHOTS else budget
+            for budget in CONSTANTS.RATE_LIMITS])
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", 60)  # no poll in between
+        pairs = self.list_coins(21)
+        self.connector = self.new_connector(pairs[:1])
+        await self.connector.start_network()
+        await self.until(lambda: self.connector.order_book_tracker.ready and self.connector.trading_rules)
+        self.assertEqual(0, self.number_of_requests(SNAPSHOTS))
+        lookup = asyncio.ensure_future(self.connector.get_last_traded_prices(pairs))
+        await self.until(lambda: len(self.connector._last_quotes) == 20)
+        await self.connector.stop_network()
+        with self.assertRaises(ConnectionError):
+            await lookup
+        await asyncio.sleep(interval * 1.2)
+        self.assertEqual(1, self.number_of_requests(SNAPSHOTS))
+
+    async def test_the_first_start_of_the_network_does_not_end_a_request_from_before(self):
+        """It begins with a stop too, but there was nothing to stop."""
+        await self.connector._update_trading_rules()
+        read, may_answer = self.dialect._read, threading.Event()
+        self.addCleanup(may_answer.set)
+
+        def read_late(stand_in, path, sent):
+            if path == SNAPSHOTS:
+                may_answer.wait(20)
+            return read(stand_in, path, sent)
+
+        self.patch(self.dialect, "_read", read_late)
+        lookup = asyncio.ensure_future(self.connector._get_last_traded_price(self.PAIR))
+        await self.until(lambda: self.number_of_requests(SNAPSHOTS) == 1)
+        await self.connector.start_network()
+        may_answer.set()
+        self.assertEqual(70.25, await lookup)
 
     async def test_an_error_of_a_shared_request_reaches_all_who_wait_for_it_and_not_the_next_ones(self):
         async def ask_for_both() -> list:
@@ -316,6 +422,40 @@ class TestOldPrices(WebullConnectorTestCase):
                     self.assertFalse(self.connector._last_good_quote(self.PAIR).is_old)
                     self.assertEqual(80.5, await read())
                 self.assertEqual(asked + 1, self.number_of_requests(SNAPSHOTS))
+
+    async def test_a_price_that_gets_too_old_while_others_are_asked_for_is_not_given(self):
+        """45 pairs need three requests. After the last answer the prices of the first one are too old."""
+        pairs = self.list_coins(45)
+        for last, trading_pair in enumerate(pairs, start=1):
+            self.stand_in.set_quote(trading_pair, last, last + 1, last=last)
+        self.connector = self.new_connector(pairs)
+        await self.connector._update_trading_rules()
+        self.patch(polled_constants, "PRICE_MAX_AGE", 2.0)
+        read = self.dialect._read
+
+        def read_slowly(*args):
+            time.sleep(0.8)
+            return read(*args)
+
+        with patch.object(self.dialect, "_read", read_slowly):
+            with self.assertRaises(PolledAnswerIncompleteError):
+                await self.connector.get_last_traded_prices(pairs)
+            self.assertEqual(3, self.number_of_requests(SNAPSHOTS))
+            # They all had an answer. As many as one request can have are no problem.
+            self.assertEqual(45, len(self.connector._last_quotes))
+            self.assertEqual({pairs[0]: 1, pairs[19]: 20}, await self.connector.get_last_traded_prices([pairs[0], pairs[19]]))
+
+    async def test_who_asks_for_a_missing_price_gets_new_ones_for_the_others_too(self):
+        """The ones that are still good could be too old when the answer is there."""
+        await self.connector._update_quotes([self.PAIR])
+        self.stand_in.set_quote(self.PAIR, 80, 81, last="80.5")
+        self.assertEqual({self.PAIR: 70.25}, await self.connector.get_last_traded_prices([self.PAIR]))
+        self.assertEqual(
+            {self.PAIR: 80.5, self.OTHER_PAIR: 5.25},
+            await self.connector.get_last_traded_prices([self.PAIR, self.OTHER_PAIR]))
+        self.assertEqual(
+            ["BTCUSD", "BTCUSD,ETHUSD"],
+            [request.parameters["symbols"] for request in self.stand_in.requests_for(SNAPSHOTS)])
 
     async def test_a_new_answer_with_an_old_quote_time_too_gives_no_price_after_one_request(self):
         self.stand_in.set_quote(self.PAIR, 70, 71, last="70.25", age_seconds=50)

@@ -76,6 +76,15 @@ class WebullTradingRule(TradingRule):
         self.max_order_value = max_order_value
 
 
+class _QuoteRequest:
+    """One request for prices, and what became of it, for all who wait for it: see WebullExchange._share_a_request."""
+
+    def __init__(self):
+        self.pairs: Dict[str, None] = {}
+        self.is_over = False
+        self.error: Optional[Exception] = None
+
+
 class WebullExchange(PolledExchangeBase):
     """
     Crypto on the spot market of Webull. This phase reads the account, the trading rules, the balances and the prices. It
@@ -117,9 +126,9 @@ class WebullExchange(PolledExchangeBase):
         self._pairs_to_read_again: Set[str] = set()  # the ones without a good answer since the prices were refused
         # The coin and the amount of each sell that the balances do not show: see _hold_open_sells.
         self._held_sells: Dict[str, Tuple[str, Decimal]] = {}
-        # The request for prices that still waits for its turn, with its pairs. Whoever needs prices can join it.
-        self._next_request: Tuple[Dict[str, None], Optional[asyncio.Task]] = {}, None
+        self._next_request = _QuoteRequest()  # the one that still waits for its turn. Whoever needs prices can join it
         self._turn_to_ask_for_prices = asyncio.Lock()
+        self._asking_for_prices: Optional[asyncio.Task] = None  # the request whose turn it is, or was last
         self._logged_problem = ""  # of the network check
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -196,10 +205,18 @@ class WebullExchange(PolledExchangeBase):
         self._is_account_confirmed = is_just_checked
 
     async def stop_network(self):
-        """The next start has to read the account and the balances again: the ones from before can be wrong by then."""
+        """
+        The next start has to read the account and the balances again: the ones from before can be wrong by then.
+
+        The request for prices whose turn it is ends too, also if somebody still waits for it. Maybe it has not been sent yet,
+        because it waits for the budget. Each start begins with a stop, and the first one of these ends nothing.
+        """
+        stops = self.order_book_tracker.stops
         await super().stop_network()
         self._is_account_confirmed, self._account_checked_at = False, None
         self._has_read_balances = False
+        if self._asking_for_prices is not None and self.order_book_tracker.stops != stops:
+            self._asking_for_prices.cancel()
 
     # === Requests ===
 
@@ -432,10 +449,15 @@ class WebullExchange(PolledExchangeBase):
             self._held_sells.setdefault(order_id, sell)
 
     def _open_sells(self) -> Dict[str, Tuple[str, Decimal]]:
-        """The coin and what is left of each sell that this connector tracks, also of one that it thinks is lost."""
-        return {
+        """
+        The coin and what is left of each sell that this connector tracks, also of one that it thinks is lost. Only a number
+        above zero counts: the base class tracks an order before it looks at its amount, and a negative one, or a sell with more
+        fills than it has, would add to what is available.
+        """
+        sells = {
             order_id: (order.base_asset, order.amount - order.executed_amount_base)
             for order_id, order in self._order_tracker.all_updatable_orders.items() if order.trade_type is TradeType.SELL}
+        return {order_id: (token, left) for order_id, (token, left) in sells.items() if left.is_finite() and left > 0}
 
     def _sellable(self, token: str, quantity: Decimal, held_sells: Dict[str, Tuple[str, Decimal]]) -> Decimal:
         """
@@ -457,71 +479,79 @@ class WebullExchange(PolledExchangeBase):
     async def _update_quotes(self, trading_pairs: List[str]):
         """
         One request for each 20 pairs, and each has its own timeout and its own age. An error takes the prices of its own
-        request away and no others. But refused credentials are the same for all, so nothing more is asked then.
+        request away and no others. But refused credentials are the same for all, so nothing more is asked then, and all of
+        these pairs have to be read again: see _request_quotes.
         """
         if self._awaits_trading_rules:
             # Their answer brings the symbols too. Asking for these here would list all instruments twice at each start, and
             # the budget for that is small.
             return
-        size, problem = CONSTANTS.WEBULL_MAX_SYMBOLS_PER_SNAPSHOT, None
+        size, problem, stops = CONSTANTS.WEBULL_MAX_SYMBOLS_PER_SNAPSHOT, None, self.order_book_tracker.stops
         for start in range(0, len(trading_pairs), size):
             try:
-                await self._share_a_request(trading_pairs[start:start + size])
+                await self._share_a_request(trading_pairs[start:start + size], stops)
             except PolledAuthError:
+                self._pairs_to_read_again.update(trading_pairs)
                 raise
             except Exception as error:
                 problem = problem or error
         if problem is not None:
             raise problem
 
-    async def _share_a_request(self, trading_pairs: List[str]):
+    async def _share_a_request(self, trading_pairs: List[str], stops: int):
         """
         Joins the request that still waits for its turn if it has room for these pairs, or makes a new one. So many who ask
-        for one pair each at the same time need one request for each 20 of them. The request goes on if one of those who wait
-        for it gives up, also at a stop of the network. It ends by itself, at the latest with its timeout.
-        """
-        pairs, request = self._next_request
-        if (request is None or request.done()
-                or len({*pairs, *trading_pairs}) > CONSTANTS.WEBULL_MAX_SYMBOLS_PER_SNAPSHOT):
-            pairs = {}
-            request = asyncio.ensure_future(self._ask_when_it_is_the_turn(pairs))
-            request.add_done_callback(lambda ended: ended.cancelled() or ended.exception())  # maybe nobody waits any more
-            self._next_request = pairs, request
-        pairs.update(dict.fromkeys(trading_pairs))
-        await asyncio.shield(request)
+        for one pair each at the same time need one request for each 20 of them.
 
-    async def _ask_when_it_is_the_turn(self, pairs: Dict[str, None]):
-        """
+        The first one who waits for it sends it. If that one gives up, the request ends and the next one sends it again. If all
+        of them do, or if the network has stopped since they asked, it is not sent any more: see stop_network.
+
         The budget gives one request every 2 seconds, and the timeout of the base class counts from its start on. With one
         after the other none of them ever waits for the budget longer than that, however many there are.
+
+        :param stops: how often the network had stopped when somebody asked for these pairs
         """
+        request = self._next_request
+        if len({*request.pairs, *trading_pairs}) > CONSTANTS.WEBULL_MAX_SYMBOLS_PER_SNAPSHOT:
+            request = self._next_request = _QuoteRequest()
+        request.pairs.update(dict.fromkeys(trading_pairs))
+        await asyncio.sleep(0)  # all who ask at this same moment can still join
         async with self._turn_to_ask_for_prices:
-            if self._next_request[0] is pairs:
-                self._next_request = {}, None  # nobody can join it any more
-            await super()._update_quotes(list(pairs))
+            if not request.is_over:
+                if self.order_book_tracker.stops != stops:
+                    raise ConnectionError("The network of the connector has stopped.")
+                if self._next_request is request:
+                    self._next_request = _QuoteRequest()  # nobody can join this one any more
+                asking = self._asking_for_prices = asyncio.ensure_future(super()._update_quotes(list(request.pairs)))
+                try:
+                    await asyncio.wait({asking})
+                finally:
+                    asking.cancel()  # changes nothing if it is over. If it is not, the one who waits here gives up
+                if asking.cancelled():
+                    request.error = ConnectionError("The network of the connector has stopped.")
+                else:
+                    request.error = asking.exception()
+                request.is_over = True
+        if request.error is not None:
+            raise request.error
 
     async def _request_quotes(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
         """
         For 20 pairs at most: see _update_quotes.
 
-        A refusal of the credentials ends when each pair of the connector has had a good answer since, in one request or in
-        more. Another pair that was refused does not keep it alive, because maybe nobody ever asks for that one again. Only a
-        connector without pairs of its own waits for the refused ones.
+        A refusal of the credentials ends when each pair that somebody asked for then has had a good answer since, in one
+        request or in more. The polls ask for all of them: see WebullAPIOrderBookDataSource. One that Webull no longer lists
+        does not count, because no request can name it.
         """
         symbols = (await self.trading_pair_symbol_map()).inverse
         pairs = {symbols[trading_pair]: trading_pair for trading_pair in trading_pairs if trading_pair in symbols}
         if not pairs:
             return {}
         names, books = list(pairs), {}
-        own_pairs = {trading_pair for trading_pair in self._trading_pairs if trading_pair in symbols}
-        try:
-            rows = _rows(await self._signed_get(
-                CONSTANTS.SNAPSHOTS_PATH_URL, symbols=",".join(names), category=CONSTANTS.WEBULL_CATEGORY))
-        except PolledAuthError:
-            self._pairs_to_read_again |= own_pairs.union(pairs.values())
-            raise
-        self._pairs_to_read_again -= set(pairs.values())
-        if not (self._pairs_to_read_again & own_pairs if own_pairs else self._pairs_to_read_again):
+        rows = _rows(await self._signed_get(
+            CONSTANTS.SNAPSHOTS_PATH_URL, symbols=",".join(names), category=CONSTANTS.WEBULL_CATEGORY))
+        self._pairs_to_read_again.difference_update(pairs.values())
+        if not any(trading_pair in symbols for trading_pair in self._pairs_to_read_again):
             self._pairs_to_read_again.clear()
             self._refused_paths.discard(CONSTANTS.SNAPSHOTS_PATH_URL)
         for row in rows:
@@ -530,14 +560,26 @@ class WebullExchange(PolledExchangeBase):
                 books[pairs[row["symbol"]]] = book
         return books
 
+    async def get_last_traded_prices(self, trading_pairs: List[str]) -> Dict[str, float]:
+        """
+        If one of them has no good price now, all are asked for: another one could get too old in the meantime. They are looked
+        at together after the last answer, and not each one after its own. So if there are so many that the first ones are too
+        old by then, this is an error like each price that is missing.
+        """
+        if any(self._orderbook_ds.quote_to_show(trading_pair) is None for trading_pair in trading_pairs):
+            await self._update_quotes(trading_pairs)
+            self._orderbook_ds.update_books()  # no book must go on showing a quote that was too old
+        return {trading_pair: self._last_price(trading_pair) for trading_pair in trading_pairs}
+
     async def _get_last_traded_price(self, trading_pair: str) -> float:
+        """The base class would wait with a new request until the quote is too old by its own age."""
+        return (await self.get_last_traded_prices([trading_pair]))[trading_pair]
+
+    def _last_price(self, trading_pair: str) -> float:
         """
         The field price and nothing else: the middle of bid and ask is no trade. Not a number if a good quote comes without
-        it. The base class would also wait with a new request until the quote is too old by its own age.
+        it.
         """
-        if self._orderbook_ds.quote_to_show(trading_pair) is None:
-            await self._update_quotes([trading_pair])
-            self._orderbook_ds.update_books()  # the book must not go on showing the quote that was too old
         quote = self._orderbook_ds.quote_to_show(trading_pair)
         if quote is None:
             raise PolledAnswerIncompleteError(f"There is no good price for {trading_pair}.")
