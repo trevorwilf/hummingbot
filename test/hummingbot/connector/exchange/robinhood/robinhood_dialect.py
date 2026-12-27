@@ -1,0 +1,403 @@
+"""How Robinhood talks, for the stand-in exchange, and a test case with both.
+
+From the documentation (docs/robinhood/openapi.json.txt and docs/robinhood/api_docs_page.txt): the paths with their parameters,
+the fields of the answers and whether they are numbers or texts, the words for the states, the form of an error, what is signed,
+and that a timestamp is good for 30 seconds.
+
+Made up, because the documentation does not say it:
+- the order of the list of orders (the newest first), the size of a page, and that a cursor is a position
+- the answer to a client order id that is taken, to a cancel of an order that has ended, and to a wrong account number
+- that a timestamp may be ahead by 30 seconds too
+- that an order is cancelled at once, and that the word for a pair that can be traded is "tradable"
+
+Not shown, because the stand-in does not have it:
+- how old a price is: the documented answer has no time either, so the age that a test sets has no effect here
+- each single fill: "executions" has one row for all of them, with their average price
+
+An order is refused if an amount or a price is no plain text. The definition calls them numbers, the sample program sends texts.
+"""
+
+import base64
+import json
+import math
+import re
+import secrets
+import time
+import uuid
+from datetime import datetime, timezone
+from decimal import Decimal
+from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import (
+    PolledStandIn,
+    StandInOrder,
+    StandInRequest,
+)
+from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
+from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlencode
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_web_utils as web_utils
+from hummingbot.connector.exchange.robinhood.robinhood_auth import RobinhoodAuth
+from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod
+from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
+
+Query = Dict[str, List[str]]
+
+
+class _Invalid(Exception):
+    """A request that gets HTTP 400."""
+
+    def __init__(self, attr: str, detail: str):
+        super().__init__(detail)
+        self.answer = {"type": "validation_error", "errors": [{"detail": detail, "attr": attr}]}
+
+
+class RobinhoodDialect:
+    """It uses nothing of the connector: the paths and words below are written down a second time."""
+
+    ACCOUNTS_PATH = "/api/v2/crypto/trading/accounts/"
+    TRADING_PAIRS_PATH = "/api/v2/crypto/trading/trading_pairs/"
+    HOLDINGS_PATH = "/api/v2/crypto/trading/holdings/"
+    QUOTES_PATH = "/api/v2/crypto/marketdata/best_bid_ask/"
+    ORDERS_PATH = "/api/v2/crypto/trading/orders/"
+    CANCEL_PATH = "/api/v2/crypto/trading/orders/{id}/cancel/"
+
+    # For each request the parameters that it needs, and those that it may have.
+    QUERIES = {
+        ("GET", ACCOUNTS_PATH): ((), ("cursor", "limit")),
+        ("GET", TRADING_PAIRS_PATH): ((), ("symbol", "cursor", "limit")),
+        ("GET", HOLDINGS_PATH): (("account_number",), ("asset_code", "cursor", "limit")),
+        ("GET", QUOTES_PATH): (("symbol",), ()),
+        ("GET", ORDERS_PATH): (("account_number",), (
+            "cursor", "created_at_start", "created_at_end", "updated_at_start", "updated_at_end", "symbol", "side", "type",
+            "state")),
+        ("POST", ORDERS_PATH): (("account_number",), ()),
+        ("POST", CANCEL_PATH): ((), ()),
+    }
+
+    PENDING, OPEN, PARTIALLY_FILLED = "pending", "open", "partially_filled"
+    FILLED, CANCELED, FAILED = "filled", "canceled", "failed"
+    STATES = (PENDING, OPEN, PARTIALLY_FILLED, FILLED, CANCELED, FAILED)
+
+    BAD_SIGNATURE = (401, "client_error")
+    WRONG_ACCOUNT = (403, "client_error")
+    NO_SUCH_PATH = (404, "client_error")
+    SECRET_HEADERS = ("x-api-key", "x-signature")
+
+    VALID_SECONDS = 30
+    PAGE_SIZE = 2
+    ASSET_INCREMENT = Decimal("0.00001")
+    QUOTE_INCREMENT = Decimal("0.01")
+    FEE_RATIO = Decimal("0.0095")
+
+    def __init__(self):
+        seed = f"FAKE-ROBINHOOD-SEED-{secrets.token_hex(6)}".encode("ascii")  # 32 bytes
+        self.key = f"rh-api-FAKE-{secrets.token_hex(8)}"
+        self.private_key = base64.b64encode(seed).decode("ascii")
+        self.public_key = Ed25519PrivateKey.from_private_bytes(seed).public_key()
+        self.account = f"FAKE-ACCOUNT-{secrets.token_hex(4)}"
+        self.pairs = ["BTC-USD", "ETH-USD", "DOGE-USD"]
+
+    # -- What the stand-in uses ---------------------------------------------------
+
+    def is_signed(self, request: StandInRequest) -> bool:
+        """Checks the bytes that came with the public key."""
+        sent_at = request.headers.get("x-timestamp", "")
+        if request.headers.get("x-api-key") != self.key or not re.fullmatch("[0-9]+", sent_at):
+            return False
+        if abs(time.time() - int(sent_at)) > self.VALID_SECONDS:
+            return False
+        signed = b"".join((
+            self.key.encode("utf-8"), sent_at.encode("utf-8"), request.target.encode("utf-8"),
+            request.method.encode("utf-8"), request.body))
+        try:
+            self.public_key.verify(base64.b64decode(request.headers.get("x-signature", ""), validate=True), signed)
+        except (InvalidSignature, ValueError):
+            return False
+        return True
+
+    def refusal(self, status: int, code: str) -> Tuple[int, Dict[str, Any]]:
+        """The code is the documented type of the error."""
+        attr = "non_field_errors" if code == "validation_error" else None
+        return status, {
+            "type": code, "errors": [{"detail": f"key {self.key} of account {self.account} is refused", "attr": attr}]}
+
+    @staticmethod
+    def truncated(answer: Dict[str, Any]) -> Dict[str, Any]:
+        """Robinhood gives no total. So nothing in this answer tells that rows are missing."""
+        return {**answer, "next": None, "results": []}
+
+    def secrets(self) -> List[str]:
+        return [self.key, self.private_key, base64.b64decode(self.private_key).decode("ascii"), self.account]
+
+    def answer(self, stand_in: PolledStandIn, request: StandInRequest) -> Tuple[int, Any]:
+        pattern = re.escape(self.CANCEL_PATH).replace(re.escape("{id}"), "([^/]+)")
+        cancel = re.fullmatch(pattern, request.path)
+        route = (request.method, self.CANCEL_PATH if cancel else request.path)
+        if route not in self.QUERIES:
+            return self.refusal(*self.NO_SUCH_PATH)
+        query = parse_qs(request.query, keep_blank_values=True)
+        try:
+            self._check(route, request, query)
+            if query.get("account_number", [self.account]) != [self.account]:
+                return self.refusal(*self.WRONG_ACCOUNT)
+            if cancel:
+                return self._cancel(stand_in, cancel[1])
+            if route == ("POST", self.ORDERS_PATH):
+                return self._place(stand_in, request.body)
+            if route == ("GET", self.QUOTES_PATH):
+                return self._quotes(stand_in, query["symbol"])
+            rows = {
+                self.ACCOUNTS_PATH: self._account_rows, self.TRADING_PAIRS_PATH: self._pair_rows,
+                self.HOLDINGS_PATH: self._holding_rows, self.ORDERS_PATH: self._order_rows,
+            }[request.path](stand_in, query)
+            return self._page(stand_in, request.path, query, rows)
+        except _Invalid as error:
+            return 400, error.answer
+
+    # -- Requests -----------------------------------------------------------------
+
+    def _check(self, route: Tuple[str, str], request: StandInRequest, query: Query):
+        """What the documentation does not name is refused, so that a test sees it."""
+        required, optional = self.QUERIES[route]
+        for name in required:
+            if name not in query:
+                raise _Invalid(name, "This field is required.")
+        for name in query:
+            if name not in (*required, *optional):
+                raise _Invalid(name, "The documentation does not name this parameter.")
+        if request.body and route != ("POST", self.ORDERS_PATH):
+            raise _Invalid("non_field_errors", "The documentation names no body for this request.")
+
+    def _place(self, stand_in: PolledStandIn, body: bytes) -> Tuple[int, Any]:
+        try:
+            order = json.loads(body)
+        except ValueError:
+            raise _Invalid("non_field_errors", "The body is no JSON text.") from None
+        if order.get("type") != "limit":
+            raise _Invalid("type", "The stand-in takes limit orders only.")
+        self._check_fields(order, {"symbol", "client_order_id", "side", "type", "limit_order_config"}, set())
+        try:
+            uuid.UUID(order["client_order_id"])
+        except ValueError:
+            raise _Invalid("client_order_id", "Must be a valid UUID.") from None
+        if order["symbol"] not in self.pairs:
+            raise _Invalid("symbol", "This pair cannot be traded.")
+        if order["side"] not in ("buy", "sell"):
+            raise _Invalid("side", "Not a side.")
+        config = order["limit_order_config"]
+        self._check_fields(config, {"asset_quantity", "limit_price"}, {"time_in_force"})
+        if config.get("time_in_force", "gtc") not in ("gtc", "gfd", "gfw", "gfm"):
+            raise _Invalid("time_in_force", "Not a time in force.")
+        for name, step in (("asset_quantity", self.ASSET_INCREMENT), ("limit_price", self.QUOTE_INCREMENT)):
+            value = config[name]
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(\.[0-9]+)?", value):
+                raise _Invalid(name, "Not a plain number as text.")
+            if Decimal(value) == 0 or Decimal(value) % step != 0:
+                raise _Invalid(name, "Zero, or not a multiple of the increment.")
+        placed = stand_in.place_order(
+            order["client_order_id"], order["symbol"], order["side"], order["type"], config["limit_price"],
+            config["asset_quantity"])
+        if placed is None:
+            raise _Invalid("client_order_id", "This id is taken.")
+        placed.exchange_order_id = str(uuid.uuid4())  # the documented form, the stand-in makes another one
+        return 201, self._order_row(placed)
+
+    @staticmethod
+    def _check_fields(part: Dict[str, Any], required: set, optional: set):
+        wrong = sorted((required - set(part)) | (set(part) - required - optional))
+        if wrong:
+            raise _Invalid(wrong[0], "This field is missing, or the documentation does not name it.")
+
+    def _cancel(self, stand_in: PolledStandIn, order_id: str) -> Tuple[int, Any]:
+        order = stand_in.find_order(order_id)
+        if order is None or order.exchange_order_id != order_id or order.is_ended:
+            raise _Invalid("id", "There is no open order with this id.")
+        stand_in.end_order(order.client_order_id, self.CANCELED)
+        return 200, self._order_row(order)
+
+    def _quotes(self, stand_in: PolledStandIn, symbols: List[str]) -> Tuple[int, Any]:
+        if not set(symbols) <= set(self.pairs):
+            raise _Invalid("symbol", "This pair cannot be traded.")
+        quotes = [(symbol, stand_in.quotes[symbol]) for symbol in symbols if symbol in stand_in.quotes]
+        return 200, {"results": [
+            {"symbol": symbol, "bid": float(quote.bid), "ask": float(quote.ask)} for symbol, quote in quotes]}
+
+    def _page(self, stand_in: PolledStandIn, path: str, query: Query, rows: List[Any]) -> Tuple[int, Any]:
+        start = self._number(query, "cursor", 0)
+        size = min(self._number(query, "limit", self.PAGE_SIZE), self.PAGE_SIZE)
+        end = start + size
+
+        def address(position: int) -> str:
+            parameters = urlencode({**query, "cursor": [str(position)]}, doseq=True)
+            return f"{stand_in.base_url}{path}?{parameters}"
+
+        return 200, {
+            "next": address(end) if end < len(rows) else None,
+            "previous": address(max(0, start - size)) if start else None,
+            "results": rows[start:end],
+        }
+
+    # -- Rows of a list -----------------------------------------------------------
+
+    def _account_rows(self, stand_in: PolledStandIn, _: Query) -> List[Dict[str, Any]]:
+        _, buying_power = stand_in.balances.get("USD", (Decimal(0), Decimal(0)))
+        return [{
+            "account_number": self.account, "status": "active", "buying_power": f"{buying_power:f}",
+            "buying_power_currency": "USD", "account_type": "individual", "is_api_tradable": True,
+            "fee_tier_status": {
+                "fee_ratio": float(self.FEE_RATIO), "thirty_day_volume": 0.0, "next_fee_tier_ratio": 0.0075,
+                "next_fee_tier_threshold": 10000.0},
+            "is_subject_to_tax_withholding": False, "tax_withholding_status": "none",
+        }]
+
+    def _pair_rows(self, _: PolledStandIn, query: Query) -> List[Dict[str, Any]]:
+        return [{
+            "symbol": pair, "asset_code": pair.split("-")[0], "quote_code": pair.split("-")[1],
+            "asset_increment": f"{self.ASSET_INCREMENT:f}", "quote_increment": f"{self.QUOTE_INCREMENT:f}",
+            "max_order_size": "1000", "min_order_amount": "1", "status": "tradable", "is_api_tradable": True,
+        } for pair in self.pairs if pair in query.get("symbol", self.pairs)]
+
+    def _holding_rows(self, stand_in: PolledStandIn, query: Query) -> List[Dict[str, Any]]:
+        return [{
+            "account_number": self.account, "asset_code": token, "total_quantity": f"{total:f}",
+            "quantity_available_for_trading": f"{available:f}",
+        } for token, (total, available) in stand_in.balances.items()
+            if token != "USD" and token in query.get("asset_code", [token])]
+
+    def _order_rows(self, stand_in: PolledStandIn, query: Query) -> List[Dict[str, Any]]:
+        created_from, created_to = self._moment(query, "created_at_start"), self._moment(query, "created_at_end")
+        updated_from, updated_to = self._moment(query, "updated_at_start"), self._moment(query, "updated_at_end")
+        rows = []
+        for order in reversed(stand_in.shown_orders()):
+            fields = {"symbol": order.pair, "side": order.side, "type": order.order_type, "state": order.state}
+            if any(query.get(name, [value]) != [value] for name, value in fields.items()):
+                continue
+            if created_from is not None and order.created_at < created_from:
+                continue
+            if created_to is not None and order.created_at > created_to:
+                continue
+            if updated_from is not None and order.updated_at < updated_from:
+                continue
+            if updated_to is not None and order.updated_at > updated_to:
+                continue
+            rows.append(self._order_row(order))
+        return rows
+
+    def _order_row(self, order: StandInOrder) -> Dict[str, Any]:
+        average = order.filled_quote / order.filled_base if order.filled_base else None
+        remaining = Decimal(0) if order.is_ended else order.amount - order.filled_base
+        row = {
+            "id": order.exchange_order_id, "account_number": self.account, "symbol": order.pair,
+            "client_order_id": order.client_order_id, "side": order.side,
+            "executions": [] if average is None else [{
+                "effective_price": f"{average:f}", "quantity": f"{order.filled_base:f}",
+                "timestamp": self._time_text(order.updated_at)}],
+            "type": order.order_type, "state": order.state,
+            "average_price": None if average is None else float(average),
+            "filled_asset_quantity": float(order.filled_base),
+            "created_at": self._time_text(order.created_at), "updated_at": self._time_text(order.updated_at),
+            "limit_order_config": {"asset_quantity": float(order.amount), "limit_price": float(order.price)},
+            "estimated_fee_remaining": float(remaining * order.price * self.FEE_RATIO),
+        }
+        if average is None:
+            row["fee_charged"] = 0.0
+        elif order.fee is not None:  # otherwise it is not known, and the field is missing
+            row["fee_charged"] = float(order.fee)
+        return row
+
+    # -- Values -------------------------------------------------------------------
+
+    @staticmethod
+    def _number(query: Query, name: str, default: int) -> int:
+        text = query.get(name, [str(default)])[-1]
+        if not re.fullmatch("[0-9]+", text) or (name == "limit" and int(text) == 0):
+            raise _Invalid(name, "Not a number.")
+        return int(text)
+
+    @staticmethod
+    def _moment(query: Query, name: str) -> Optional[float]:
+        if name not in query:
+            return None
+        try:
+            moment = datetime.fromisoformat(query[name][-1])
+        except ValueError:
+            raise _Invalid(name, "Not a time as in ISO 8601.") from None
+        if moment.tzinfo is None:
+            raise _Invalid(name, "A time without its zone.")
+        return moment.timestamp()
+
+    @staticmethod
+    def _time_text(moment: float) -> str:
+        return datetime.fromtimestamp(moment, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class RobinhoodTestCase(IsolatedAsyncioWrapperTestCase):
+    """A stand-in that talks as Robinhood, and the way of a request through the signer and the web layer of the connector."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.dialect = RobinhoodDialect()
+        self.stand_in = PolledStandIn(self.dialect)
+        self.stand_in.start()
+        self.addCleanup(self.stand_in.stop)
+        self.patch(CONSTANTS, "REST_URL", self.stand_in.base_url)
+        # Another test can have left its session behind, which belongs to an event loop that no longer runs.
+        self.patch(ConnectionsFactory, "_instance", None)
+        self.throttler = AsyncThrottler(CONSTANTS.RATE_LIMITS)
+        self.auth = RobinhoodAuth(self.dialect.key, self.dialect.private_key)
+        self.factory = web_utils.build_api_factory(self.throttler, self.auth)
+        self.addAsyncCleanup(self.factory.close)
+
+    def patch(self, target, attribute: str, *args, **kwargs):
+        patcher = patch.object(target, attribute, *args, **kwargs)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    async def ask(self, path: str, data=None, method: RESTMethod = RESTMethod.GET,
+                  factory: Optional[WebAssistantsFactory] = None, **kwargs) -> Any:
+        """The answer to a signed request. The query stands in the path."""
+        assistant = await (factory or self.factory).get_rest_assistant()
+        return await assistant.execute_request(
+            url=web_utils.private_rest_url(path), throttler_limit_id=CONSTANTS.ACCOUNT_POOL, method=method, data=data,
+            is_auth_required=True, **kwargs)
+
+    async def say(self, path: str, data=None, method: RESTMethod = RESTMethod.GET) -> Tuple[int, Any]:
+        """HTTP status and answer as they came, errors too: what the web layer of the connector does to them is left out."""
+        factory = WebAssistantsFactory(throttler=self.throttler, auth=self.auth)
+        assistant = await factory.get_rest_assistant()
+        response = await assistant.execute_request_and_get_response(
+            url=web_utils.private_rest_url(path), throttler_limit_id=CONSTANTS.ACCOUNT_POOL, method=method, data=data,
+            is_auth_required=True, return_err=True)
+        return response.status, await response.json()
+
+    def orders_path(self, **parameters) -> str:
+        return f"{RobinhoodDialect.ORDERS_PATH}?{urlencode({'account_number': self.dialect.account, **parameters})}"
+
+    @staticmethod
+    def order(**changes) -> Dict[str, Any]:
+        return {
+            "symbol": "BTC-USD", "client_order_id": str(uuid.uuid4()), "side": "buy", "type": "limit",
+            "limit_order_config": {"asset_quantity": "0.5", "limit_price": "100.25", "time_in_force": "gtc"}, **changes}
+
+    async def place(self, **changes) -> Dict[str, Any]:
+        status, answer = await self.say(self.orders_path(), data=self.order(**changes), method=RESTMethod.POST)
+        self.assertEqual(201, status, answer)
+        return answer
+
+    async def shown(self, **parameters) -> List[Dict[str, Any]]:
+        """The rows of all pages of the list of orders."""
+        rows, path = [], self.orders_path(**parameters)
+        for _ in range(math.ceil(len(self.stand_in.orders) / self.dialect.PAGE_SIZE) + 1):
+            status, answer = await self.say(path)
+            self.assertEqual(200, status, answer)
+            rows.extend(answer["results"])
+            if answer["next"] is None:
+                return rows
+            path = answer["next"].removeprefix(self.stand_in.base_url)
+        self.fail("The list has no end.")

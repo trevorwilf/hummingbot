@@ -1,0 +1,56 @@
+"""The Crypto Trading API of Robinhood, version 2. All of it is taken from the documentation, nothing was tried with an account.
+
+There is one address in this file, and no other one may come in: the gate of the stack without a VPN lets through what stands
+here between double quotes.
+"""
+from hummingbot.core.api_throttler.data_types import LinkedLimitWeightPair, RateLimit
+from hummingbot.core.data_type.in_flight_order import OrderState
+
+EXCHANGE_NAME = "robinhood"
+
+REST_URL = "https://trading.robinhood.com"
+
+# Each request has to be signed, also one for prices.
+ACCOUNTS_PATH_URL = "/api/v2/crypto/trading/accounts/"
+TRADING_PAIRS_PATH_URL = "/api/v2/crypto/trading/trading_pairs/"
+HOLDINGS_PATH_URL = "/api/v2/crypto/trading/holdings/"
+BEST_BID_ASK_PATH_URL = "/api/v2/crypto/marketdata/best_bid_ask/"
+ORDERS_PATH_URL = "/api/v2/crypto/trading/orders/"  # GET lists orders, POST places one
+CANCEL_ORDER_PATH_URL = "/api/v2/crypto/trading/orders/{id}/cancel/"  # with the exchange order id
+
+# Seconds before and after the sending of an order in which the list is searched for it, if its placing had no clear outcome.
+ROBINHOOD_LOOKUP_WINDOW = 300
+# Seconds that are read again at every poll for changed orders, for clocks that differ and changes that are listed late.
+ROBINHOOD_UPDATE_OVERLAP = 60
+
+# Any other word changes nothing. A failed order with fills has ended as a cancelled one: only its fills tell that.
+ORDER_STATE = {
+    "pending": OrderState.OPEN,
+    "open": OrderState.OPEN,
+    "partially_filled": OrderState.PARTIALLY_FILLED,
+    "filled": OrderState.FILLED,
+    "canceled": OrderState.CANCELED,
+    "failed": OrderState.FAILED,
+}
+
+# Documented are 100 requests per minute for one account, in bursts 300. Each process has a throttler of its own, and none
+# knows what another one uses. So one account has one bot, and the difference to 100 is for the balances that the API reads.
+ONE_MINUTE = 60
+ACCOUNT_POOL = "robinhood_account"
+READ_POOL = "robinhood_reads"
+PLACE_POOL = "robinhood_placing"  # the limit id for placing an order: its path is the one of a list, which is a read
+
+# A cancel counts in the account pool only. Reads and placing together can take 60 of its 90, the rest is for cancels.
+# The throttler does not follow a link of a link, so each limit names every pool that it counts in.
+RATE_LIMITS = [
+    RateLimit(limit_id=ACCOUNT_POOL, limit=90, time_interval=ONE_MINUTE),
+    RateLimit(limit_id=READ_POOL, limit=40, time_interval=ONE_MINUTE,
+              linked_limits=[LinkedLimitWeightPair(ACCOUNT_POOL)]),
+    RateLimit(limit_id=PLACE_POOL, limit=20, time_interval=ONE_MINUTE,
+              linked_limits=[LinkedLimitWeightPair(ACCOUNT_POOL)]),
+    RateLimit(limit_id=CANCEL_ORDER_PATH_URL, limit=90, time_interval=ONE_MINUTE,
+              linked_limits=[LinkedLimitWeightPair(ACCOUNT_POOL)]),
+    *(RateLimit(limit_id=path_url, limit=40, time_interval=ONE_MINUTE,
+                linked_limits=[LinkedLimitWeightPair(READ_POOL), LinkedLimitWeightPair(ACCOUNT_POOL)])
+      for path_url in (ACCOUNTS_PATH_URL, TRADING_PAIRS_PATH_URL, HOLDINGS_PATH_URL, BEST_BID_ASK_PATH_URL, ORDERS_PATH_URL)),
+]
