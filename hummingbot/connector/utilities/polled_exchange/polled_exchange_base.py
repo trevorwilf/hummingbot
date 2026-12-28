@@ -47,18 +47,41 @@ _SAVED_ENDS = tuple(str(state.value) for state in (OrderState.FILLED, OrderState
 
 def _saved_number(value: Any) -> Decimal:
     """
-    A number of a saved order. NaN if it is missing, no number or not finite. One that is too large for a float is not
-    finite here: Decimal could fail with it later, wherever something is worked out for all orders together.
+    A number of a saved order. NaN if it is missing, no number or not finite. So is one that is so large, from 1E+500000
+    on, that Decimal fails when two of them are multiplied. That error would come later, for all orders together.
     """
     try:
         number = Decimal(value) if type(value) in (str, int, float) else s_decimal_NaN  # True is no number here
-        return number if math.isfinite(number) else s_decimal_NaN
+        return number if (number * number).is_finite() else s_decimal_NaN
     except (ArithmeticError, TypeError, ValueError):
         return s_decimal_NaN
 
 
 def _is_text(value: Any) -> bool:
     return isinstance(value, str) and value.strip() != ""
+
+
+def _to_keep(saved_order: Any) -> Any:
+    """
+    A damaged order in the form in which it is saved again: as it is. Only one that has a NaN or an infinity that is no
+    text becomes the text of its JSON as a whole. The recorder writes null for such a number, and null can be right where
+    the number was wrong: the order would come back as a sound one. A text never does.
+    """
+    try:
+        json.dumps(saved_order, allow_nan=False)
+    except ValueError:
+        return json.dumps(saved_order)
+    return copy.deepcopy(saved_order)
+
+
+def _pair_of_kept(saved_order: Any) -> Any:
+    """The pair of a damaged order, None if it does not say one. See _to_keep for the text."""
+    if isinstance(saved_order, str):
+        try:
+            saved_order = json.loads(saved_order)
+        except ValueError:
+            return None
+    return saved_order.get("trading_pair") if isinstance(saved_order, dict) else None
 
 
 class _UnseenKey(str):
@@ -772,11 +795,8 @@ class PolledExchangeBase(ExchangePyBase):
     @property
     def tracking_states(self) -> Dict[str, Any]:
         """
-        A damaged order goes back as it was saved. The recorder works out the fee totals of each order anew that has saved
-        fills, and would write other ones into it. So it must not find the fills of this one.
-
-        One thing the recorder still changes: it writes null for a NaN or an infinity that is no text. JSON has no such
-        numbers and the recorder never writes one, so only somebody else can have put it into the database.
+        A damaged order goes back as it was saved, see _to_keep. The recorder works out the fee totals of each order anew
+        that has saved fills, and would write other ones into it. So it must not find the fills of this one.
         """
         states = super().tracking_states
         for order_id in self._refused_orders:
@@ -807,7 +827,7 @@ class PolledExchangeBase(ExchangePyBase):
             if self._is_sound(order_id, saved_order):
                 sound_orders[order_id] = saved_order
             else:
-                self._damaged_orders[order_id] = copy.deepcopy(saved_order)
+                self._damaged_orders[order_id] = _to_keep(saved_order)
         super().restore_tracking_states(sound_orders)
         for order_id, saved_order in sound_orders.items():
             if self._HOLD_STATE_KEY in saved_order:
@@ -827,6 +847,9 @@ class PolledExchangeBase(ExchangePyBase):
         that right later: a fill that the order has already never counts again. The order adds its fills up one by one, and
         Decimal rounds each sum to its 28 digits. So it is done like that here too: an exact sum could be another one, and
         an order that the connector has saved itself would count as damaged.
+
+        The order knows a fill by the trade id under which it is saved. If that is the id of another fill, the other one
+        would not count when it comes.
         """
         try:
             order = self._order_tracker._restore_order_from_json(saved_order)  # an error if the loader cannot read it
@@ -840,7 +863,7 @@ class PolledExchangeBase(ExchangePyBase):
                 executed.append(_saved_number(saved_order[f"executed_amount_{asset}"]))
                 filled.append([_saved_number(fill[f"fill_{asset}_amount"]) for fill in fills])
             times = [saved_order["creation_timestamp"], saved_order["last_update_timestamp"]]
-            lists, others = [], []
+            lists, others, tokens = [], [], [base_asset, quote_asset]
             for fill in fills:
                 times.append(fill["fill_timestamp"])
                 if fill.get("received_timestamp_ms") is not None:  # most connectors do not set it
@@ -848,23 +871,36 @@ class PolledExchangeBase(ExchangePyBase):
                 lists.append(fill["fee"]["flat_fees"])
                 others += [fill["fill_price"], fill["fee"]["percent"]]
                 others += [flat_fee["amount"] for flat_fee in fill["fee"]["flat_fees"]]
+                # The fee total of the order would leave out a fee whose token is wrong.
+                tokens += [flat_fee["token"] for flat_fee in fill["fee"]["flat_fees"]]
             held_token = self._token_to_hold(order)
             if self._HOLD_STATE_KEY in saved_order:
                 lists.append(saved_order[self._HOLD_STATE_KEY])
                 held_token, held = saved_order[self._HOLD_STATE_KEY]
                 others.append(held)
+            # Who has placed it. The record of its next fill says that too, and cannot be written with a list in there.
+            origins = [saved_order.get(name) for name in ("controller_id", "executor_id", "level_id", "bot_run_id")]
             return (
                 order.client_order_id == order_id
                 and (order.is_open or order.is_failure)  # the loader would leave it out in any other state
+                # The loader makes whole numbers of these two: 1.5 and True would be 1.
+                and str(saved_order["last_state"]) == str(order.current_state.value)
+                and str(saved_order["leverage"]) == str(order.leverage)
+                and all((fill["trade_id"], fill["client_order_id"], fill["trading_pair"])
+                        == (trade_id, order_id, order.trading_pair)
+                        for trade_id, fill in saved_order["order_fills"].items())
+                and all(origin is None or isinstance(origin, str) for origin in origins)
+                and isinstance(order.fill_sources, dict)  # otherwise that record leaves out who has placed it
                 # The loader takes everything for a type that has a name in the class, also a method.
                 and isinstance(order.order_type, OrderType) and order.trade_type in (TradeType.BUY, TradeType.SELL)
                 and (exchange_order_id in _NO_EXCHANGE_ORDER_ID or _is_text(exchange_order_id))
-                and _is_text(base_asset) and _is_text(quote_asset) and held_token == self._token_to_hold(order)
+                and all(map(_is_text, tokens)) and held_token == self._token_to_hold(order)
                 and all(isinstance(saved_list, list) for saved_list in lists)
-                and all(isinstance(moment, (int, float)) for moment in times)  # nobody turns them into Decimal
+                # Nobody turns them into Decimal. So a text is none, and one that is too large for a float neither.
+                and all(type(moment) in (int, float) and math.isfinite(moment) and moment >= 0 for moment in times)
                 and _is_positive(amount) and _is_positive(price)
                 and all(number.is_finite() and number >= 0
-                        for number in (*executed, *filled[0], *filled[1], *map(_saved_number, (*others, *times))))
+                        for number in (*executed, *filled[0], *filled[1], *map(_saved_number, others)))
                 and all(number > 0 for number in filled[0])
                 and executed == [sum(numbers, Decimal(0)) for numbers in filled]
                 and executed[0] <= amount)
@@ -875,8 +911,7 @@ class PolledExchangeBase(ExchangePyBase):
     def _damaged_order_names(self) -> str:
         names = []
         for order_id, saved_order in self._damaged_orders.items():
-            trading_pair = saved_order.get("trading_pair") if isinstance(saved_order, dict) else None
-            names.append(f"{order_id} of {trading_pair or 'an unknown pair'}")
+            names.append(f"{order_id} of {_pair_of_kept(saved_order) or 'an unknown pair'}")
         return ", ".join(names)
 
     @property
