@@ -488,10 +488,17 @@ class PlacingTestCase(PlainExchangeTestCase):
         return await self.outcome_of(self.start_order(*args, **kwargs))
 
     async def update(self, order_id: str, new_state: OrderState, exchange_order_id: Optional[str] = None):
-        """The connector hears this about the order, as from a status request."""
+        """The tracker hears this about the order, and not from a status pass."""
         await self.connector._order_tracker.process_order_update(OrderUpdate(
             client_order_id=order_id, exchange_order_id=exchange_order_id, trading_pair=self.PAIR,
             update_timestamp=self.now, new_state=new_state))
+
+    def report(self, order_id: str, end: Optional[str] = None):
+        """A status pass applies what the exchange says about the order. Before that the order ends there, if a test says how."""
+        if end is not None:
+            self.stand_in.end_order(order_id, end)
+        row = self.stand_in.dialect._order_row(self.stand_in.orders[order_id])
+        self.assertTrue(self.connector._use_reports([(order_id, self.connector._snapshot_of(row))]))
 
     def fill(self, order: InFlightOrder, amount: str, quote_amount: Optional[str] = None,
              fee: Optional[TradeFeeBase] = None):

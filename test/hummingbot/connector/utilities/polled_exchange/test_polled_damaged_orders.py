@@ -186,7 +186,7 @@ class TestWhichOrdersAreSound(DamagedOrdersTestCase):
         for state in (OrderState.PENDING_CREATE, OrderState.OPEN, OrderState.PARTIALLY_FILLED, OrderState.PENDING_CANCEL,
                       OrderState.CANCELED, OrderState.FILLED, OrderState.FAILED):
             with self.subTest(state):
-                has_ended = state in (OrderState.CANCELED, OrderState.FILLED)  # a failed one is lost, and still looked up
+                has_ended = state in (OrderState.CANCELED, OrderState.FILLED, OrderState.FAILED)
                 self.save(self.saved)
                 await self.restart()
                 order = self.connector.in_flight_orders[self.wrong_id]
@@ -210,7 +210,7 @@ class TestWhichOrdersAreSound(DamagedOrdersTestCase):
 
     async def test_an_order_that_was_saved_with_its_end_stops_nothing_and_is_gone(self):
         """The recorder saves the end of an order while the connector still tracks it."""
-        await self.update(self.good_id, OrderState.CANCELED)
+        self.report(self.good_id, PlainDialect.CANCELED)
         self.assertEqual(str(OrderState.CANCELED.value), self.saved_orders()[self.good_id]["last_state"])
         await self.assert_nothing_is_stopped(tracked={self.wrong_id})
         self.assertNotIn(self.good_id, self.connector._holds)
@@ -293,8 +293,7 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
         for name, value in (
                 ("amount", "no number"), ("trade_type", "SIDEWAYS"), ("last_state", "99"), ("order_fills", []),
                 ("client_order_id", ["no", "text"]), ("polled_hold", None), ("polled_hold", ["USD"]),
-                ("polled_report", None), ("polled_report", ["0.5"]), ("polled_report", ["a", "50", "0.1", "USD"]),
-                ("polled_fee_without_fill", None), ("polled_fee_without_fill", ["USD", "a"])):
+                ("polled_report", None), ("polled_report", ["0.5"]), ("polled_report", ["a", "50", "0.1", "USD"])):
             for is_first in (True, False):
                 with self.subTest(name=name, value=value, is_first=is_first):
                     wrong = with_fingerprint({**self.wrong, name: value}, self.wrong_id)
@@ -353,9 +352,9 @@ class TestWhatADamagedOrderStops(DamagedOrdersTestCase):
                 self.assertEqual((Decimal(1), Decimal(100), UNKNOWN), (good.amount, good.price, good.exchange_order_id))
                 self.assertEqual({self.good_id: ("USD", Decimal(101))}, self.connector._holds)
                 self.assertEqual([CancellationResult(self.good_id, True)], await self.connector.cancel_all(5))
-                await self.until(lambda: not self.connector.in_flight_orders)
-                self.assertEqual(OrderState.CANCELED, good.current_state)
-                self.assertEqual(PlainDialect.CANCELED, on_exchange.state)
+                self.assertEqual((PlainDialect.CANCELED, OrderState.OPEN), (on_exchange.state, good.current_state))
+                self.report(self.good_id)  # the order ends only with this
+                self.assertEqual(({}, OrderState.CANCELED), (self.connector.in_flight_orders, good.current_state))
                 self.assertEqual(PlainDialect.OPEN, self.stand_in.orders[self.wrong_id].state)
                 self.assertEqual(
                     [{"client_order_id": self.good_id}],

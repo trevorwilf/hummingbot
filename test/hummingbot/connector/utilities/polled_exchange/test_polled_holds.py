@@ -499,7 +499,8 @@ class TestTheEndOfAHold(HoldsTestCase):
         order = await self.place_with_unknown_outcome()
         arrivals = self.hold_the_balances()
         asking = await self.ask_for_the_balances(arrivals)
-        await self.update(order.client_order_id, OrderState.CANCELED)
+        self.report(order.client_order_id, PlainDialect.CANCELED)
+        self.assertEqual(OrderState.CANCELED, order.current_state)
         arrivals[0].set()
         await asking
         self.assertEqual([order.client_order_id], list(self.connector._holds))
@@ -611,11 +612,15 @@ class TestWhenTheBalancesAreAskedFor(HoldsTestCase):
 
     async def test_a_real_id_and_an_end_lead_to_a_request_without_another_pass(self):
         asked = await self.start_with_one_pass()
-        for new_state, exchange_order_id in ((OrderState.OPEN, "E-real"), (OrderState.CANCELED, None)):
+        for new_state in (OrderState.OPEN, OrderState.CANCELED):
             with self.subTest(new_state):
                 order = await self.place_with_unknown_outcome()
                 self.assertEqual(asked, self.balance_requests())
-                await self.update(order.client_order_id, new_state, exchange_order_id)
+                if new_state is OrderState.OPEN:
+                    await self.update(order.client_order_id, new_state, "E-real")
+                else:
+                    self.report(order.client_order_id, PlainDialect.CANCELED)
+                self.assertEqual(new_state, order.current_state)
                 await self.until(lambda: not self.connector._holds, seconds=5)
                 asked += 1
                 self.assertEqual(asked, self.balance_requests())
@@ -833,13 +838,18 @@ class TestHoldsAfterARestart(HoldsTestCase):
         for changes, has_hold in (
                 ({"exchange_order_id": UNKNOWN}, True),
                 ({"exchange_order_id": None, "last_state": str(OrderState.PENDING_CREATE.value)}, True),
-                ({"exchange_order_id": UNKNOWN, "last_state": str(OrderState.FAILED.value)}, True),  # a lost one
                 ({"exchange_order_id": "E-real"}, False)):
             with self.subTest(**changes):
                 await self.restart_with(saved, **changes)
                 self.assertEqual([order_id], list(self.connector._order_tracker.all_updatable_orders))
                 self.assertEqual({order_id: ("USD", Decimal(101))} if has_hold else {}, self.connector._holds)
                 self.assertEqual(Decimal(799 if has_hold else 900), self.available)
+        for state in (OrderState.CANCELED, OrderState.FILLED, OrderState.FAILED):  # there are no lost orders
+            with self.subTest(state):
+                await self.restart_with(saved, last_state=str(state.value))
+                self.assertEqual(({}, {}), (
+                    self.connector._order_tracker.all_updatable_orders, self.connector._damaged_orders))
+                self.assertEqual(({}, Decimal(900)), (self.connector._holds, self.available))
 
     async def test_a_partly_filled_sell_order_that_was_saved_without_a_hold_has_one_for_its_full_amount(self):
         """Nobody knows whether the balance of the exchange has the fill already. So the filled part is in the hold too."""
