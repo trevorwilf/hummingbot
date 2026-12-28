@@ -185,6 +185,34 @@ class TestAnswersThatAreNotUsed(FillsTestCase):
         self.assertTrue(await self.read())
         self.assert_fills(self.order, ("0.5", "100"), ("0.25", "98"))
 
+    async def test_another_value_of_the_fills_with_the_same_filled_amount_is_not_used_whatever_the_state_is(self):
+        """0.5 COIN were 50 USD. If they are 75 now, more can have filled, and the order would end without that."""
+        for value in ("75", "50.01", "49.99"):
+            for state in (PlainDialect.PARTIALLY_FILLED, PlainDialect.FILLED, PlainDialect.CANCELED, PlainDialect.FAILED):
+                with self.subTest(value=value, state=state):
+                    await self.assert_not_used("the filled amount is the same", state=state, filled_value=value)
+        self.stand_in.fill(self.order.client_order_id, "0.25", "100", fee="0.1")
+        self.stand_in.end_order(self.order.client_order_id, PlainDialect.CANCELED)
+        self.assertTrue(await self.read())
+        self.assert_fills(self.order, ("0.5", "100"), ("0.25", "100"))
+        self.assertEqual(OrderState.CANCELED, self.order.current_state)
+
+    async def test_true_and_false_are_no_amounts(self):
+        """JSON has them, and Decimal takes them for 1 and 0. The order has an amount of 1, so true would fill all of it."""
+        no_amount = "The filled amount is missing or is not a number"
+        for text, changes in (
+                (no_amount, {"filled_amount": True, "filled_value": "100"}),
+                (no_amount, {"filled_amount": True, "filled_value": True}),
+                (no_amount, {"filled_amount": False, "filled_value": False}),
+                ("The value of the fills is not a number", {"filled_amount": "1", "filled_value": True}),
+                ("The price of a new fill", {"filled_amount": "1", "filled_value": None, "average_price": True})):
+            for state in (PlainDialect.FILLED, PlainDialect.CANCELED):
+                with self.subTest(state=state, **changes):
+                    await self.assert_not_used(text, state=state, **changes)
+        self.stand_in.fill(self.order.client_order_id, "0.5", "99", fee="0.1")
+        self.assertTrue(await self.read())
+        self.assert_fills(self.order, ("0.5", "100"), ("0.5", "99"))
+
     async def test_no_log_line_has_a_query_a_header_or_the_body_of_an_answer(self):
         with self.assertLogs(level=1) as logs:
             self.stand_in.change_next_answer(ORDER_PATH, state="a new word", more=self.stand_in.dialect.account)
@@ -414,7 +442,8 @@ class TestFees(FillsTestCase):
         self.assertEqual(ESTIMATED, self.rows_of(order)[fill.trade_id][2])
 
     async def test_a_fee_that_the_exchange_does_not_say_is_an_estimate_that_is_marked_as_one(self):
-        for changes in ({"fee": None}, {"fee": "NaN"}, {"fee": "Infinity"}, {"fee_token": None}, {"fee_token": ""}):
+        for changes in (
+                {"fee": None}, {"fee": "NaN"}, {"fee": "Infinity"}, {"fee": True}, {"fee_token": None}, {"fee_token": ""}):
             with self.subTest(**changes):
                 order = await self.place(amount="0.1")
                 self.stand_in.fill(order.client_order_id, "0.05", "100", fee="0.1")
@@ -699,6 +728,42 @@ class TestTheEndAfterTheFills(FillsTestCase):
                 self.assertNotIn(order.client_order_id, self.connector.in_flight_orders)
                 await self.connector._update_balances()
                 self.assertEqual({}, self.connector._holds)
+
+    async def test_a_report_with_a_value_or_a_price_but_without_a_filled_amount_ends_no_order(self):
+        """Then something has filled, and nobody knows how much. The order does not get its id from such a report either."""
+        order = await self.place_with_unknown_outcome()
+        before = self.what_is_known(order)
+        same_amount, no_amount = "the filled amount is the same", "but nothing has filled"
+        for text, changes in (
+                (same_amount, {"filled_value": "50"}), (same_amount, {"filled_value": "-50"}),
+                (same_amount, {"filled_value": "50", "average_price": "100"}),
+                (no_amount, {"average_price": "100"}), (no_amount, {"filled_value": None, "average_price": "100"})):
+            for state in (PlainDialect.OPEN, PlainDialect.FILLED, PlainDialect.CANCELED, PlainDialect.FAILED):
+                with self.subTest(state=state, **changes):
+                    self.stand_in.change_next_answer(ORDER_PATH, state=state, **changes)
+                    with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                        self.assertFalse(await self.read())
+                    [line] = [record.getMessage() for record in logs.records]
+                    self.assertIn(text, line)
+                    self.assertEqual(before, self.what_is_known(order))
+                    self.assertIn(order.client_order_id, self.connector.in_flight_orders)
+        self.stand_in.fill(order.client_order_id, "0.5", "100", fee="0.1")
+        self.stand_in.end_order(order.client_order_id, PlainDialect.CANCELED)
+        self.assertTrue(await self.read())
+        self.assert_fills(order, ("0.5", "100"))
+        self.assertEqual([CREATED, FILL, CANCELLED], self.event_names)
+
+    async def test_an_order_without_a_fill_ends_however_the_exchange_writes_that_nothing_has_filled(self):
+        for changes in (
+                {}, {"filled_value": None}, {"filled_value": "0.000", "average_price": "0.00"}, {"average_price": "NaN"}):
+            with self.subTest(**changes):
+                self.events.clear()
+                order = await self.place()
+                self.stand_in.end_order(order.client_order_id, PlainDialect.CANCELED)
+                self.stand_in.change_next_answer(ORDER_PATH, **changes)
+                self.assertTrue(await self.read())
+                self.assertEqual((OrderState.CANCELED, {}), (order.current_state, order.order_fills))
+                self.assertEqual([CREATED, CANCELLED], self.event_names)
 
     async def test_an_order_that_is_called_filled_too_early_goes_on_until_its_last_fill(self):
         order = await self.place()

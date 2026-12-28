@@ -259,7 +259,14 @@ class PlainPolledExchange(PolledExchangeBase):
     @staticmethod
     def _snapshot_of(row: Dict[str, Any]) -> PolledOrderSnapshot:
         def number(name):
-            return None if row[name] is None else Decimal(row[name])
+            """
+            This exchange writes each number as a text. Decimal would take the true of JSON for 1, and an order would be
+            filled by that. So what is no text is no number. It becomes a NaN, which spoils this report and no other one.
+            """
+            value = row[name]
+            if value is None:
+                return None
+            return Decimal(value) if isinstance(value, str) else Decimal("NaN")
 
         return PolledOrderSnapshot(
             client_order_id=row["client_order_id"], exchange_order_id=row["order_id"], trading_pair=row["pair"],

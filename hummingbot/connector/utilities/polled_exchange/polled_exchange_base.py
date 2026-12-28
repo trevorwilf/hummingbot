@@ -235,10 +235,12 @@ class PolledOrderSnapshot:
 
     state is the one that the list of the exchange class has for the word of the exchange, None for a word that is not in it.
     cumulative_quote is the value of all fills without the fee. A class whose exchange says only the average price works it
-    out from that. cumulative_fee is below zero if the exchange has paid something. update_time is in seconds.
+    out from that. average_price is that of the fills too: None or zero as long as there are none, whatever the exchange
+    writes there. cumulative_fee is below zero if the exchange has paid something. update_time is in seconds.
 
     A report with more digits than _has_few_digits allows is not used. So a class that divides to get one of the numbers, as
-    for an average price, has to round it.
+    for an average price, has to round it. And Decimal takes the true of JSON for 1. So a class has to look whether a number
+    is one before it makes a Decimal of it.
     """
     client_order_id: Optional[str]
     exchange_order_id: Optional[str]
@@ -349,8 +351,11 @@ class PolledOrderTracker(ClientOrderTracker):
         return {**ended, **super().cached_orders}
 
     @property
-    def reportable_orders(self) -> Dict[str, InFlightOrder]:
-        """The orders that a report can be about: all that have not ended, and those that are just being read."""
+    def orders_in_progress(self) -> Dict[str, InFlightOrder]:
+        """
+        The orders whose next report is still to come: all that have not ended, and those that are just being read. A report
+        can be about more than these: about each order that can still take a fill, see all_fillable_orders.
+        """
         return {**self._orders_being_read, **self.all_updatable_orders}
 
     # Never by the text for an unknown exchange order id: more than one order can have it.
@@ -537,7 +542,7 @@ class PolledExchangeBase(ExchangePyBase):
         self._balance_task: Optional[asyncio.Task] = None  # see _ask_for_balances_if_a_hold_can_end
         self._pass_lock = asyncio.Lock()  # one status pass at a time, so each one knows its own failures
         self._has_read_failed = False  # one of the status pass that runs, or of the last one
-        self._is_settled = False  # whether the last status pass since the start was complete
+        self._is_settled = False  # whether the last status pass since the start was complete, and nothing has failed since
         self._has_read_orders = False  # whether all tracked orders could be read once, together with the balances
         self._reconcile_lock = asyncio.Lock()  # one at a time asks for orders and applies the answers
         self._no_orders_until = -math.inf  # of time.monotonic(), see _ask_about_orders
@@ -1347,10 +1352,19 @@ class PolledExchangeBase(ExchangePyBase):
     @property
     def is_balance_settling(self) -> bool:
         """
-        True from the start until the first complete status pass, and while a pass has failed. The balances and the orders
-        need not fit together then, so a controller places no new orders.
+        True from the start until the first complete status pass, and from the moment at which a pass, or any request for the
+        balances, fails until a later pass is complete. The balances and the orders need not fit together then, so a
+        controller places no new orders.
         """
         return not self._is_settled
+
+    def _note_incomplete_pass(self):
+        """
+        For everything that a status pass could not read or use. is_balance_settling says so at once: the pass goes on with
+        the other orders, and that can take minutes. The start of the next pass does not take it back, only its good end.
+        """
+        self._has_read_failed = True
+        self._is_settled = False
 
     async def _status_polling_loop_fetch_updates(self):
         async with self._pass_lock:
@@ -1371,11 +1385,11 @@ class PolledExchangeBase(ExchangePyBase):
         try:
             await self._update_balances()
         except Exception as error:
-            self._has_read_failed = True
+            self._note_incomplete_pass()
             self.logger().warning(f"Failed to update balances. Error: {error}", exc_info=error)
 
     async def _handle_update_error_for_active_order(self, order: InFlightOrder, error: Exception):
-        self._has_read_failed = True
+        self._note_incomplete_pass()
         await super()._handle_update_error_for_active_order(order, error)
 
     # === Status and fills ===
@@ -1391,6 +1405,10 @@ class PolledExchangeBase(ExchangePyBase):
         First everything is read, and only then anything is applied. So reports that contradict each other are seen before
         one of them has changed an order. See _without_contradictions.
 
+        An order that has ended is not asked for any more. But the tracker still takes a fill of it for a while, and a list
+        that is asked for because of the other orders can show one. So these orders are kept too until the pass is over, and
+        the list goes back as far as for the others. The order gets the fill then, and stays as it ended.
+
         The next list of changed orders goes back to the time of the request for this one. If something of this pass could
         not be used, it goes back as far as this one did, so that no change is left out.
         """
@@ -1399,10 +1417,11 @@ class PolledExchangeBase(ExchangePyBase):
             if not orders:
                 return
             if self._has_to_wait:
-                self._has_read_failed = True
+                self._note_incomplete_pass()
                 return
-            with self._order_tracker.keep_while_read(orders):
-                listed, asked_at = await self._read_list(orders)
+            fillable = list(self._order_tracker.all_fillable_orders.values())
+            with self._order_tracker.keep_while_read(fillable):
+                listed, asked_at = await self._read_list(fillable)
                 reports = [(self._order_of(snapshot), snapshot) for snapshot in listed or ()]
                 shown = {order.client_order_id for order, _ in reports if order is not None}
                 for order in orders if listed is None else self._not_shown(orders, shown):
@@ -1417,7 +1436,7 @@ class PolledExchangeBase(ExchangePyBase):
         requests. The order keeps its turn then, so the pass after the wait begins with those that this one has left out.
         """
         if self._has_to_wait:
-            self._has_read_failed = True
+            self._note_incomplete_pass()
             return []
         try:
             snapshot = await self._read_order(order)
@@ -1482,8 +1501,8 @@ class PolledExchangeBase(ExchangePyBase):
     async def _read_list(
             self, orders: List[InFlightOrder]) -> Tuple[Optional[List[PolledOrderSnapshot]], Optional[float]]:
         """
-        Asks for the changed orders. Gives the reports, and when they were asked for. None and None if the exchange has no
-        such list. A request that fails counts as a list that shows no order, without a time.
+        Asks for what has changed of these orders. Gives the reports, and when they were asked for. None and None if the
+        exchange has no such list. A request that fails counts as a list that shows no order, without a time.
 
         After HTTP 429 for the list, the next pass that may ask again leaves it out once, and begins with the single orders.
         Otherwise an exchange that refuses the list each time would keep all orders from being read. That pass is not
@@ -1491,7 +1510,7 @@ class PolledExchangeBase(ExchangePyBase):
         """
         if self._is_list_put_off:
             self._is_list_put_off = False
-            self._has_read_failed = True
+            self._note_incomplete_pass()
             return [], None
         asked_at = self._time()
         # An order whose creation time is not known can be from any time.
@@ -1506,8 +1525,11 @@ class PolledExchangeBase(ExchangePyBase):
         return snapshots, None if snapshots is None else asked_at
 
     def _order_of(self, snapshot: PolledOrderSnapshot) -> Optional[InFlightOrder]:
-        """The order that this may be about. _check_snapshot says whether it is."""
-        orders = self._order_tracker.reportable_orders
+        """
+        The order that this may be about, also one that has ended if it can still take a fill. _check_snapshot says whether
+        it is.
+        """
+        orders = self._order_tracker.all_fillable_orders
         order = orders.get(snapshot.client_order_id)
         return orders.get(self._owners_of_ids.get(snapshot.exchange_order_id)) if order is None else order
 
@@ -1543,7 +1565,7 @@ class PolledExchangeBase(ExchangePyBase):
         Orders of somebody else can be in a list. The same goes for them: if their ids are mixed up, one of them can be ours.
         Only an empty client order id says nothing, so more than one of them can have it.
         """
-        orders = self._order_tracker.reportable_orders
+        orders = self._order_tracker.all_fillable_orders
         says = {(snapshot.client_order_id, snapshot.exchange_order_id) for _, snapshot in reports
                 if snapshot.client_order_id is not None and _is_exchange_order_id(snapshot.exchange_order_id)}
         client_ids = {snapshot.client_order_id for _, snapshot in reports}
@@ -1585,7 +1607,7 @@ class PolledExchangeBase(ExchangePyBase):
             elif order is not None and not is_wrong(*pair):
                 usable[order.client_order_id] = order, snapshot
         if wrong:
-            self._has_read_failed = True
+            self._note_incomplete_pass()
             names = ", ".join(sorted(
                 f"{client_order_id!r} with the exchange order id {exchange_order_id!r}"
                 for client_order_id, exchange_order_id in wrong))
@@ -1602,7 +1624,7 @@ class PolledExchangeBase(ExchangePyBase):
         The status pass that runs is not complete. An answer that contradicts itself, or what is booked, is an error. The
         text of any other exception can have a part of the answer in it, so only its type is logged.
         """
-        self._has_read_failed = True
+        self._note_incomplete_pass()
         log = self.logger().error if isinstance(error, PolledAnswerIncompleteError) else self.logger().warning
         has_safe_text = isinstance(error, (PolledRefusalError, PolledAuthError, PolledAnswerIncompleteError))
         log(f"{what} could not be read ({error if has_safe_text else type(error).__name__}). It is asked for again.")
@@ -1750,9 +1772,13 @@ class PolledExchangeBase(ExchangePyBase):
         Raises PolledAnswerIncompleteError if this is not about the order, or cannot be true of it. What is booked already is
         what the kept report says. The exchange order id has its own check, see _enter_exchange_order_id. If the exchange
         says that one only, _without_contradictions has filled in the client order id.
+
+        If the value of the fills is another one, but nothing new has filled, one of the two numbers is wrong. It can be the
+        filled amount, and then the order would end without its last fill. So it is with the first report too: the value and
+        the average price of nothing are zero. A fee can change without a fill, see _name_fees_of_ended_orders.
         """
         problem = None
-        booked = self._booked_base(order.client_order_id)
+        booked, booked_value, _, _ = self._booked_report(order.client_order_id)
         cumulative, value = snapshot.cumulative_base, snapshot.cumulative_quote
         numbers = cumulative, value, snapshot.cumulative_fee, snapshot.average_price
         if snapshot.client_order_id != order.client_order_id:
@@ -1777,6 +1803,10 @@ class PolledExchangeBase(ExchangePyBase):
             problem = (
                 f"A number has more than {_MAX_REPORT_DECIMAL_PLACES} decimal places or more than {_MAX_REPORT_DIGITS} "
                 f"digits, so it could not be compared exactly. The order stays as it is.")
+        elif cumulative == booked and None not in (value, booked_value) and value != booked_value:
+            problem = f"The value of the fills is {value} and was {booked_value}, but the filled amount is the same."
+        elif cumulative == 0 and _is_positive(snapshot.average_price):
+            problem = "The fills have an average price, but nothing has filled."
         if problem is not None:
             raise PolledAnswerIncompleteError(problem)
 
@@ -1869,7 +1899,7 @@ class PolledExchangeBase(ExchangePyBase):
         nothing again, see _apply_snapshot. Only another amount is new. A fill that comes as late as that takes the amount
         with it all the same, so the line does not rule it out.
         """
-        for order_id in self._fees_without_fill.keys() - self._order_tracker.reportable_orders.keys():
+        for order_id in self._fees_without_fill.keys() - self._order_tracker.orders_in_progress.keys():
             token, amount = self._named_fees[order_id] = self._fees_without_fill.pop(order_id)
             if amount != 0:
                 self.logger().warning(
@@ -1973,6 +2003,7 @@ class PolledExchangeBase(ExchangePyBase):
                 balances = await self._read_balances()
             except Exception as error:
                 self._are_balances_good = False
+                self._is_settled = False  # at once, also if this request was made for a hold and not by a pass
                 if isinstance(error, PolledAuthError):
                     self._note_refused_account()
                 raise
@@ -1981,7 +2012,8 @@ class PolledExchangeBase(ExchangePyBase):
             self._account_balances = {token: total for token, (total, _) in balances.items()}
             self._available_on_exchange = {token: available for token, (_, available) in balances.items()}
             self._has_read_balances = True
-            if not self._order_tracker.all_updatable_orders and not self._has_read_failed:
+            # Not if the last order has ended while a pass still reads it: that can fail, so the end of the pass decides.
+            if not self._order_tracker.orders_in_progress and not self._has_read_failed:
                 self._has_read_orders = True  # there is none to read
             self._are_balances_good = True
             if refusals == self._account_refusals:

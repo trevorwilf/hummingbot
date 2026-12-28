@@ -733,8 +733,90 @@ class TestPassesThatFail(StatusTestCase):
         await self.connector._status_polling_loop_fetch_updates()
         self.assertFalse(self.connector.is_balance_settling)
 
+    async def test_the_balance_is_settling_as_soon_as_a_part_of_the_pass_has_failed(self):
+        """The pass goes on with the other orders. And that the next one has begun does not make anything good again."""
+        first, second = await self.place(), await self.place()
+        await self.start_a_pass()
+        self.assertFalse(self.connector.is_balance_settling)
+        request, waiting, may_go_on = self.connector._request_order_snapshot, [], asyncio.Event()
+
+        async def hold_the_second_one(order):
+            if order is second:
+                waiting.append(order)
+                await may_go_on.wait()
+            return await request(order)
+
+        async def start_and_wait_for_the_second_one():
+            waiting.clear()
+            may_go_on.clear()
+            passing = self.start_a_pass()
+            await self.until(lambda: waiting)
+            return passing
+
+        self.patch(self.connector, "_request_order_snapshot", hold_the_second_one)
+        for path in (ORDER_PATH, PlainDialect.BALANCES_PATH):
+            with self.subTest(path=path):
+                self.stand_in.refuse_next(path, 500, "INTERNAL")
+                failing = await start_and_wait_for_the_second_one()
+                await self.until(lambda: self.connector.is_balance_settling, seconds=5)
+                self.assertFalse(failing.done())
+                may_go_on.set()
+                await failing
+                self.assertTrue(self.connector.is_balance_settling)
+                complete = await start_and_wait_for_the_second_one()
+                self.assertTrue(self.connector.is_balance_settling)
+                may_go_on.set()
+                await complete
+                self.assertFalse(self.connector.is_balance_settling)
+        self.assertEqual([OrderState.OPEN] * 2, [first.current_state, second.current_state])
+
+    async def test_so_it_is_if_a_request_for_the_balances_fails_that_no_pass_has_made(self):
+        """It is made because a hold can end. Another one that works ends the hold, but only a pass reads the orders too."""
+        await self.connector.start_network()
+        await self.one_status_pass()
+        self.assertFalse(self.connector.is_balance_settling)
+        self.stand_in.refuse_next(PlainDialect.BALANCES_PATH, 500, "INTERNAL")
+        order = await self.place()
+        await self.until(lambda: not self.connector._are_balances_good, seconds=5)
+        self.assertEqual(
+            ([order.client_order_id], True), (list(self.connector._holds), self.connector.is_balance_settling))
+        await self.connector._update_balances()
+        self.assertEqual(({}, True), (self.connector._holds, self.connector.is_balance_settling))
+        await self.one_status_pass()
+        self.assertFalse(self.connector.is_balance_settling)
+
 
 class TestReadiness(StatusTestCase):
+    async def test_balances_that_arrive_while_an_order_is_read_that_has_just_ended_do_not_make_the_connector_ready(self):
+        """No order is open any more by then. But the answer about that one is still missing, and it is an error."""
+        await self.place()
+        await self.restart()
+        self.assertFalse(self.is_initialized)
+        request, asked, may_answer = self.connector._request_order_snapshot, [], asyncio.Event()
+
+        async def end_meanwhile(order):
+            await self.update(order.client_order_id, OrderState.CANCELED)
+            asked.append(order)
+            await may_answer.wait()
+            return await request(order)
+
+        self.patch(self.connector, "_request_order_snapshot", end_meanwhile)
+        self.stand_in.refuse_next(ORDER_PATH, 500, "INTERNAL")
+        self.stand_in.set_balance("USD", 1000, 800)
+        may_arrive = self.hold_the_balances()
+        passing = self.start_a_pass()
+        await self.until(lambda: asked)
+        self.assertEqual({}, self.connector._order_tracker.all_updatable_orders)
+        may_arrive.set()
+        await self.until(lambda: self.connector._available_on_exchange["USD"] == 800)
+        self.assertEqual((True, False), (self.connector.is_balance_settling, self.is_initialized))
+        may_answer.set()
+        await passing
+        self.assertTrue(self.connector._are_balances_good)
+        self.assertEqual((True, False), (self.connector.is_balance_settling, self.is_initialized))
+        await self.start_a_pass()
+        self.assertEqual((False, True), (self.connector.is_balance_settling, self.is_initialized))
+
     async def test_a_second_pass_does_not_hide_that_the_first_one_has_failed(self):
         """The first order cannot be read. While the pass still waits for the second one, somebody starts another pass."""
         for _ in range(2):
@@ -1138,6 +1220,75 @@ class TestTheListOfChangedOrders(StatusTestCase):
                     self.assertNotIn(order.client_order_id, self.connector.in_flight_orders)
                     self.assertEqual(is_forgotten, order.client_order_id not in tracker.all_fillable_orders)
                     self.assertTrue(await self.read())
+
+    async def test_a_fill_in_a_later_list_of_an_order_that_has_ended_before_is_booked_once(self):
+        """
+        Another order is still open, so the list is asked for. The one that was cancelled stays so. The list can show only its
+        exchange order id, and the tracker can forget the order while the pass still asks for the other one.
+        """
+        going_on, tracker = await self.place(amount="0.1"), self.connector._order_tracker
+        await asyncio.sleep(0.05)  # so only the first list has that one, and later it is asked for by itself
+        request, request_list = self.connector._request_order_snapshot, self.connector._request_changed_snapshots
+        for has_client_order_id, is_forgotten in ((True, False), (False, False), (True, True)):
+            with self.subTest(has_client_order_id=has_client_order_id, is_forgotten=is_forgotten):
+                self.events.clear()
+                order = await self.place(amount="0.5")
+                order_id, on_exchange = order.client_order_id, self.stand_in.orders[order.client_order_id]
+                self.stand_in.fill(order_id, "0.2", "100", fee="0.1")
+                self.stand_in.end_order(order_id, PlainDialect.CANCELED)
+                self.assertTrue(await self.read())
+                self.assertEqual((OrderState.CANCELED, 1), (order.current_state, len(order.order_fills)))
+                on_exchange.is_ended = False  # the exchange has called it cancelled before it has reported its last fill
+                self.stand_in.fill(order_id, "0.1", "98", fee="0.1")
+                self.stand_in.end_order(order_id, PlainDialect.CANCELED)
+
+                async def ask_for_the_list(since):
+                    rows = await request_list(since)
+                    return rows if has_client_order_id else [replace(row, client_order_id=None) for row in rows]
+
+                async def ask_for_the_other_one(asked_for):
+                    self.assertIs(going_on, asked_for)
+                    if is_forgotten:
+                        tracker._cached_orders.clear()
+                    return await request(asked_for)
+
+                with patch.object(self.connector, "_request_changed_snapshots", ask_for_the_list):
+                    with patch.object(self.connector, "_request_order_snapshot", ask_for_the_other_one):
+                        self.assertEqual([going_on.client_order_id], await self.orders_asked_for())
+                for _ in range(2):
+                    self.assertEqual((OrderState.CANCELED, Decimal("0.3")), (order.current_state, order.executed_amount_base))
+                    self.assertEqual(
+                        [(trade_id_of(order_id, Decimal(filled)), Decimal(price))
+                         for filled, price in (("0.2", "100"), ("0.3", "98"))],
+                        [(fill.trade_id, fill.fill_price) for fill in order.order_fills.values()])
+                    self.assertEqual(
+                        ["BuyOrderCreatedEvent", "OrderFilledEvent", "OrderCancelledEvent", "OrderFilledEvent"],
+                        self.event_names)
+                    self.assertEqual([going_on.client_order_id], list(self.connector.in_flight_orders))
+                    self.assertEqual(is_forgotten, order_id not in tracker.all_fillable_orders)
+                    self.assertTrue(await self.read())
+                self.assertEqual(0, self.reads_of(order_id))
+
+    async def test_a_list_goes_back_to_what_has_changed_while_no_order_was_open(self):
+        """Nothing is asked for then. The next order is younger than the last fill of the one before, which has ended."""
+        order = await self.place(amount="0.5")
+        order_id = order.client_order_id
+        self.stand_in.fill(order_id, "0.2", "100", fee="0.1")
+        self.stand_in.end_order(order_id, PlainDialect.CANCELED)
+        self.assertTrue(await self.read())
+        self.stand_in.orders[order_id].is_ended = False
+        self.stand_in.fill(order_id, "0.1", "98", fee="0.1")
+        self.stand_in.end_order(order_id, PlainDialect.CANCELED)
+        self.assertTrue(await self.read())
+        self.assertEqual((1, Decimal("0.2")), (len(self.times_asked_since()), order.executed_amount_base))
+        await asyncio.sleep(0.05)  # the clock of Windows can show the same time for some milliseconds
+        self.connector._set_current_timestamp(time.time())
+        later = await self.place(amount="0.1")
+        self.assertLess(self.stand_in.orders[order_id].updated_at, later.creation_timestamp)
+        self.assertTrue(await self.read())
+        self.assertEqual((OrderState.CANCELED, Decimal("0.3")), (order.current_state, order.executed_amount_base))
+        self.assertEqual((OrderState.OPEN, {}), (later.current_state, later.order_fills))
+        self.assertLess(self.times_asked_since()[-1], later.creation_timestamp)
 
     async def test_after_too_many_requests_for_the_list_no_single_order_is_asked_for_either(self):
         """After the wait the orders come first, and the list only in the pass after that. It goes back as far as before."""
