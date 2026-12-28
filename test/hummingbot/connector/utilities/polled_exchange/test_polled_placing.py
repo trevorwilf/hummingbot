@@ -336,6 +336,7 @@ class TestBeforeTheRequest(PlacingTestCase):
         for text, amount, price in (
                 ("lower than minimum order size", "0.0009", "10000"),
                 ("lower than minimum order size", "0.00001", "1000000"),
+                ("lower than minimum order size", "1E-400", "100"),  # as a float it is zero, like what has filled of it
                 ("lower than minimum notional size", "0.0099", "100"),
                 ("lower than the price step", "1000", "0.009"),
                 ("numbers above zero", "0", "100"),
@@ -752,6 +753,14 @@ class TestTheOrderTracker(PlacingTestCase):
         self.assertEqual(self.stand_in.orders[order_id].exchange_order_id, order.exchange_order_id)
         self.assertEqual(OrderState.PARTIALLY_FILLED, order.current_state)
         self.assertEqual(1, len(self.created.event_log))
+        await self.assert_id_comes_back(order)
+
+    async def assert_id_comes_back(self, order):
+        """It was saved as soon as it was known. No event has come with it, so nobody else has saved it."""
+        self.assertEqual(order.exchange_order_id, self.saved_orders()[order.client_order_id]["exchange_order_id"])
+        await self.restart()
+        self.assertEqual(
+            order.exchange_order_id, self.connector.in_flight_orders[order.client_order_id].exchange_order_id)
 
     async def test_a_cancel_that_is_under_way_before_the_placing_is_answered_comes_after_the_creation_too(self):
         may_arrive = self.hold_the_answers()
@@ -763,6 +772,7 @@ class TestTheOrderTracker(PlacingTestCase):
         may_arrive.set()
         await self.until(lambda: order.exchange_order_id is not None)
         self.assertEqual((OrderState.PENDING_CANCEL, 1), (order.current_state, len(self.created.event_log)))
+        await self.assert_id_comes_back(order)
 
     async def test_a_real_id_replaces_the_unknown_one_and_nothing_replaces_a_real_one(self):
         for new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):

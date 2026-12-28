@@ -328,18 +328,31 @@ class PolledOrderTracker(ClientOrderTracker):
         is_known = exchange_order_id not in _NO_EXCHANGE_ORDER_ID
         return super().fetch_order(client_order_id, exchange_order_id if is_known else None)
 
+    def start_tracking_order(self, order: InFlightOrder):
+        self._connector._register_order(order)
+        super().start_tracking_order(order)
+
+    def stop_tracking_order(self, client_order_id: str):
+        """Every order leaves through here, also each one that has ended: the base class calls this for it."""
+        if client_order_id in self.active_orders:
+            super().stop_tracking_order(client_order_id)
+            self._connector._note_end(client_order_id)
+
     def process_trade_update(self, trade_update: TradeUpdate):
         if trade_update.client_order_id in self.active_orders:
             super().process_trade_update(trade_update)
 
     async def process_order_not_found(self, client_order_id: str):
         """The base class would call the order failed after some of these. So there are no lost orders here."""
-        self._drop_end(client_order_id, "not found")
+        self._drop_end("not found", client_order_id)
 
-    def _drop_end(self, order_id: Optional[str], what: str):
+    def _drop_end(self, what: str, order_id: Optional[str], exchange_order_id: Optional[str] = None):
+        order = self.fetch_order(order_id, exchange_order_id)
+        if order is not None and order.client_order_id in self.active_orders:
+            self._connector._dropped_ends.add(order.client_order_id)
         self._connector.logger().warning(
-            f"An end of order {order_id} ({what}) is not applied, because it does not come from a status pass. The next pass "
-            f"asks for the order if it is still open.")
+            f"An end of order {order_id or exchange_order_id} ({what}) is not applied, because it does not come from a "
+            f"status pass. The next pass asks for the order if it is still open.")
 
     async def _process_order_update(self, order_update: OrderUpdate):
         """
@@ -348,37 +361,42 @@ class PolledOrderTracker(ClientOrderTracker):
         all: nobody knows which of the two orders it is about.
 
         The recorder saves the orders when one was created, and when one that was created has filled or ends. Nobody else
-        saves the end of one that was refused, or an exchange order id that becomes known later.
+        saves the end of one that was refused.
         """
         order_id, new_id = order_update.client_order_id, order_update.exchange_order_id
         is_refusal = order_update.new_state is OrderState.FAILED and order_id in self._connector._refused_orders
         if order_update.new_state in _FINAL_STATES and not is_refusal:
-            self._drop_end(order_id or new_id, order_update.new_state.name)
+            self._drop_end(order_update.new_state.name, order_id, new_id)
             return
         order = self.fetch_order(order_id, new_id)
-        if order is None or order.current_state in _FINAL_STATES:
+        if order is None or order.client_order_id not in self.active_orders:
             return
-        was_created, id_before = not order.is_pending_create, order.exchange_order_id
         if new_id not in _NO_EXCHANGE_ORDER_ID:
             try:
                 self._connector._enter_exchange_order_id(order_id or order.client_order_id, new_id)
             except PolledAnswerIncompleteError as error:
                 self._connector.logger().error(f"An update of order {order.client_order_id} is not used. {error}")
                 return
-        self.apply_state(order, order_update)
-        if is_refusal or (was_created and order.exchange_order_id != id_before):
+        self.apply_state(order, order_update, is_end_proven=is_refusal)
+        if is_refusal:
             self._connector._commit_tracking_states()
         self._connector._ask_for_balances_if_a_hold_can_end()
 
-    def apply_state(self, order: InFlightOrder, order_update: OrderUpdate):
+    def apply_state(self, order: InFlightOrder, order_update: OrderUpdate, is_end_proven: bool = False):
         """
         The one place in which the state of an order changes, at once and with all that others hear of it. Changes nothing if
         the order has come as far already: who has asked for its state while it was being placed can hand that on much later.
 
         Once the clock of the bot has let go of the connector, the base class has no time for its updates. The order would be
         saved without one.
+
+        :param is_end_proven: only the two that know it say True: a refusal of the placing, and a report that a status pass
+            applies. Without it an end is dropped here too.
         """
         previous, new_state = order.current_state, order_update.new_state
+        if new_state in _FINAL_STATES and not is_end_proven:
+            self._drop_end(new_state.name, order.client_order_id)
+            return
         if _STEPS.get(new_state, 0) <= _STEPS.get(previous, 0):
             return
         if not _is_time(order_update.update_timestamp):
@@ -387,8 +405,6 @@ class PolledOrderTracker(ClientOrderTracker):
         # The base class reports no creation with a cancel that is under way, and later it would be too late for that.
         self._trigger_order_creation(order, previous, OrderState.OPEN if new_state is OrderState.PENDING_CANCEL else new_state)
         self._trigger_order_completion(order, order_update)
-        if new_state in _FINAL_STATES:
-            self._connector._note_end(order.client_order_id)
 
 
 class PolledExchangeBase(ExchangePyBase):
@@ -448,8 +464,10 @@ class PolledExchangeBase(ExchangePyBase):
         self._reconcile_lock = asyncio.Lock()  # one at a time asks for orders and applies the answers
         self._no_orders_until = -math.inf  # of time.monotonic(), see _ask_about_orders
         self._is_list_put_off = False  # whether the next pass leaves out the list of the changed orders, see _read_list
-        # By client order id, until the order ends: its place in the row of those that are asked for, the first one is next;
-        # when it was last named as missing, by time.monotonic(); and its last report that was booked, saved with the order.
+        # By client order id, until the order ends: whether the tracker has dropped an end of it that nobody has asked for
+        # since; its place in the row of those that are asked for, the first one is next; when it was last named as missing,
+        # by time.monotonic(); and its last report that was booked, saved with the order.
+        self._dropped_ends: Set[str] = set()
         self._turns: Dict[str, None] = {}
         self._missing_warned_at: Dict[str, float] = {}
         self._booked_reports: Dict[str, _BookedReport] = {}
@@ -457,7 +475,7 @@ class PolledExchangeBase(ExchangePyBase):
         # The one register of the exchange order ids, in both directions. An order has one id, and no other order gets that
         # id, or both would book the same fills. The entries stay after the end of an order. See _enter_exchange_order_id.
         self._ids_of_orders: Dict[str, str] = {}
-        self._owners_of_ids: Dict[str, Set[str]] = {}  # more than one only if two orders were saved with the same id
+        self._owners_of_ids: Dict[str, Set[str]] = {}  # more than one only if two came with it, see _register_order
         self._changes_since = 0.0  # when the last list of changed orders was asked for that could be used as a whole
         self._is_save_due = False  # whether the last try of _commit_tracking_states has failed, see _reconcile_orders
         super().__init__(balance_asset_limit, rate_limits_share_pct)
@@ -756,8 +774,9 @@ class PolledExchangeBase(ExchangePyBase):
                 f"Price and amount cannot be rounded to the steps of {trading_pair} ({type(error).__name__}).")
             if self._damaged_orders:
                 self.logger().error(f"Order {order_id} is refused. {refusal}")
-            # An amount that is no number, or is below zero, would keep the tracker from reporting the failure.
-            amount = amount if _is_positive(amount) else Decimal(0)
+            # An amount that is no number, is below zero, or is zero as a float would keep the tracker from reporting the
+            # failure. It compares floats, so it would call an order for 1E-400 filled.
+            amount = amount if _is_positive(amount) and float(amount) > 0 else Decimal(0)
             price = s_decimal_NaN if price is None else price
             self.start_tracking_order(
                 order_id=order_id, exchange_order_id=None, trading_pair=trading_pair, trade_type=trade_type, price=price,
@@ -1068,17 +1087,17 @@ class PolledExchangeBase(ExchangePyBase):
         """
         False if the order is damaged. Each order comes back on its own, so one that fails on the way stops no other one. The
         tracker takes it last, so nothing of one that fails is left behind. One that has ended is sound, but does not come
-        back: the recorder saves an order once more in the moment of its end.
+        back: the recorder saves an order once more in the moment of its end. Only its exchange order id stays its own.
         """
         sound = self._sound_order(order_id, saved_order)
         if sound is None:
             return False
         order, hold, report = sound
-        if order.current_state in _FINAL_STATES:
-            return True
-        exchange_order_id = order.exchange_order_id
         try:
-            if hold is None and exchange_order_id in _NO_EXCHANGE_ORDER_ID:
+            if order.current_state in _FINAL_STATES:
+                self._register_order(order)
+                return True
+            if hold is None and order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
                 hold = self._new_hold(order)
             super().restore_tracking_states({order_id: saved_order})
         except Exception:
@@ -1087,15 +1106,6 @@ class PolledExchangeBase(ExchangePyBase):
             self._holds[order_id] = hold
         if report is not None:
             self._booked_reports[order_id] = report
-        if exchange_order_id not in _NO_EXCHANGE_ORDER_ID:
-            self._ids_of_orders[order_id] = exchange_order_id
-            owners = self._owners_of_ids.setdefault(exchange_order_id, set())
-            owners.add(order_id)
-            if len(owners) > 1:
-                # Nothing here saves two orders like that. Both are sound by their fingerprints, so both are tracked. But no
-                # report and no update with this id is used for either of them.
-                self.logger().error(
-                    f"Order {order_id} was saved with an id that cannot be right: another saved order has it too.")
         return True
 
     def _to_save(self, order_id: str, order: Dict[str, Any], hold: Optional[Tuple[str, Decimal]],
@@ -1345,14 +1355,16 @@ class PolledExchangeBase(ExchangePyBase):
     def _not_shown(self, orders: List[InFlightOrder], listed: List[PolledOrderSnapshot]) -> List[InFlightOrder]:
         """
         Which orders are asked for one by one after a list of the changed ones: of those that it does not show, the ones
-        without an exchange order id, and one further order, the one whose turn it is. The orders without an id do not go
-        first: if a pass gets no further than its first order, the further one would never be asked for.
+        without an exchange order id or with an end that was dropped, and one further order, the one whose turn it is. The
+        others do not go first: if a pass gets no further than its first order, the further one would never be asked for.
         """
         shown = {snapshot.client_order_id for snapshot in listed}
         shown.update(*(self._owners_of_ids.get(snapshot.exchange_order_id, ()) for snapshot in listed))
-        left = [order for order in orders if order.client_order_id not in shown]
-        further = next((order for order in left if order.exchange_order_id not in _NO_EXCHANGE_ORDER_ID), None)
-        return [order for order in left if order is further or order.exchange_order_id in _NO_EXCHANGE_ORDER_ID]
+        left = {order.client_order_id: order for order in orders if order.client_order_id not in shown}
+        due = {order_id for order_id, order in left.items()
+               if order.exchange_order_id in _NO_EXCHANGE_ORDER_ID or order_id in self._dropped_ends}
+        due.update([order_id for order_id in left if order_id not in due][:1])
+        return [order for order_id, order in left.items() if order_id in due]
 
     async def _read_list(self) -> Tuple[Optional[List[PolledOrderSnapshot]], Optional[float]]:
         """
@@ -1404,6 +1416,7 @@ class PolledExchangeBase(ExchangePyBase):
     def _note_end(self, order_id: str):
         """From now on nothing of this order is booked any more. Only how much it was stays known."""
         self._ended_orders[order_id] = self._booked_reports.pop(order_id, _BookedReport()).base
+        self._dropped_ends.discard(order_id)
         self._turns.pop(order_id, None)
         self._missing_warned_at.pop(order_id, None)
         self._refused_orders.discard(order_id)
@@ -1412,9 +1425,16 @@ class PolledExchangeBase(ExchangePyBase):
         """
         What has ended has ended. If the exchange says later that more of the order has filled, one line names the difference,
         and no second one. In a list this can be an order of somebody else, or one from before the last start: no line then.
+        Nor if the exchange was asked for this order and has answered about another one, whose id stays its own.
+
+        A refused order has no exchange order id. The first report that says it is remembered: a later one can say it alone.
         """
         booked, total = self._ended_orders.get(order_id), snapshot.cumulative_base
-        if booked is not None and _is_number(total) and _has_few_digits(total) and total > booked:
+        if booked is None or snapshot.client_order_id != order_id:
+            return
+        if _is_exchange_order_id(snapshot.exchange_order_id):
+            self._enter_exchange_order_id(order_id, snapshot.exchange_order_id)
+        if _is_number(total) and _has_few_digits(total) and total > booked:
             del self._ended_orders[order_id]
             self.logger().error(
                 f"Order {order_id} has ended with a filled amount of {booked}, but now the exchange says {total}. The "
@@ -1514,7 +1534,13 @@ class PolledExchangeBase(ExchangePyBase):
             raise PolledRefusalError(429, "", "There were too many requests, so nothing is asked about orders for a while.")
         self._turns.pop(order.client_order_id, None)  # it goes to the end of the row
         self._turns[order.client_order_id] = None
-        snapshot = await self._ask_about_orders(self._request_order_snapshot(order))
+        dropped = self._dropped_ends & {order.client_order_id}
+        self._dropped_ends -= dropped  # now, because this answer can be older than an end that is dropped from here on
+        try:
+            snapshot = await self._ask_about_orders(self._request_order_snapshot(order))
+        except (Exception, asyncio.CancelledError):
+            self._dropped_ends |= dropped
+            raise
         if snapshot is None:
             self._warn_of_missing_order(order)
         return snapshot
@@ -1549,14 +1575,11 @@ class PolledExchangeBase(ExchangePyBase):
         order_id, total = order.client_order_id, snapshot.cumulative_base
         kept = self._booked_reports.get(order_id, _BookedReport())
         fill = self._new_fill(order, snapshot, kept)
-        is_named_now = order.exchange_order_id in _NO_EXCHANGE_ORDER_ID
         self._enter_exchange_order_id(order_id, snapshot.exchange_order_id)
         update = OrderUpdate(
             client_order_id=order_id, exchange_order_id=order.exchange_order_id, trading_pair=order.trading_pair,
             update_timestamp=snapshot.update_time, new_state=OrderState.OPEN)
         self._order_tracker.apply_state(order, update)
-        if is_named_now:
-            self._commit_tracking_states()  # nobody else hears of the id
         if fill is not None:
             if fill.source_channel == self._FILL_SOURCE_WITH_ESTIMATED_FEE:
                 self.logger().info(
@@ -1577,7 +1600,8 @@ class PolledExchangeBase(ExchangePyBase):
             misc_updates = {
                 "error_type": PolledRefusalError.__name__,
                 "error_message": "The exchange has refused the order after it had accepted it."}
-        self._order_tracker.apply_state(order, update._replace(new_state=state, misc_updates=misc_updates))
+        self._order_tracker.apply_state(
+            order, update._replace(new_state=state, misc_updates=misc_updates), is_end_proven=True)
         self._ask_for_balances_if_a_hold_can_end()
         risen_by = kept.fee_until(snapshot) if fill is None and state in _FINAL_STATES else None
         if risen_by is not None and risen_by.amount > 0:
@@ -1631,12 +1655,28 @@ class PolledExchangeBase(ExchangePyBase):
         if problem is not None:
             raise PolledAnswerIncompleteError(problem)
 
+    def _register_order(self, order: InFlightOrder):
+        """
+        For an order that brings its exchange order id along: one that was saved, also with its end, or one that somebody
+        starts to track with it. If another order has the same id, one of the two is wrong, and nobody knows which. Both are
+        tracked all the same, but no report and no update with this id is used for either of them.
+        """
+        order_id, exchange_order_id = order.client_order_id, order.exchange_order_id
+        if exchange_order_id in _NO_EXCHANGE_ORDER_ID:
+            return
+        owners = self._owners_of_ids.setdefault(exchange_order_id, set())
+        owners.add(order_id)
+        self._ids_of_orders[order_id] = exchange_order_id
+        if len(owners) > 1:
+            self.logger().error(
+                f"Order {order_id} comes with an exchange order id that cannot be right: another order has it too.")
+
     def _enter_exchange_order_id(self, client_order_id: str, exchange_order_id: Any):
         """
-        The one way in which an order gets its exchange order id, wherever it comes from: from the answer to its placing, from
-        a report or from an update of the tracker. Only _bring_back enters one without a question. Raises
-        PolledAnswerIncompleteError, and enters nothing, if that is no id, if the order has another one, or if another order
-        has this one.
+        The one way in which an order gets an exchange order id that it has not brought along, wherever that comes from: from
+        the answer to its placing, from a report or from an update of the tracker. It is saved at once, because nobody else
+        may hear of it. Raises PolledAnswerIncompleteError, and enters nothing, if that is no id, if the order has another
+        one, or if another order has this one.
         """
         if not _is_exchange_order_id(exchange_order_id):
             raise PolledAnswerIncompleteError("The answer does not say the exchange order id.")
@@ -1651,6 +1691,7 @@ class PolledExchangeBase(ExchangePyBase):
         order = self._order_tracker.active_orders.get(client_order_id)
         if order is not None and order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
             order.update_exchange_order_id(exchange_order_id)
+            self._commit_tracking_states()
 
     def _new_fill(
             self, order: InFlightOrder, snapshot: PolledOrderSnapshot, kept: _BookedReport) -> Optional[TradeUpdate]:
@@ -1660,7 +1701,8 @@ class PolledExchangeBase(ExchangePyBase):
 
         Its price is the average of all fills if one of the two reports does not say their value. Its fee is what the total
         has risen by since the kept report, as an amount of a token. If that cannot be told it is an estimate, as a
-        percentage: that of a taker, as in the hold.
+        percentage: that of a taker, as in the hold. A trade is never changed once it is booked. So the estimate stays in its
+        trade when a later total has that fee too, and the fees of the order are higher by it than what the exchange says.
 
         Raises if its price cannot be worked out, or if the recorder has no room for its price or its amount: it would be
         missing in the database for ever. The order goes on, and a later report can have another price for all of them.

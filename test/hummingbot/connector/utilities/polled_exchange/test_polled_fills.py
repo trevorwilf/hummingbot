@@ -617,7 +617,10 @@ class TestFees(FillsTestCase):
                 self.assertEqual(OrderState.CANCELED, order.current_state)
 
     async def test_after_a_fill_without_a_named_fee_between_two_with_one_the_total_is_right_again(self):
-        """The kept report still has the fee that was named last, also after a restart. The fourth fill is the last one."""
+        """
+        The kept report still has the fee that was named last, also after a restart. So the named fees of the trades add up to
+        the last total. The estimate of 0.10 stays in its trade, marked as one, and comes on top. The fourth fill is the last.
+        """
         for is_restarted in (False, True):
             with self.subTest(is_restarted=is_restarted):
                 order_id = (await self.place(amount="0.4")).client_order_id
@@ -628,6 +631,9 @@ class TestFees(FillsTestCase):
                 order = self.connector.in_flight_orders[order_id]
                 await self.assert_fees(order, (True, "0.9", "0.5"), (True, "1.0", "0.1"))
                 self.assertEqual(OrderState.FILLED, order.current_state)
+                named = [fill.fee.flat_fees[0].amount for fill in order.order_fills.values() if fill.fee.flat_fees]
+                self.assertEqual((3, Decimal("1.0")), (len(named), sum(named)))
+                self.assertEqual(Decimal("1.1"), order.cumulative_fee_paid("USD"))
 
     async def test_a_total_in_another_token_does_not_say_the_fee_of_its_fill_but_of_the_next_one(self):
         order = await self.place()
