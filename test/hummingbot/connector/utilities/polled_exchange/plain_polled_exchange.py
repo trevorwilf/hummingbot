@@ -9,7 +9,7 @@ import hmac
 import json
 import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect, PolledStandIn
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
@@ -20,7 +20,8 @@ from urllib.parse import urlencode
 
 import aiohttp
 from bidict import bidict
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
@@ -449,6 +450,22 @@ class PlacingTestCase(PlainExchangeTestCase):
         with self.sql.get_new_session() as session:
             row = session.query(MarketState).one_or_none()
             return {} if row is None else row.saved_state
+
+    @contextmanager
+    def without_saves(self):
+        """For a with block. The database takes nothing, as if another program had locked it."""
+        open_session = self.sql.get_new_session
+
+        def refuse(*_):
+            raise OperationalError("INSERT INTO a-statement", {}, Exception("database is locked"))
+
+        def session_that_cannot_commit():
+            session = open_session()
+            event.listen(session, "before_commit", refuse)
+            return session
+
+        with patch.object(self.sql, "get_new_session", session_that_cannot_commit):
+            yield
 
     def sent_orders(self, order_id: Optional[str] = None) -> List[Dict[str, str]]:
         """The body of each request to place an order, or to place this one."""

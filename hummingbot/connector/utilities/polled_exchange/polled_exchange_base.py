@@ -53,11 +53,17 @@ _MAX_REPORT_DECIMAL_PLACES = 18
 _MAX_REPORT_DIGITS = 27
 # For the difference of two of them, which has 46 digits at most. Decimal counts with 28 otherwise and rounds what has more.
 _EXACT = Context(prec=60)
+# The recorder writes the price and the amount of an order and of a fill as whole millionths, into columns of 64 bits.
+_MAX_RECORDED_NUMBER = Decimal(2 ** 63 - 1) / 10 ** 6
+_LAST_TIME = 253_402_300_799  # the last second of the year 9999
 
 
 def _is_time(value: Any) -> bool:
-    """For the time of an update. A text is none."""
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    """
+    For the time of an update, in seconds. A text is none, and neither is a number that no calendar has. JSON can say one
+    that is too large for a float, and whoever counts with that gets an error. So it is only compared here.
+    """
+    return type(value) in (int, float) and 0 <= value <= _LAST_TIME
 
 
 def _is_number(value: Any) -> bool:
@@ -372,9 +378,10 @@ class PolledOrderTracker(ClientOrderTracker):
 
     def report_creation(self, order: InFlightOrder):
         """
-        Before the first fill of an order, and before its end. The exchange can show one whose placing was not answered when
-        the bot was stopped. The base class would report its creation only after the fill, and never if it was cancelled: the
-        recorder would have a fill without its order, and nothing about the end.
+        Before the first fill of an order, and before its end. Both can become known before its placing is answered, or when
+        that was not answered before the bot was stopped. The base class would report the creation only after the fill, and
+        never if the order was cancelled or has failed: the recorder would have a fill without its order, and nothing about
+        the end. Such an order can still get a fill after its end, and that one needs the order too.
         """
         if order.is_pending_create:
             order.update_with_order_update(OrderUpdate(
@@ -388,8 +395,9 @@ class PolledOrderTracker(ClientOrderTracker):
     async def _process_and_save(self, order_update: OrderUpdate):
         """
         The recorder saves the orders when one was created, and when one that was created has filled or ends. It does so
-        before the order is gone from here. So an order that ends before it was created is still in the saved state, and
-        would come back after a restart. So would a failed one, as a lost order. That is why both are saved once more.
+        before the order is gone from here. So an order that ends without a creation, because it was never sent or was
+        refused, is still in the saved state, and would come back after a restart. So would a failed one, as a lost order.
+        That is why both are saved once more.
 
         Nobody hears of it either if the exchange order id of a created order becomes known only now. So that is saved too.
 
@@ -433,6 +441,12 @@ class PolledOrderTracker(ClientOrderTracker):
         nobody knows which of the two orders it is about. So it is if two orders were saved with one id, and the update has
         that one, with a client order id or without. For FILLED see _is_filled_too_early.
 
+        No update takes an order back to a state from before. Who asks for its state while its placing is under way gets
+        PENDING_CREATE, and can hand that on much later. The order would be reported as created once more then.
+
+        The base class reports no creation with a cancel, a failure or a cancel that is under way. So that comes first here,
+        unless the exchange does not have the order for certain: nobody hears then that it was created.
+
         Once the clock of the bot has let go of the connector, the base class has no time for its updates. The order would be
         saved without one.
         """
@@ -457,10 +471,14 @@ class PolledOrderTracker(ClientOrderTracker):
         async with lock:
             if order.current_state in _FINAL_STATES:
                 return
-            if order_update.new_state is OrderState.OPEN and not order.is_pending_create:
+            if order_update.new_state in (OrderState.PENDING_CREATE, OrderState.OPEN) and not order.is_pending_create:
                 return
-            if not self._is_filled_too_early(order, order_update):
-                await super()._process_order_update(order_update)
+            if self._is_filled_too_early(order, order_update):
+                return
+            if (order_update.new_state in (OrderState.CANCELED, OrderState.FAILED, OrderState.PENDING_CANCEL)
+                    and self._connector._may_be_on_exchange(order.client_order_id)):
+                self.report_creation(order)
+            await super()._process_order_update(order_update)
 
     def _is_filled_too_early(self, order: InFlightOrder, order_update: OrderUpdate) -> bool:
         """
@@ -566,6 +584,7 @@ class PolledExchangeBase(ExchangePyBase):
         self._owners_of_ids: Dict[str, str] = {}
         self._ids_of_orders: Dict[str, str] = {}
         self._changes_since = 0.0  # when the last list of changed orders was asked for that could be used as a whole
+        self._is_save_due = False  # whether the last try of _commit_tracking_states has failed, see _reconcile_orders
         super().__init__(balance_asset_limit, rate_limits_share_pct)
         self._set_order_book_tracker(PolledOrderBookTracker(self._orderbook_ds, self.trading_pairs, self.domain))
         # Here and not in the exchange classes, so that none of them can forget it.
@@ -1043,6 +1062,9 @@ class PolledExchangeBase(ExchangePyBase):
         if (not _can_be_recorded(order)
                 or self._sound_order(order_id, self._to_save(order_id, order.to_json(), hold)) != (order, hold, None, None)):
             raise OrderNotSentError("The order could not be brought back after a restart, so it was not sent.")
+        # A fill with such a number is not booked, see _new_fill. So the order could stay open for ever.
+        if max(price, amount) > _MAX_RECORDED_NUMBER:
+            raise OrderNotSentError("The price or the amount is too large to be recorded, so the order was not sent.")
         self._holds[order_id] = hold
         if not self._commit_tracking_states():
             raise OrderNotSentError("The order could not be saved, so it was not sent.")
@@ -1115,9 +1137,13 @@ class PolledExchangeBase(ExchangePyBase):
         return PolledOrderTracker(connector=self)
 
     def _commit_tracking_states(self) -> bool:
-        """True only if the recorder of this connector has written the orders and their holds, and the write is committed."""
+        """
+        True only if the recorder of this connector has written the orders and their holds, and the write is committed. If
+        not, each pass tries it again until it is: what changes only here is reported to nobody else who would save it.
+        """
         from hummingbot.connector.markets_recorder import MarketsRecorder  # it imports the connectors
 
+        self._is_save_due = True
         recorder = MarketsRecorder._shared_instance
         if recorder is None or self not in recorder._markets:
             return False
@@ -1130,6 +1156,7 @@ class PolledExchangeBase(ExchangePyBase):
             self.logger().warning(
                 f"The orders could not be saved ({type(error).__name__}). A restart would find them as they were saved last.")
             return False
+        self._is_save_due = False
         return True
 
     @property
@@ -1297,6 +1324,13 @@ class PolledExchangeBase(ExchangePyBase):
             holds[order_id] = (token, amount)
         return holds
 
+    def _may_be_on_exchange(self, order_id: str) -> bool:
+        """
+        False only if the request that places the order has not left yet, or if the exchange does not have the order for
+        certain. An order of unknown outcome counts as one that is there.
+        """
+        return order_id not in self._waiting_to_be_sent and order_id not in self._refused_orders
+
     def _is_outcome_known(self, order_id: str) -> bool:
         """
         The exchange has named the order, or the order has ended. A balance that is asked for from then on knows it. An
@@ -1411,8 +1445,12 @@ class PolledExchangeBase(ExchangePyBase):
 
         The next list of changed orders goes back to the time of the request for this one. If something of this pass could
         not be used, it goes back as far as this one did, so that no change is left out.
+
+        What could not be saved is saved first, also if there is no order left to ask for: the last one can have ended.
         """
         async with self._reconcile_lock:
+            if self._is_save_due:
+                self._commit_tracking_states()
             orders = self._orders_in_turn()
             if not orders:
                 return
@@ -1684,9 +1722,17 @@ class PolledExchangeBase(ExchangePyBase):
                 await self._use_snapshot(*usable[0])
 
     async def _use_snapshot(self, order: InFlightOrder, snapshot: PolledOrderSnapshot):
+        """
+        A task of the tracker only logs its error. So the order itself has to show that it has its new state: that it is no
+        longer tracked if the report ends it, or that it is no longer OPEN after a fill. If not, the report is not used.
+        """
         updating = self._apply_snapshot(order, snapshot)
-        if updating is not None:
-            await asyncio.wait({updating})  # it goes on if this is cancelled
+        if updating is None:
+            return
+        await asyncio.wait({updating})  # it goes on if this is cancelled
+        is_tracked = order.client_order_id in self._order_tracker.all_updatable_orders
+        if is_tracked and (snapshot.state in _FINAL_STATES or order.current_state is OrderState.OPEN):
+            raise PolledAnswerIncompleteError("The tracker could not apply the new state of the order.")
 
     def _warn_of_missing_order(self, order: InFlightOrder):
         now = time.monotonic()
@@ -1845,6 +1891,10 @@ class PolledExchangeBase(ExchangePyBase):
 
         If one of the two reports does not say the value of all fills, that of this one cannot be told from it. Then its
         price is the average of all fills.
+
+        Also raises if the recorder has no room for its price or its amount. The fill would be booked here and be missing in
+        the database for ever. So the kept report stays, and the order goes on: a later report can have more fills, and
+        another price for all of them together.
         """
         amount = _EXACT.subtract(report.base, kept.base)
         if amount == 0:
@@ -1858,6 +1908,8 @@ class PolledExchangeBase(ExchangePyBase):
             value = price * amount
         if not _is_positive(value) or not _is_positive(price):
             raise PolledAnswerIncompleteError("The price of a new fill cannot be worked out from the answer.")
+        if max(price, amount) > _MAX_RECORDED_NUMBER:
+            raise PolledAnswerIncompleteError("The price or the amount of a new fill is too large to be recorded.")
         fee, is_estimated = self._fee_of_new_fill(order, kept, report, amount, price)
         return TradeUpdate(
             trade_id=self._trade_id(order.client_order_id, report.base), client_order_id=order.client_order_id,

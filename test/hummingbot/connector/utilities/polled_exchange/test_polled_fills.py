@@ -1,5 +1,7 @@
 """How fills are booked from the running totals of the exchange: each one once, with its price and fee, and before the end."""
 
+import math
+import time
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import (
     ReadingTestCase,
@@ -184,6 +186,42 @@ class TestAnswersThatAreNotUsed(FillsTestCase):
         self.stand_in.fill(self.order.client_order_id, "0.25", "98", fee="0.1")
         self.assertTrue(await self.read())
         self.assert_fills(self.order, ("0.5", "100"), ("0.25", "98"))
+
+    async def test_a_fill_whose_price_the_recorder_has_no_room_for_is_not_booked_and_does_not_end_the_order(self):
+        """
+        It writes whole millionths into 64 bits. The fill would be booked in the order, and be missing in the database. The
+        next report has one more fill, and the price of both together can be written. So can the largest one that fits.
+        """
+        order_id = self.order.client_order_id
+        for changes in (
+                {"filled_amount": "0.500000000000000001", "filled_value": "50.00001"},
+                {"filled_amount": "0.75", "filled_value": None, "average_price": "10000000000000"},
+                {"filled_amount": "0.75", "filled_value": None, "average_price": "9223372036854.775808"}):
+            for state in (PlainDialect.PARTIALLY_FILLED, PlainDialect.FILLED, PlainDialect.CANCELED, PlainDialect.FAILED):
+                with self.subTest(state=state, **changes):
+                    await self.assert_not_used("too large to be recorded", state=state, **changes)
+        self.stand_in.fill(order_id, "0.000001", "10000000000000", fee="0.1")
+        await self.assert_not_used("too large to be recorded")
+        self.stand_in.fill(order_id, "0.249999", "98", fee="0.1")
+        self.assertTrue(await self.read())
+        self.assertEqual(
+            [trade_id_of(order_id, Decimal(filled)) for filled in ("0.5", "0.75")], list(self.order.order_fills))
+        self.stand_in.fill(order_id, "0.25", "9223372036854.775807", fee="0.1")
+        self.assertTrue(await self.read())
+        self.assertEqual(OrderState.FILLED, self.order.current_state)
+        self.assertEqual(
+            (Decimal("0.25"), Decimal("9223372036854.775807"), REPORTED),
+            self.rows_of(self.order)[trade_id_of(order_id, Decimal(1))])
+        self.assertEqual({}, self.recorder._missed_records)
+
+    async def test_so_it_is_with_an_amount_that_it_has_no_room_for(self):
+        """No such order is sent. This one was saved before that was so."""
+        order_id, amount = self.order.client_order_id, "10000000000000"
+        await self.restart_with({order_id: with_fingerprint({**self.saved_orders()[order_id], "amount": amount})})
+        self.order, self.stand_in.orders[order_id].amount = self.connector.in_flight_orders[order_id], Decimal(amount)
+        self.stand_in.fill(order_id, "9999999999999", "0.01", fee="0.1")
+        for _ in range(2):
+            await self.assert_not_used("too large to be recorded")
 
     async def test_another_value_of_the_fills_with_the_same_filled_amount_is_not_used_whatever_the_state_is(self):
         """0.5 COIN were 50 USD. If they are 75 now, more can have filled, and the order would end without that."""
@@ -564,6 +602,27 @@ class TestFees(FillsTestCase):
         self.assert_names_amount(logs, order_id, "0.25")
         self.assertNotIn(order_id, self.connector.in_flight_orders)
 
+    async def test_an_amount_that_could_not_be_saved_is_saved_by_a_later_pass_although_the_answer_is_the_same(self):
+        """The database is locked for two passes. After a restart the exchange does not say the fee any more."""
+        order_id = (await self.place(amount="0.3")).client_order_id
+        await self.assert_fees(self.connector.in_flight_orders[order_id], (True, "0.1", "0.1"))
+        with self.without_saves(), self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            await self.assert_fees(
+                self.connector.in_flight_orders[order_id], (False, "0.35", None), (False, "0.35", None))
+        self.assertEqual(2, len(logs.records))  # one for each try
+        for record in logs.records:
+            self.assertIn("The orders could not be saved (OperationalError)", record.getMessage())
+        self.assertNotIn("polled_fee_without_fill", self.saved_orders()[order_id])
+        await self.assert_fees(self.connector.in_flight_orders[order_id], (False, "0.35", None))
+        saved = self.saved_orders()[order_id]
+        self.assertEqual((["USD", "0.25"], ["0.1", "10.0", "0.1", "USD"]), (
+            saved["polled_fee_without_fill"], saved["polled_report"]))
+        await self.restart()
+        self.stand_in.end_order(order_id, PlainDialect.CANCELED)
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            self.assertTrue(await self.read())
+        self.assert_names_amount(logs, order_id, "0.25")
+
     async def test_the_line_comes_too_if_the_tracker_hears_of_the_end_by_the_exchange_order_id_alone(self):
         order = await self.place(amount="0.2")
         await self.assert_fees(order, (True, "0.1", "0.1"), (False, "0.35", None))
@@ -764,6 +823,31 @@ class TestTheEndAfterTheFills(FillsTestCase):
                 self.assertTrue(await self.read())
                 self.assertEqual((OrderState.CANCELED, {}), (order.current_state, order.order_fills))
                 self.assertEqual([CREATED, CANCELLED], self.event_names)
+
+    async def test_a_time_that_cannot_be_one_keeps_no_order_from_its_fill_and_its_end(self):
+        """JSON can say a number that is too large for a float. The time of the connector counts then."""
+        last_time = 253402300799  # the last second of the year 9999
+        for number, said in enumerate(
+                (10 ** 400, -10 ** 400, last_time + 1, -1, math.inf, math.nan, "soon", None, True, last_time)):
+            for filled in (None, "0.05"):
+                with self.subTest(number=number, filled=filled):
+                    self.events.clear()
+                    order = await self.place(amount="0.1")
+                    if filled is not None:
+                        self.stand_in.fill(order.client_order_id, filled, "100", fee="0.1")
+                    self.stand_in.end_order(order.client_order_id, PlainDialect.CANCELED)
+                    self.stand_in.change_next_answer(ORDER_PATH, updated_at=said)
+                    asked_at = time.time()
+                    self.assertTrue(await self.read())
+                    self.assertEqual(OrderState.CANCELED, order.current_state)
+                    self.assertEqual([CREATED, *([] if filled is None else [FILL]), CANCELLED], self.event_names)
+                    for booked_at in (
+                            order.last_update_timestamp, *(fill.fill_timestamp for fill in order.order_fills.values())):
+                        if said == last_time:
+                            self.assertEqual(last_time, booked_at)
+                        else:
+                            self.assertLessEqual(asked_at, booked_at)
+                            self.assertLessEqual(booked_at, time.time())
 
     async def test_an_order_that_is_called_filled_too_early_goes_on_until_its_last_fill(self):
         order = await self.place()

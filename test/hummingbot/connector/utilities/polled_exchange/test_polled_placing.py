@@ -228,6 +228,7 @@ class TestBeforeTheRequest(PlacingTestCase):
         self.assertEqual(OrderState.CANCELED, self.connector._order_tracker.all_orders[order_id].current_state)
         self.assertEqual([], self.sent_orders())
         self.assertEqual({}, self.saved_orders())
+        self.assertEqual([], self.created.event_log)  # the exchange never had it
 
     async def test_an_order_that_is_given_up_during_that_wait_has_failed(self):
         """Its request has not left, so nothing about it is unknown. Kept as open it could hold its funds for ever."""
@@ -417,6 +418,25 @@ class TestBeforeTheRequest(PlacingTestCase):
         with self.assertRaises(InvalidOperation):
             InFlightOrder.from_json(saved_order)
         self.assertEqual(OrderState.OPEN, (await self.place(TradeType.SELL)).current_state)
+
+    async def test_an_order_that_the_recorder_has_no_room_for_is_not_sent(self):
+        """
+        It writes whole millionths into 64 bits. A fill of such an order would not be booked, so the order could stay open for
+        ever. The largest numbers that fit are sent, and the recorder has them.
+        """
+        self.stand_in.set_balance("COIN", "1E14", "1E14")
+        await self.connector._update_balances()
+        for amount, price in (("1", "9223372036854.78"), ("1", "1E+18"), ("9223372036854.7759", "100")):
+            with self.subTest(amount=amount, price=price):
+                await self.assert_refused_before_it_is_saved("too large to be recorded", TradeType.SELL, amount, price)
+        self.assertEqual(({}, {}), (self.saved_orders(), self.stand_in.orders))
+        for amount, price in (("1", "9223372036854.77"), ("9223372036854.7758", "100")):
+            with self.subTest(amount=amount, price=price):
+                order = await self.place(TradeType.SELL, amount, price)
+                self.assertEqual(OrderState.OPEN, order.current_state)
+                with self.sql.get_new_session() as session:
+                    row = session.get(Order, order.client_order_id)
+                    self.assertEqual((Decimal(amount), Decimal(price)), (row.amount, row.price))
 
     async def test_an_order_with_something_that_cannot_be_written_is_not_sent(self):
         """
@@ -742,11 +762,14 @@ class TestTheOrderTracker(PlacingTestCase):
         self.assertEqual(1, len(self.created.event_log))
 
     async def test_an_order_that_ends_before_its_placing_is_answered_stays_ended_also_after_a_restart(self):
+        """Its request has left, so the exchange can have it. That is why its creation is reported too, and only once."""
+        order_ids = []
         for new_state in (OrderState.CANCELED, OrderState.FAILED):
             with self.subTest(new_state):
                 self.answered.clear()
                 may_arrive = self.hold_the_answers()
                 order_id = self.start_order()
+                order_ids.append(order_id)
                 await self.until(lambda: self.answered)
                 self.assertIn(order_id, self.saved_orders())
                 await self.update(order_id, new_state)
@@ -758,7 +781,18 @@ class TestTheOrderTracker(PlacingTestCase):
                 self.assertEqual(new_state, order.current_state)
                 self.assertNotIn(order_id, self.connector.in_flight_orders)
                 self.assertNotIn(order_id, self.saved_orders())
-        self.assertEqual([], self.created.event_log)
+        self.assertEqual(order_ids, [created.order_id for created in self.created.event_log])
+
+    async def test_a_cancel_that_is_under_way_before_the_placing_is_answered_comes_after_the_creation_too(self):
+        may_arrive = self.hold_the_answers()
+        order_id = self.start_order()
+        await self.until(lambda: self.answered)
+        order = self.connector.in_flight_orders[order_id]
+        await self.update(order_id, OrderState.PENDING_CANCEL)
+        self.assertEqual([order_id], [created.order_id for created in self.created.event_log])
+        may_arrive.set()
+        await self.until(lambda: order.exchange_order_id is not None)
+        self.assertEqual((OrderState.PENDING_CANCEL, 1), (order.current_state, len(self.created.event_log)))
 
     async def test_a_real_id_replaces_the_unknown_one_and_nothing_replaces_a_real_one(self):
         for new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):

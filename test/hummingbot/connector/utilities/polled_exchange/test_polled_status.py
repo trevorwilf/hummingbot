@@ -19,6 +19,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledA
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.model.order import Order
+from hummingbot.model.trade_fill import TradeFill
 
 UNKNOWN = CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID
 ORDER_PATH, PLACE_PATH, CHANGED_PATH = PlainDialect.ORDER_PATH, PlainDialect.PLACE_PATH, PlainDialect.CHANGED_ORDERS_PATH
@@ -93,6 +94,17 @@ class StatusTestCase(ReadingTestCase):
         self.assertEqual(len(pairs), line.count("with the exchange order id"))
         for client_order_id, exchange_order_id in pairs:
             self.assertIn(f"{client_order_id!r} with the exchange order id {exchange_order_id!r}", line)
+
+    def assert_recorded(self, order, last_status, *amounts):
+        """The database has the order with its exchange order id and how it ended, and a fill for each of these amounts."""
+        order_id = order.client_order_id
+        with self.sql.get_new_session() as session:
+            row = session.get(Order, order_id)
+            self.assertIsNotNone(row)
+            self.assertEqual((last_status, self.id_on_exchange(order)), (row.last_status, row.exchange_order_id))
+            fills = session.query(TradeFill).filter(TradeFill.order_id == order_id).all()
+            self.assertEqual([Decimal(amount) for amount in amounts], [fill.amount for fill in fills])
+        self.assertEqual({}, self.recorder._missed_records)
 
 
 class TestWhichOrdersAreRead(StatusTestCase):
@@ -421,6 +433,31 @@ class TestOrdersOfUnknownOutcome(StatusTestCase):
         for connector, order_id, may_arrive in stopped:
             may_arrive.set()
             await self.until(lambda: not connector.in_flight_orders[order_id].is_pending_create)
+
+    async def test_an_id_that_became_known_but_could_not_be_saved_is_saved_by_the_next_pass(self):
+        order = await self.place_with_unknown_outcome()
+        order_id = order.client_order_id
+        with self.without_saves(), self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            self.assertTrue(await self.read())
+        self.assertIn("The orders could not be saved (OperationalError)", "\n".join(logs.output))
+        self.assertEqual(self.id_on_exchange(order), order.exchange_order_id)
+        self.assertEqual(UNKNOWN, self.saved_orders()[order_id]["exchange_order_id"])
+        self.assertTrue(await self.read())
+        self.assertEqual(self.id_on_exchange(order), self.saved_orders()[order_id]["exchange_order_id"])
+
+    async def test_an_end_that_could_not_be_saved_is_saved_by_the_next_pass_although_no_order_is_left(self):
+        """The exchange has refused the order, so nobody asks for it. A restart must not bring it back as an open one."""
+        self.stand_in.refuse_next(PLACE_PATH, 400, "NOT_ENOUGH_FUNDS")
+        waiting, may_go_on = self.hold_the_rate_limit()
+        order_id = self.start_order()
+        await self.until(lambda: waiting)
+        with self.without_saves():
+            may_go_on.set()
+            self.assertEqual(OrderState.FAILED, (await self.outcome_of(order_id)).current_state)
+        self.assertEqual({}, self.connector._order_tracker.all_updatable_orders)
+        self.assertEqual([order_id], list(self.saved_orders()))
+        self.assertTrue(await self.read())
+        self.assertEqual(({}, 0), (self.saved_orders(), self.reads_of()))
 
     async def test_an_answer_that_does_not_fit_the_order_changes_nothing(self):
         order = await self.place_with_unknown_outcome()
@@ -881,6 +918,27 @@ class TestQuestionsAboutOneOrder(StatusTestCase):
             (status.client_order_id, status.exchange_order_id, status.trading_pair, status.new_state))
         self.assertEqual(Decimal("0.5"), order.executed_amount_base)
 
+    async def test_a_status_from_before_the_placing_was_answered_does_not_take_the_order_back(self):
+        """Who has asked for it can hand it on much later. The next pass would report the order as created once more."""
+        may_arrive = self.hold_the_answers()
+        order_id = self.start_order()
+        await self.until(lambda: self.answered)
+        order = self.connector.in_flight_orders[order_id]
+        status = await self.connector._request_order_status(order)
+        self.assertEqual(OrderState.PENDING_CREATE, status.new_state)
+        may_arrive.set()
+        await self.outcome_of(order_id)
+        for filled, state in ((None, OrderState.OPEN), ("0.5", OrderState.PARTIALLY_FILLED)):
+            with self.subTest(state):
+                if filled is not None:
+                    self.stand_in.fill(order_id, filled, "100", fee="0.1")
+                    self.assertTrue(await self.read())
+                await self.connector._order_tracker.process_order_update(status)
+                self.assertEqual(state, order.current_state)
+                self.assertTrue(await self.read())
+                self.assertEqual(state, order.current_state)
+        self.assertEqual(["BuyOrderCreatedEvent", "OrderFilledEvent"], self.event_names)
+
     async def test_the_status_of_an_order_that_is_not_shown_is_the_one_it_has(self):
         order = await self.place()
         self.stand_in.fill(order.client_order_id, "0.5", "100", fee="0.1")
@@ -954,6 +1012,26 @@ class TestQuestionsAboutOneOrder(StatusTestCase):
         self.assertTrue(await self.read())
         self.assertEqual({}, tracker.lost_orders)
         self.assertEqual({}, self.saved_orders())
+
+    async def test_a_lost_order_whose_placing_was_never_answered_is_recorded_with_its_late_fill(self):
+        """The bot was stopped before the answer, and once more after the order counted as lost. Only then it is found."""
+        may_arrive, stopped = self.hold_the_answers(), self.connector
+        order_id = self.start_order()
+        await self.until(lambda: self.answered)
+        await self.restart()
+        tracker = self.connector._order_tracker
+        for _ in range(tracker.lost_order_count_limit + 1):
+            await tracker.process_order_not_found(order_id)
+        self.assertEqual(["BuyOrderCreatedEvent", "MarketOrderFailureEvent"], self.event_names)
+        await self.restart()
+        order = self.connector._order_tracker.lost_orders[order_id]
+        self.stand_in.fill(order_id, "0.5", "100", fee="0.1")
+        for _ in range(2):
+            self.assertTrue(await self.read())
+            self.assertEqual(["OrderFilledEvent"], self.event_names)
+            self.assert_recorded(order, "OrderFailure", "0.5")
+        may_arrive.set()
+        await self.until(lambda: not stopped.in_flight_orders[order_id].is_pending_create)
 
 
 class PlainExchangeWithAList(PlainPolledExchange):
@@ -1268,6 +1346,61 @@ class TestTheListOfChangedOrders(StatusTestCase):
                     self.assertEqual(is_forgotten, order_id not in tracker.all_fillable_orders)
                     self.assertTrue(await self.read())
                 self.assertEqual(0, self.reads_of(order_id))
+
+    async def test_a_fill_that_comes_after_the_end_of_an_order_whose_placing_was_not_answered_has_its_order(self):
+        """
+        The tracker hears of the end while the answer to the placing is still under way. Later the list, which is asked for
+        because of another order, shows a fill. The recorder needs the creation for all of that.
+        """
+        await self.place(amount="0.1")
+        for state, end, last_status in (
+                (OrderState.CANCELED, "OrderCancelledEvent", "OrderCancelled"),
+                (OrderState.FAILED, "MarketOrderFailureEvent", "OrderFailure")):
+            with self.subTest(state):
+                self.events.clear()
+                self.answered.clear()
+                may_arrive = self.hold_the_answers()
+                order_id = self.start_order(amount="0.5")
+                await self.until(lambda: self.answered)
+                order = self.connector.in_flight_orders[order_id]
+                await self.update(order_id, state)
+                may_arrive.set()
+                await self.until(lambda: order.exchange_order_id is not None)
+                self.assertEqual(["BuyOrderCreatedEvent", end], self.event_names)
+                self.stand_in.fill(order_id, "0.2", "100", fee="0.1")
+                for _ in range(2):
+                    self.assertTrue(await self.read())
+                    self.assertEqual(["BuyOrderCreatedEvent", end, "OrderFilledEvent"], self.event_names)
+                    self.assertEqual((state, Decimal("0.2")), (order.current_state, order.executed_amount_base))
+                    self.assertNotIn(order_id, self.connector.in_flight_orders)
+                    self.assertNotIn(order_id, self.saved_orders())
+                    self.assert_recorded(order, last_status, "0.2")
+
+    async def test_a_state_that_the_tracker_could_not_apply_leaves_the_pass_incomplete_and_the_next_one_has_it(self):
+        """A task of the tracker only logs its error. What has filled is booked by then, and is not booked once more."""
+        tracker = self.connector._order_tracker
+        for filled, end, state in (
+                (None, PlainDialect.CANCELED, OrderState.CANCELED), ("0.2", PlainDialect.CANCELED, OrderState.CANCELED),
+                ("0.5", None, OrderState.FILLED), ("0.2", None, OrderState.PARTIALLY_FILLED)):
+            with self.subTest(filled=filled, end=end):
+                order = await self.place(amount="0.5")
+                if filled is not None:
+                    self.stand_in.fill(order.client_order_id, filled, "100", fee="0.1")
+                if end is not None:
+                    self.stand_in.end_order(order.client_order_id, end)
+                with patch.object(tracker, "_process_order_update", side_effect=OverflowError("made up")):
+                    with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                        await self.start_a_pass()
+                    with self.assertRaises(PolledAnswerIncompleteError):
+                        await self.connector._request_order_status(order)
+                self.assertIn("The tracker could not apply the new state of the order", "\n".join(logs.output))
+                self.assertEqual(OrderState.OPEN, order.current_state)
+                self.assertTrue(self.connector.is_balance_settling)
+                await self.start_a_pass()
+                self.assertFalse(self.connector.is_balance_settling)
+                self.assertEqual((state, int(filled is not None)), (order.current_state, len(order.order_fills)))
+                failed, complete = self.times_asked_since()[-2:]
+                self.assertEqual(failed, complete)
 
     async def test_a_list_goes_back_to_what_has_changed_while_no_order_was_open(self):
         """Nothing is asked for then. The next order is younger than the last fill of the one before, which has ended."""
