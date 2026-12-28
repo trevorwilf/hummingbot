@@ -41,6 +41,7 @@ from hummingbot.core.web_assistant.connections.rest_connection import RESTConnec
 
 _NO_EXCHANGE_ORDER_ID = (None, "", CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID)
 _FINAL_STATES = (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
+_PROVENANCE = ("controller_id", "executor_id", "level_id", "bot_run_id")  # of an order: who has started it
 
 
 def _is_time(value: Any) -> bool:
@@ -51,6 +52,19 @@ def _is_time(value: Any) -> bool:
 def _is_text(value: Any) -> bool:
     """For an exchange order id. Not every database takes a text with characters that cannot be printed."""
     return isinstance(value, str) and value.isprintable() and value.strip() != ""
+
+
+def _can_be_recorded(order: InFlightOrder) -> bool:
+    """
+    For what an order gets here, not for a saved one: that is judged by its fingerprint alone. The recorder writes these
+    texts into columns of their own, with the order and with each fill. JSON can say half a character and the character
+    zero, but not every database takes them there, and none takes a list. The fills could not be recorded then.
+    """
+    texts = (order.client_order_id, order.trading_pair, *(getattr(order, name) for name in _PROVENANCE))
+    try:
+        return not any(text is not None and b"\0" in str.encode(text) for text in texts)
+    except (TypeError, UnicodeEncodeError):  # it is no text, or has half a character
+        return False
 
 
 def _to_keep(saved_order: Any) -> Any:
@@ -512,6 +526,21 @@ class PolledExchangeBase(ExchangePyBase):
             **kwargs))
         return order_id
 
+    def set_order_provenance(self, order_id: str, *args, **kwargs) -> None:
+        """
+        Mostly this comes before the order is tracked, and _place_order looks at it. An order that is tracked is saved
+        already, and can leave or be filled at any moment. So it gets only what can be recorded, and only if that is saved
+        with it at once. Otherwise it keeps what it has. No error is raised: the order goes on all the same.
+        """
+        order = self._order_tracker.all_orders.get(order_id)
+        before = {} if order is None else {name: getattr(order, name) for name in _PROVENANCE}
+        super().set_order_provenance(order_id, *args, **kwargs)
+        if order is not None and not (_can_be_recorded(order) and self._commit_tracking_states()):
+            for name, value in before.items():
+                setattr(order, name, value)
+            self.logger().warning(
+                f"Order {order_id} keeps the ids of its controller and executor. The new ones could not be saved.")
+
     async def _create_order(self,
                             trade_type: TradeType,
                             order_id: str,
@@ -709,18 +738,8 @@ class PolledExchangeBase(ExchangePyBase):
         # Nobody could look after an order that does not come back from its saved form as it is. That is so, for example, if
         # the clock of the bot has let go of the connector since the order was started: then its creation time is a NaN, and
         # the recorder writes null for it.
-        #
-        # The recorder also writes some of the texts in it into columns of their own, with the order and with each fill. JSON
-        # can say half a character and the character zero, but not every database takes them there. So the whole text of the
-        # order has to be free of both, or its fills could not be recorded. That is the text of the order as it is here: in
-        # the saved form, two halves that follow each other have become one character already.
-        try:
-            state = order.to_json()
-            saved_order = self._to_save(order_id, state, hold)
-            can_be_written = b"\\u0000" not in json.dumps(state, ensure_ascii=False).encode()
-        except (TypeError, ValueError):  # JSON cannot say what is in it, or UTF-8 cannot
-            can_be_written = False
-        if not can_be_written or self._sound_order(order_id, saved_order) != (order, hold):
+        if (not _can_be_recorded(order)
+                or self._sound_order(order_id, self._to_save(order_id, order.to_json(), hold)) != (order, hold)):
             raise OrderNotSentError("The order could not be brought back after a restart, so it was not sent.")
         self._holds[order_id] = hold
         if not self._commit_tracking_states():

@@ -33,6 +33,7 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.event.event_logger import EventLogger
 from hummingbot.core.event.events import BuyOrderCompletedEvent, MarketEvent
 from hummingbot.model.order import Order
+from hummingbot.model.trade_fill import TradeFill
 
 UNKNOWN = CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID
 PLACE_PATH = PlainDialect.PLACE_PATH
@@ -418,11 +419,12 @@ class TestBeforeTheRequest(PlacingTestCase):
 
     async def test_an_order_with_something_that_cannot_be_written_is_not_sent(self):
         """
-        JSON has no Decimal. It has half a character and the character zero, but the recorder writes the id of the controller
-        into a column of its own too, with the order and with each fill, and not every database takes these there. Two halves
-        that follow each other are one character once they were read from JSON, but not in the order that is recorded.
+        JSON has no Decimal. It has lists, half a character and the character zero, but the recorder writes the id of the
+        controller into a column of its own too, with the order and with each fill, and not every database takes these there.
+        Two halves that follow each other are one character once they were read from JSON, but not in the order that is
+        recorded.
         """
-        for controller_id in (Decimal(1), "half-\ud800", "halves-\ud83d\ude00", "zero-\x00"):
+        for controller_id in (Decimal(1), ["a-list"], "half-\ud800", "halves-\ud83d\ude00", "zero-\x00", "\\\x00"):
             with self.subTest(controller_id=repr(controller_id)):
                 failures = len(self.failed.event_log)
                 order_id = self.start_order()
@@ -433,12 +435,64 @@ class TestBeforeTheRequest(PlacingTestCase):
                 self.assertEqual((order_id, "OrderNotSentError"), (failure.order_id, failure.error_type))
                 self.assertIn("could not be brought back after a restart", failure.error_message)
                 self.assertEqual(([], {}, {}), (self.sent_orders(), self.connector._holds, self.saved_orders()))
-        # Every other text is fine, and the recorder has it.
+        # Every other text is fine, and the recorder has it. Also one that only looks like the JSON of one of those above.
+        for controller_id in ("pr\u00fcfung-\u4ef7-\U0001f600", "\\u0000", "a-\\\\u0000", "\\ud800"):
+            with self.subTest(controller_id=controller_id):
+                order_id = self.start_order()
+                self.connector.set_order_provenance(order_id, controller_id=controller_id)
+                self.assertEqual(OrderState.OPEN, (await self.outcome_of(order_id)).current_state)
+                with self.sql.get_new_session() as session:
+                    self.assertEqual(controller_id, session.get(Order, order_id).controller_id)
+
+    async def test_an_order_that_is_saved_already_gets_only_ids_that_are_recorded_and_saved_with_it(self):
+        """
+        Here the ids of the controller and the executor come while the order waits for the rate limit, and once more when it
+        is open. Its creation and its fills are recorded with the ids that it has by then.
+        """
+        names = ("controller_id", "executor_id", "level_id", "bot_run_id")
+        first, second = ({name: f"{name}-{number}" for name in names} for number in (1, 2))
+        waiting, may_go_on = self.hold_the_rate_limit()
         order_id = self.start_order()
-        self.connector.set_order_provenance(order_id, controller_id="pr\u00fcfung-\u4ef7-\U0001f600")
+        self.connector.set_order_provenance(order_id, **first)
+        await self.until(lambda: waiting)
+        order = self.connector.in_flight_orders[order_id]
+
+        def assert_ids(expected):
+            saved = self.saved_orders()[order_id]
+            self.assertEqual(expected, {name: getattr(order, name) for name in names})
+            self.assertEqual(expected, {name: saved[name] for name in names})
+
+        def assert_kept(expected, new):
+            with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                self.connector.set_order_provenance(order_id, **new)
+            [text] = logs.output
+            self.assertIn(f"Order {order_id} keeps the ids", text)
+            assert_ids(expected)
+
+        assert_ids(first)
+        for name in names:
+            for wrong in ("half-\ud800", "zero-\x00", ["a-list"], Decimal(1)):
+                with self.subTest(name=name, wrong=repr(wrong)):
+                    assert_kept(first, {**second, name: wrong})
+        with self.subTest("they cannot be saved"), patch.object(MarketsRecorder, "_shared_instance", None):
+            assert_kept(first, second)
+        self.connector.set_order_provenance(order_id, **second)
+        assert_ids(second)
+        self.assertEqual([], self.sent_orders())  # so they were saved before the order has left
+        may_go_on.set()
         self.assertEqual(OrderState.OPEN, (await self.outcome_of(order_id)).current_state)
+        assert_kept(second, {**first, "controller_id": "half-\ud800"})
+        self.fill(order, "0.25")
+        self.assertEqual({}, self.recorder._missed_records)
         with self.sql.get_new_session() as session:
-            self.assertEqual("pr\u00fcfung-\u4ef7-\U0001f600", session.get(Order, order_id).controller_id)
+            for record in (session.get(Order, order_id), session.query(TradeFill).one()):
+                self.assertEqual(
+                    [second[name] for name in names[:3]], [getattr(record, name) for name in names[:3]])
+        self.assertEqual(1, len(self.sent_orders(order_id)))
+        await self.restart()
+        self.assertEqual({}, self.connector._damaged_orders)
+        order = self.connector.in_flight_orders[order_id]
+        assert_ids(second)
 
     async def test_a_connector_that_says_nothing_about_placing_sends_nothing(self):
         with self.assertRaises(OrderNotSentError):
