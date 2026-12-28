@@ -1,0 +1,359 @@
+"""The one rule for a saved order that is damaged: it is kept as it is, it is reported, and no new order is sent."""
+
+import json
+import os
+from decimal import Decimal
+from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import (
+    PlacingTestCase,
+    PlainPolledExchange,
+)
+from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
+from unittest.mock import patch
+
+from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
+from hummingbot.core.data_type.cancellation_result import CancellationResult
+from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.model.market_state import MarketState
+
+UNKNOWN = CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID
+CANCEL_PATH = PlainDialect.CANCEL_PATH
+PLACE_PATH = PlainDialect.PLACE_PATH
+
+# No number at all, or one that no order can have. True would be read as 1.
+WRONG_NUMBERS = ("NaN", "sNaN", "Infinity", "-1", "1E+30", "no number", None, True)
+
+
+async def place_cancel(connector, order_id, tracked_order):
+    """Asks the stand-in. The base class of this phase does not say yet how an order is cancelled."""
+    await connector._api_post(
+        path_url=CANCEL_PATH, is_auth_required=True, data={"client_order_id": order_id})
+    return True
+
+
+class DamagedOrdersTestCase(PlacingTestCase):
+    """
+    The exchange has 900 USD and 2 COIN available. Two buy orders for 1 COIN at 100 USD are saved, each with an unknown
+    outcome and a hold of 101 USD. 0.25 COIN of the first one are filled. That is the one that a test damages.
+    """
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.patch(PlainPolledExchange, "_place_cancel", place_cancel)
+        orders = []
+        for _ in range(2):
+            self.stand_in.refuse_next(PLACE_PATH, 503, "BUSY", is_carried_out=True)
+            orders.append(await self.place())
+        self.fill(orders[0], "0.25")
+        self.wrong_id, self.good_id = [order.client_order_id for order in orders]
+        self.saved = self.saved_orders()
+        self.wrong = self.saved[self.wrong_id]
+        [(self.trade_id, self.trade)] = self.wrong["order_fills"].items()
+
+    @property
+    def available(self):
+        return self.connector.get_available_balance("USD")
+
+    def save(self, orders):
+        """The database has these from now on, as if they had been saved like that."""
+        with self.sql.get_new_session() as session:
+            with session.begin():
+                session.query(MarketState).one().saved_state = orders
+
+    def saved_under(self, config_file):
+        with self.sql.get_new_session() as session:
+            row = session.query(MarketState).filter(MarketState.config_file_path == config_file).one_or_none()
+            return {} if row is None else row.saved_state
+
+    def text_of(self, saved_order):
+        return json.dumps(saved_order)  # the order of the fields counts too
+
+    def fills(self, *changes):
+        """One saved fill for each of these, each like the real one with these changes."""
+        return {f"{self.wrong_id}-{number}": {**self.trade, "trade_id": f"{self.wrong_id}-{number}", **change}
+                for number, change in enumerate(changes)}
+
+    async def restart_and_get_errors(self):
+        with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+            await self.restart()
+        return [record.getMessage() for record in logs.records]
+
+    async def start_with(self, wrong, is_first=True):
+        """A new start with this in place of the first order, before or after the good one. Gives the errors in the log."""
+        rows = [(self.wrong_id, wrong), (self.good_id, self.saved[self.good_id])]
+        self.save(dict(rows if is_first else reversed(rows)))
+        return await self.restart_and_get_errors()
+
+    async def assert_refused(self, *names, **order):
+        """No request leaves, everybody hears of the end, and one error line and the event say because of which order."""
+        sent, failures = len(self.sent_orders()), len(self.failed.event_log)
+        with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+            refused = await self.place(**order)
+        self.assertEqual((OrderState.FAILED, sent), (refused.current_state, len(self.sent_orders())))
+        self.assertEqual(failures + 1, len(self.failed.event_log))
+        failure = self.failed.event_log[-1]
+        self.assertEqual((refused.client_order_id, "OrderNotSentError"), (failure.order_id, failure.error_type))
+        [line] = [record.getMessage() for record in logs.records]
+        self.assertIn(refused.client_order_id, line)
+        for text in (line, failure.error_message):
+            self.assertIn("No new order is sent", text)
+            for name in names:
+                self.assertIn(name, text)
+        self.assertNotIn(refused.client_order_id, self.connector.in_flight_orders)
+
+    async def assert_kept(self, errors, wrong, pair="COIN-USD"):
+        """The damaged order is reported once, not tracked, and saved as it was. The good one is back. No order is sent."""
+        [error] = errors
+        self.assertIn("No new order is sent", error)
+        self.assertIn(f"{self.wrong_id} of {pair}", error)
+        self.assertNotIn(self.good_id, error)
+        self.assertEqual([self.good_id], list(self.connector._order_tracker.all_updatable_orders))
+        self.assertEqual([self.good_id], [order.client_order_id for order in self.connector.limit_orders])
+        self.assertEqual({self.good_id: ("USD", Decimal(101))}, self.connector._holds)
+        self.assertEqual(Decimal(799), self.available)
+        await self.assert_refused(f"{self.wrong_id} of {pair}")
+        self.assertTrue(self.connector._commit_tracking_states())
+        self.assertEqual({self.wrong_id, self.good_id}, set(self.saved_orders()))
+        self.assertEqual(self.text_of(wrong), self.text_of(self.saved_orders()[self.wrong_id]))
+
+    async def assert_nothing_is_stopped(self, tracked):
+        """The start reports no error, and the next order is sent."""
+        with self.assertNoLogs(self.connector.logger(), level="ERROR"):
+            await self.restart()
+            self.assertEqual(tracked, set(self.connector._order_tracker.all_updatable_orders))
+            order = await self.place(amount="0.1")
+        self.assertEqual(OrderState.OPEN, order.current_state)
+        self.assertEqual(1, len(self.sent_orders(order.client_order_id)))
+
+
+class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
+    async def test_orders_that_are_sound_come_back_and_stop_nothing(self):
+        """Without this each of the other tests could pass because no order at all comes back."""
+        whole = {"fill_base_amount": "1", "fill_quote_amount": "100"}
+        no_fill = {"order_fills": {}, "executed_amount_base": "0", "executed_amount_quote": "0"}
+        for name, changes in (
+                ("as it was", {}),
+                ("a hold of zero", {"polled_hold": ["USD", "0"]}),
+                ("the exchange has named it", {"exchange_order_id": "E-real"}),
+                ("nothing is filled", no_fill),
+                ("not answered yet", {**no_fill, "exchange_order_id": None, "last_state": "0"}),
+                ("lost", {"last_state": str(OrderState.FAILED.value)}),
+                ("all of it is filled", {
+                    "order_fills": self.fills(whole), "executed_amount_base": "1", "executed_amount_quote": "100"}),
+                ("two fills", {
+                    "order_fills": self.fills({}, {}), "executed_amount_base": "0.5", "executed_amount_quote": "50"})):
+            with self.subTest(name):
+                self.save({**self.saved, self.wrong_id: {**self.wrong, **changes}})
+                await self.assert_nothing_is_stopped(tracked={self.wrong_id, self.good_id})
+                self.assertEqual({}, self.connector._damaged_orders)
+
+    async def test_a_wrong_number_of_the_order(self):
+        for name in ("amount", "price", "executed_amount_base", "executed_amount_quote", "creation_timestamp"):
+            for value in (*WRONG_NUMBERS, *(("0",) if name in ("amount", "price") else ())):
+                with self.subTest(name=name, value=value):
+                    wrong = {**self.wrong, name: value}
+                    await self.assert_kept(await self.start_with(wrong), wrong)
+
+    async def test_a_wrong_reservation(self):
+        for value in (*(["USD", number] for number in WRONG_NUMBERS), None, 7, [], ["USD"], ["COIN", "101"], [None, "101"]):
+            with self.subTest(value=value):
+                wrong = {**self.wrong, "polled_hold": value}
+                await self.assert_kept(await self.start_with(wrong), wrong)
+
+    async def test_a_wrong_number_of_a_fill(self):
+        fee = self.trade["fee"]
+        for value in WRONG_NUMBERS:
+            for name, change in (
+                    *((name, {name: value}) for name in (
+                        "fill_price", "fill_base_amount", "fill_quote_amount", "fill_timestamp")),
+                    ("fee percent", {"fee": {**fee, "percent": value}}),
+                    ("flat fee", {"fee": {**fee, "flat_fees": [{"token": "USD", "amount": value}]}})):
+                with self.subTest(name=name, value=value):
+                    wrong = {**self.wrong, "order_fills": {self.trade_id: {**self.trade, **change}}}
+                    await self.assert_kept(await self.start_with(wrong), wrong)
+
+    async def test_numbers_that_do_not_fit_together(self):
+        """Each of these is wrong in one way only. Where a number is not possible, the sum of the fills is right."""
+        for name, changes in (
+                ("less than the fills", {"executed_amount_base": "0.2"}),
+                ("another value than the fills", {"executed_amount_quote": "24.99"}),
+                ("more than the amount", {
+                    "order_fills": self.fills({"fill_base_amount": "1.5"}), "executed_amount_base": "1.5"}),
+                ("a fill of nothing", {
+                    "order_fills": self.fills({}, {"fill_base_amount": "0", "fill_quote_amount": "0"})}),
+                ("a fill below zero", {
+                    "order_fills": self.fills({"fill_base_amount": "0.5"}, {
+                        "fill_base_amount": "-0.25", "fill_quote_amount": "0"})}),
+                ("a value below zero", {
+                    "order_fills": self.fills({"fill_quote_amount": "50"}, {"fill_quote_amount": "-25"}),
+                    "executed_amount_base": "0.5"})):
+            with self.subTest(name):
+                wrong = {**self.wrong, **changes}
+                await self.assert_kept(await self.start_with(wrong), wrong)
+
+    async def test_a_field_that_is_missing_counts_like_a_wrong_number(self):
+        for name in ("client_order_id", "exchange_order_id", "order_type", "trade_type", "price", "amount",
+                     "executed_amount_base", "executed_amount_quote", "last_state", "leverage", "position",
+                     "creation_timestamp", "order_fills"):
+            with self.subTest(name):
+                wrong = {key: value for key, value in self.wrong.items() if key != name}
+                await self.assert_kept(await self.start_with(wrong), wrong)
+
+    async def test_so_does_a_field_that_cannot_be_read(self):
+        """In a state that the connector never saves, the loader would leave the order out without a word."""
+        for changes in ({"trade_type": "SIDEWAYS"}, {"order_type": None}, {"last_state": "no number"}, {"last_state": "9"},
+                        {"last_state": None}, {"position": "UP"}, {"order_fills": None}, {"order_fills": []},
+                        {"order_fills": {"a-trade": None}}, {"client_order_id": "another"}):
+            with self.subTest(**changes):
+                wrong = {**self.wrong, **changes}
+                await self.assert_kept(await self.start_with(wrong), wrong)
+
+    async def test_a_pair_without_a_base_or_a_quote(self):
+        for pair in ("COIN", "COIN-", "-USD", "COIN-USD-USD", 7):
+            with self.subTest(pair=pair):
+                wrong = {**self.wrong, "trading_pair": pair}
+                await self.assert_kept(await self.start_with(wrong), wrong, pair=pair)
+        for pair in ("", None):
+            with self.subTest(pair=pair):
+                wrong = {**self.wrong, "trading_pair": pair}
+                await self.assert_kept(await self.start_with(wrong), wrong, pair="an unknown pair")
+
+    async def test_something_in_place_of_the_order(self):
+        for wrong in (None, "text", 7, [], [{"amount": None}], {}):
+            with self.subTest(wrong=wrong):
+                await self.assert_kept(await self.start_with(wrong), wrong, pair="an unknown pair")
+
+    async def test_an_executed_amount_whose_fills_are_missing_also_after_another_save_and_start(self):
+        without = {key: value for key, value in self.wrong.items() if key != "order_fills"}
+        one_of_two = {"executed_amount_base": "0.5", "executed_amount_quote": "50"}
+        for name, wrong in (
+                ("no fills", {**self.wrong, "order_fills": {}}), ("no field for them", without),
+                ("one of two", {**self.wrong, **one_of_two})):
+            with self.subTest(name):
+                await self.assert_kept(await self.start_with(wrong), wrong)  # this saves it too
+                await self.assert_kept(await self.restart_and_get_errors(), wrong)
+
+
+class TestWhatADamagedOrderStops(DamagedOrdersTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.wrong["amount"] = "NaN"
+
+    async def test_no_new_order_for_any_pair_and_side(self):
+        await self.start_with(self.wrong)
+        for order in ({"trade_type": TradeType.BUY}, {"trade_type": TradeType.SELL, "amount": "0.5"},
+                      {"trading_pair": self.OTHER_PAIR, "amount": "20", "price": "5"}):
+            with self.subTest(**order):
+                await self.assert_refused(f"{self.wrong_id} of COIN-USD", **order)
+        self.assertEqual({self.good_id: ("USD", Decimal(101))}, self.connector._holds)
+
+    async def test_the_status_names_it_and_the_connector_is_ready_all_the_same(self):
+        """A strategy waits for a connector that is not ready. Then nobody would look after the order that came back."""
+        await self.start_with(self.wrong)
+        await self.start_until_ready()
+        self.assertTrue(self.connector.ready)
+        [text] = [name for name, is_good in self.connector.status_dict.items() if not is_good]
+        self.assertIn(f"{self.wrong_id} of COIN-USD", text)
+        # Everything else still counts.
+        self.connector._is_account_refused = True
+        self.assertFalse(self.connector.ready)
+
+    async def test_the_sound_order_next_to_it_can_be_cancelled(self):
+        for is_first in (True, False):
+            with self.subTest(is_first=is_first):
+                on_exchange = self.stand_in.orders[self.good_id]
+                on_exchange.state, on_exchange.is_ended = PlainDialect.OPEN, False
+                asked = len(self.stand_in.requests_for(CANCEL_PATH))
+                await self.start_with(self.wrong, is_first=is_first)
+                good = self.connector.in_flight_orders[self.good_id]
+                self.assertEqual((Decimal(1), Decimal(100), UNKNOWN), (good.amount, good.price, good.exchange_order_id))
+                self.assertEqual({self.good_id: ("USD", Decimal(101))}, self.connector._holds)
+                self.assertEqual([CancellationResult(self.good_id, True)], await self.connector.cancel_all(5))
+                await self.until(lambda: not self.connector.in_flight_orders)
+                self.assertEqual(OrderState.CANCELED, good.current_state)
+                self.assertEqual(PlainDialect.CANCELED, on_exchange.state)
+                self.assertEqual(PlainDialect.OPEN, self.stand_in.orders[self.wrong_id].state)
+                self.assertEqual(
+                    [{"client_order_id": self.good_id}],
+                    [json.loads(request.body) for request in self.stand_in.requests_for(CANCEL_PATH)[asked:]])
+                await self.connector._update_balances()
+                self.assertEqual(({}, Decimal(900)), (self.connector._holds, self.available))
+                await self.assert_refused(f"{self.wrong_id} of COIN-USD")  # the stop goes on
+                self.assertTrue(self.connector._commit_tracking_states())
+                self.assertEqual({self.wrong_id: self.wrong}, self.saved_orders())
+
+    async def test_the_saved_text_is_the_same_after_two_saves_and_two_starts(self):
+        """
+        The recorder works out the fee totals of each saved order with fills anew. For these it would find other ones than
+        those that are saved. It also saves by itself, here with each fill of the other order.
+        """
+        flat_fee = {**self.trade["fee"], "flat_fees": [{"token": "USD", "amount": "0.5"}]}
+        amounts = iter(f"0.00{number}" for number in range(1, 10))
+        for name, changes in (
+                ("amount", {}), ("price of the fill", {"order_fills": self.fills({"fill_price": "no number"})}),
+                ("two fills and a fee", {"order_fills": self.fills({}, {"fee": flat_fee})})):
+            with self.subTest(name):
+                wrong = {
+                    **self.wrong, "cumulative_fee_paid_base": 0.125, "cumulative_fee_paid_quote": 12.5,
+                    "not_known_here": {"a": [1, None, "b"]}, **changes}
+                await self.start_with(wrong)
+                for _ in range(2):
+                    for _ in range(2):
+                        self.assertTrue(self.connector._commit_tracking_states())
+                        self.assertEqual(self.text_of(wrong), self.text_of(self.saved_orders()[self.wrong_id]))
+                    amount = next(amounts)
+                    self.fill(self.connector.in_flight_orders[self.good_id], amount)
+                    saved = self.saved_orders()
+                    self.assertIn(f"{self.good_id}-{amount}", saved[self.good_id]["order_fills"])
+                    self.assertEqual(self.text_of(wrong), self.text_of(saved[self.wrong_id]))
+                    [error] = await self.restart_and_get_errors()
+                    self.assertIn(self.wrong_id, error)
+                    self.assertEqual(self.text_of(wrong), self.text_of(self.saved_orders()[self.wrong_id]))
+
+    async def test_nobody_changes_the_saved_text_through_what_the_connector_gives_away(self):
+        await self.start_with(self.wrong)
+        self.connector.tracking_states[self.wrong_id]["fill_sources"]["a-trade"] = "changed"
+        self.connector.tracking_states[self.wrong_id]["amount"] = "1"
+        self.assertTrue(self.connector._commit_tracking_states())
+        self.assertEqual(self.text_of(self.wrong), self.text_of(self.saved_orders()[self.wrong_id]))
+
+    async def test_a_damaged_order_that_has_ended_stops_nothing(self):
+        for state in (OrderState.FILLED, OrderState.CANCELED):
+            for changes in ({}, {"trading_pair": None}, {"order_fills": None}):
+                with self.subTest(state=state, **changes):
+                    self.save({
+                        self.wrong_id: {**self.wrong, "last_state": str(state.value), **changes},
+                        self.good_id: self.saved[self.good_id]})
+                    await self.assert_nothing_is_stopped(tracked={self.good_id})
+                    self.assertNotIn(self.wrong_id, self.saved_orders())
+
+    async def test_a_damaged_order_that_was_lost_has_not_ended(self):
+        """Only a lost order is saved as a failed one. It can still be on the exchange."""
+        wrong = {**self.wrong, "last_state": str(OrderState.FAILED.value)}
+        await self.assert_kept(await self.start_with(wrong), wrong)
+
+    async def test_one_line_names_all_damaged_orders(self):
+        self.save({self.wrong_id: self.wrong, self.good_id: {**self.saved[self.good_id], "trading_pair": "OTHER"}})
+        names = f"{self.wrong_id} of COIN-USD", f"{self.good_id} of OTHER"
+        [error] = await self.restart_and_get_errors()
+        for name in names:
+            self.assertIn(name, error)
+        self.assertEqual(({}, {}), (self.connector.in_flight_orders, self.connector._holds))
+        self.assertEqual([], await self.connector.cancel_all(5))
+        await self.assert_refused(*names)
+
+    async def test_the_stop_ends_only_with_a_configuration_that_does_not_bring_the_order_along(self):
+        await self.start_with(self.wrong)
+        # A bot that goes on from the one before takes over its saved orders, and the stop with them.
+        with patch.dict(os.environ, {"RESUMED_FROM_SCRIPT_CONFIG": self.CONFIG_FILE}):
+            self.CONFIG_FILE = "goes-on.yml"
+            [error] = await self.restart_and_get_errors()
+        self.assertIn(self.wrong_id, error)
+        await self.assert_refused(f"{self.wrong_id} of COIN-USD")
+        self.CONFIG_FILE = "begins-anew.yml"
+        await self.assert_nothing_is_stopped(tracked=set())
+        # What the others have saved is still there.
+        for config_file in (PlacingTestCase.CONFIG_FILE, "goes-on.yml"):
+            with self.subTest(config_file):
+                self.assertEqual(self.text_of(self.wrong), self.text_of(self.saved_under(config_file)[self.wrong_id]))
+        self.assertNotIn(self.wrong_id, self.saved_under("begins-anew.yml"))

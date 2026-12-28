@@ -40,50 +40,33 @@ from hummingbot.core.web_assistant.connections.rest_connection import RESTConnec
 
 _NO_EXCHANGE_ORDER_ID = (None, "", CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID)
 _FINAL_STATES = (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
-# What an order counts for if nobody can say what it can cost: more than there can be of its token.
-_UNKNOWN_COST = Decimal("Infinity")
+# How a saved order says that it has ended. FAILED is not one of them: only an order that the tracker calls lost is saved
+# like that, and it can still be on the exchange.
+_SAVED_ENDS = tuple(str(state.value) for state in (OrderState.FILLED, OrderState.CANCELED))
 
 
-def _saved_number(value: Any, lowest: Decimal) -> Decimal:
+def _saved_number(value: Any) -> Decimal:
     """
-    A number of a saved order. NaN if no order can work with it: if it is no number, if it is lower than possible, or if it
-    cannot be compared with eight decimals, like infinity or one with too many digits. An order does that with its numbers.
+    A number of a saved order. NaN if it is missing or no number, and if it has too many digits to be compared with eight
+    decimals, like infinity: an order does that with its amounts, and it would be an error.
     """
     try:
-        number = Decimal(value)
+        number = s_decimal_NaN if isinstance(value, bool) else Decimal(value)
         number.quantize(CONSTANTS.MIN_AMOUNT_STEP)
-        return number if number >= lowest else s_decimal_NaN
+        return number
     except (ArithmeticError, TypeError, ValueError):
         return s_decimal_NaN
 
 
-class _OrderOfUnknownQuantity(InFlightOrder):
+class _UnseenKey(str):
     """
-    An order that was saved without a usable amount, or without a usable total of what is filled. That number is NaN here,
-    and it is saved as NaN again. So nobody takes it for known, also not after another restart.
-
-    The base class tells by these two whether an order is complete. With zero for the amount it would be complete from the
-    start: no stop would cancel it, and nobody would wait for its last fill. Here only the exchange says that it has ended.
+    A key that is written like any other text, but that nobody finds who looks for this text. See tracking_states.
     """
 
-    @classmethod
-    def from_json(cls, data: Dict[str, Any]) -> InFlightOrder:
-        # The base class compares the two at once, which is an error for NaN. So it gets those of an order without a fill.
-        order = InFlightOrder.from_json({**data, "amount": "1", "executed_amount_base": "0"})
-        order.__class__ = cls  # the base class always makes one of its own
-        order.amount, order.executed_amount_base = Decimal(data["amount"]), Decimal(data["executed_amount_base"])
-        return order
+    __hash__ = object.__hash__
 
-    @property
-    def is_done(self) -> bool:
-        return self.current_state in _FINAL_STATES
-
-    @property
-    def is_filled(self) -> bool:
-        return self.current_state is OrderState.FILLED
-
-    def check_filled_condition(self):
-        pass
+    def __eq__(self, other: Any) -> bool:
+        return self is other
 
 
 class _Placing:
@@ -198,8 +181,7 @@ class PolledOrderTracker(ClientOrderTracker):
         if order is not None:
             is_end_to_save = has_ended and (order.is_failure or not was_created)
             is_id_to_save = was_created and order.exchange_order_id != id_before
-            is_unrecorded = order.amount.is_nan()  # see _trigger_created_event
-            if is_end_to_save or is_id_to_save or is_unrecorded:
+            if is_end_to_save or is_id_to_save:
                 self._connector._commit_tracking_states()
         self._connector._ask_for_balances_if_a_hold_can_end()
 
@@ -223,31 +205,6 @@ class PolledOrderTracker(ClientOrderTracker):
             if order_update.new_state is OrderState.OPEN and not order.is_pending_create:
                 return
             await super()._process_order_update(order_update)
-
-    def _trigger_created_event(self, order: InFlightOrder):
-        """
-        Not without an amount: the recorder cannot write that order. It would try again at each stop, and none would be
-        complete. It then has nothing to save the end of the order with either, so _process_and_save does that.
-        """
-        if not order.amount.is_nan():
-            super()._trigger_created_event(order)
-
-    def _trigger_order_fills(self, tracked_order: InFlightOrder, prev_executed_amount_base: Decimal, **fill):
-        """
-        The base class compares the totals before and after the fill, which is an error if nobody knows them. The fill is a
-        new one all the same: this is not called for one that the order has already.
-        """
-        if prev_executed_amount_base.is_nan():
-            self._trigger_filled_event(order=tracked_order, **fill)
-        else:
-            super()._trigger_order_fills(
-                tracked_order=tracked_order, prev_executed_amount_base=prev_executed_amount_base, **fill)
-
-    @staticmethod
-    def _restore_order_from_json(serialized_order: Dict[str, Any]) -> InFlightOrder:
-        quantity = (Decimal(serialized_order[name]) for name in ("amount", "executed_amount_base"))
-        is_unknown = any(number.is_nan() for number in quantity)
-        return (_OrderOfUnknownQuantity if is_unknown else InFlightOrder).from_json(serialized_order)
 
 
 class PolledExchangeBase(ExchangePyBase):
@@ -280,6 +237,8 @@ class PolledExchangeBase(ExchangePyBase):
         self._refused_orders: Set[str] = set()
         # By client order id: the token, and how much of it, as it was saved. See _holds_of_today.
         self._holds: Dict[str, Tuple[str, Decimal]] = {}
+        # By client order id: what was saved, as it is. While there is one, no new order is sent. See restore_tracking_states.
+        self._damaged_orders: Dict[str, Any] = {}
         self._available_on_exchange: Dict[str, Decimal] = {}  # as the exchange said it last, without the holds
         self._balances_asked_at = -math.inf  # of time.monotonic()
         self._balance_lock = asyncio.Lock()  # one request for the balances at a time, see _update_balances
@@ -349,7 +308,17 @@ class PolledExchangeBase(ExchangePyBase):
         status["account_balance"] = status["account_balance"] and not self._is_account_refused
         # Also without trading: get_price rounds to the price step of the pair, and fails without the rules.
         status["trading_rule_initialized"] = len(self._trading_rules) > 0
+        if self._damaged_orders:
+            status[self._damage_in_status] = False
         return status
+
+    @property
+    def ready(self) -> bool:
+        """
+        A damaged saved order is in the status, but does not count here. It stops new orders only: a strategy that waits for
+        the connector would not look after the orders that came back.
+        """
+        return all(is_good for name, is_good in self.status_dict.items() if name != self._damage_in_status)
 
     async def start_network(self):
         self._is_settled = False
@@ -533,6 +502,8 @@ class PolledExchangeBase(ExchangePyBase):
         except Exception as error:
             refusal = error if isinstance(error, OrderNotSentError) else OrderNotSentError(
                 f"Price and amount cannot be rounded to the steps of {trading_pair} ({type(error).__name__}).")
+            if self._damaged_orders:
+                self.logger().error(f"Order {order_id} is refused. {refusal}")
             # An amount that is no number, or is below zero, would keep the tracker from reporting the failure.
             amount = amount if _is_positive(amount) else Decimal(0)
             price = s_decimal_NaN if price is None else price
@@ -618,21 +589,12 @@ class PolledExchangeBase(ExchangePyBase):
         least that part of the hold: the fee can be lower by now than when the order was placed.
 
         What is filled is not in here. The base class counts it in order_filled_balances, for every exchange without its fee.
-
-        An order can come back from the saved state without a usable price or amount. If its cost cannot be worked out, its
-        hold says it. Without a hold nobody knows it, and then nothing is left of the limit until the order has ended. If
-        nobody knows how much of it is filled, all of it counts as open.
         """
+        filled = order.executed_amount_base
+        if filled >= order.amount:
+            return Decimal(0)
         _, held = self._holds.get(order.client_order_id, (None, Decimal(0)))
-        filled = Decimal(0) if order.executed_amount_base.is_nan() else order.executed_amount_base
-        if _is_positive(order.amount):
-            if filled >= order.amount:
-                return Decimal(0)
-            if held.is_finite():  # no part can be taken from _UNKNOWN_COST
-                held -= held * filled / order.amount
-        if self._has_known_cost(order):
-            return max(self._highest_cost(order, order.amount - filled), held)
-        return held if held > 0 else _UNKNOWN_COST
+        return max(self._highest_cost(order, order.amount - filled), held - held * filled / order.amount)
 
     def _check_funds(self, order_id: str, hold: Tuple[str, Decimal], not_counted: AbstractSet[str] = frozenset()):
         """
@@ -666,6 +628,8 @@ class PolledExchangeBase(ExchangePyBase):
 
         The position executor knows by some of these texts that another try is of no use.
         """
+        if self._damaged_orders:
+            raise OrderNotSentError(self._damage_text)
         if order_type not in self.supported_order_types():
             raise OrderNotSentError(f"{order_type} is not in the list of supported order types.")
         if self._is_account_refused:
@@ -796,94 +760,106 @@ class PolledExchangeBase(ExchangePyBase):
 
     @property
     def tracking_states(self) -> Dict[str, Any]:
+        """
+        A damaged order goes back as it was saved. The recorder works out the fee totals of each order anew that has saved
+        fills, and would write other ones into it. So it must not find the fills of this one.
+        """
         states = super().tracking_states
         for order_id in self._refused_orders:
             states.pop(order_id, None)
         for order_id, (token, amount) in self._holds.items():
             if order_id in states:
                 states[order_id][self._HOLD_STATE_KEY] = [token, str(amount)]
+        for order_id, saved_order in copy.deepcopy(self._damaged_orders).items():
+            if isinstance(saved_order, dict):
+                saved_order = {
+                    _UnseenKey(name) if name == "order_fills" else name: value for name, value in saved_order.items()}
+            states[order_id] = saved_order
         return states
 
     def restore_tracking_states(self, saved_states: Dict[str, Any]):
         """
-        Each hold that was saved is back, also that of an order with an exchange order id: the next balance ends it.
+        Each saved order that is sound comes back, and each hold that was saved with one, also that of an order with an
+        exchange order id: the next balance ends it.
 
-        A wrong amount, price or fee keeps no order from coming back. But a saved order that cannot be read at all, for
-        example because its side or its state is missing, is an error. The bot does not start then, and what is saved stays
-        as it is. If it went on without that order, the next save would lose it, and it can be on the exchange. So no other
-        order is back by then either: the stop after such a start would cancel it, and that would be saved.
+        One that is not sound is not repaired and not completed: nobody knows what is true of it, and it can be on the
+        exchange. It is not tracked, but it is written back with every save as it is, and no new order is sent, for any
+        pair. That ends only when the owner starts the bot with a configuration that does not bring this order along.
         """
-        saved_states = {
-            order_id: self._with_marked_numbers(order_id, saved_state) for order_id, saved_state in saved_states.items()}
-        for saved_state in saved_states.values():  # only to see that each of them can be read, and what it would hold
-            self._token_to_hold(self._order_tracker._restore_order_from_json(saved_state))
-        super().restore_tracking_states(saved_states)
-        for order_id, order in self._order_tracker.all_updatable_orders.items():
-            hold = self._restored_hold(order, saved_states[order_id]) if order_id in saved_states else None
-            if hold is not None:
-                self._holds[order_id] = hold
-                if hold[1] == _UNKNOWN_COST:
-                    self.logger().warning(
-                        f"Nobody can say what order {order_id} can cost, because it was not saved as it should be. No "
-                        f"{hold[0]} is available until its outcome is known and the balances were read after that.")
+        sound_orders = {}
+        for order_id, saved_order in saved_states.items():
+            if isinstance(saved_order, dict) and str(saved_order.get("last_state")) in _SAVED_ENDS:
+                continue  # the loader of the base class leaves it out too, whatever else is in it
+            if self._is_sound(order_id, saved_order):
+                sound_orders[order_id] = saved_order
+            else:
+                self._damaged_orders[order_id] = copy.deepcopy(saved_order)
+        super().restore_tracking_states(sound_orders)
+        for order_id, saved_order in sound_orders.items():
+            if self._HOLD_STATE_KEY in saved_order:
+                token, amount = saved_order[self._HOLD_STATE_KEY]
+                self._holds[order_id] = token, Decimal(amount)
+            elif not self._is_outcome_known(order_id):
+                self._holds[order_id] = self._new_hold(self._order_tracker.all_updatable_orders[order_id])
+        if self._damaged_orders:
+            self.logger().error(self._damage_text)
 
-    def _with_marked_numbers(self, order_id: str, saved_state: Dict[str, Any]) -> Dict[str, Any]:
+    def _is_sound(self, order_id: str, saved_order: Any) -> bool:
         """
-        Each number of the order and of its fills that no order can work with is NaN from here on, because nobody knows it.
-        Otherwise it could be an error in the base class, and no other order would come back with its hold either.
+        The one look at a saved order that has not ended, before the loader of the base class gets it. False if a number of
+        the order, of its hold or of a fill cannot be true, or if a field is missing or cannot be read.
 
-        A total of what is filled is the sum of the saved fills. So it can be worked out again, but only if each of them
-        says its part: if one is NaN, so is the sum. Without that one the sum would pass for the total, and nothing could
-        put it right, because a fill that the order has already never counts again.
+        What is filled has to be the sum of the saved fills. Otherwise a fill is missing or wrong, and nothing could put
+        that right later: a fill that the order has already never counts again.
         """
-        saved_state, wrong = copy.deepcopy(saved_state), []
-        zero, any_number = Decimal(0), Decimal("-Infinity")
+        try:
+            order = self._order_tracker._restore_order_from_json(saved_order)  # an error if the loader cannot read it
+            base_asset, quote_asset = saved_order["trading_pair"].split("-")
+            amount, price = _saved_number(saved_order["amount"]), _saved_number(saved_order["price"])
+            fills = list(saved_order["order_fills"].values())
+            executed, filled = [], []
+            for asset in ("base", "quote"):
+                executed.append(_saved_number(saved_order[f"executed_amount_{asset}"]))
+                filled.append([_saved_number(fill[f"fill_{asset}_amount"]) for fill in fills])
+            others = [saved_order["creation_timestamp"]]  # without it the list of the open orders is an error
+            for fill in fills:
+                others += [fill["fill_price"], fill["fill_timestamp"], fill["fee"]["percent"]]
+                others += [flat_fee["amount"] for flat_fee in fill["fee"]["flat_fees"]]
+            held_token = self._token_to_hold(order)
+            if self._HOLD_STATE_KEY in saved_order:
+                held_token, held = saved_order[self._HOLD_STATE_KEY]
+                others.append(held)
+            return (
+                order.client_order_id == order_id
+                and (order.is_open or order.is_failure)  # the loader would leave it out in any other state
+                and base_asset != "" and quote_asset != "" and held_token == self._token_to_hold(order)
+                and _is_positive(amount) and _is_positive(price)
+                and all(number.is_finite() and number >= 0
+                        for number in (*executed, *filled[0], *filled[1], *map(_saved_number, others)))
+                and all(number > 0 for number in filled[0])
+                and executed == [sum(numbers, Decimal(0)) for numbers in filled]
+                and executed[0] <= amount)
+        except Exception:
+            return False
 
-        def mark(numbers: Dict[str, Any], name: str, lowest: Decimal, text: Optional[str] = None):
-            if _saved_number(numbers.get(name), lowest).is_nan():
-                numbers[name] = str(s_decimal_NaN)
-                wrong.append(text or name)
+    @property
+    def _damaged_order_names(self) -> str:
+        names = []
+        for order_id, saved_order in self._damaged_orders.items():
+            trading_pair = saved_order.get("trading_pair") if isinstance(saved_order, dict) else None
+            names.append(f"{order_id} of {trading_pair or 'an unknown pair'}")
+        return ", ".join(names)
 
-        mark(saved_state, "amount", CONSTANTS.MIN_AMOUNT_STEP)  # an order for less counts as filled from the start
-        mark(saved_state, "price", zero)
-        fills = saved_state.get("order_fills", {}).values()
-        for fill in fills:
-            for name in ("fill_price", "fill_base_amount", "fill_quote_amount"):
-                mark(fill, name, zero)
-            # A fee can be below zero: some exchanges pay for an order.
-            mark(fill["fee"], "percent", any_number, "fee percent")
-            for flat_fee in fill["fee"]["flat_fees"]:
-                mark(flat_fee, "amount", any_number, "flat fee")
-        for asset in ("base", "quote"):
-            total = f"executed_amount_{asset}"
-            mark(saved_state, total, zero)
-            if total in wrong and "order_fills" in saved_state:
-                saved_state[total] = str(sum((Decimal(fill[f"fill_{asset}_amount"]) for fill in fills), zero))
-        if wrong:
-            self.logger().warning(
-                f"Order {order_id} was not saved as it should be. These numbers of it cannot be used: {', '.join(wrong)}. "
-                f"It is kept all the same.")
-        return saved_state
+    @property
+    def _damage_text(self) -> str:
+        return (
+            f"No new order is sent, for any pair, because of what is damaged in the saved state: order "
+            f"{self._damaged_order_names}. It is kept as it was saved, is not looked after, and can be on the exchange. "
+            f"This ends only with a start under a configuration that does not bring it along.")
 
-    def _restored_hold(self, order: InFlightOrder, saved_state: Dict[str, Any]) -> Optional[Tuple[str, Decimal]]:
-        """
-        Worked out again if the saved one cannot be used, or if there is none although the outcome is unknown. None only
-        if the hold has ended: then the exchange has named the order.
-
-        Whatever else is wrong with the saved order, it can be on the exchange. One that was refused here is never saved:
-        see tracking_states.
-        """
-        if self._HOLD_STATE_KEY in saved_state:
-            try:
-                token, amount = saved_state[self._HOLD_STATE_KEY]
-                amount = Decimal(amount)
-            except (ArithmeticError, TypeError, ValueError):
-                token, amount = None, None
-            if _is_positive(amount) and token == self._token_to_hold(order):
-                return token, amount
-        elif self._is_outcome_known(order.client_order_id):
-            return None
-        return self._new_hold(order)
+    @property
+    def _damage_in_status(self) -> str:
+        return f"new_orders_allowed (damaged in the saved state: order {self._damaged_order_names})"
 
     # === Holds ===
 
@@ -892,9 +868,8 @@ class PolledExchangeBase(ExchangePyBase):
         return order.base_asset if order.trade_type is TradeType.SELL else order.quote_asset
 
     def _new_hold(self, order: InFlightOrder) -> Tuple[str, Decimal]:
-        """For the full amount of the order. Everything there is of the token if nobody can say what the order can cost."""
-        cost = self._highest_cost(order, order.amount) if self._has_known_cost(order) else _UNKNOWN_COST
-        return self._token_to_hold(order), cost
+        """For the full amount of the order."""
+        return self._token_to_hold(order), self._highest_cost(order, order.amount)
 
     def _highest_cost(self, order: InFlightOrder, amount: Decimal) -> Decimal:
         """What the exchange can take or reserve at most for this amount of the order, in the token that it holds."""
@@ -903,14 +878,6 @@ class PolledExchangeBase(ExchangePyBase):
         fee = self.get_fee(
             order.base_asset, order.quote_asset, order.order_type, order.trade_type, amount, order.price, is_maker=False)
         return order.price * amount * (1 + fee.percent)
-
-    @staticmethod
-    def _has_known_cost(order: InFlightOrder) -> bool:
-        """
-        False only for an order that came back from the saved state without a usable amount, or as a buy order without a
-        usable price. A sell order takes its amount, whatever its price is.
-        """
-        return _is_positive(order.amount) and (order.trade_type is TradeType.SELL or _is_positive(order.price))
 
     @property
     def _holds_of_today(self) -> Dict[str, Tuple[str, Decimal]]:
@@ -922,7 +889,7 @@ class PolledExchangeBase(ExchangePyBase):
         holds = {}
         for order_id, (token, amount) in self._holds.items():
             order = orders.get(order_id)
-            if order is not None and self._has_known_cost(order):
+            if order is not None:
                 amount = max(amount, self._highest_cost(order, order.amount))
             holds[order_id] = (token, amount)
         return holds
