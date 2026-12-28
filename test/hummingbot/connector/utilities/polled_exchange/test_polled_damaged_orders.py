@@ -170,6 +170,18 @@ class DamagedOrdersTestCase(PlacingTestCase):
 
 
 class TestWhichOrdersAreSound(DamagedOrdersTestCase):
+    def assert_second_fill(self, order):
+        """
+        This order and the saved one have the second fill as the setup has made it. Compared with these numbers, and not with
+        what was saved or loaded before: that could have lost the sign of the fee already.
+        """
+        trade_id = trade_id_of(self.wrong_id, Decimal("0.5"))
+        saved_fill, fill = self.saved_orders()[self.wrong_id]["order_fills"][trade_id], order.order_fills[trade_id]
+        self.assertEqual([{"token": "USD", "amount": "-0.05"}], saved_fill["fee"]["flat_fees"])
+        self.assertEqual([TokenAmount("USD", Decimal("-0.05"))], fill.fee.flat_fees)
+        self.assertEqual(
+            (Decimal("0.25"), Decimal(100), Decimal(25)), (fill.fill_base_amount, fill.fill_price, fill.fill_quote_amount))
+
     async def test_an_order_in_each_state_comes_back_as_it_was_after_each_of_two_saves_and_starts(self):
         for state in (OrderState.PENDING_CREATE, OrderState.OPEN, OrderState.PARTIALLY_FILLED, OrderState.PENDING_CANCEL,
                       OrderState.CANCELED, OrderState.FILLED, OrderState.FAILED):
@@ -179,10 +191,13 @@ class TestWhichOrdersAreSound(DamagedOrdersTestCase):
                 await self.restart()
                 order = self.connector.in_flight_orders[self.wrong_id]
                 self.assertEqual((Decimal("0.5"), 2), (order.executed_amount_base, len(order.order_fills)))
+                self.assert_second_fill(order)
                 order.current_state = state
                 for is_first in (True, False):
                     self.assertTrue(self.connector._commit_tracking_states())
                     self.assertEqual(is_first or not has_ended, self.wrong_id in self.saved_orders())
+                    if is_first or not has_ended:
+                        self.assert_second_fill(order)
                     with self.assertNoLogs(self.connector.logger(), level="ERROR"):
                         await self.restart()
                     self.assertEqual({}, self.connector._damaged_orders)
@@ -190,6 +205,7 @@ class TestWhichOrdersAreSound(DamagedOrdersTestCase):
                     expected = {self.good_id} if has_ended else {self.wrong_id, self.good_id}
                     self.assertEqual((expected, expected), (set(tracked), set(self.connector._holds)))
                     if not has_ended:
+                        self.assert_second_fill(tracked[self.wrong_id])
                         self.assertEqual(self.text_of(order.to_json()), self.text_of(tracked[self.wrong_id].to_json()))
 
     async def test_an_order_that_was_saved_with_its_end_stops_nothing_and_is_gone(self):
@@ -272,11 +288,19 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
                 wrong = {**self.wrong, "price": "1", "last_state": str(state.value)}
                 await self.assert_kept(await self.start_with(wrong), wrong)
 
-    async def test_an_order_that_the_loader_cannot_read_although_its_fingerprint_matches(self):
-        for name, value in (("amount", "no number"), ("trade_type", "SIDEWAYS"), ("last_state", "99"), ("order_fills", [])):
-            with self.subTest(name):
-                wrong = with_fingerprint({**self.wrong, name: value})
-                await self.assert_kept(await self.start_with(wrong), wrong)
+    async def test_an_order_that_cannot_be_brought_back_although_its_fingerprint_matches(self):
+        """In the loader, in the tracker or with the hold: wherever that fails, the good order comes back with its hold."""
+        for name, value in (
+                ("amount", "no number"), ("trade_type", "SIDEWAYS"), ("last_state", "99"), ("order_fills", []),
+                ("client_order_id", ["no", "text"]), ("polled_hold", None), ("polled_hold", ["USD"])):
+            for is_first in (True, False):
+                with self.subTest(name=name, value=value, is_first=is_first):
+                    wrong = with_fingerprint({**self.wrong, name: value}, self.wrong_id)
+                    await self.assert_kept(await self.start_with(wrong, is_first=is_first), wrong)
+        with self.subTest("it was saved without a hold, and its pair does not say in which token it has one"):
+            wrong = {name: value for name, value in self.wrong.items() if name != "polled_hold"}
+            wrong = with_fingerprint({**wrong, "trading_pair": "COIN"})
+            await self.assert_kept(await self.start_with(wrong), wrong, pair="COIN")
 
     async def test_an_order_under_the_id_of_another_one(self):
         self.save({"another-id": self.wrong, self.good_id: self.saved[self.good_id]})

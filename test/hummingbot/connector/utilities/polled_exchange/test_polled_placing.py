@@ -4,7 +4,7 @@ import asyncio
 import json
 import math
 from dataclasses import replace
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import PlacingTestCase
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
 from unittest.mock import patch
@@ -29,9 +29,10 @@ from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import 
 from hummingbot.core.clock import Clock
 from hummingbot.core.clock_mode import ClockMode
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.event.event_logger import EventLogger
 from hummingbot.core.event.events import BuyOrderCompletedEvent, MarketEvent
+from hummingbot.model.order import Order
 
 UNKNOWN = CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID
 PLACE_PATH = PlainDialect.PLACE_PATH
@@ -50,6 +51,29 @@ class TestBeforeTheRequest(PlacingTestCase):
         self.assertEqual(sent, len(self.sent_orders()))
         self.assertNotIn(order.client_order_id, self.connector.in_flight_orders)
         self.assertNotIn(order.client_order_id, self.connector._placing_in_progress)
+        return order
+
+    async def assert_refused_before_it_is_saved(self, text, *args, **kwargs):
+        """
+        As above. The order has never had a hold either, it was in no save on the way, and nobody was asked to send it. So it
+        has not waited for the rate limit. After the end the database alone would no longer show that.
+        """
+        commit, seen = self.connector._commit_tracking_states, []
+
+        def commit_and_look():
+            is_written = commit()
+            seen.append(self.saved_orders())
+            return is_written
+
+        with patch.object(self.connector, "_commit_tracking_states", commit_and_look):
+            with patch.object(self.connector, "_send_order") as send_order:
+                order = await self.assert_not_sent(text, *args, **kwargs)
+        send_order.assert_not_called()
+        self.assertNotIn(order.client_order_id, self.connector._holds)  # only a new balance would end one
+        self.assertTrue(seen)  # there is a save after the end
+        for saved in seen:
+            self.assertNotIn(order.client_order_id, saved)
+        return order
 
     async def test_an_order_is_saved_with_its_hold_before_it_is_sent(self):
         send_order, seen, in_progress = self.connector._send_order, [], []
@@ -301,7 +325,7 @@ class TestBeforeTheRequest(PlacingTestCase):
         self.connector._trading_rules[self.PAIR].supports_limit_orders = False
         for trade_type in (TradeType.BUY, TradeType.SELL):
             with self.subTest(trade_type):
-                await self.assert_not_sent("COIN-USD does not allow limit orders", trade_type)
+                await self.assert_refused_before_it_is_saved("COIN-USD does not allow limit orders", trade_type)
         self.assertEqual({}, self.saved_orders())
         order = await self.place(amount="20", price="5", trading_pair=self.OTHER_PAIR)
         self.assertEqual(OrderState.OPEN, order.current_state)
@@ -376,15 +400,45 @@ class TestBeforeTheRequest(PlacingTestCase):
         self.assertEqual({}, self.connector._damaged_orders)
         self.assertEqual([order_id], list(self.connector.in_flight_orders))
 
-    async def test_an_order_with_something_that_json_does_not_have_is_not_sent(self):
+    async def test_an_order_that_the_loader_does_not_take_is_not_sent(self):
+        """
+        JSON can say everything in this one, and nothing in it is missing. But the loader rounds what is open of an order to
+        eight decimals, and with 21 digits before the point that is more than the 28 digits of a Decimal.
+        """
+        self.stand_in.set_balance("COIN", "1E21", "1E21")
+        await self.connector._update_balances()
+        order = await self.assert_refused_before_it_is_saved(
+            "could not be brought back after a restart", TradeType.SELL, "1E20")
+        self.assertEqual({}, self.saved_orders())
+        saved_order = order.to_json()
+        self.assertEqual(saved_order, json.loads(json.dumps(saved_order, allow_nan=False)))
+        with self.assertRaises(InvalidOperation):
+            InFlightOrder.from_json(saved_order)
+        self.assertEqual(OrderState.OPEN, (await self.place(TradeType.SELL)).current_state)
+
+    async def test_an_order_with_something_that_cannot_be_written_is_not_sent(self):
+        """
+        JSON has no Decimal. It has half a character and the character zero, but the recorder writes the id of the controller
+        into a column of its own too, with the order and with each fill, and not every database takes these there. Two halves
+        that follow each other are one character once they were read from JSON, but not in the order that is recorded.
+        """
+        for controller_id in (Decimal(1), "half-\ud800", "halves-\ud83d\ude00", "zero-\x00"):
+            with self.subTest(controller_id=repr(controller_id)):
+                failures = len(self.failed.event_log)
+                order_id = self.start_order()
+                self.connector.set_order_provenance(order_id, controller_id=controller_id)
+                self.assertEqual(OrderState.FAILED, (await self.outcome_of(order_id)).current_state)
+                self.assertEqual(failures + 1, len(self.failed.event_log))
+                failure = self.failed.event_log[-1]
+                self.assertEqual((order_id, "OrderNotSentError"), (failure.order_id, failure.error_type))
+                self.assertIn("could not be brought back after a restart", failure.error_message)
+                self.assertEqual(([], {}, {}), (self.sent_orders(), self.connector._holds, self.saved_orders()))
+        # Every other text is fine, and the recorder has it.
         order_id = self.start_order()
-        self.connector.set_order_provenance(order_id, controller_id=Decimal(1))
-        self.assertEqual(OrderState.FAILED, (await self.outcome_of(order_id)).current_state)
-        self.assertEqual([], self.sent_orders())
-        [failure] = self.failed.event_log
-        self.assertEqual((order_id, "OrderNotSentError"), (failure.order_id, failure.error_type))
-        self.assertIn("could not be brought back after a restart", failure.error_message)
-        self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
+        self.connector.set_order_provenance(order_id, controller_id="pr\u00fcfung-\u4ef7-\U0001f600")
+        self.assertEqual(OrderState.OPEN, (await self.outcome_of(order_id)).current_state)
+        with self.sql.get_new_session() as session:
+            self.assertEqual("pr\u00fcfung-\u4ef7-\U0001f600", session.get(Order, order_id).controller_id)
 
     async def test_a_connector_that_says_nothing_about_placing_sends_nothing(self):
         with self.assertRaises(OrderNotSentError):

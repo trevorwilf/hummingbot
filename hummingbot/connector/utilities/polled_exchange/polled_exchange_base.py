@@ -709,11 +709,18 @@ class PolledExchangeBase(ExchangePyBase):
         # Nobody could look after an order that does not come back from its saved form as it is. That is so, for example, if
         # the clock of the bot has let go of the connector since the order was started: then its creation time is a NaN, and
         # the recorder writes null for it.
+        #
+        # The recorder also writes some of the texts in it into columns of their own, with the order and with each fill. JSON
+        # can say half a character and the character zero, but not every database takes them there. So the whole text of the
+        # order has to be free of both, or its fills could not be recorded. That is the text of the order as it is here: in
+        # the saved form, two halves that follow each other have become one character already.
         try:
-            saved_order = self._to_save(order_id, order.to_json(), hold)
-        except (TypeError, ValueError):  # JSON cannot say what is in it
-            saved_order = None
-        if self._sound_order(order_id, saved_order) != order:
+            state = order.to_json()
+            saved_order = self._to_save(order_id, state, hold)
+            can_be_written = b"\\u0000" not in json.dumps(state, ensure_ascii=False).encode()
+        except (TypeError, ValueError):  # JSON cannot say what is in it, or UTF-8 cannot
+            can_be_written = False
+        if not can_be_written or self._sound_order(order_id, saved_order) != (order, hold):
             raise OrderNotSentError("The order could not be brought back after a restart, so it was not sent.")
         self._holds[order_id] = hold
         if not self._commit_tracking_states():
@@ -828,24 +835,31 @@ class PolledExchangeBase(ExchangePyBase):
         exchange. It is not tracked, but it is written back with every save as it is, and no new order is sent, for any
         pair. That ends only when the owner starts the bot with a configuration that does not bring this order along.
         """
-        sound_orders = {}
         for order_id, saved_order in saved_states.items():
-            if self._sound_order(order_id, saved_order) is None:
+            if not self._bring_back(order_id, saved_order):
                 self._damaged_orders[order_id] = _to_keep(saved_order)
-            else:
-                sound_orders[order_id] = saved_order
-        super().restore_tracking_states(sound_orders)
-        tracked_orders = self._order_tracker.all_updatable_orders
-        for order_id, saved_order in sound_orders.items():
-            if order_id not in tracked_orders:
-                continue  # it has ended, so the loader has left it out
-            if self._HOLD_STATE_KEY in saved_order:
-                token, amount = saved_order[self._HOLD_STATE_KEY]
-                self._holds[order_id] = token, Decimal(amount)
-            elif not self._is_outcome_known(order_id):
-                self._holds[order_id] = self._new_hold(tracked_orders[order_id])
         if self._damaged_orders:
             self.logger().error(self._damage_text)
+
+    def _bring_back(self, order_id: str, saved_order: Any) -> bool:
+        """
+        False if the order is damaged. Each order comes back on its own, so one that fails on the way stops no other one. The
+        tracker takes it last, so nothing of one that fails is left behind.
+        """
+        sound = self._sound_order(order_id, saved_order)
+        if sound is None:
+            return False
+        order, hold = sound
+        try:
+            if hold is None and order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
+                hold = self._new_hold(order)
+            super().restore_tracking_states({order_id: saved_order})
+        except Exception:
+            return False
+        # The loader leaves out an order that has ended.
+        if hold is not None and order_id in self._order_tracker.all_updatable_orders:
+            self._holds[order_id] = hold
+        return True
 
     def _to_save(self, order_id: str, order: Dict[str, Any], hold: Optional[Tuple[str, Decimal]]) -> Dict[str, Any]:
         """The saved form of this order, with its hold and with the fingerprint of all that."""
@@ -863,15 +877,21 @@ class PolledExchangeBase(ExchangePyBase):
         covered = {name: value for name, value in saved_order.items() if name not in cls._NOT_IN_FINGERPRINT}
         return hashlib.sha256(json.dumps({order_id: covered}, sort_keys=True).encode()).hexdigest()
 
-    def _sound_order(self, order_id: str, saved_order: Any) -> Optional[InFlightOrder]:
+    def _sound_order(
+            self, order_id: str, saved_order: Any) -> Optional[Tuple[InFlightOrder, Optional[Tuple[str, Decimal]]]]:
         """
-        The one look at a saved order. It is sound if its fingerprint is there and matches, and if the loader of the base
-        class takes it without an error. Every other one is damaged, whatever its state says: None.
+        The one look at a saved order: the order, and its hold if it was saved with one. It is sound if its fingerprint is
+        there and matches, and if both can be read without an error, the order by the loader of the base class. Every other
+        one is damaged, whatever its state says: None.
         """
         try:
             if saved_order[self._FINGERPRINT_STATE_KEY] != self._fingerprint(order_id, saved_order):
                 return None
-            return self._order_tracker._restore_order_from_json(saved_order)
+            hold = None
+            if self._HOLD_STATE_KEY in saved_order:
+                token, amount = saved_order[self._HOLD_STATE_KEY]
+                hold = token, Decimal(amount)
+            return self._order_tracker._restore_order_from_json(saved_order), hold
         except Exception:
             return None
 

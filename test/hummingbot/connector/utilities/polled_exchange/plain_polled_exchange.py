@@ -70,11 +70,15 @@ def trade_id_of(client_order_id: str, filled: Decimal) -> str:
     return f"{client_order_id}-{filled.normalize():f}"
 
 
-def with_fingerprint(saved_order: Dict[str, Any]) -> Dict[str, Any]:
-    """As if the connector had saved the order like that. This is the rule itself, and not the code of the connector."""
+def with_fingerprint(saved_order: Dict[str, Any], order_id: Optional[str] = None) -> Dict[str, Any]:
+    """
+    As if the connector had saved the order like that. This is the rule itself, and not the code of the connector.
+
+    :param order_id: the id under which it is saved, if that is not the one that the order itself says.
+    """
     covered = {name: value for name, value in saved_order.items() if name not in (
         "polled_fingerprint", "cumulative_fee_paid_base", "cumulative_fee_paid_quote")}
-    text = json.dumps({saved_order["client_order_id"]: covered}, sort_keys=True)
+    text = json.dumps({order_id or saved_order["client_order_id"]: covered}, sort_keys=True)
     return {**saved_order, "polled_fingerprint": hashlib.sha256(text.encode()).hexdigest()}
 
 
