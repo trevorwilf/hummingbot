@@ -7,6 +7,7 @@ from fractions import Fraction
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import (
     PlacingTestCase,
     PlainPolledExchange,
+    trade_id_of,
 )
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
 from unittest.mock import patch
@@ -16,14 +17,14 @@ from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.model.market_state import MarketState
+from hummingbot.model.trade_fill import TradeFill
 
 UNKNOWN = CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID
 CANCEL_PATH = PlainDialect.CANCEL_PATH
 PLACE_PATH = PlainDialect.PLACE_PATH
 
-# No number at all, or one that no order can have. True and the list would be read as 1. Decimal cannot multiply the
-# largest one with itself.
-WRONG_NUMBERS = ("NaN", "sNaN", "Infinity", "-1", "1E+500000", "no number", None, True, [0, [1], 0])
+# No number at all, or one that no order can have. True and the list would be read as 1.
+WRONG_NUMBERS = ("NaN", "sNaN", "Infinity", "-1", "no number", None, True, [0, [1], 0])
 
 
 async def place_cancel(connector, order_id, tracked_order):
@@ -71,9 +72,15 @@ class DamagedOrdersTestCase(PlacingTestCase):
         return json.dumps(saved_order)  # the order of the fields counts too
 
     def fills(self, *changes):
-        """One saved fill for each of these, each like the real one with these changes."""
-        return {f"{self.wrong_id}-{number}": {**self.trade, "trade_id": f"{self.wrong_id}-{number}", **change}
-                for number, change in enumerate(changes)}
+        """One saved fill for each of these, each like the real one with these changes. Their trade ids are right."""
+        fills, filled = {}, Decimal(0)
+        for change in changes:
+            fill = {**self.trade, **change}
+            filled += Decimal(fill["fill_base_amount"])
+            fill["trade_id"] = trade_id_of(self.wrong_id, filled)
+            fills[fill["trade_id"]] = fill
+        self.assertEqual(len(changes), len(fills))
+        return fills
 
     async def restart_and_get_errors(self):
         with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
@@ -133,15 +140,20 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
         """Without this each of the other tests could pass because no order at all comes back."""
         whole = {"fill_base_amount": "1", "fill_quote_amount": "100"}
         no_fill = {"order_fills": {}, "executed_amount_base": "0", "executed_amount_quote": "0"}
-        large_fee = {**self.trade["fee"], "flat_fees": [{"token": "USD", "amount": "1E+400"}]}
+        largest = "9E+999999"  # that Decimal can calculate with
+        large_fee = {**self.trade["fee"], "percent": largest, "flat_fees": [{"token": "USD", "amount": largest}]}
         origin = {name: "a-text" for name in ("controller_id", "executor_id", "level_id", "bot_run_id")}
         for name, changes in (
                 ("as it was", {}),
                 ("a hold of zero", {"polled_hold": ["USD", "0"]}),
-                ("large numbers", {
-                    "trade_type": "SELL", "polled_hold": ["COIN", "1"], "price": "1E+400",
-                    "order_fills": self.fills({"fill_price": "1E+400", "fee": large_fee})}),
+                ("the largest numbers, which cost nothing in a sell order", {
+                    "trade_type": "SELL", "polled_hold": ["COIN", "1"], "price": largest,
+                    "order_fills": self.fills({"fill_price": largest, "fee": large_fee})}),
                 ("who has placed it", origin),
+                ("the source of a fill", {"fill_sources": {self.trade_id: "rest_poll"}}),
+                ("fee totals that nobody could work out", {
+                    "cumulative_fee_paid_base": None, "cumulative_fee_paid_quote": None}),
+                ("fee totals", {"cumulative_fee_paid_base": 0.0025, "cumulative_fee_paid_quote": 1}),
                 ("the time of a fill", {"order_fills": self.fills({"received_timestamp_ms": 1_000_000_000})}),
                 ("the exchange has named it", {"exchange_order_id": "E-real"}),
                 ("an empty exchange order id", {"exchange_order_id": ""}),
@@ -170,9 +182,27 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
         await self.assert_nothing_is_stopped(tracked={self.wrong_id, self.good_id})
         self.assertEqual(rounded, self.connector.in_flight_orders[self.good_id].executed_amount_quote)
 
+    async def test_the_next_fill_of_an_order_that_came_back_is_booked_and_recorded(self):
+        """What was saved with the order goes into the database with it. A wrong value there would keep the fill out."""
+        next_id = trade_id_of(self.wrong_id, Decimal("0.5"))
+        self.save({**self.saved, self.wrong_id: {
+            **self.wrong, "controller_id": "a-controller", "fill_sources": {next_id: "rest_poll"}}})
+        await self.assert_nothing_is_stopped(tracked={self.wrong_id, self.good_id})
+        order = self.connector.in_flight_orders[self.wrong_id]
+        self.fill(order, "0.25")
+        self.assertEqual((Decimal("0.5"), [self.trade_id, next_id]), (order.executed_amount_base, list(order.order_fills)))
+        with self.sql.get_new_session() as session:
+            row = session.query(TradeFill).filter(TradeFill.exchange_trade_id == next_id).one()
+            self.assertEqual(
+                (self.wrong_id, Decimal("0.25"), 1, "NIL", "a-controller", "rest_poll"),
+                (row.order_id, row.amount, row.leverage, row.position, row.controller_id, row.source_channel))
+
     async def test_a_very_large_number_is_finite_and_the_other_orders_can_still_be_worked_out_with_it(self):
-        """The rule wants a finite number, and a float is no measure for that. This is the largest size that may come back."""
-        for number in ("1E+400", "9E+499999"):
+        """
+        The rule wants a finite number, and a float is no measure for that. This is about the largest size that may come
+        back. What a buy order costs is added up with the others, so a little has to be left of what Decimal can do.
+        """
+        for number in ("1E+400", "1E+500000", "9E+999960"):
             with self.subTest(number=number):
                 self.save({**self.saved, self.wrong_id: {**self.wrong, "price": number, "polled_hold": ["USD", number]}})
                 with self.assertNoLogs(self.connector.logger(), level="ERROR"):
@@ -190,8 +220,11 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
                 self.assertEqual((number, ["USD", number]), (saved["price"], saved["polled_hold"]))
 
     async def test_a_wrong_number_of_the_order(self):
-        """An amount of 1E+30 has too many digits for the loader, which compares it with eight decimals."""
-        more = {"amount": ("0", "1E+30"), "price": ("0",), "executed_amount_base": ("1E+30",),
+        """
+        An amount of 1E+30 has too many digits for the loader, which compares it with eight decimals. With the largest price
+        the sum of what all orders cost would be an error, for all of them.
+        """
+        more = {"amount": ("0", "1E+30"), "price": ("0", "9E+999999"), "executed_amount_base": ("1E+30",),
                 "executed_amount_quote": ("1E+30",), "creation_timestamp": ()}
         for name, values in more.items():
             for value in (*WRONG_NUMBERS, *values):
@@ -219,8 +252,8 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
                 await self.assert_kept(await self.start_with(wrong), wrong)
 
     async def test_a_wrong_reservation(self):
-        for value in (*(["USD", number] for number in WRONG_NUMBERS), None, 7, [], ["USD"], ["COIN", "101"], [None, "101"],
-                      ["USD", "101", "101"], {"USD": None, "101": None}):
+        for value in (*(["USD", number] for number in (*WRONG_NUMBERS, "9E+999999")), None, 7, [], ["USD"],
+                      ["COIN", "101"], [None, "101"], ["USD", "101", "101"], {"USD": None, "101": None}):
             with self.subTest(value=value):
                 wrong = {**self.wrong, "polled_hold": value}
                 await self.assert_kept(await self.start_with(wrong), wrong)
@@ -245,7 +278,7 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
                 ("more than the amount", {
                     "order_fills": self.fills({"fill_base_amount": "1.5"}), "executed_amount_base": "1.5"}),
                 ("a fill of nothing", {
-                    "order_fills": self.fills({}, {"fill_base_amount": "0", "fill_quote_amount": "0"})}),
+                    "order_fills": self.fills({"fill_base_amount": "0", "fill_quote_amount": "0"}, {})}),
                 ("a fill below zero", {
                     "order_fills": self.fills({"fill_base_amount": "0.5"}, {
                         "fill_base_amount": "-0.25", "fill_quote_amount": "0"})}),
@@ -256,6 +289,14 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
                 wrong = {**self.wrong, **changes}
                 await self.assert_kept(await self.start_with(wrong), wrong)
 
+    async def test_a_wrong_fee_total(self):
+        """Nobody reads it, but the next save would write another one over the damage."""
+        for name in ("cumulative_fee_paid_base", "cumulative_fee_paid_quote"):
+            for value in (number for number in (*WRONG_NUMBERS, -0.5, {}) if number is not None):
+                with self.subTest(name=name, value=value):
+                    wrong = {**self.wrong, name: value}
+                    await self.assert_kept(await self.start_with(wrong), wrong)
+
     async def test_a_state_that_the_loader_would_make_a_whole_number_of(self):
         """It cuts 1.5 to 1, and reads True and the last two as 1. The next save would write a sound order over the damage."""
         for name in ("last_state", "leverage"):
@@ -264,14 +305,33 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
                     wrong = {**self.wrong, name: value}
                     await self.assert_kept(await self.start_with(wrong), wrong)
 
+    async def test_a_leverage_or_a_position_that_no_spot_order_has(self):
+        """The record of each fill has both. The database cannot even take the largest one, and the fill would be lost."""
+        for name, values in (("leverage", ("0", "2", "-1", str(2 ** 63))), ("position", ("OPEN", "CLOSE"))):
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    wrong = {**self.wrong, name: value}
+                    await self.assert_kept(await self.start_with(wrong), wrong)
+
     async def test_a_fill_that_is_saved_as_another_one(self):
         """
         All numbers are right. But the order would take the next fill for one that it has already if that has the trade id
-        under which this one is saved.
+        under which this one is saved. By the rule a trade id says how much is filled with it. Here that is 0.25.
         """
         real_id, other_id = self.trade_id, f"{self.wrong_id}-0.5"
         without_id = {name: value for name, value in self.trade.items() if name != "trade_id"}
+        wrong_everywhere = [
+            (f"everywhere as {trade_id}", {trade_id: {**self.trade, "trade_id": trade_id}})
+            for trade_id in (other_id, f"{self.wrong_id}-0.2", f"{self.wrong_id}-2.5E-1", f"{self.wrong_id}-NaN",
+                             f"{self.wrong_id}-", self.wrong_id, "0.25", f"{self.good_id}-0.25")]
+        second = {**self.trade, "trade_id": f"{self.wrong_id}-0.75"}
+        self.assertEqual(f"{self.wrong_id}-0.25", real_id)
+        with self.subTest("the second one of two"):
+            wrong = {**self.wrong, "executed_amount_base": "0.5", "executed_amount_quote": "50",
+                     "order_fills": {real_id: self.trade, second["trade_id"]: second}}
+            await self.assert_kept(await self.start_with(wrong), wrong)
         for name, fills in (
+                *wrong_everywhere,
                 ("under the trade id of another one", {other_id: self.trade}),
                 ("with the trade id of another one", {real_id: {**self.trade, "trade_id": other_id}}),
                 ("with a trade id that is no text", {real_id: {**self.trade, "trade_id": 7}}),
@@ -285,28 +345,33 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
     async def test_who_has_placed_the_order_is_a_text(self):
         """With anything else the database could not take the record of the next fill, and the fill would be lost there."""
         for name in ("controller_id", "executor_id", "level_id", "bot_run_id"):
-            for value in (["a-text"], {}, 7):
-                with self.subTest(name=name, value=value):
+            for value in (["a-text"], {}, 7, "half of a pair \ud800"):
+                with self.subTest(name=name, value=repr(value)):
                     wrong = {**self.wrong, name: value}
                     await self.assert_kept(await self.start_with(wrong), wrong)
-        # From this one the record of a fill takes its source, and leaves out who has placed the order if that fails.
-        for value in (None, [], "a-text"):
-            with self.subTest(name="fill_sources", value=value):
+
+    async def test_the_source_of_a_fill_is_a_text(self):
+        """The record of the next fill takes its source from there, by its trade id. So the same goes for it."""
+        next_id = trade_id_of(self.wrong_id, Decimal("0.5"))
+        for value in (None, [], "a-text", {next_id: ["rest_poll"]}, {next_id: {}}, {next_id: 7},
+                      {self.trade_id: "rest_poll", next_id: ["rest_poll"]}):
+            with self.subTest(value=value):
                 wrong = {**self.wrong, "fill_sources": value}
                 await self.assert_kept(await self.start_with(wrong), wrong)
 
     async def test_the_token_of_a_fee_is_a_text(self):
         """With anything else the fee cannot be converted. The fee total of the order would leave it out."""
-        for value in (None, 7, [], " "):
-            with self.subTest(value=value):
-                fee = {**self.trade["fee"], "flat_fees": [{"token": value, "amount": "0.5"}]}
-                wrong = {**self.wrong, "order_fills": {self.trade_id: {**self.trade, "fee": fee}}}
+        for changes in (*({"flat_fees": [{"token": value, "amount": "0.5"}]} for value in (None, 7, [], " ")),
+                        {"percent_token": 7}, {"percent_token": ["USD"]}):
+            with self.subTest(**changes):
+                wrong = {**self.wrong, "order_fills": self.fills({"fee": {**self.trade["fee"], **changes}})}
                 await self.assert_kept(await self.start_with(wrong), wrong)
 
     async def test_a_field_that_is_missing_counts_like_a_wrong_number(self):
         for name in ("client_order_id", "exchange_order_id", "order_type", "trade_type", "price", "amount",
                      "executed_amount_base", "executed_amount_quote", "last_state", "leverage", "position",
-                     "creation_timestamp", "last_update_timestamp", "order_fills"):
+                     "creation_timestamp", "last_update_timestamp", "order_fills", "cumulative_fee_paid_base",
+                     "cumulative_fee_paid_quote"):
             with self.subTest(name):
                 wrong = {key: value for key, value in self.wrong.items() if key != name}
                 await self.assert_kept(await self.start_with(wrong), wrong)
@@ -321,17 +386,24 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
                         {"order_type": "is_limit_type"}, {"order_type": "mro"}, {"last_state": "no number"},
                         {"last_state": "9"}, {"last_state": None}, {"position": "UP"}, {"order_fills": None},
                         {"order_fills": []}, {"order_fills": {"a-trade": None}}, {"order_fills": no_list},
-                        {"client_order_id": "another"}):
+                        {"order_fills": self.fills({"exchange_order_id": 7})},
+                        {"order_fills": self.fills({"source_channel": ["rest_poll"]})},
+                        {"order_fills": self.fills({"is_taker": "no"})}, {"client_order_id": "another"}):
             with self.subTest(**changes):
                 wrong = {**self.wrong, **changes}
                 await self.assert_kept(await self.start_with(wrong), wrong)
 
     async def test_a_pair_without_a_base_or_a_quote(self):
-        """Also without a hold: the token of a saved one does not fit to a quote that is missing, and would show it too."""
-        without_hold = {key: value for key, value in self.wrong.items() if key != "polled_hold"}
-        for has_hold, saved in ((True, self.wrong), (False, without_hold)):
+        """
+        Also for an order without a hold and without a fill. The token of a hold and the pair of a fill do not fit to such a
+        pair either, and would show it too. Nothing but the pair is wrong with that order.
+        """
+        bare = {key: value for key, value in self.wrong.items() if key != "polled_hold"}
+        bare.update({"order_fills": {}, "executed_amount_base": "0", "executed_amount_quote": "0"})
+        self.assertTrue(self.connector._is_sound(self.wrong_id, bare))
+        for is_bare, saved in ((False, self.wrong), (True, bare)):
             for pair in ("COIN", "COIN-", "-USD", "COIN- ", " -USD", "COIN-USD-USD", 7):
-                with self.subTest(pair=pair, has_hold=has_hold):
+                with self.subTest(pair=pair, is_bare=is_bare):
                     wrong = {**saved, "trading_pair": pair}
                     await self.assert_kept(await self.start_with(wrong), wrong, pair=pair)
         for pair in ("", None):
@@ -409,7 +481,7 @@ class TestWhatADamagedOrderStops(DamagedOrdersTestCase):
         those that are saved. It also saves by itself, here with each fill of the other order.
         """
         flat_fee = {**self.trade["fee"], "flat_fees": [{"token": "USD", "amount": "0.5"}]}
-        amounts = iter(f"0.00{number}" for number in range(1, 10))
+        amounts = iter(("0.001", "0.002", "0.004", "0.008", "0.016", "0.032"))  # no sum of two comes a second time
         for name, changes in (
                 ("amount", {}), ("price of the fill", {"order_fills": self.fills({"fill_price": "no number"})}),
                 ("two fills and a fee", {"order_fills": self.fills({}, {"fee": flat_fee})})):
@@ -422,10 +494,11 @@ class TestWhatADamagedOrderStops(DamagedOrdersTestCase):
                     for _ in range(2):
                         self.assertTrue(self.connector._commit_tracking_states())
                         self.assertEqual(self.text_of(wrong), self.text_of(self.saved_orders()[self.wrong_id]))
-                    amount = next(amounts)
-                    self.fill(self.connector.in_flight_orders[self.good_id], amount)
+                    good = self.connector.in_flight_orders[self.good_id]
+                    self.fill(good, next(amounts))
                     saved = self.saved_orders()
-                    self.assertIn(f"{self.good_id}-{amount}", saved[self.good_id]["order_fills"])
+                    self.assertIn(
+                        trade_id_of(self.good_id, good.executed_amount_base), saved[self.good_id]["order_fills"])
                     self.assertEqual(self.text_of(wrong), self.text_of(saved[self.wrong_id]))
                     [error] = await self.restart_and_get_errors()
                     self.assertIn(self.wrong_id, error)

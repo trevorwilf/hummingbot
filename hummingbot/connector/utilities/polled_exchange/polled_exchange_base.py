@@ -10,6 +10,7 @@ from abc import abstractmethod
 from contextvars import ContextVar
 from decimal import Decimal
 from fractions import Fraction
+from itertools import accumulate
 from typing import AbstractSet, Any, Callable, Dict, List, Optional, Set, Tuple
 from weakref import WeakValueDictionary
 
@@ -31,7 +32,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_sourc
     PolledQuote,
     _is_positive,
 )
-from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
@@ -45,20 +46,37 @@ _FINAL_STATES = (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
 _SAVED_ENDS = tuple(str(state.value) for state in (OrderState.FILLED, OrderState.CANCELED))
 
 
+# What an order costs is added up with the costs of all others, and Decimal fails above 1E+1000000. So this much more has to
+# fit in. No amount reaches it: the loader of the base class compares amounts with eight decimals, in 28 digits.
+_ROOM_FOR_SUMS = Decimal("1E+30")
+
+
 def _saved_number(value: Any) -> Decimal:
-    """
-    A number of a saved order. NaN if it is missing, no number or not finite. So is one that is so large, from 1E+500000
-    on, that Decimal fails when two of them are multiplied. That error would come later, for all orders together.
-    """
+    """A number of a saved order. NaN if it is missing, no number or not finite."""
     try:
         number = Decimal(value) if type(value) in (str, int, float) else s_decimal_NaN  # True is no number here
-        return number if (number * number).is_finite() else s_decimal_NaN
-    except (ArithmeticError, TypeError, ValueError):
+    except (ArithmeticError, ValueError):
         return s_decimal_NaN
+    return number if number.is_finite() else s_decimal_NaN
+
+
+def _filled_by_trade_id(trade_id: str, order_id: str) -> Decimal:
+    """
+    How much of the order was filled with this fill and those before it. That is in each trade id, by the rule for them: the
+    client order id, a hyphen, and this amount as a plain decimal. NaN if the trade id is another one.
+    """
+    match = re.fullmatch(rf"{re.escape(order_id)}-([0-9]+(?:\.[0-9]+)?)", trade_id)
+    return s_decimal_NaN if match is None else Decimal(match[1])
+
+
+def _is_time(value: Any) -> bool:
+    """Nobody turns a time into Decimal. So a text is none, and a number that is too large for a float is an error."""
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
 def _is_text(value: Any) -> bool:
-    return isinstance(value, str) and value.strip() != ""
+    """A text that says something. Not every database takes one with characters that cannot be printed."""
+    return isinstance(value, str) and value.isprintable() and value.strip() != ""
 
 
 def _to_keep(saved_order: Any) -> Any:
@@ -216,7 +234,12 @@ class PolledOrderTracker(ClientOrderTracker):
         The base class lets a FILLED order wait some seconds for its last fills, and does not look at its state again after
         that. So the updates of one order are applied one after the other, in the order in which they came: the first end
         counts. The fills themselves do not come this way, and an exchange order id does not wait either.
+
+        Once the clock of the bot has let go of the connector, the base class has no time for its updates. An order that was
+        saved without one would count as damaged after the next start.
         """
+        if not _is_time(order_update.update_timestamp):
+            order_update = order_update._replace(update_timestamp=self._connector._time())
         order = self.fetch_order(order_update.client_order_id, order_update.exchange_order_id)
         if order is None:
             await super()._process_order_update(order_update)
@@ -703,6 +726,10 @@ class PolledExchangeBase(ExchangePyBase):
             raise OrderNotSentError("The order is not tracked, so it cannot be saved.")
         hold = self._new_hold(order)
         self._check_funds(order_id, hold)
+        # Nobody could look after an order that the next start finds damaged. It is, for example, if the clock of the bot has
+        # let go of the connector since the order was started: then the order has no time.
+        if not self._is_sound(order_id, {**order.to_json(), self._HOLD_STATE_KEY: [hold[0], str(hold[1])]}):
+            raise OrderNotSentError("The order could not be brought back after a restart, so it was not sent.")
         self._holds[order_id] = hold
         if not self._commit_tracking_states():
             raise OrderNotSentError("The order could not be saved, so it was not sent.")
@@ -841,69 +868,76 @@ class PolledExchangeBase(ExchangePyBase):
     def _is_sound(self, order_id: str, saved_order: Any) -> bool:
         """
         The one look at a saved order that has not ended, before the loader of the base class gets it. False if a number of
-        the order, of its hold or of a fill cannot be true, or if a field is missing or cannot be read.
+        the order, of its hold or of a fill cannot be true, or if a field is missing or cannot be read. A new order is looked
+        at too, before it is sent: it has to come back after a restart.
 
         What is filled has to be the sum of the saved fills. Otherwise a fill is missing or wrong, and nothing could put
         that right later: a fill that the order has already never counts again. The order adds its fills up one by one, and
         Decimal rounds each sum to its 28 digits. So it is done like that here too: an exact sum could be another one, and
         an order that the connector has saved itself would count as damaged.
 
-        The order knows a fill by the trade id under which it is saved. If that is the id of another fill, the other one
-        would not count when it comes.
+        The order knows a fill by the trade id under which it is saved. If that is the id of another fill, also of one that
+        is still to come, the other one would not count when it comes.
+
+        The next fill is written into the database together with some of what is saved here. So nothing may come back that
+        the database does not take: the fill would be lost there.
         """
         try:
             order = self._order_tracker._restore_order_from_json(saved_order)  # an error if the loader cannot read it
             order.to_limit_order()  # an error in here would be one in the list of all open orders
             base_asset, quote_asset = saved_order["trading_pair"].split("-")
-            exchange_order_id = saved_order["exchange_order_id"]
             amount, price = _saved_number(saved_order["amount"]), _saved_number(saved_order["price"])
-            fills = list(saved_order["order_fills"].values())
+            cost = order.amount if order.trade_type is TradeType.SELL else order.price * order.amount
+            saved_fills = saved_order["order_fills"]
             executed, filled = [], []
             for asset in ("base", "quote"):
                 executed.append(_saved_number(saved_order[f"executed_amount_{asset}"]))
-                filled.append([_saved_number(fill[f"fill_{asset}_amount"]) for fill in fills])
+                filled.append([_saved_number(fill[f"fill_{asset}_amount"]) for fill in saved_fills.values()])
+            sums = [list(accumulate(numbers, initial=Decimal(0))) for numbers in filled]
+            fee_totals = [saved_order["cumulative_fee_paid_base"], saved_order["cumulative_fee_paid_quote"]]
+            others = [total for total in fee_totals if total is not None]  # so the recorder says that it does not know one
             times = [saved_order["creation_timestamp"], saved_order["last_update_timestamp"]]
-            lists, others, tokens = [], [], [base_asset, quote_asset]
-            for fill in fills:
+            texts = [order_id, base_asset, quote_asset]
+            texts_or_none = [saved_order["exchange_order_id"], *order.fill_sources.values()]
+            texts_or_none += [saved_order.get(name) for name in ("controller_id", "executor_id", "level_id", "bot_run_id")]
+            token = self._token_to_hold(order)
+            hold = saved_order.get(self._HOLD_STATE_KEY, [token, "0"])
+            held_token, held = hold
+            others.append(held)
+            lists = [hold]
+            for fill in saved_fills.values():
+                fee = fill["fee"]
                 times.append(fill["fill_timestamp"])
                 if fill.get("received_timestamp_ms") is not None:  # most connectors do not set it
                     times.append(fill["received_timestamp_ms"])
-                lists.append(fill["fee"]["flat_fees"])
-                others += [fill["fill_price"], fill["fee"]["percent"]]
-                others += [flat_fee["amount"] for flat_fee in fill["fee"]["flat_fees"]]
+                lists.append(fee["flat_fees"])
+                others += [fill["fill_price"], fee["percent"], *(flat_fee["amount"] for flat_fee in fee["flat_fees"])]
                 # The fee total of the order would leave out a fee whose token is wrong.
-                tokens += [flat_fee["token"] for flat_fee in fill["fee"]["flat_fees"]]
-            held_token = self._token_to_hold(order)
-            if self._HOLD_STATE_KEY in saved_order:
-                lists.append(saved_order[self._HOLD_STATE_KEY])
-                held_token, held = saved_order[self._HOLD_STATE_KEY]
-                others.append(held)
-            # Who has placed it. The record of its next fill says that too, and cannot be written with a list in there.
-            origins = [saved_order.get(name) for name in ("controller_id", "executor_id", "level_id", "bot_run_id")]
+                texts += [flat_fee["token"] for flat_fee in fee["flat_fees"]]
+                texts_or_none += [fee["percent_token"], fill["exchange_order_id"], fill.get("source_channel")]
             return (
                 order.client_order_id == order_id
                 and (order.is_open or order.is_failure)  # the loader would leave it out in any other state
-                # The loader makes whole numbers of these two: 1.5 and True would be 1.
-                and str(saved_order["last_state"]) == str(order.current_state.value)
-                and str(saved_order["leverage"]) == str(order.leverage)
-                and all((fill["trade_id"], fill["client_order_id"], fill["trading_pair"])
-                        == (trade_id, order_id, order.trading_pair)
-                        for trade_id, fill in saved_order["order_fills"].items())
-                and all(origin is None or isinstance(origin, str) for origin in origins)
-                and isinstance(order.fill_sources, dict)  # otherwise that record leaves out who has placed it
+                and str(saved_order["last_state"]) == str(order.current_state.value)  # the loader makes 1 of 1.5 and of True
+                and (str(saved_order["leverage"]), order.position) == ("1", PositionAction.NIL)  # as in each spot order
                 # The loader takes everything for a type that has a name in the class, also a method.
                 and isinstance(order.order_type, OrderType) and order.trade_type in (TradeType.BUY, TradeType.SELL)
-                and (exchange_order_id in _NO_EXCHANGE_ORDER_ID or _is_text(exchange_order_id))
-                and all(map(_is_text, tokens)) and held_token == self._token_to_hold(order)
+                and all((fill["trade_id"], fill["client_order_id"], fill["trading_pair"]) == (
+                    trade_id, order_id, order.trading_pair) for trade_id, fill in saved_fills.items())
+                and [_filled_by_trade_id(trade_id, order_id) for trade_id in saved_fills] == sums[0][1:]
+                and all(type(fill.get("is_taker", True)) is bool for fill in saved_fills.values())
+                and all(map(_is_text, texts)) and held_token == token
+                and all(text in (None, "") or _is_text(text) for text in texts_or_none)
                 and all(isinstance(saved_list, list) for saved_list in lists)
-                # Nobody turns them into Decimal. So a text is none, and one that is too large for a float neither.
-                and all(type(moment) in (int, float) and math.isfinite(moment) and moment >= 0 for moment in times)
+                and all(map(_is_time, times))
                 and _is_positive(amount) and _is_positive(price)
                 and all(number.is_finite() and number >= 0
                         for number in (*executed, *filled[0], *filled[1], *map(_saved_number, others)))
                 and all(number > 0 for number in filled[0])
-                and executed == [sum(numbers, Decimal(0)) for numbers in filled]
-                and executed[0] <= amount)
+                and executed == [sums_of_asset[-1] for sums_of_asset in sums]
+                and executed[0] <= amount
+                # An error in the sum of what all orders cost would be one for all of them.
+                and all((number * _ROOM_FOR_SUMS).is_finite() for number in (cost, _saved_number(held))))
         except Exception:
             return False
 

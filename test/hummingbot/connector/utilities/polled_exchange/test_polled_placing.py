@@ -26,6 +26,8 @@ from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import 
     PolledExchangeBase,
     PolledOrderTracker,
 )
+from hummingbot.core.clock import Clock
+from hummingbot.core.clock_mode import ClockMode
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.event.event_logger import EventLogger
@@ -332,6 +334,32 @@ class TestBeforeTheRequest(PlacingTestCase):
                 await self.connector._place_order(
                     "an-id", self.PAIR, Decimal(amount), TradeType.BUY, OrderType.LIMIT, Decimal(100))
         self.assertEqual([], self.sent_orders())
+
+    async def test_an_order_that_could_not_be_brought_back_is_not_sent(self):
+        """
+        The clock of the bot can let go of the connector before the task that places the order begins. The order has no time
+        then. It would be saved without one, and the next start would find it damaged, with nobody to look after it.
+        """
+        for is_let_go in (True, False):
+            with self.subTest(is_let_go=is_let_go):
+                self.connector._set_current_timestamp(self.now)
+                with Clock(ClockMode.REALTIME) as clock:
+                    clock.add_iterator(self.connector)
+                    order_id = self.start_order()
+                    if is_let_go:
+                        clock.remove_iterator(self.connector)
+                        self.assertTrue(math.isnan(self.connector.current_timestamp))
+                    order = await self.outcome_of(order_id)
+                self.assertEqual(int(not is_let_go), len(self.sent_orders(order_id)))
+                self.assertEqual(OrderState.FAILED if is_let_go else OrderState.OPEN, order.current_state)
+                self.assertEqual(not is_let_go, order_id in self.connector._holds)
+                self.assertEqual(not is_let_go, order_id in self.saved_orders())
+        [failure] = self.failed.event_log
+        self.assertEqual("OrderNotSentError", failure.error_type)
+        self.assertIn("could not be brought back after a restart", failure.error_message)
+        await self.restart()
+        self.assertEqual({}, self.connector._damaged_orders)
+        self.assertEqual([order_id], list(self.connector.in_flight_orders))
 
     async def test_a_connector_that_says_nothing_about_placing_sends_nothing(self):
         with self.assertRaises(OrderNotSentError):
@@ -649,6 +677,18 @@ class TestTheOrderTracker(PlacingTestCase):
         self.assertIsNone(self.tracker.fetch_lost_order(exchange_order_id=UNKNOWN))
         await self.update("another-order", OrderState.CANCELED, UNKNOWN)
         self.assertIn(order.client_order_id, self.tracker.lost_orders)
+
+    async def test_an_order_that_is_lost_after_the_clock_has_stopped_is_saved_with_a_time(self):
+        """The connector has no time then. Saved without one, the order would count as damaged after the next start."""
+        order_id = (await self.place_with_unknown_outcome()).client_order_id
+        self.connector._set_current_timestamp(math.nan)
+        for _ in range(self.tracker.lost_order_count_limit + 1):
+            await self.tracker.process_order_not_found(order_id)
+        self.assertEqual([order_id], list(self.tracker.lost_orders))
+        self.assertIsInstance(self.saved_orders()[order_id]["last_update_timestamp"], float)
+        await self.restart()
+        self.assertEqual({}, self.connector._damaged_orders)
+        self.assertEqual([order_id], list(self.connector._order_tracker.lost_orders))
 
     async def test_a_lost_order_stays_saved_with_its_hold_until_it_has_ended(self):
         order = await self.place_with_unknown_outcome()
