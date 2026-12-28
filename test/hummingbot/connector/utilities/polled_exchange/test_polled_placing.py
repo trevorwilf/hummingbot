@@ -25,6 +25,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import 
     NoConnectionError,
     PolledExchangeBase,
     PolledOrderTracker,
+    _BookedReport,
 )
 from hummingbot.core.clock import Clock
 from hummingbot.core.clock_mode import ClockMode
@@ -720,6 +721,10 @@ class TestTheOrderTracker(PlacingTestCase):
         self.assertEqual(UNKNOWN, order.exchange_order_id)
         return order
 
+    def book_report(self, order, amount="1"):
+        """As if the exchange had said last that this much is filled. Without the whole amount no update may say FILLED."""
+        self.connector._booked_reports[order.client_order_id] = _BookedReport(base=Decimal(amount))
+
     async def test_the_connector_uses_it(self):
         self.assertIsInstance(self.tracker, PolledOrderTracker)
 
@@ -772,6 +777,7 @@ class TestTheOrderTracker(PlacingTestCase):
         for end in (OrderState.CANCELED, OrderState.FILLED, OrderState.FAILED):
             with self.subTest(end):
                 order, real_id = await self.place_with_unknown_outcome(), f"E-{end.name}"
+                self.book_report(order)
                 await self.update(order.client_order_id, end)
                 self.assertEqual((end, UNKNOWN), (order.current_state, order.exchange_order_id))
                 for later in (OrderState.PARTIALLY_FILLED, OrderState.OPEN, OrderState.CANCELED, OrderState.FILLED,
@@ -781,7 +787,10 @@ class TestTheOrderTracker(PlacingTestCase):
                 self.assertNotIn(order.client_order_id, self.connector.in_flight_orders)
 
     async def test_an_order_that_waits_for_its_last_fill_ends_only_once(self):
-        """The base class waits for the fill. What it hears of the order meanwhile waits too, except for the id."""
+        """
+        The base class waits for the fill, if it does not have all that the last report says. What it hears of the order
+        meanwhile waits too, except for the id.
+        """
         ended = EventLogger()
         for event_tag in (MarketEvent.BuyOrderCompleted, MarketEvent.OrderCancelled, MarketEvent.OrderFailure):
             self.connector.add_listener(event_tag, ended)
@@ -791,6 +800,7 @@ class TestTheOrderTracker(PlacingTestCase):
                     self.patch(ClientOrderTracker, "TRADE_FILLS_WAIT_TIMEOUT", timeout)
                     ended.clear()
                     order, real_id = await self.place_with_unknown_outcome(), f"E-{is_filled}-{later.name}"
+                    self.book_report(order)
                     updates = asyncio.gather(
                         self.update(order.client_order_id, OrderState.FILLED),
                         self.update(order.client_order_id, later, real_id))
@@ -803,6 +813,28 @@ class TestTheOrderTracker(PlacingTestCase):
                     self.assertEqual(OrderState.FILLED, order.current_state)
                     self.assertEqual([BuyOrderCompletedEvent], [type(end) for end in ended.event_log])
                     self.assertNotIn(order.client_order_id, self.connector.in_flight_orders)
+
+    async def test_an_update_calls_an_order_filled_only_if_the_booked_report_says_its_whole_amount(self):
+        """Otherwise nobody would ask for it any more. That goes for a lost order too, which would be forgotten."""
+        for is_lost in (False, True):
+            with self.subTest(is_lost=is_lost):
+                order = await self.place_with_unknown_outcome()
+                order_id, state = order.client_order_id, OrderState.FAILED if is_lost else OrderState.OPEN
+                for _ in range(self.tracker.lost_order_count_limit + 1 if is_lost else 0):
+                    await self.tracker.process_order_not_found(order_id)
+                self.assertEqual([order_id] if is_lost else [], list(self.tracker.lost_orders))
+                for booked in ("0", "0.5", "0.999999999999999999"):
+                    self.book_report(order, booked)
+                    with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                        await self.update(order_id, OrderState.FILLED, f"E-{is_lost}")
+                    [line] = [record.getMessage() for record in logs.records]
+                    self.assertIn(f"An update calls order {order_id} filled, but less than its amount is booked", line)
+                    self.assertEqual((state, f"E-{is_lost}"), (order.current_state, order.exchange_order_id))
+                    self.assertIn(order_id, self.tracker.all_updatable_orders)
+                    self.assertIn(order_id, self.saved_orders())
+                self.book_report(order)
+                await self.update(order_id, OrderState.FILLED)
+                self.assertNotIn(order_id, self.tracker.all_updatable_orders)
 
     async def test_no_order_is_found_by_the_text_for_an_unknown_id(self):
         order = await self.place_with_unknown_outcome()

@@ -436,7 +436,7 @@ class PlainDialect:
             "order_id": order.exchange_order_id, "client_order_id": order.client_order_id, "pair": order.pair,
             "side": order.side, "type": order.order_type, "price": f"{order.price:f}", "amount": f"{order.amount:f}",
             "state": order.state, "filled_amount": f"{order.filled_base:f}", "filled_value": f"{order.filled_quote:f}",
-            "average_price": f"{order.filled_quote / order.filled_base:f}" if order.filled_base else None,
+            "average_price": f"{round(order.filled_quote / order.filled_base, 8):f}" if order.filled_base else None,
             "fee": None if order.fee is None else f"{order.fee:f}",
             "fee_token": None if order.fee is None else order.pair.split("-")[1], "created_at": order.created_at,
             "updated_at": order.updated_at}

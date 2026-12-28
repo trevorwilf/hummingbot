@@ -92,7 +92,7 @@ class StatusTestCase(ReadingTestCase):
         """The line has each of these orders with that exchange order id, and no other one."""
         self.assertEqual(len(pairs), line.count("with the exchange order id"))
         for client_order_id, exchange_order_id in pairs:
-            self.assertIn(f"'{client_order_id}' with the exchange order id '{exchange_order_id}'", line)
+            self.assertIn(f"{client_order_id!r} with the exchange order id {exchange_order_id!r}", line)
 
 
 class TestWhichOrdersAreRead(StatusTestCase):
@@ -297,6 +297,15 @@ class TestOrdersOfUnknownOutcome(StatusTestCase):
                 line, (first_id, shared_id), (second_id, shared_id), (second_id, self.id_on_exchange(second)))
             self.assertEqual(({}, {}), (first.order_fills, second.order_fills))
             self.assertEqual([OrderState.OPEN] * 2, [first.current_state, second.current_state])
+        # The register has the id for the first order only. The second one gets no other id through the tracker all the same.
+        for exchange_order_id in ("E-other", self.id_on_exchange(second), shared_id):
+            for state in (OrderState.PARTIALLY_FILLED, OrderState.CANCELED):
+                with self.subTest(exchange_order_id=exchange_order_id, state=state):
+                    with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                        await self.update(second_id, state, exchange_order_id)
+                    self.assertIn(f"An update of order {second_id} is not used", "\n".join(logs.output))
+                    self.assertEqual((shared_id, OrderState.OPEN), (second.exchange_order_id, second.current_state))
+        self.assertEqual({first_id, second_id}, set(self.connector.in_flight_orders))
         self.assertEqual([], self.events)
 
     async def test_an_answer_to_the_placing_with_the_id_of_another_order_leaves_the_outcome_unknown(self):
@@ -521,16 +530,36 @@ class TestPassesThatFail(StatusTestCase):
         self.assertTrue(await self.read())
         self.assertEqual((OrderState.OPEN, OrderState.FILLED), (first.current_state, second.current_state))
 
+    async def test_an_id_that_is_no_text_spoils_no_other_report(self):
+        """JSON can have a list there. No order can be looked up by one."""
+        first, second = [await self.place(amount="0.5") for _ in range(2)]
+        for number, changes in enumerate((
+                {"order_id": []}, {"order_id": {"a": []}}, {"client_order_id": []}, {"client_order_id": [], "order_id": []}),
+                start=1):
+            with self.subTest(**changes):
+                for order in (first, second):
+                    self.stand_in.fill(order.client_order_id, "0.1", "100", fee="0.1")
+                self.stand_in.change_next_answer(ORDER_PATH, **changes)  # that is the one about the first order
+                with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                    self.assertFalse(await self.read())
+                self.assertEqual(1, len(logs.records))
+                self.assertEqual((number - 1, number), (len(first.order_fills), len(second.order_fills)))
+                self.assertTrue(await self.read())
+                self.assertEqual((number, number), (len(first.order_fills), len(second.order_fills)))
+
     async def test_no_error_says_anything_about_the_order(self):
+        """Of an answer with HTTP 429 nobody reads the body, which has the code."""
         order = await self.place()
         before = order.to_json()
-        for status, code in ((400, "ANY"), (404, "SOMETHING_ELSE"), (429, "TOO_MANY"), (500, "INTERNAL"), (503, "BUSY")):
+        for status, code, known_code in (
+                (400, "ANY", "ANY"), (404, "SOMETHING_ELSE", "SOMETHING_ELSE"), (429, "TOO_MANY", "not known"),
+                (500, "INTERNAL", "INTERNAL"), (503, "BUSY", "BUSY")):
             with self.subTest(status=status):
                 self.connector._no_orders_until = -math.inf  # the wait after HTTP 429 has a test of its own
                 self.stand_in.refuse_next(ORDER_PATH, status, code)
                 with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
                     self.assertFalse(await self.read())
-                self.assertIn(f"HTTP {status}, code {code}", "\n".join(logs.output))
+                self.assertIn(f"HTTP {status}, code {known_code}", "\n".join(logs.output))
                 self.assertEqual(before, order.to_json())
         self.stand_in.cut_next_answer(ORDER_PATH)
         self.assertFalse(await self.read())
@@ -576,11 +605,10 @@ class TestPassesThatFail(StatusTestCase):
 
     async def test_it_waits_as_long_if_only_the_head_of_that_answer_arrives(self):
         """
-        It has the status and Retry-After. Then the connection ends, or nothing comes any more. Neither of the two errors
-        says HTTP 429.
+        It has the status and Retry-After. Then the connection ends, or nothing comes any more. The wait counts from the
+        arrival of the head, and the pass does not wait for the body, which would take the 10 seconds of a request.
         """
         first, second = await self.place(), await self.place()
-        self.patch(PlainPolledExchange, "ORDER_POLL_INTERVAL", 0.5)
         for is_closed in (True, False):
             with self.subTest(is_closed=is_closed):
                 reads, asked_at = self.reads_of(), time.monotonic()
@@ -588,8 +616,10 @@ class TestPassesThatFail(StatusTestCase):
                     ORDER_PATH, 429, "TOO_MANY", retry_after="60", has_body=False, is_closed=is_closed)
                 with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
                     await self.failed_read_after_the_wait()
-                self.assertNotIn("HTTP 429", "\n".join(logs.output))
+                self.assertLess(time.monotonic() - asked_at, 5)
+                self.assertIn("HTTP 429", "\n".join(logs.output))
                 self.assertLessEqual(asked_at + 60, self.connector._no_orders_until)
+                self.assertLess(self.connector._no_orders_until, asked_at + 65)
                 self.assertFalse(await self.read())
                 for order in (first, second):
                     with self.assertRaises(PolledRefusalError):
@@ -606,7 +636,7 @@ class TestPassesThatFail(StatusTestCase):
         asked_at = time.monotonic()
         with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
             self.assertFalse(await self.read())
-        self.assertNotIn("HTTP 429", "\n".join(logs.output))
+        self.assertIn("HTTP 429", "\n".join(logs.output))
         self.assertLessEqual(asked_at + 60, self.connector._no_orders_until)
         self.assertLessEqual(self.connector._no_orders_until, time.monotonic() + 60)
         self.assertFalse(await self.read())
@@ -783,6 +813,24 @@ class TestQuestionsAboutOneOrder(StatusTestCase):
         await self.connector._update_orders_fills([order])
         self.assertEqual((Decimal(1), OrderState.FILLED), (order.executed_amount_base, order.current_state))
 
+    async def test_the_answers_about_several_orders_are_compared_before_a_fill_is_booked(self):
+        """Both answers have the same exchange order id. The first one alone would look right."""
+        first, second = [await self.place_with_unknown_outcome(amount="0.5") for _ in range(2)]
+        for order in (first, second):
+            self.stand_in.fill(order.client_order_id, "0.25", "100", fee="0.1")
+        shared_id = self.id_on_exchange(second)
+        with self.another_id_for(first, shared_id):
+            with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                await self.connector._update_orders_fills([first, second])
+        [line] = [record.getMessage() for record in logs.records]
+        self.assert_names(line, (first.client_order_id, shared_id), (second.client_order_id, shared_id))
+        for order in (first, second):
+            self.assertEqual((UNKNOWN, {}), (order.exchange_order_id, order.order_fills))
+        await self.connector._update_orders_fills([first, second])
+        for order in (first, second):
+            self.assertEqual(
+                (self.id_on_exchange(order), Decimal("0.25")), (order.exchange_order_id, order.executed_amount_base))
+
     async def test_a_lost_order_is_read_with_the_others_and_forgotten_only_when_it_has_ended(self):
         order, tracker = await self.place_with_unknown_outcome(), self.connector._order_tracker
         order_id = order.client_order_id
@@ -912,10 +960,14 @@ class TestTheListOfChangedOrders(StatusTestCase):
                 self.assertEqual(mixed_up, right)
 
     async def test_an_order_that_is_reported_as_cancelled_and_as_filled_in_one_pass_stays_as_it_is(self):
-        """Whichever row comes first. The other order in that list is not involved."""
+        """
+        Whichever row comes first, and also if the two rows differ in nothing but the state. The other order in that list is
+        not involved.
+        """
         request = self.connector._request_changed_snapshots
-        for is_cancelled_first in (True, False):
-            with self.subTest(is_cancelled_first=is_cancelled_first):
+        less = {"cumulative_base": Decimal("0.25"), "cumulative_quote": Decimal(25)}
+        for is_cancelled_first, others in ((True, less), (False, less), (True, {}), (False, {})):
+            with self.subTest(is_cancelled_first=is_cancelled_first, others=others):
                 self.events.clear()
                 order, other = await self.place(amount="0.5"), await self.place(amount="0.5")
                 for each in (order, other):
@@ -924,8 +976,7 @@ class TestTheListOfChangedOrders(StatusTestCase):
                 async def say_both(since):
                     rows = {snapshot.client_order_id: snapshot for snapshot in await request(since)}
                     filled = rows[order.client_order_id]
-                    cancelled = replace(
-                        filled, state=OrderState.CANCELED, cumulative_base=Decimal("0.25"), cumulative_quote=Decimal(25))
+                    cancelled = replace(filled, state=OrderState.CANCELED, **others)
                     both = [cancelled, filled] if is_cancelled_first else [filled, cancelled]
                     return [*both, rows[other.client_order_id]]
 
@@ -952,6 +1003,111 @@ class TestTheListOfChangedOrders(StatusTestCase):
             self.assertTrue(await self.read())
         self.assertEqual((Decimal("0.5"), 1), (order.executed_amount_base, len(order.order_fills)))
         self.assertEqual(["BuyOrderCreatedEvent", "OrderFilledEvent"], self.event_names)
+
+    async def test_a_row_without_a_client_order_id_is_about_the_order_that_another_row_gives_its_id_to(self):
+        """The order is of unknown outcome, so only the list says whose id that is. It can say the same twice, or not."""
+        request = self.connector._request_changed_snapshots
+        for state, is_nameless_first in (
+                (OrderState.CANCELED, True), (OrderState.CANCELED, False), (OrderState.FILLED, True),
+                (OrderState.FILLED, False)):
+            with self.subTest(state=state, is_nameless_first=is_nameless_first):
+                order = await self.place_with_unknown_outcome(amount="0.5")
+                self.stand_in.fill(order.client_order_id, "0.5", "100", fee="0.1")
+
+                async def say_both(since):
+                    [filled] = [row for row in await request(since) if row.client_order_id == order.client_order_id]
+                    nameless = replace(filled, client_order_id=None, state=state)
+                    return [nameless, filled] if is_nameless_first else [filled, nameless]
+
+                with patch.object(self.connector, "_request_changed_snapshots", say_both):
+                    if state is OrderState.FILLED:
+                        self.assertTrue(await self.read())
+                    else:
+                        line = await self.read_a_contradiction()
+                        self.assert_names(line, (order.client_order_id, self.id_on_exchange(order)))
+                        self.assertEqual(
+                            (UNKNOWN, OrderState.OPEN, {}),
+                            (order.exchange_order_id, order.current_state, order.order_fills))
+                self.assertTrue(await self.read())
+                self.assertEqual(
+                    (self.id_on_exchange(order), OrderState.FILLED, 1),
+                    (order.exchange_order_id, order.current_state, len(order.order_fills)))
+
+    async def test_rows_that_contradict_each_other_about_an_order_of_somebody_else_count_too(self):
+        """If its ids are mixed up, it can be one of ours. What the list says of the other order is used all the same."""
+        order, request = await self.place(), self.connector._request_changed_snapshots
+        foreign = self.stand_in.place_order("of-somebody-else", self.PAIR, "buy", "limit", "100", "1")
+        self.stand_in.hide_order("of-somebody-else")  # the list has it only as it is changed below
+        row = self.connector._snapshot_of(self.stand_in.dialect._order_row(foreign))
+        of_foreign = "of-somebody-else", foreign.exchange_order_id
+        for number, (one, other, names) in enumerate((
+                ({}, {"exchange_order_id": "E-2"}, (of_foreign, ("of-somebody-else", "E-2"))),
+                ({}, {"client_order_id": "another"}, (of_foreign, ("another", foreign.exchange_order_id))),
+                ({}, {"state": OrderState.CANCELED}, (of_foreign,)),
+                ({"client_order_id": None}, {"client_order_id": None, "state": OrderState.CANCELED},
+                 ((None, foreign.exchange_order_id),)),
+                ({"client_order_id": ""}, {"client_order_id": "", "exchange_order_id": "E-2"}, ())), start=1):
+            with self.subTest(one=one, other=other):
+                await asyncio.sleep(0.05)  # the clock of Windows can show the same time for some milliseconds
+                self.stand_in.fill(order.client_order_id, "0.1", "100", fee="0.1")
+
+                async def add_both(since):
+                    return [replace(row, **one), *await request(since), replace(row, **other)]
+
+                with patch.object(self.connector, "_request_changed_snapshots", add_both):
+                    if names:
+                        self.assert_names(await self.read_a_contradiction(), *names)
+                    else:  # two orders that have no client order id
+                        self.assertTrue(await self.read())
+                self.assertEqual(number, len(order.order_fills))
+                self.assertTrue(await self.read())
+                before, after = self.times_asked_since()[-2:]
+                self.assertEqual(bool(names), before == after)
+
+    async def test_a_row_that_names_no_order_spoils_no_other_one_but_the_next_list_goes_back_as_far(self):
+        order, request = await self.place(), self.connector._request_changed_snapshots
+        for number, ids in enumerate(((None, None), ([], {}), (None, UNKNOWN)), start=1):
+            with self.subTest(ids=ids):
+                self.stand_in.fill(order.client_order_id, "0.1", "100", fee="0.1")
+
+                async def add_it(since):
+                    rows = await request(since)
+                    return [replace(rows[0], client_order_id=ids[0], exchange_order_id=ids[1]), *rows]
+
+                with patch.object(self.connector, "_request_changed_snapshots", add_it):
+                    with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                        self.assertFalse(await self.read())
+                self.assertIn("It does not say which order it is about", "\n".join(logs.output))
+                self.assertEqual(number, len(order.order_fills))
+                self.assertTrue(await self.read())
+                before, after = self.times_asked_since()[-2:]
+                self.assertEqual(before, after)
+
+    async def test_a_fill_in_a_list_that_was_under_way_when_the_order_ended_is_booked_all_the_same(self):
+        """Also if the tracker has forgotten the order by then. It stays cancelled, and the next pass changes nothing."""
+        request, tracker = self.connector._request_changed_snapshots, self.connector._order_tracker
+        for is_forgotten in (False, True):
+            with self.subTest(is_forgotten=is_forgotten):
+                self.events.clear()
+                order = await self.place(amount="0.5")
+                self.stand_in.fill(order.client_order_id, "0.25", "100", fee="0.1")
+
+                async def end_meanwhile(since):
+                    snapshots = await request(since)
+                    await self.update(order.client_order_id, OrderState.CANCELED)
+                    if is_forgotten:
+                        tracker._cached_orders.clear()
+                    return snapshots
+
+                with patch.object(self.connector, "_request_changed_snapshots", end_meanwhile):
+                    self.assertEqual([], await self.orders_asked_for())
+                for _ in range(2):
+                    self.assertEqual((OrderState.CANCELED, Decimal("0.25")), (order.current_state, order.executed_amount_base))
+                    self.assertEqual(
+                        ["BuyOrderCreatedEvent", "OrderCancelledEvent", "OrderFilledEvent"], self.event_names)
+                    self.assertNotIn(order.client_order_id, self.connector.in_flight_orders)
+                    self.assertEqual(is_forgotten, order.client_order_id not in tracker.all_fillable_orders)
+                    self.assertTrue(await self.read())
 
     async def test_after_too_many_requests_for_the_list_no_single_order_is_asked_for_either(self):
         """After the wait the orders come first, and the list only in the pass after that. It goes back as far as before."""
