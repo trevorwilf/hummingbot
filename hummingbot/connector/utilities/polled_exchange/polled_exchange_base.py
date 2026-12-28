@@ -9,8 +9,8 @@ import time
 import uuid
 from abc import abstractmethod
 from contextvars import ContextVar
-from dataclasses import dataclass
-from decimal import Decimal
+from dataclasses import dataclass, replace
+from decimal import ROUND_DOWN, Context, Decimal
 from fractions import Fraction
 from typing import AbstractSet, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from weakref import WeakValueDictionary
@@ -124,11 +124,25 @@ class _Placing:
 # None in every task that does not place an order. See _check_before_sending.
 _PLACING: ContextVar[Optional[_Placing]] = ContextVar("placing", default=None)
 
+# None in every task that does not ask about orders. Otherwise each HTTP 429 leaves in this list how many seconds the
+# exchange wants to have no request. See _ask_about_orders.
+_WAITS: ContextVar[Optional[List[float]]] = ContextVar("waits", default=None)
+_LONGEST_WAIT = 300.0  # whatever the exchange says: nobody would see what happens to the orders for longer
+
 # Errors of a request that never left, because there was no connection to send it on.
 _NOT_SENT_ERRORS = (
     aiohttp.ClientConnectorError,
     getattr(aiohttp, "ConnectionTimeoutError", aiohttp.ClientConnectorError),  # since aiohttp 3.10
 )
+
+
+def _seconds_to_wait(retry_after: Optional[str]) -> float:
+    """
+    What the header Retry-After says, zero if it is not there or is no whole number of seconds. It can be a date too, but
+    then only the clock of the exchange would say how long that is.
+    """
+    is_number = retry_after is not None and re.fullmatch(r"[0-9]{1,9}", retry_after) is not None
+    return min(float(retry_after), _LONGEST_WAIT) if is_number else 0.0
 
 
 class NoConnectionError(ConnectionError):
@@ -155,6 +169,9 @@ class _ConnectionWithoutRedirects(RESTConnection):
             aiohttp_resp.release()
             raise PolledAnswerIncompleteError(
                 f"The exchange sent the request on to another address (HTTP {aiohttp_resp.status}).")
+        waits = _WAITS.get()
+        if waits is not None and aiohttp_resp.status == 429:
+            waits.append(_seconds_to_wait(aiohttp_resp.headers.get("Retry-After")))  # the web layer does not pass it on
         return await self._build_resp(aiohttp_resp)
 
 
@@ -294,7 +311,10 @@ class PolledExchangeBase(ExchangePyBase):
     BALANCE_POLL_INTERVAL = CONSTANTS.BALANCE_POLL_INTERVAL
     # What an order holds is saved with the order itself, under this key.
     _HOLD_STATE_KEY = "polled_hold"
-    # So is its fingerprint. The recorder works out the fee totals anew at each save, so they are not in it. See _fingerprint.
+    # So is the last total of its fees that the exchange has said. See _fee_totals.
+    _FEE_TOTAL_STATE_KEY = "polled_fee_total"
+    # And so is its fingerprint. The recorder works out its own fee totals anew at each save, so those are not in it. See
+    # _fingerprint.
     _FINGERPRINT_STATE_KEY = "polled_fingerprint"
     _NOT_IN_FINGERPRINT = (_FINGERPRINT_STATE_KEY, "cumulative_fee_paid_base", "cumulative_fee_paid_quote")
     # True: the order books have the best bid and the best ask only, with an amount that says nothing.
@@ -339,9 +359,10 @@ class PolledExchangeBase(ExchangePyBase):
         self._has_read_orders = False  # whether all tracked orders could be read once, together with the balances
         self._reconcile_lock = asyncio.Lock()  # one at a time asks for orders and applies the answers
         self._no_orders_until = -math.inf  # of time.monotonic(), see _ask_about_orders
+        self._is_list_put_off = False  # whether the next pass leaves out the list of the changed orders, see _apply_changes
         # By client order id, only for orders that are tracked: when it is this one's turn to be asked for, the lowest number
         # first; when it was last named as missing, by time.monotonic(); and the last total of its fees that the exchange has
-        # said, as token, fee and the filled amount that it is for.
+        # said, as token, fee and the filled amount that it is for. The last one is saved with the order.
         self._turns: Dict[str, int] = {}
         self._missing_warned_at: Dict[str, float] = {}
         self._fee_totals: Dict[str, Tuple[str, Decimal, Decimal]] = {}
@@ -822,7 +843,7 @@ class PolledExchangeBase(ExchangePyBase):
         # the clock of the bot has let go of the connector since the order was started: then its creation time is a NaN, and
         # the recorder writes null for it.
         if (not _can_be_recorded(order)
-                or self._sound_order(order_id, self._to_save(order_id, order.to_json(), hold)) != (order, hold)):
+                or self._sound_order(order_id, self._to_save(order_id, order.to_json(), hold)) != (order, hold, None)):
             raise OrderNotSentError("The order could not be brought back after a restart, so it was not sent.")
         self._holds[order_id] = hold
         if not self._commit_tracking_states():
@@ -919,7 +940,7 @@ class PolledExchangeBase(ExchangePyBase):
         A damaged order goes back as it was saved, see _to_keep. The recorder works out the fee totals of each order anew
         that has saved fills, and would write other ones into it. So it must not find the fills of this one.
         """
-        states = {order_id: self._to_save(order_id, order, self._holds.get(order_id))
+        states = {order_id: self._to_save(order_id, order, self._holds.get(order_id), self._fee_totals.get(order_id))
                   for order_id, order in super().tracking_states.items() if order_id not in self._refused_orders}
         for order_id, saved_order in copy.deepcopy(self._damaged_orders).items():
             if isinstance(saved_order, dict):
@@ -951,7 +972,7 @@ class PolledExchangeBase(ExchangePyBase):
         sound = self._sound_order(order_id, saved_order)
         if sound is None:
             return False
-        order, hold = sound
+        order, hold, fee_total = sound
         try:
             if hold is None and order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
                 hold = self._new_hold(order)
@@ -959,16 +980,22 @@ class PolledExchangeBase(ExchangePyBase):
         except Exception:
             return False
         # The loader leaves out an order that has ended.
-        if hold is not None and order_id in self._order_tracker.all_updatable_orders:
-            self._holds[order_id] = hold
+        if order_id in self._order_tracker.all_updatable_orders:
+            if hold is not None:
+                self._holds[order_id] = hold
+            if fee_total is not None:
+                self._fee_totals[order_id] = fee_total
         return True
 
-    def _to_save(self, order_id: str, order: Dict[str, Any], hold: Optional[Tuple[str, Decimal]]) -> Dict[str, Any]:
-        """The saved form of this order, with its hold and with the fingerprint of all that."""
+    def _to_save(self, order_id: str, order: Dict[str, Any], hold: Optional[Tuple[str, Decimal]],
+                 fee_total: Optional[Tuple[str, Decimal, Decimal]] = None) -> Dict[str, Any]:
+        """The saved form of this order, with its hold, with the total of its fees and with the fingerprint of all that."""
         from hummingbot.connector.markets_recorder import MarketsRecorder  # it imports the connectors
 
         if hold is not None:
             order = {**order, self._HOLD_STATE_KEY: [hold[0], str(hold[1])]}
+        if fee_total is not None:
+            order = {**order, self._FEE_TOTAL_STATE_KEY: [str(part) for part in fee_total]}
         # As the recorder writes it and the next start reads it: a NaN is null, and each name is a text.
         saved_order = json.loads(json.dumps(MarketsRecorder._strict_json(order)))
         return {**saved_order, self._FINGERPRINT_STATE_KEY: self._fingerprint(order_id, saved_order)}
@@ -979,12 +1006,12 @@ class PolledExchangeBase(ExchangePyBase):
         covered = {name: value for name, value in saved_order.items() if name not in cls._NOT_IN_FINGERPRINT}
         return hashlib.sha256(json.dumps({order_id: covered}, sort_keys=True).encode()).hexdigest()
 
-    def _sound_order(
-            self, order_id: str, saved_order: Any) -> Optional[Tuple[InFlightOrder, Optional[Tuple[str, Decimal]]]]:
+    def _sound_order(self, order_id: str, saved_order: Any) -> Optional[Tuple[
+            InFlightOrder, Optional[Tuple[str, Decimal]], Optional[Tuple[str, Decimal, Decimal]]]]:
         """
-        The one look at a saved order: the order, and its hold if it was saved with one. It is sound if its fingerprint is
-        there and matches, and if both can be read without an error, the order by the loader of the base class. Every other
-        one is damaged, whatever its state says: None.
+        The one look at a saved order: the order, its hold and the total of its fees, if it was saved with them. It is sound
+        if its fingerprint is there and matches, and if all of that can be read without an error, the order by the loader of
+        the base class. Every other one is damaged, whatever its state says: None.
         """
         try:
             if saved_order[self._FINGERPRINT_STATE_KEY] != self._fingerprint(order_id, saved_order):
@@ -993,7 +1020,11 @@ class PolledExchangeBase(ExchangePyBase):
             if self._HOLD_STATE_KEY in saved_order:
                 token, amount = saved_order[self._HOLD_STATE_KEY]
                 hold = token, Decimal(amount)
-            return self._order_tracker._restore_order_from_json(saved_order), hold
+            fee_total = None
+            if self._FEE_TOTAL_STATE_KEY in saved_order:
+                token, fee, amount = saved_order[self._FEE_TOTAL_STATE_KEY]
+                fee_total = token, Decimal(fee), Decimal(amount)
+            return self._order_tracker._restore_order_from_json(saved_order), hold, fee_total
         except Exception:
             return None
 
@@ -1174,10 +1205,12 @@ class PolledExchangeBase(ExchangePyBase):
     async def _orders_to_ask_for(self) -> List[InFlightOrder]:
         """
         Each one, if the exchange cannot list the changed orders. Otherwise that list is applied here, and what is left are
-        those without an exchange order id, and one further order: the one whose turn it is.
+        those without an exchange order id, and one further order: the one whose turn it is. None at all while the exchange
+        has had too many requests.
 
         A new order gets its turn after all that are there, and so does each one that was asked for. So nobody waits longer
-        than for those that were before it, however many new ones come.
+        than for those that were before it, however many new ones come. The orders without an exchange order id do not go
+        first either: if a pass gets no further than its first order, the further one would never be asked for.
         """
         tracked = self._order_tracker.all_updatable_orders
         for of_orders in (self._turns, self._missing_warned_at, self._fee_totals):
@@ -1188,14 +1221,15 @@ class PolledExchangeBase(ExchangePyBase):
             if order.client_order_id not in self._turns:
                 self._give_next_turn(order)
         orders.sort(key=lambda order: self._turns[order.client_order_id])
-        shown = await self._apply_changes(orders) if orders and not self._has_to_wait else None
+        if orders and self._has_to_wait:
+            self._has_read_failed = True
+            return []
+        shown = await self._apply_changes(orders) if orders else None
         if shown is None:
             return orders
-        unknown, others = [], []
-        for order in orders:
-            if order.client_order_id not in shown:
-                (unknown if order.exchange_order_id in _NO_EXCHANGE_ORDER_ID else others).append(order)
-        return unknown + others[:1]
+        left = [order for order in orders if order.client_order_id not in shown]
+        further = next((order for order in left if order.exchange_order_id not in _NO_EXCHANGE_ORDER_ID), None)
+        return [order for order in left if order is further or order.exchange_order_id in _NO_EXCHANGE_ORDER_ID]
 
     def _give_next_turn(self, order: InFlightOrder):
         self._last_turn += 1
@@ -1208,7 +1242,15 @@ class PolledExchangeBase(ExchangePyBase):
 
         The next list goes back to the time of this request. If something of this one could not be used, it goes back as far
         as this one did, so that no change is left out.
+
+        After HTTP 429 for the list, the next pass that may ask again leaves it out once, and begins with the single orders.
+        Otherwise an exchange that refuses the list each time would keep all orders from being read. That pass is not
+        complete: only the list would show whether the other orders have changed.
         """
+        if self._is_list_put_off:
+            self._is_list_put_off = False
+            self._has_read_failed = True
+            return set()
         asked_at = self._time()
         # An order whose creation time is not known can be from any time.
         oldest = min(order.creation_timestamp if _is_time(order.creation_timestamp) else 0.0 for order in orders)
@@ -1217,6 +1259,7 @@ class PolledExchangeBase(ExchangePyBase):
                 self._request_changed_snapshots(max(self._changes_since, oldest)))
         except Exception as error:
             self._note_failed_read("The list of the changed orders", error)
+            self._is_list_put_off = isinstance(error, PolledRefusalError) and error.status == 429
             return set()
         if snapshots is None:
             return None
@@ -1264,10 +1307,12 @@ class PolledExchangeBase(ExchangePyBase):
         """
         The time includes the wait for the rate limit. Without an end one request could hold up all passes for ever.
 
-        After HTTP 429 the pass asks for nothing more, and neither does one that begins in the next half of a poll interval.
-        Nothing sleeps for that, so nobody who needs the lock has to wait too. If the exchange still refuses after that, it is
-        one request per pass. What it says in Retry-After is not used: the web layer of all connectors does not pass it on.
+        After HTTP 429 nobody asks about orders for as many seconds as Retry-After says, and at least for half of a poll
+        interval. Nothing sleeps for that, so nobody who needs the lock has to wait too. If the exchange still refuses after
+        that, it is one request per wait. Only the questions about orders wait. A cancel does not.
         """
+        waits: List[float] = []
+        context = _WAITS.set(waits)
         try:
             return await asyncio.wait_for(request, timeout=self.ORDER_POLL_INTERVAL)
         except PolledAuthError:
@@ -1275,13 +1320,20 @@ class PolledExchangeBase(ExchangePyBase):
             raise
         except PolledRefusalError as error:
             if error.status == 429:
-                self._no_orders_until = time.monotonic() + self.ORDER_POLL_INTERVAL / 2
+                self._no_orders_until = time.monotonic() + max([self.ORDER_POLL_INTERVAL / 2, *waits])
             raise
+        finally:
+            _WAITS.reset(context)
 
     async def _read_order(self, order: InFlightOrder):
-        """Asks for this order and applies the answer. Raises if one of the two fails. Only for who has the lock."""
+        """
+        Asks for this order and applies the answer. Raises if one of the two fails, and without a request while the exchange
+        has had too many. Only for who has the lock.
+        """
         if not self._may_be_read(order):
             return
+        if self._has_to_wait:
+            raise PolledRefusalError(429, "", "There were too many requests, so nothing is asked about orders for a while.")
         self._give_next_turn(order)
         snapshot = await self._ask_about_orders(self._request_order_snapshot(order))
         if snapshot is None:
@@ -1314,16 +1366,18 @@ class PolledExchangeBase(ExchangePyBase):
         the fills that are missing would never be asked for.
         """
         self._check_snapshot(order, snapshot)
+        # Decimal counts with 28 digits. An amount that has more is cut here, or the tracker would round it: up to the whole
+        # amount of the order, although a part is still open.
+        snapshot = replace(snapshot, cumulative_base=Context(rounding=ROUND_DOWN).plus(snapshot.cumulative_base))
         fill = self._new_fill(order, snapshot)
-        if self._says_fee(snapshot):
-            self._fee_totals[order.client_order_id] = (
-                snapshot.fee_token, snapshot.cumulative_fee, snapshot.cumulative_base)
+        is_fee_total_new = self._note_fee_total(order, snapshot)
         is_named_now = order.exchange_order_id in _NO_EXCHANGE_ORDER_ID
         if is_named_now:
             order.update_exchange_order_id(snapshot.exchange_order_id)
         self._order_tracker.report_creation(order)
+        if is_named_now or (is_fee_total_new and fill is None):
+            self._commit_tracking_states()  # nobody else hears of the id, or of a fee that comes without a fill
         if is_named_now:
-            self._commit_tracking_states()  # nobody else hears of the id
             self._ask_for_balances_if_a_hold_can_end()
         if fill is not None:
             # This is what it was, unless the order came back without the value of what had filled. See _new_fill.
@@ -1331,8 +1385,10 @@ class PolledExchangeBase(ExchangePyBase):
             self._order_tracker.process_trade_update(fill)
 
         new_state, misc_updates = None, None
-        # Not by completely_filled_event: that compares only eight decimals, and the exchange can say more.
-        lacks_fills = snapshot.state is OrderState.FILLED and order.executed_amount_base < order.amount
+        # Not by completely_filled_event: that compares only eight decimals, and the exchange can say more. And not only by
+        # what is booked: that is a sum, which Decimal can round up to the whole amount although the exchange says less.
+        filled = min(snapshot.cumulative_base, order.executed_amount_base)
+        lacks_fills = snapshot.state is OrderState.FILLED and filled < order.amount
         if snapshot.state in _FINAL_STATES and not lacks_fills:
             new_state = snapshot.state
             if new_state is OrderState.FAILED and order.executed_amount_base > 0:
@@ -1389,23 +1445,23 @@ class PolledExchangeBase(ExchangePyBase):
         One fill for all that has filled since the last snapshot, None if nothing has. Its trade id comes from the running
         total, so the same answer gives the same id again, also after a restart. Raises if its price cannot be worked out.
 
-        If the order came back with a filled amount but without its value, the value of this fill cannot be told from that of
-        the ones before. Then its price is the average of all, and its value is only that of its own amount. What is left of
-        the value that the exchange says belongs to the fills before: _apply_snapshot gives it to the order, or the price of
-        the next fill would be wrong.
+        If nobody knows the value of the fills before, that of this one cannot be told from it. Then its price is the average
+        of all, and its value is only that of its own amount. What is left of the value that the exchange says belongs to the
+        fills before: _apply_snapshot gives it to the order, or the price of the next fill would be wrong.
         """
         amount = snapshot.cumulative_base - order.executed_amount_base
         if amount == 0:
             return None
-        lacks_value = order.executed_amount_base > 0 and order.executed_amount_quote == 0
-        value = price = None
-        if _is_number(snapshot.cumulative_quote):
-            value = snapshot.cumulative_quote - order.executed_amount_quote
-            price = snapshot.average_price if lacks_value else value / amount
+        booked_value, value, price = self._booked_value(order), None, None
+        if _is_positive(snapshot.cumulative_quote):
+            if booked_value is not None:
+                value = snapshot.cumulative_quote - booked_value
+                price = value / amount
+            elif _is_positive(snapshot.average_price):
+                price = snapshot.average_price
+                value = price * amount
         if not _is_positive(value) or not _is_positive(price):
             raise PolledAnswerIncompleteError("The price of a new fill cannot be worked out from the answer.")
-        if lacks_value:
-            value = price * amount
         trade_id = self._trade_id(order.client_order_id, snapshot.cumulative_base)
         fee, is_estimated = self._fee_of_new_fill(order, snapshot, amount, price)
         if is_estimated:
@@ -1419,6 +1475,20 @@ class PolledExchangeBase(ExchangePyBase):
             source_channel=self._FILL_SOURCE_WITH_ESTIMATED_FEE if is_estimated else self._FILL_SOURCE)
 
     @staticmethod
+    def _booked_value(order: InFlightOrder) -> Optional[Decimal]:
+        """
+        The value of all that is booked for the order. It can have come back with a filled amount but without this total. Then
+        its fills say it, if all of them came back too: so the values of all fills still add up to what the exchange says.
+        None if some are missing.
+        """
+        if order.executed_amount_base == 0 or order.executed_amount_quote != 0:
+            return order.executed_amount_quote
+        fills = order.order_fills.values()
+        value = sum(fill.fill_quote_amount for fill in fills)
+        has_all = sum(fill.fill_base_amount for fill in fills) == order.executed_amount_base
+        return value if has_all and _is_positive(value) else None
+
+    @staticmethod
     def _trade_id(client_order_id: str, cumulative_base: Decimal) -> str:
         """Not by Decimal.normalize(), which rounds to 28 digits: two totals could get the same id."""
         amount = f"{cumulative_base:f}"
@@ -1428,14 +1498,22 @@ class PolledExchangeBase(ExchangePyBase):
     def _says_fee(snapshot: PolledOrderSnapshot) -> bool:
         return _is_number(snapshot.cumulative_fee) and _is_text(snapshot.fee_token)
 
+    def _note_fee_total(self, order: InFlightOrder, snapshot: PolledOrderSnapshot) -> bool:
+        """For the fee of the next fill, see _fee_of_new_fill. True if there is something new to save."""
+        if not self._says_fee(snapshot) or snapshot.cumulative_base == 0:
+            return False
+        fee_total = (snapshot.fee_token, snapshot.cumulative_fee, snapshot.cumulative_base)
+        is_new = self._fee_totals.get(order.client_order_id) != fee_total
+        self._fee_totals[order.client_order_id] = fee_total
+        return is_new
+
     def _fee_of_new_fill(self, order: InFlightOrder, snapshot: PolledOrderSnapshot, amount: Decimal,
                          price: Decimal) -> Tuple[TradeFeeBase, bool]:
         """
         The fee, and whether it is only an estimate: that of a taker, as in the hold. The exchange says the fee of all fills
         together. How much of it belongs to the new one is known if the exchange has said it for each fill before, in the
         same token. Otherwise it is known if the exchange has said the fee of all the fills before in one sum. That sum is
-        not saved: after a restart such an order needs an answer with it first. A reported fee is an amount of a token, and
-        an estimate is a percentage.
+        saved with the order. A reported fee is an amount of a token, and an estimate is a percentage.
         """
         estimate = self.get_fee(
             order.base_asset, order.quote_asset, order.order_type, order.trade_type, amount, price, is_maker=False)
@@ -1468,7 +1546,8 @@ class PolledExchangeBase(ExchangePyBase):
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         """
         The state that the order has once the answer is applied. If the exchange does not show the order, that is the one it
-        had before, and no error: nobody may take it for lost because of that.
+        had before, and no error: nobody may take it for lost because of that. While nothing is asked because of too many
+        requests, this raises the error of HTTP 429: nobody may take the state from before for an answer.
         """
         async with self._reconcile_lock:
             await self._read_order(tracked_order)
