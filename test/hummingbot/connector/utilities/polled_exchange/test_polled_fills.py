@@ -601,6 +601,53 @@ class TestFees(FillsTestCase):
                 self.assertEqual(
                     [[TokenAmount("USD", Decimal(fee))] for fee in ("0.1", "0.25")[:1 + has_filled]], fees)
 
+    async def test_the_amount_is_named_once_however_often_somebody_asks_for_the_order_after_its_end(self):
+        """
+        The tracker still has the order then. The same answer names nothing again. Another fee does, and one more fill takes
+        the amount with it. What the fee rises by after that one is new, also if it is as much as before.
+        """
+        order = await self.place(amount="0.3")
+        order_id, on_exchange = order.client_order_id, self.stand_in.orders[order.client_order_id]
+
+        async def ask_in_each_way():
+            for _ in range(2):
+                self.assertEqual(OrderState.CANCELED, (await self.connector._request_order_status(order)).new_state)
+                await self.connector._all_trade_updates_for_order(order)
+                await self.connector._update_orders_fills([order])
+
+        await self.assert_fees(order, (True, "0.1", "0.1"))
+        self.stand_in.end_order(order_id, PlainDialect.CANCELED)
+        on_exchange.fee = Decimal("0.35")
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            self.assertTrue(await self.read())
+            await ask_in_each_way()
+        self.assert_names_amount(logs, order_id, "0.25")
+        self.assertEqual(8, self.reads_of(order_id))
+
+        on_exchange.fee = Decimal("0.4")
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            await ask_in_each_way()
+        self.assert_names_amount(logs, order_id, "0.3")
+
+        on_exchange.is_ended = False  # the exchange has called it cancelled before it has reported its last fill
+        self.stand_in.fill(order_id, "0.1", "100", fee="0")
+        self.stand_in.end_order(order_id, PlainDialect.CANCELED)
+        with self.assertNoLogs(self.connector.logger(), level="WARNING"):
+            await ask_in_each_way()
+        self.assertEqual(
+            [[TokenAmount("USD", Decimal(fee))] for fee in ("0.1", "0.3")],
+            [fill.fee.flat_fees for fill in order.order_fills.values()])
+
+        on_exchange.fee = Decimal("0.7")
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            await ask_in_each_way()
+        self.assert_names_amount(logs, order_id, "0.3")
+        self.assertEqual([CREATED, FILL, CANCELLED, FILL], self.event_names)
+
+        self.connector._order_tracker._cached_orders.clear()
+        self.assertTrue(await self.read())
+        self.assertEqual({}, self.connector._named_fees)
+
     async def test_without_such_a_rise_there_is_no_line(self):
         order = await self.place(amount="0.2")
         await self.assert_fees(order, (True, "0.1", "0.1"), (False, "0.3", None), (False, "0.1", None))
@@ -800,6 +847,50 @@ class TestTheEndAfterTheFills(FillsTestCase):
         self.assertNotIn(first_id, tracker.all_fillable_orders)
         self.assertEqual(OrderState.CANCELED, (await self.connector._request_order_status(first)).new_state)
         self.assertEqual((1, 2), (self.reads_of(first_id), self.event_names.count(FILL)))
+
+    async def test_a_refusal_that_the_tracker_hears_of_after_a_fill_is_a_cancel_and_never_a_completion(self):
+        """By the closeness that the base class allows, the second amount is all of the order."""
+        for filled in ("0.5", "0.9999999999"):
+            for has_client_order_id in (True, False):
+                with self.subTest(filled=filled, has_client_order_id=has_client_order_id):
+                    self.events.clear()
+                    order = await self.place()
+                    order_id = order.client_order_id
+                    self.stand_in.fill(order_id, filled, "100", fee="0.1")
+                    self.assertTrue(await self.read())
+                    self.assertEqual(filled != "0.5", order.is_filled)
+                    await self.update(
+                        order_id if has_client_order_id else None, OrderState.FAILED, order.exchange_order_id)
+                    self.assertEqual(OrderState.CANCELED, order.current_state)
+                    self.assertEqual([CREATED, FILL, CANCELLED], self.event_names)
+                    self.assertNotIn(order_id, self.connector._order_tracker.all_updatable_orders)
+                    await self.connector._update_balances()
+                    self.assertEqual({}, self.connector._holds)
+        # Nor does it come back as a lost one.
+        await self.restart()
+        self.assertEqual({}, self.connector._order_tracker.all_updatable_orders)
+
+    async def test_an_order_that_counts_as_lost_shortly_before_its_last_fill_is_not_called_complete(self):
+        order, tracker = await self.place(), self.connector._order_tracker
+        order_id = order.client_order_id
+        self.stand_in.fill(order_id, "0.9999999999", "100", fee="0.1")
+        self.assertTrue(await self.read())
+        self.assertTrue(order.is_filled)
+        for _ in range(tracker.lost_order_count_limit + 1):
+            await tracker.process_order_not_found(order_id)
+        self.assertEqual([CREATED, FILL, FAILURE], self.event_names)
+        self.assertEqual([order_id], list(tracker.lost_orders))
+        # It is still asked for, also after a restart, and its last fill is booked.
+        await self.restart()
+        tracker = self.connector._order_tracker
+        self.assertEqual([order_id], list(tracker.lost_orders))
+        order = tracker.lost_orders[order_id]
+        self.stand_in.fill(order_id, "0.0000000001", "98", fee="0.1")
+        self.assertTrue(await self.read())
+        self.assertEqual(
+            [(Decimal("0.9999999999"), Decimal(100)), (Decimal("0.0000000001"), Decimal(98))],
+            [(fill.fill_base_amount, fill.fill_price) for fill in order.order_fills.values()])
+        self.assertEqual(([FILL], {}), (self.event_names, tracker.lost_orders))
 
     async def test_the_tracker_does_not_call_an_order_filled_before_all_of_it_is_booked(self):
         """The order goes on, and the next answers have the fills that are missing."""

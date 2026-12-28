@@ -391,12 +391,18 @@ class PolledOrderTracker(ClientOrderTracker):
         An order that process_order_not_found has just declared lost does not come this way: it has to stay saved.
 
         An update can say only the exchange order id. From here on it has the client order id too.
+
+        What has filled is not undone by the refusal of the rest. So an order that the exchange has refused after a fill was
+        cancelled, wherever the update comes from. It has failed only if nothing of it is booked.
         """
         if not order_update.client_order_id:
             by_exchange_id = None, order_update.exchange_order_id
             named = self.fetch_order(*by_exchange_id) or self.fetch_lost_order(*by_exchange_id)
             if named is not None:
                 order_update = order_update._replace(client_order_id=named.client_order_id)
+        booked = self._connector._booked_base(order_update.client_order_id)
+        if order_update.new_state is OrderState.FAILED and booked > 0:
+            order_update = order_update._replace(new_state=OrderState.CANCELED)
         order = self.all_updatable_orders.get(order_update.client_order_id)
         was_created = order is not None and not order.is_pending_create
         id_before = None if order is None else order.exchange_order_id
@@ -462,6 +468,19 @@ class PolledOrderTracker(ClientOrderTracker):
         self._connector.logger().error(
             f"An update calls order {order.client_order_id} filled, but less than its amount is booked. It stays open.")
         return True
+
+    def _trigger_order_completion(self, tracked_order: InFlightOrder, order_update: Optional[OrderUpdate] = None):
+        """
+        The base class reports a failed order as complete if its fills come close to its amount. Here that can only be one
+        that process_order_not_found declares lost, see _process_and_save. Its last fill is still missing, so it has failed
+        for all who hear of it, like any other lost order.
+        """
+        if not tracked_order.is_failure:
+            super()._trigger_order_completion(tracked_order, order_update)
+            return
+        self._trigger_failure_event(tracked_order, order_update)
+        self.logger().info(f"Order {tracked_order.client_order_id} has failed. Order Update: {order_update}")
+        self.stop_tracking_order(tracked_order.client_order_id)
 
 
 class PolledExchangeBase(ExchangePyBase):
@@ -529,6 +548,8 @@ class PolledExchangeBase(ExchangePyBase):
         self._turns: Dict[str, int] = {}
         self._missing_warned_at: Dict[str, float] = {}
         self._fees_without_fill: Dict[str, Tuple[str, Decimal]] = {}
+        # The same for an order that has ended, once a line has named it. The entry stays as long as the order can be asked for.
+        self._named_fees: Dict[str, Tuple[str, Decimal]] = {}
         self._last_turn = 0
         # By client order id: the last report of it that was booked. It is saved with the order. The entry stays as long as the
         # tracker can take a fill of the order, so also for a while after its end. Without it a late answer would be booked as
@@ -1430,7 +1451,8 @@ class PolledExchangeBase(ExchangePyBase):
         tracked, fillable = self._order_tracker.all_updatable_orders, self._order_tracker.all_fillable_orders
         self._name_fees_of_ended_orders()  # of one that has left the tracker without an update
         for of_orders, there in (
-                (self._turns, tracked), (self._missing_warned_at, tracked), (self._booked_reports, fillable)):
+                (self._turns, tracked), (self._missing_warned_at, tracked), (self._booked_reports, fillable),
+                (self._named_fees, fillable)):
             for order_id in of_orders.keys() - there.keys():
                 del of_orders[order_id]
         orders = [order for order in tracked.values() if self._may_be_read(order)]
@@ -1683,10 +1705,12 @@ class PolledExchangeBase(ExchangePyBase):
             # saved without its report would be booked once more after a restart, as a part of the next one.
             self._booked_reports[order_id] = report
             self._fees_without_fill.pop(order_id, None)
+            self._named_fees.pop(order_id, None)
             self._order_tracker.process_trade_update(fill)
         else:
             risen_by = report.fee_token, kept.fee_until(report)
-            if risen_by[1] is not None and risen_by != self._fees_without_fill.get(order_id, (report.fee_token, 0)):
+            known = self._fees_without_fill.get(order_id, self._named_fees.get(order_id, (report.fee_token, 0)))
+            if risen_by[1] is not None and risen_by != known:
                 self._fees_without_fill[order_id] = risen_by
                 self._commit_tracking_states()  # the last report need not say the fee any more, also after a restart
 
@@ -1696,10 +1720,8 @@ class PolledExchangeBase(ExchangePyBase):
         booked = report.base
         lacks_fills = snapshot.state is OrderState.FILLED and booked != order.amount
         if snapshot.state in _FINAL_STATES and not lacks_fills:
-            new_state = snapshot.state
-            if new_state is OrderState.FAILED and booked > 0:
-                new_state = OrderState.CANCELED  # what has filled is not undone by the refusal of the rest
-            elif new_state is OrderState.FAILED:
+            new_state = snapshot.state  # a refusal after a fill becomes a cancel in the tracker, see _process_and_save
+            if new_state is OrderState.FAILED:
                 misc_updates = {
                     "error_type": PolledRefusalError.__name__,
                     "error_message": "The exchange has refused the order after it had accepted it."}
@@ -1842,13 +1864,17 @@ class PolledExchangeBase(ExchangePyBase):
 
         Not while the order is still being read: that answer can have one more fill, which takes the amount with it, or can
         say another amount. So this is called after an update that ends an order, and again when a reading is over.
+
+        The tracker keeps an order that has ended for a while, and somebody can still ask for it then. The same answer names
+        nothing again, see _apply_snapshot. Only another amount is new. A fill that comes as late as that takes the amount
+        with it all the same, so the line does not rule it out.
         """
         for order_id in self._fees_without_fill.keys() - self._order_tracker.reportable_orders.keys():
-            token, amount = self._fees_without_fill.pop(order_id)
+            token, amount = self._named_fees[order_id] = self._fees_without_fill.pop(order_id)
             if amount != 0:
                 self.logger().warning(
                     f"The fee of order {order_id} has changed by {amount} {token} after its last fill, and the order has "
-                    f"ended. That amount is in no trade.")
+                    f"ended. That amount is in no trade, unless the exchange still reports one more fill of the order.")
 
     async def _update_orders_fills(self, orders: List[InFlightOrder]):
         """The state of an order comes with its fills, so both are applied. As in a pass, first all of them are read."""

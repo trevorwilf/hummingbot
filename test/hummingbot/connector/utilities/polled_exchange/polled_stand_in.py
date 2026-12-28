@@ -26,8 +26,9 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from decimal import Context, Decimal
+from decimal import Decimal
 from email.message import Message
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import parse_qsl
@@ -433,13 +434,15 @@ class PlainDialect:
     @staticmethod
     def _average_price(order: StandInOrder) -> Optional[str]:
         """
-        Rounded to 27 digits and to eight decimal places: a connector uses no report that has more. A number with fewer
-        places stays as it is. Decimal would need more than its 28 digits to write a large one with eight.
+        With eight decimal places, or with fewer if the number would have more than 27 digits otherwise: a connector uses no
+        report that has more. The exact fraction is rounded, and only once. A quotient that is rounded already can lie in
+        the middle between two such numbers where the fraction does not, and would go to the wrong one.
         """
         if not order.filled_base:
             return None
-        average = Context(prec=27).divide(order.filled_quote, order.filled_base)
-        return f"{round(average, 8) if average.as_tuple().exponent < -8 else average:f}"
+        average = Fraction(order.filled_quote) / Fraction(order.filled_base)
+        places = max(0, min(8, 27 - len(str(int(average)))))
+        return f"{Decimal(round(average * 10 ** places)) / 10 ** places:f}"
 
     @staticmethod
     def _order_row(order: StandInOrder) -> Dict[str, Any]:

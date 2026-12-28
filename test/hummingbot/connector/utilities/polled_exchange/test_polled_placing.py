@@ -777,7 +777,8 @@ class TestTheOrderTracker(PlacingTestCase):
         for end in (OrderState.CANCELED, OrderState.FILLED, OrderState.FAILED):
             with self.subTest(end):
                 order, real_id = await self.place_with_unknown_outcome(), f"E-{end.name}"
-                self.book_report(order)
+                if end is OrderState.FILLED:  # after a fill a refusal would be a cancel
+                    self.book_report(order)
                 await self.update(order.client_order_id, end)
                 self.assertEqual((end, UNKNOWN), (order.current_state, order.exchange_order_id))
                 for later in (OrderState.PARTIALLY_FILLED, OrderState.OPEN, OrderState.CANCELED, OrderState.FILLED,

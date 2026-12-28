@@ -205,15 +205,20 @@ class TestOrders(StandInTestCase):
             self.stand_in.fill("A", "0.1", 96)
 
     async def test_the_average_price_has_no_more_digits_than_a_connector_uses(self):
-        """That is 27 in all, and here eight decimal places. Decimal cannot write each of these with eight places."""
+        """
+        That is 27 in all, and here eight decimal places. Decimal cannot write each of these with eight places. The first two
+        lie next to the middle between two such numbers, by less than the 27th digit can say: one above it, and one below.
+        """
         for number, (fills, average) in enumerate((
+                ((("1.999999989999999999", "1"), ("0.00000001", "2")), "1.00000001"),
+                ((("3.999999990000000001", "1"), ("0.00000001", "7")), "1.00000001"),
                 ((("1", "1E+20"),), "100000000000000000000"),
                 ((("1", "1E+20"), ("2", "0.5")), "33333333333333333333.6666667"),
                 ((("1", "1E+26"),), "100000000000000000000000000"),
                 ((("1", "100"), ("2", "99.5")), "99.66666667"),
                 ((("0.5", "99.99999999"),), "99.99999999")), start=1):
             with self.subTest(fills=fills):
-                await self.place(str(number), amount="3")
+                await self.place(str(number), amount="5")
                 for amount, price in fills:
                     self.stand_in.fill(str(number), amount, price)
                 shown = (await self.order(str(number)))["average_price"]
