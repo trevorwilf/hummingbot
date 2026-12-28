@@ -153,8 +153,8 @@ class TestAnswersThatAreNotUsed(FillsTestCase):
                 ("is lower than the 0.5", "-1", "-100"), ("is higher than the amount", "1.0001", "100.01"),
                 ("is missing or is not a number", None, "75"), ("is missing or is not a number", "NaN", "75"),
                 ("is missing or is not a number", "Infinity", "75"),
-                ("more digits than can be booked", "0.5" + "0" * 27 + "1", "75"),
-                ("more digits than can be booked", "0." + "9" * 29, "75")):
+                ("more than 18 decimal places", "0.5" + "0" * 17 + "1", "75"),
+                ("more than 18 decimal places", "0." + "9" * 29, "75")):
             for state in (PlainDialect.OPEN, PlainDialect.FILLED, PlainDialect.CANCELED, PlainDialect.FAILED):
                 with self.subTest(amount=amount, state=state):
                     await self.assert_not_used(text, state=state, filled_amount=amount, filled_value=value)
@@ -166,11 +166,18 @@ class TestAnswersThatAreNotUsed(FillsTestCase):
 
     async def test_a_fill_whose_price_is_not_known_is_not_booked_and_the_order_does_not_end_without_it(self):
         """0.25 COIN more have filled. Their price would be missing, zero, below zero or no number."""
-        for value in (None, "50", "49", "NaN", "Infinity"):
+        no_price, no_value = "The price of a new fill", "The value of the fills is not a number"
+        for text, changes in (
+                (no_price, {"filled_value": None, "average_price": None}),
+                (no_price, {"filled_value": None, "average_price": "0"}),
+                (no_price, {"filled_value": None, "average_price": "-100"}),
+                (no_price, {"filled_value": None, "average_price": "NaN"}),
+                (no_price, {"filled_value": None, "average_price": "100." + "3" * 19}),
+                (no_price, {"filled_value": "50"}), (no_price, {"filled_value": "49"}),
+                (no_value, {"filled_value": "NaN"}), (no_value, {"filled_value": "Infinity"})):
             for state in (PlainDialect.PARTIALLY_FILLED, PlainDialect.CANCELED):
-                with self.subTest(value=value, state=state):
-                    await self.assert_not_used(
-                        "The price of a new fill", state=state, filled_amount="0.75", filled_value=value)
+                with self.subTest(state=state, **changes):
+                    await self.assert_not_used(text, state=state, filled_amount="0.75", **changes)
         self.stand_in.fill(self.order.client_order_id, "0.25", "98", fee="0.1")
         self.assertTrue(await self.read())
         self.assert_fills(self.order, ("0.5", "100"), ("0.25", "98"))
@@ -192,101 +199,139 @@ class TestAnswersThatAreNotUsed(FillsTestCase):
             self.assertNotIn(secret, text)
 
 
-class TestAnOrderThatCameBackWithoutItsValue(FillsTestCase):
-    async def bring_back(self, fills_left_out):
-        """
-        An order that has filled 0.2 COIN at 80 and 0.2 at 100, so 36 USD. After the restart it has the filled amount, but no
-        value, and not the first ones of its fills.
-        """
+class TestTheKeptReport(FillsTestCase):
+    """A new fill is the difference between the new report and the last one that was booked, and nothing else."""
+
+    def kept_report(self, order_id):
+        return self.saved_orders()[order_id]["polled_report"]
+
+    async def test_three_fills_with_a_restart_before_each_give_the_same_trades_as_without_one(self):
+        """Their sums are what the last report says, to the last digit."""
+        fills, booked = (("0.3", "99.97", "0.07"), ("0.3", "98.5", "0.11"), ("0.4", "97.03", "0.05")), []
+        for is_restarted in (False, True):
+            order = await self.place()
+            order_id = order.client_order_id
+            for amount, price, fee in fills:
+                if is_restarted:
+                    await self.restart()
+                    order = self.connector.in_flight_orders[order_id]
+                self.stand_in.fill(order_id, amount, price, fee=fee)
+                self.assertTrue(await self.read())
+            self.assertEqual(OrderState.FILLED, order.current_state)
+            self.assert_fills(order, *((amount, price) for amount, price, _ in fills), reported=1 if is_restarted else 3)
+            trades, on_exchange = list(order.order_fills.values()), self.stand_in.orders[order_id]
+            self.assertEqual(
+                (on_exchange.filled_base, on_exchange.filled_quote, on_exchange.fee),
+                (sum(trade.fill_base_amount for trade in trades), sum(trade.fill_quote_amount for trade in trades),
+                 sum(trade.fee.flat_fees[0].amount for trade in trades)))
+            booked.append([
+                (trade.trade_id[len(order_id):], trade.fill_base_amount, trade.fill_price, trade.fill_quote_amount,
+                 trade.fee.percent, trade.fee.flat_fees, trade.source_channel) for trade in trades])
+        self.assertEqual(*booked)
+        self.assertEqual([[TokenAmount("USD", Decimal(fee))] for _, _, fee in fills], [trade[5] for trade in booked[0]])
+
+    async def test_a_report_that_is_the_same_after_a_restart_books_nothing_and_a_lower_one_is_not_used(self):
         order_id = (await self.place()).client_order_id
-        for price in ("80", "100"):
-            self.stand_in.fill(order_id, "0.2", price, fee="0.1")
-            self.assertTrue(await self.read())
-        saved = self.saved_orders()[order_id]
-        self.assertEqual((2, Decimal(36)), (len(saved["order_fills"]), Decimal(saved["executed_amount_quote"])))
-        await self.restart_with({order_id: with_fingerprint({
-            **saved, "executed_amount_quote": "0", "order_fills": dict(list(saved["order_fills"].items())[fills_left_out:])})})
-        order = self.connector.in_flight_orders[order_id]
-        self.assertEqual((Decimal("0.4"), Decimal(0)), (order.executed_amount_base, order.executed_amount_quote))
-        self.assertEqual(2 - fills_left_out, len(order.order_fills))
-        return order
-
-    async def test_with_all_its_fills_each_next_one_has_its_own_price(self):
-        """The fills say the value. By the average of 92 USD the values of all fills would lack 0.8 USD of the 55.2."""
-        order = await self.bring_back(fills_left_out=0)
-        before = ("0.2", "80"), ("0.2", "100")
-        self.stand_in.fill(order.client_order_id, "0.2", "96", fee="0.1")
-        self.stand_in.change_next_answer(ORDER_PATH, average_price=None)  # nobody needs it here
+        self.stand_in.fill(order_id, "0.5", "100", fee="0.1")
         self.assertTrue(await self.read())
-        self.assert_fills(order, *before, ("0.2", "96"), reported=1)
-        self.stand_in.fill(order.client_order_id, "0.4", "95", fee="0.1")
-        self.assertTrue(await self.read())
-        self.assert_fills(order, *before, ("0.2", "96"), ("0.4", "95"), reported=2)
-        self.assertEqual(OrderState.FILLED, order.current_state)
-
-    async def test_without_some_of_its_fills_the_next_one_has_the_average_price_and_the_one_after_that_its_own(self):
-        """The value of the next fill is 18.4 USD, and not the 55.2 of all of them: an executor adds up the values."""
-        for fills_left_out in (1, 2):
-            with self.subTest(fills_left_out=fills_left_out):
-                order = await self.bring_back(fills_left_out)
-                order_id, fills_before = order.client_order_id, len(order.order_fills)
-                # Without an average nobody knows the price. The value alone would make it 276 USD.
-                self.stand_in.fill(order_id, "0.2", "96", fee="0.1")
-                self.stand_in.change_next_answer(ORDER_PATH, average_price=None)
-                with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
-                    self.assertFalse(await self.read())
-                self.assertIn("The price of a new fill", "\n".join(logs.output))
-                self.assertEqual(Decimal("0.4"), order.executed_amount_base)
+        kept = self.kept_report(order_id)
+        for _ in range(2):
+            await self.restart()
+            order = self.connector.in_flight_orders[order_id]
+            for _ in range(2):
                 self.assertTrue(await self.read())
-                self.stand_in.fill(order_id, "0.4", "95", fee="0.1")
-                self.assertTrue(await self.read())
-                self.assertEqual(
-                    [(trade_id_of(order_id, Decimal(filled)), Decimal(amount), Decimal(price), Decimal(value))
-                     for filled, amount, price, value in (("0.6", "0.2", "92", "18.4"), ("1", "0.4", "95", "38"))],
-                    [(fill.trade_id, fill.fill_base_amount, fill.fill_price, fill.fill_quote_amount)
-                     for fill in list(order.order_fills.values())[fills_before:]])
-                self.assertEqual((Decimal(1), Decimal("93.2")), (order.executed_amount_base, order.executed_amount_quote))
-                self.assertEqual(OrderState.FILLED, order.current_state)
+                self.assertEqual([], self.event_names)
+                self.assert_fills(order, ("0.5", "100"), reported=0)
+            self.stand_in.change_next_answer(ORDER_PATH, filled_amount="0.4", filled_value="40")
+            with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                self.assertFalse(await self.read())
+            self.assertIn("is lower than the 0.5", "\n".join(logs.output))
+            self.assert_fills(order, ("0.5", "100"), reported=0)
+            self.assertEqual(kept, self.kept_report(order_id))
 
-    async def test_an_answer_without_a_new_fill_gives_the_value_back_and_the_next_fill_has_its_own_price(self):
+    async def test_a_report_without_the_value_and_then_one_with_it(self):
         """
-        The exchange says 36 USD for the 0.4 COIN that are booked. That is saved with the order, so another restart does not
-        lose it. Then nobody needs the average, by which the next fill would have 18.4 USD instead of its 19.2.
+        As long as one of the two reports does not say the value, the price is the average of all fills, and without that
+        the report is not used. The fill after that has its own price again, and nobody needs the average for it.
         """
-        for fills_left_out in (0, 1, 2):
-            for is_restarted in (False, True):
-                with self.subTest(fills_left_out=fills_left_out, is_restarted=is_restarted):
-                    order = await self.bring_back(fills_left_out)
-                    order_id, fills_before = order.client_order_id, len(order.order_fills)
-                    self.assertTrue(await self.read())
-                    self.assertEqual((Decimal(36), fills_before), (order.executed_amount_quote, len(order.order_fills)))
-                    saved = self.saved_orders()[order_id]
-                    self.assertEqual(Decimal(36), Decimal(saved["executed_amount_quote"]))
-                    self.assertEqual(with_fingerprint(saved), saved)
-                    if is_restarted:
-                        await self.restart()
-                        self.assertEqual({}, self.connector._damaged_orders)
-                        order = self.connector.in_flight_orders[order_id]
-                    self.stand_in.fill(order_id, "0.2", "96", fee="0.1")
-                    self.stand_in.change_next_answer(ORDER_PATH, average_price=None)
+        for is_restarted in (False, True):
+            with self.subTest(is_restarted=is_restarted):
+                order_id = (await self.place()).client_order_id
+                for amount, price, needs_average, changes, kept in (
+                        ("0.2", "90", True, {"filled_value": None}, ["0.2", None, "0.1", "USD"]),
+                        ("0.2", "100", True, {}, ["0.4", "38.0", "0.2", "USD"]),
+                        ("0.4", "96", False, {}, ["0.8", "76.4", "0.3", "USD"])):
+                    order = self.connector.in_flight_orders[order_id]
+                    fills_before = len(order.order_fills)
+                    self.stand_in.fill(order_id, amount, price, fee="0.1")
+                    self.stand_in.change_next_answer(ORDER_PATH, **{**changes, "average_price": None})
+                    if needs_average:
+                        with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                            self.assertFalse(await self.read())
+                        self.assertIn("The price of a new fill", "\n".join(logs.output))
+                        self.assertEqual(fills_before, len(order.order_fills))
+                        self.stand_in.change_next_answer(ORDER_PATH, **changes)
                     self.assertTrue(await self.read())
                     self.assertEqual(fills_before + 1, len(order.order_fills))
-                    fill = list(order.order_fills.values())[-1]
-                    self.assertEqual(
-                        (trade_id_of(order_id, Decimal("0.6")), Decimal("0.2"), Decimal(96), Decimal("19.2")),
-                        (fill.trade_id, fill.fill_base_amount, fill.fill_price, fill.fill_quote_amount))
-                    self.assertEqual(
-                        (Decimal("0.6"), Decimal("55.2")), (order.executed_amount_base, order.executed_amount_quote))
-
-    async def test_an_answer_without_a_new_fill_and_without_a_usable_value_does_not_say_it(self):
-        order = await self.bring_back(fills_left_out=1)
-        for value in (None, "0", "-36", "NaN", "Infinity"):
-            with self.subTest(value):
-                self.stand_in.change_next_answer(ORDER_PATH, filled_value=value)
+                    self.assertEqual(kept, self.kept_report(order_id))
+                    if is_restarted:
+                        await self.restart()
+                order = self.connector.in_flight_orders[order_id]
+                self.assertEqual(
+                    [(trade_id_of(order_id, Decimal(filled)), Decimal(amount), Decimal(price), Decimal(value))
+                     for filled, amount, price, value in (
+                         ("0.2", "0.2", "90", "18"), ("0.4", "0.2", "95", "19"), ("0.8", "0.4", "96", "38.4"))],
+                    [(fill.trade_id, fill.fill_base_amount, fill.fill_price, fill.fill_quote_amount)
+                     for fill in order.order_fills.values()])
+                # In the next round an open one would be asked for first, and get the changed answers of the new one.
+                self.stand_in.end_order(order_id, PlainDialect.CANCELED)
                 self.assertTrue(await self.read())
-                self.assertEqual(Decimal(0), order.executed_amount_quote)
+                self.assertEqual((OrderState.CANCELED, 3), (order.current_state, len(order.order_fills)))
+
+    async def test_neither_the_saved_trades_nor_the_totals_of_the_order_are_read_for_a_new_fill(self):
+        """The order comes back without all of them, and the next fill is still only what is new."""
+        order_id = (await self.place()).client_order_id
+        self.stand_in.fill(order_id, "0.5", "100", fee="0.1")
         self.assertTrue(await self.read())
-        self.assertEqual(Decimal(36), order.executed_amount_quote)
+        await self.restart_with({order_id: with_fingerprint({
+            **self.saved_orders()[order_id], "executed_amount_base": "0", "executed_amount_quote": "0",
+            "order_fills": {}})})
+        order = self.connector.in_flight_orders[order_id]
+        self.assertTrue(await self.read())
+        self.assertEqual(({}, []), (order.order_fills, self.event_names))
+        self.stand_in.fill(order_id, "0.25", "98", fee="0.3")
+        self.assertTrue(await self.read())
+        [fill] = order.order_fills.values()
+        self.assertEqual(
+            (trade_id_of(order_id, Decimal("0.75")), Decimal("0.25"), Decimal(98), Decimal("24.5"),
+             [TokenAmount("USD", Decimal("0.3"))]),
+            (fill.trade_id, fill.fill_base_amount, fill.fill_price, fill.fill_quote_amount, fill.fee.flat_fees))
+
+    async def test_it_is_saved_as_exact_texts_under_the_fingerprint_of_the_order(self):
+        order_id = (await self.place()).client_order_id
+        self.assertNotIn("polled_report", self.saved_orders()[order_id])
+        self.stand_in.fill(order_id, "0.123456789012345678", "100", fee="0.000000000000000001")
+        self.assertTrue(await self.read())
+        saved, on_exchange = self.saved_orders()[order_id], self.stand_in.orders[order_id]
+        kept = saved["polled_report"]
+        self.assertEqual([str] * 4, [type(text) for text in kept])
+        self.assertEqual(
+            (on_exchange.filled_base, on_exchange.filled_quote, on_exchange.fee, "USD"),
+            (*(Decimal(text) for text in kept[:3]), kept[3]))
+        self.assertEqual(with_fingerprint(saved), saved)
+        for place, text in enumerate(("0.123456789012345679", "12.3", "0", "COIN")):
+            with self.subTest(place=place):
+                await self.restart_with({
+                    order_id: {**saved, "polled_report": [*kept[:place], text, *kept[place + 1:]]}})
+                self.assertEqual([order_id], list(self.connector._damaged_orders))
+                self.assertNotIn(order_id, self.connector.in_flight_orders)
+        await self.restart_with({
+            order_id: {name: value for name, value in saved.items() if name != "polled_report"}})
+        self.assertEqual([order_id], list(self.connector._damaged_orders))
+        await self.restart_with({order_id: saved})
+        self.assertEqual({}, self.connector._damaged_orders)
+        self.assertTrue(await self.read())
+        self.assertEqual([], self.event_names)
 
 
 class TestFees(FillsTestCase):
@@ -366,31 +411,70 @@ class TestFees(FillsTestCase):
                         (Decimal(0), [TokenAmount("USD", Decimal(fee))], REPORTED),
                         (fill.fee.percent, fill.fee.flat_fees, fill.source_channel))
 
-    async def test_once_the_total_of_all_fills_before_is_known_the_fee_of_the_next_one_is_too(self):
-        """Also if some of them are booked with an estimate, and if that total came without a new fill."""
+    async def test_the_fee_of_a_fill_is_known_if_its_report_and_the_last_booked_one_say_the_total(self):
+        """Also if fills before that are booked with an estimate. A total that comes without a new fill is not booked."""
         await self.assert_fees(
             await self.place(), (True, None, None), (True, "0.4", None), (True, "0.45", "0.05"), (True, None, None),
-            (True, "0.7", None), (True, None, None), (False, "0.9", None), (True, "1.0", "0.1"))
+            (True, "0.7", None), (True, None, None), (False, "0.9", None), (True, "1.0", None), (True, "1.2", "0.2"))
 
-    async def test_after_a_restart_that_total_is_still_known(self):
-        """It is saved with the order and under its fingerprint, also if it came without a new fill."""
+    async def test_after_a_restart_that_is_so_too(self):
+        """The total is saved with the order and under its fingerprint, as a part of the last booked report."""
         order_id = (await self.place()).client_order_id
-        for steps, total in (
-                (((True, None, None), (True, "0.4", None)), ["USD", "0.4", "0.2"]),
-                (((True, "0.45", "0.05"), (True, None, None), (False, "0.9", None)), ["USD", "0.9", "0.4"]),
-                (((True, "1.0", "0.1"),), ["USD", "1.0", "0.5"])):
+        for steps, report in (
+                (((True, None, None), (True, "0.4", None)), ["0.2", "20.0", "0.4", "USD"]),
+                (((True, "0.45", "0.05"), (True, None, None), (False, "0.9", None)), ["0.4", "40.0", None, None]),
+                (((True, "1.0", None),), ["0.5", "50.0", "1.0", "USD"]),
+                (((True, "1.1", "0.1"),), ["0.6", "60.0", "1.1", "USD"])):
             await self.assert_fees(self.connector.in_flight_orders[order_id], *steps)
             saved = self.saved_orders()[order_id]
-            self.assertEqual(total, saved["polled_fee_total"])
+            self.assertEqual(report, saved["polled_report"])
             self.assertEqual(with_fingerprint(saved), saved)
             await self.restart()
             self.assertEqual({}, self.connector._damaged_orders)
 
+    async def test_a_fee_that_rises_without_a_new_fill_goes_with_the_next_one(self):
+        """
+        Also if a restart is in between: the kept report still has the fee from before it has risen. The second fill is the
+        last one, so in the next round no other order is open that would get the changed answers.
+        """
+        for is_restarted in (False, True):
+            with self.subTest(is_restarted=is_restarted):
+                order_id = (await self.place(amount="0.2")).client_order_id
+                await self.assert_fees(
+                    self.connector.in_flight_orders[order_id], (True, "0.1", "0.1"), (False, "0.3", None),
+                    (False, "0.35", None))
+                if is_restarted:
+                    await self.restart()
+                await self.assert_fees(self.connector.in_flight_orders[order_id], (True, "0.4", "0.3"))
+
+    async def test_if_the_order_ends_first_one_line_names_the_amount(self):
+        """The last report can have the higher fee itself, or say nothing of it any more."""
+        for totals, amount in ((("0.35",), "0.25"), (("0.2", "0.35"), "0.25"), (("0.2", None), "0.1"), (("0.05",), "-0.05")):
+            with self.subTest(totals):
+                order = await self.place(amount="0.2")
+                await self.assert_fees(order, (True, "0.1", "0.1"), *((False, total, None) for total in totals[:-1]))
+                self.stand_in.end_order(order.client_order_id, PlainDialect.CANCELED)
+                self.stand_in.change_next_answer(ORDER_PATH, fee=totals[-1], fee_token="USD")
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    self.assertTrue(await self.read())
+                [line] = [record.getMessage() for record in logs.records]
+                self.assertIn(f"The fee of order {order.client_order_id} has changed by {amount} USD", line)
+                self.assertEqual((OrderState.CANCELED, 1), (order.current_state, len(order.order_fills)))
+
+    async def test_without_such_a_rise_there_is_no_line(self):
+        order = await self.place(amount="0.2")
+        await self.assert_fees(order, (True, "0.1", "0.1"), (False, "0.3", None), (False, "0.1", None))
+        self.stand_in.end_order(order.client_order_id, PlainDialect.CANCELED)
+        self.stand_in.change_next_answer(ORDER_PATH, fee="0.1", fee_token="USD")
+        with self.assertNoLogs(self.connector.logger(), level="WARNING"):
+            self.assertTrue(await self.read())
+        self.assertEqual(OrderState.CANCELED, order.current_state)
+
     async def test_a_total_from_before_the_last_fill_does_not_say_the_fee_of_the_next_one_after_a_restart_either(self):
-        """The exchange has not said the fee of the second fill, so the total that was saved is not the one before the third."""
+        """The exchange has not said the fee of the second fill, so nobody knows the total from before the third one."""
         order_id = (await self.place()).client_order_id
         await self.assert_fees(self.connector.in_flight_orders[order_id], (True, "0.4", "0.4"), (True, None, None))
-        self.assertEqual(["USD", "0.4", "0.1"], self.saved_orders()[order_id]["polled_fee_total"])
+        self.assertEqual(["0.2", "20.0", None, None], self.saved_orders()[order_id]["polled_report"])
         await self.restart()
         await self.assert_fees(self.connector.in_flight_orders[order_id], (True, "0.9", None), (True, "1.0", "0.1"))
 
@@ -465,9 +549,9 @@ class TestTheEndAfterTheFills(FillsTestCase):
             [(fill.fill_base_amount, fill.fill_price) for fill in order.order_fills.values()])
         self.assertEqual([CREATED, FILL, FILL, COMPLETED], self.event_names)
 
-    async def test_as_many_digits_as_a_decimal_counts_with_are_booked_to_the_last_one_with_each_fee(self):
-        """That is 28. Two totals that differ only in the last digit have ids of their own, also if the order ends then."""
-        nearly_all, last_digit = "0." + "9" * 27 + "8", "1E-28"
+    async def test_as_many_decimal_places_as_a_report_may_have_are_booked_to_the_last_one_with_each_fee(self):
+        """That is 18. Two totals that differ only in the last digit have ids of their own, also if the order ends then."""
+        nearly_all, last_digit = "0." + "9" * 17 + "8", "1E-18"
         for amounts, end, state in (
                 ((nearly_all, last_digit, last_digit), None, OrderState.FILLED),
                 ((nearly_all, last_digit), PlainDialect.CANCELED, OrderState.CANCELED)):
@@ -491,42 +575,45 @@ class TestTheEndAfterTheFills(FillsTestCase):
                 self.assertEqual(
                     [[TokenAmount("USD", Decimal("0.1"))]] * len(amounts), [fill.fee.flat_fees for fill in fills])
 
-    async def test_a_total_with_more_digits_is_not_booked_rounded_so_no_later_fill_or_fee_is_lost(self):
+    async def test_a_report_with_more_digits_is_not_booked_rounded_so_no_later_fill_or_fee_is_lost(self):
         """
-        29 nines would become 1, the whole amount. So would the sum of the second case: both of its totals have at most 28
-        digits, but the difference has more. Then the last fill and its fee would find nothing left to book.
+        29 nines would become 1, the whole amount. Then the last fill and its fee would find nothing left to book. It does
+        not matter which number has too many digits: 18 decimal places, or 27 digits in all, can be compared exactly.
         """
-        first = "0." + "0" * 27 + "15"
-        for booked, total in ((None, "0." + "9" * 29), (first, "0." + "9" * 28)):
-            with self.subTest(booked=booked, total=total):
-                order = await self.place()
-                order_id = order.client_order_id
-                if booked is not None:
-                    self.stand_in.fill(order_id, booked, "100", fee="0.1")
-                    self.assertTrue(await self.read())
-                    self.assertEqual(Decimal(booked), order.executed_amount_base)
-                before = self.what_is_known(order)
-                for state in (
-                        PlainDialect.PARTIALLY_FILLED, PlainDialect.FILLED, PlainDialect.CANCELED, PlainDialect.FAILED):
-                    self.stand_in.change_next_answer(
-                        ORDER_PATH, state=state, filled_amount=total, filled_value="99.99", fee="0.1", fee_token="USD")
+        order = await self.place()
+        order_id, before = order.client_order_id, self.what_is_known(order)
+        of_a_fill = {"filled_amount": "0.5", "filled_value": "50", "average_price": "100", "fee": "0.1", "fee_token": "USD"}
+        for changes in (
+                {"filled_amount": "0." + "9" * 19}, {"filled_amount": "0." + "9" * 29},
+                {"filled_value": "49." + "9" * 19}, {"filled_value": "1234567890." + "1" * 18}, {"filled_value": "1E+27"},
+                {"fee": "0." + "0" * 18 + "1"}, {"fee": "-1E-19"}, {"fee": "1E+999999"}):
+            for state in (PlainDialect.PARTIALLY_FILLED, PlainDialect.FILLED, PlainDialect.CANCELED, PlainDialect.FAILED):
+                with self.subTest(state=state, **changes):
+                    self.stand_in.change_next_answer(ORDER_PATH, state=state, **{**of_a_fill, **changes})
                     with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
                         self.assertFalse(await self.read())
-                    self.assertIn("more digits than can be booked", "\n".join(logs.output))
+                    self.assertIn("more than 18 decimal places or more than 27 digits", "\n".join(logs.output))
                     self.assertEqual(before, self.what_is_known(order))
                     self.assertIn(order_id, self.connector.in_flight_orders)
-                if booked is None:
-                    self.stand_in.fill(order_id, "1", "100", fee="0.2")
-                    self.assertTrue(await self.read())
-                    self.assert_fills(order, ("1", "100"))
-                    [fill] = order.order_fills.values()
-                    self.assertEqual([TokenAmount("USD", Decimal("0.2"))], fill.fee.flat_fees)
-                    self.assertEqual(OrderState.FILLED, order.current_state)
-                    self.assertEqual([CREATED, FILL, COMPLETED], self.event_names)
-                else:
-                    self.stand_in.end_order(order_id, PlainDialect.CANCELED)
-                    self.assertTrue(await self.read())
-                    self.assertEqual((OrderState.CANCELED, 1), (order.current_state, len(order.order_fills)))
+        self.stand_in.fill(order_id, "1", "100", fee="0.2")
+        self.assertTrue(await self.read())
+        self.assert_fills(order, ("1", "100"))
+        [fill] = order.order_fills.values()
+        self.assertEqual([TokenAmount("USD", Decimal("0.2"))], fill.fee.flat_fees)
+        self.assertEqual(OrderState.FILLED, order.current_state)
+        self.assertEqual([CREATED, FILL, COMPLETED], self.event_names)
+
+    async def test_zeros_at_the_end_do_not_count_and_neither_does_an_average_that_nobody_needs(self):
+        """The average is often a quotient without an end. If both values are known, nothing is worked out from it."""
+        order, zeros = await self.place(), "0" * 30
+        self.stand_in.fill(order.client_order_id, "0.5", "100", fee="0.1")
+        self.stand_in.change_next_answer(
+            ORDER_PATH, filled_amount="0.5" + zeros, filled_value="50." + zeros, fee="0.1" + zeros,
+            average_price="99." + "9" * 30)
+        self.assertTrue(await self.read())
+        self.assert_fills(order, ("0.5", "100"))
+        self.assertEqual([TokenAmount("USD", Decimal("0.1"))], order.order_fills[
+            trade_id_of(order.client_order_id, Decimal("0.5"))].fee.flat_fees)
 
     async def test_a_fill_in_an_answer_that_was_under_way_when_the_order_ended_is_booked_all_the_same(self):
         order, request = await self.place(), self.connector._request_order_snapshot

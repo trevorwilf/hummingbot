@@ -758,23 +758,26 @@ class TestTheOrderTracker(PlacingTestCase):
     async def test_a_real_id_replaces_the_unknown_one_and_nothing_replaces_a_real_one(self):
         for new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
             with self.subTest(new_state):
-                order = await self.place_with_unknown_outcome()
-                await self.update(order.client_order_id, new_state, "E-real")
-                self.assertEqual(("E-real", new_state), (order.exchange_order_id, order.current_state))
+                order, real_id = await self.place_with_unknown_outcome(), f"E-{new_state.name}"
+                await self.update(order.client_order_id, new_state, real_id)
+                self.assertEqual((real_id, new_state), (order.exchange_order_id, order.current_state))
                 await self.update(order.client_order_id, OrderState.OPEN, UNKNOWN)
-                await self.update(order.client_order_id, OrderState.OPEN, "E-other")
-                self.assertEqual(("E-real", new_state), (order.exchange_order_id, order.current_state))
+                for later in (OrderState.OPEN, OrderState.CANCELED):
+                    with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                        await self.update(order.client_order_id, later, "E-other")
+                    self.assertIn(f"An update of order {order.client_order_id} is not used", "\n".join(logs.output))
+                    self.assertEqual((real_id, new_state), (order.exchange_order_id, order.current_state))
 
     async def test_an_order_that_has_ended_stays_as_it_ended_and_only_gets_its_id(self):
         for end in (OrderState.CANCELED, OrderState.FILLED, OrderState.FAILED):
             with self.subTest(end):
-                order = await self.place_with_unknown_outcome()
+                order, real_id = await self.place_with_unknown_outcome(), f"E-{end.name}"
                 await self.update(order.client_order_id, end)
                 self.assertEqual((end, UNKNOWN), (order.current_state, order.exchange_order_id))
                 for later in (OrderState.PARTIALLY_FILLED, OrderState.OPEN, OrderState.CANCELED, OrderState.FILLED,
                               OrderState.FAILED):
-                    await self.update(order.client_order_id, later, "E-real")
-                    self.assertEqual((end, "E-real"), (order.current_state, order.exchange_order_id))
+                    await self.update(order.client_order_id, later, real_id)
+                    self.assertEqual((end, real_id), (order.current_state, order.exchange_order_id))
                 self.assertNotIn(order.client_order_id, self.connector.in_flight_orders)
 
     async def test_an_order_that_waits_for_its_last_fill_ends_only_once(self):
@@ -787,11 +790,11 @@ class TestTheOrderTracker(PlacingTestCase):
                 with self.subTest(is_filled=is_filled, later=later):
                     self.patch(ClientOrderTracker, "TRADE_FILLS_WAIT_TIMEOUT", timeout)
                     ended.clear()
-                    order = await self.place_with_unknown_outcome()
+                    order, real_id = await self.place_with_unknown_outcome(), f"E-{is_filled}-{later.name}"
                     updates = asyncio.gather(
                         self.update(order.client_order_id, OrderState.FILLED),
-                        self.update(order.client_order_id, later, "E-real"))
-                    await self.until(lambda: order.exchange_order_id == "E-real")
+                        self.update(order.client_order_id, later, real_id))
+                    await self.until(lambda: order.exchange_order_id == real_id)
                     self.assertEqual(OrderState.OPEN, order.current_state)
                     self.assertEqual([], ended.event_log)
                     if is_filled:

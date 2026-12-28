@@ -105,6 +105,18 @@ class TestFaults(StandInTestCase):
         self.assertEqual({}, self.stand_in.orders)
         self.assertEqual(200, (await self.place("A"))[0])  # a fault is about one request
 
+    async def test_a_refusal_can_break_off_in_the_middle_of_its_body(self):
+        """The status and the headers arrive, and the body that they announce does not. The request came only once."""
+        await self.place("A")
+        self.stand_in.refuse_next(ORDER, 429, "TOO_MANY", retry_after="7", is_broken_off=True)
+        async with aiohttp.ClientSession() as session:
+            async with session.get(self.stand_in.base_url + ORDER) as response:
+                self.assertEqual((429, "7"), (response.status, response.headers["Retry-After"]))
+                with self.assertRaises(aiohttp.ClientPayloadError):
+                    await response.read()
+        self.assertEqual(1, len(self.stand_in.requests_for(ORDER)))
+        self.assertEqual("open", (await self.order("A"))["state"])
+
     async def test_a_refusal_that_was_asked_for_comes_before_the_one_for_a_bad_signature(self):
         self.stand_in.dialect.secret = "FAKE-SECRET-another-one"
         self.stand_in.refuse_next(PLACE, 503, "BUSY")

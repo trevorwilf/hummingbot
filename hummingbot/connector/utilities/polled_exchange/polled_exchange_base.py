@@ -11,9 +11,9 @@ from abc import abstractmethod
 from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass
-from decimal import Decimal, Inexact, getcontext
+from decimal import Context, Decimal
 from fractions import Fraction
-from typing import AbstractSet, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from typing import AbstractSet, Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 from weakref import WeakValueDictionary
 
 import aiohttp
@@ -46,6 +46,12 @@ _NO_EXCHANGE_ORDER_ID = (None, "", CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID)
 _FINAL_STATES = (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
 _SNAPSHOT_STATES = (OrderState.OPEN, OrderState.PARTIALLY_FILLED, *_FINAL_STATES)
 _PROVENANCE = ("controller_id", "executor_id", "level_id", "bot_run_id")  # of an order: who has started it
+# What the exchange says about an order is not used if one of its numbers has more than that. So any two of them can be
+# compared exactly.
+_MAX_REPORT_DECIMAL_PLACES = 18
+_MAX_REPORT_DIGITS = 27
+# For the difference of two of them, which has 46 digits at most. Decimal counts with 28 otherwise and rounds what has more.
+_EXACT = Context(prec=60)
 
 
 def _is_time(value: Any) -> bool:
@@ -57,9 +63,26 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, Decimal) and value.is_finite()
 
 
+def _has_few_digits(number: Decimal) -> bool:
+    """
+    Whether a number of a report is within the limits. Zeros at the end of the decimal places do not count, because they say
+    nothing. Not by Decimal.normalize(), which rounds, and not by the plain text: that of 1E+999999999 is a gigabyte.
+    """
+    if number == 0:
+        return True
+    _, digits, exponent = number.as_tuple()
+    significant = "".join(map(str, digits)).rstrip("0")
+    exponent += len(digits) - len(significant)
+    return -exponent <= _MAX_REPORT_DECIMAL_PLACES and len(significant) + max(exponent, 0) <= _MAX_REPORT_DIGITS
+
+
 def _is_text(value: Any) -> bool:
     """For an exchange order id. Not every database takes a text with characters that cannot be printed."""
     return isinstance(value, str) and value.isprintable() and value.strip() != ""
+
+
+def _is_exchange_order_id(value: Any) -> bool:
+    return _is_text(value) and value not in _NO_EXCHANGE_ORDER_ID
 
 
 def _can_be_recorded(order: InFlightOrder) -> bool:
@@ -214,12 +237,57 @@ class PolledOrderSnapshot:
     update_time: Optional[float]
 
 
+class _BookedReport(NamedTuple):
+    """
+    What the exchange had said about an order when its last fill was booked: the running totals of that report. The next
+    fill is the difference between a new report and this one, and nothing else. None is what the exchange did not say. An
+    order that has no fill yet has zero for all, so its first fill is all that the first report says.
+
+    It is saved as texts. Decimal reads and writes each of them without a change.
+    """
+    base: Decimal = Decimal(0)
+    quote: Optional[Decimal] = Decimal(0)
+    fee: Optional[Decimal] = Decimal(0)
+    fee_token: Optional[str] = None
+
+    @classmethod
+    def of(cls, snapshot: PolledOrderSnapshot) -> "_BookedReport":
+        """A fee without its token, or one that is no number, is not known."""
+        says_fee = _is_number(snapshot.cumulative_fee) and _is_text(snapshot.fee_token)
+        return cls(
+            base=snapshot.cumulative_base, quote=snapshot.cumulative_quote,
+            fee=snapshot.cumulative_fee if says_fee else None, fee_token=snapshot.fee_token if says_fee else None)
+
+    @classmethod
+    def from_texts(cls, texts: List[Optional[str]]) -> "_BookedReport":
+        base, quote, fee, fee_token = texts
+        return cls(
+            base=Decimal(base), quote=None if quote is None else Decimal(quote), fee=None if fee is None else Decimal(fee),
+            fee_token=fee_token)
+
+    def to_texts(self) -> List[Optional[str]]:
+        return [None if part is None else str(part) for part in self]
+
+    def fee_until(self, later: "_BookedReport") -> Optional[Decimal]:
+        """
+        What the fee has risen by. None if one of the two reports does not say it, or if they say it in two tokens. Only the
+        zero from before the first fill is without a token.
+        """
+        if self.fee is None or later.fee is None or self.fee_token not in (None, later.fee_token):
+            return None
+        return _EXACT.subtract(later.fee, self.fee)
+
+
 class PolledOrderTracker(ClientOrderTracker):
     """
     An order is open from the answer to its placing on, and only until something else is known of it. That answer can come
     after a status request has found fills of the order, or its end. An order that has ended stays as it ended, whatever
     comes later.
     """
+
+    # A status pass applies what it has read only at its end, and with many orders that can take longer than the 30 seconds of
+    # the base class. An order that has ended meanwhile still has to be here then, or its last fill would be lost.
+    CACHED_ORDER_TTL = 600.0
 
     def __init__(self, connector: ExchangePyBase, lost_order_count_limit: int = 3):
         super().__init__(connector, lost_order_count_limit)
@@ -270,6 +338,7 @@ class PolledOrderTracker(ClientOrderTracker):
         has_ended = order_update.client_order_id not in self.all_updatable_orders
         if has_ended:
             self._connector._refused_orders.discard(order_update.client_order_id)
+            self._connector._name_fee_without_fill(order_update.client_order_id)
         if order is not None:
             is_end_to_save = has_ended and (order.is_failure or not was_created)
             is_id_to_save = was_created and order.exchange_order_id != id_before
@@ -283,18 +352,28 @@ class PolledOrderTracker(ClientOrderTracker):
         that. So the updates of one order are applied one after the other, in the order in which they came: the first end
         counts. The fills themselves do not come this way, and an exchange order id does not wait either.
 
+        An update whose exchange order id belongs to another order, or is a second one for this order, is not used at all:
+        nobody knows which of the two orders it is about.
+
         Once the clock of the bot has let go of the connector, the base class has no time for its updates. The order would be
         saved without one.
         """
         if not _is_time(order_update.update_timestamp):
             order_update = order_update._replace(update_timestamp=self._connector._time())
         order = self.fetch_order(order_update.client_order_id, order_update.exchange_order_id)
+        named = order or self.fetch_lost_order(order_update.client_order_id, order_update.exchange_order_id)
+        if named is not None and order_update.exchange_order_id not in _NO_EXCHANGE_ORDER_ID:
+            try:
+                self._connector._enter_exchange_order_id(
+                    order_update.client_order_id or named.client_order_id, order_update.exchange_order_id)
+            except PolledAnswerIncompleteError as error:
+                self._connector.logger().error(f"An update of order {named.client_order_id} is not used. {error}")
+                return
+            if named.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
+                named.update_exchange_order_id(order_update.exchange_order_id)
         if order is None:
             await super()._process_order_update(order_update)
             return
-        if (order.exchange_order_id in _NO_EXCHANGE_ORDER_ID
-                and order_update.exchange_order_id not in _NO_EXCHANGE_ORDER_ID):
-            order.update_exchange_order_id(order_update.exchange_order_id)
         lock = self._update_locks.setdefault(order.client_order_id, asyncio.Lock())
         async with lock:
             if order.current_state in _FINAL_STATES:
@@ -312,8 +391,8 @@ class PolledExchangeBase(ExchangePyBase):
     BALANCE_POLL_INTERVAL = CONSTANTS.BALANCE_POLL_INTERVAL
     # What an order holds is saved with the order itself, under this key.
     _HOLD_STATE_KEY = "polled_hold"
-    # So is the last total of its fees that the exchange has said. See _fee_totals.
-    _FEE_TOTAL_STATE_KEY = "polled_fee_total"
+    # So is the last report of the exchange that was booked, if there is one. See _BookedReport.
+    _REPORT_STATE_KEY = "polled_report"
     # And so is its fingerprint. The recorder works out its own fee totals anew at each save, so those are not in it. See
     # _fingerprint.
     _FINGERPRINT_STATE_KEY = "polled_fingerprint"
@@ -360,18 +439,23 @@ class PolledExchangeBase(ExchangePyBase):
         self._has_read_orders = False  # whether all tracked orders could be read once, together with the balances
         self._reconcile_lock = asyncio.Lock()  # one at a time asks for orders and applies the answers
         self._no_orders_until = -math.inf  # of time.monotonic(), see _ask_about_orders
-        self._is_list_put_off = False  # whether the next pass leaves out the list of the changed orders, see _apply_changes
+        self._is_list_put_off = False  # whether the next pass leaves out the list of the changed orders, see _read_list
         # By client order id, only for orders that are tracked: when it is this one's turn to be asked for, the lowest number
-        # first; when it was last named as missing, by time.monotonic(); and the last total of its fees that the exchange has
-        # said, as token, fee and the filled amount that it is for. The last one is saved with the order.
+        # first; when it was last named as missing, by time.monotonic(); and what its fee has risen by since its last fill, as
+        # token and amount, see _name_fee_without_fill.
         self._turns: Dict[str, int] = {}
         self._missing_warned_at: Dict[str, float] = {}
-        self._fee_totals: Dict[str, Tuple[str, Decimal, Decimal]] = {}
+        self._fees_without_fill: Dict[str, Tuple[str, Decimal]] = {}
         self._last_turn = 0
-        # By exchange order id: the client order id of the one order that has it, whether it came back with it or got it from
-        # the answer to its placing or from a snapshot. No other order gets that id, or both would book the same fills. The
-        # entries stay, because the tracker forgets an order soon after its end.
+        # By client order id: the last report of it that was booked. It is saved with the order. The entry stays as long as the
+        # tracker can take a fill of the order, so also for a while after its end. Without it a late answer would be booked as
+        # if nothing of the order was booked yet.
+        self._booked_reports: Dict[str, _BookedReport] = {}
+        # The one register of the exchange order ids, in both directions. Only _enter_exchange_order_id writes into it. An
+        # order has one id, and no other order gets that id, or both would book the same fills. The entries stay, because the
+        # tracker forgets an order some time after its end.
         self._owners_of_ids: Dict[str, str] = {}
+        self._ids_of_orders: Dict[str, str] = {}
         self._changes_since = 0.0  # when the last list of changed orders was asked for that could be used as a whole
         super().__init__(balance_asset_limit, rate_limits_share_pct)
         self._set_order_book_tracker(PolledOrderBookTracker(self._orderbook_ds, self.trading_pairs, self.domain))
@@ -860,10 +944,8 @@ class PolledExchangeBase(ExchangePyBase):
         try:
             # The time includes the wait for the rate limit and the reading of the answer.
             exchange_order_id = await asyncio.wait_for(self._send_order(order), timeout=CONSTANTS.PLACE_ORDER_TIMEOUT)
-            if not _is_text(exchange_order_id) or exchange_order_id in _NO_EXCHANGE_ORDER_ID:
-                raise PolledAnswerIncompleteError("The answer does not say the exchange order id.")
-            if self._owners_of_ids.setdefault(exchange_order_id, order_id) != order_id:
-                raise PolledAnswerIncompleteError("The answer has the exchange order id of another order.")
+            # At once, and not only with the update of the tracker, which comes a moment later. A report can come in between.
+            self._enter_exchange_order_id(order_id, exchange_order_id)
         except (Exception, asyncio.CancelledError) as error:
             # Also if this task is cancelled: the request can have left. Nothing is awaited any more after this, so the
             # task ends all the same.
@@ -947,7 +1029,7 @@ class PolledExchangeBase(ExchangePyBase):
         A damaged order goes back as it was saved, see _to_keep. The recorder works out the fee totals of each order anew
         that has saved fills, and would write other ones into it. So it must not find the fills of this one.
         """
-        states = {order_id: self._to_save(order_id, order, self._holds.get(order_id), self._fee_totals.get(order_id))
+        states = {order_id: self._to_save(order_id, order, self._holds.get(order_id), self._booked_reports.get(order_id))
                   for order_id, order in super().tracking_states.items() if order_id not in self._refused_orders}
         for order_id, saved_order in copy.deepcopy(self._damaged_orders).items():
             if isinstance(saved_order, dict):
@@ -979,7 +1061,7 @@ class PolledExchangeBase(ExchangePyBase):
         sound = self._sound_order(order_id, saved_order)
         if sound is None:
             return False
-        order, hold, fee_total = sound
+        order, hold, report = sound
         try:
             if hold is None and order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
                 hold = self._new_hold(order)
@@ -990,21 +1072,26 @@ class PolledExchangeBase(ExchangePyBase):
         if order_id in self._order_tracker.all_updatable_orders:
             if hold is not None:
                 self._holds[order_id] = hold
-            if fee_total is not None:
-                self._fee_totals[order_id] = fee_total
-            if order.exchange_order_id not in _NO_EXCHANGE_ORDER_ID:
-                self._owners_of_ids.setdefault(order.exchange_order_id, order_id)
+            if report is not None:
+                self._booked_reports[order_id] = report
+        if order.exchange_order_id not in _NO_EXCHANGE_ORDER_ID:
+            try:
+                self._enter_exchange_order_id(order_id, order.exchange_order_id)
+            except PolledAnswerIncompleteError as error:
+                # Nothing here saves two orders like that. Both are sound by their fingerprints, so both are tracked. But no
+                # pass uses a report about one of them, see _without_contradictions.
+                self.logger().error(f"Order {order_id} was saved with an id that cannot be right. {error}")
         return True
 
     def _to_save(self, order_id: str, order: Dict[str, Any], hold: Optional[Tuple[str, Decimal]],
-                 fee_total: Optional[Tuple[str, Decimal, Decimal]] = None) -> Dict[str, Any]:
-        """The saved form of this order, with its hold, with the total of its fees and with the fingerprint of all that."""
+                 report: Optional[_BookedReport] = None) -> Dict[str, Any]:
+        """The saved form of this order, with its hold, with its booked report and with the fingerprint of all that."""
         from hummingbot.connector.markets_recorder import MarketsRecorder  # it imports the connectors
 
         if hold is not None:
             order = {**order, self._HOLD_STATE_KEY: [hold[0], str(hold[1])]}
-        if fee_total is not None:
-            order = {**order, self._FEE_TOTAL_STATE_KEY: [str(part) for part in fee_total]}
+        if report is not None:
+            order = {**order, self._REPORT_STATE_KEY: report.to_texts()}
         # As the recorder writes it and the next start reads it: a NaN is null, and each name is a text.
         saved_order = json.loads(json.dumps(MarketsRecorder._strict_json(order)))
         return {**saved_order, self._FINGERPRINT_STATE_KEY: self._fingerprint(order_id, saved_order)}
@@ -1016,11 +1103,11 @@ class PolledExchangeBase(ExchangePyBase):
         return hashlib.sha256(json.dumps({order_id: covered}, sort_keys=True).encode()).hexdigest()
 
     def _sound_order(self, order_id: str, saved_order: Any) -> Optional[Tuple[
-            InFlightOrder, Optional[Tuple[str, Decimal]], Optional[Tuple[str, Decimal, Decimal]]]]:
+            InFlightOrder, Optional[Tuple[str, Decimal]], Optional[_BookedReport]]]:
         """
-        The one look at a saved order: the order, its hold and the total of its fees, if it was saved with them. It is sound
-        if its fingerprint is there and matches, and if all of that can be read without an error, the order by the loader of
-        the base class. Every other one is damaged, whatever its state says: None.
+        The one look at a saved order: the order, its hold and its booked report, if it was saved with them. It is sound if
+        its fingerprint is there and matches, and if all of that can be read without an error, the order by the loader of the
+        base class. Every other one is damaged, whatever its state says: None.
         """
         try:
             if saved_order[self._FINGERPRINT_STATE_KEY] != self._fingerprint(order_id, saved_order):
@@ -1029,11 +1116,10 @@ class PolledExchangeBase(ExchangePyBase):
             if self._HOLD_STATE_KEY in saved_order:
                 token, amount = saved_order[self._HOLD_STATE_KEY]
                 hold = token, Decimal(amount)
-            fee_total = None
-            if self._FEE_TOTAL_STATE_KEY in saved_order:
-                token, fee, amount = saved_order[self._FEE_TOTAL_STATE_KEY]
-                fee_total = token, Decimal(fee), Decimal(amount)
-            return self._order_tracker._restore_order_from_json(saved_order), hold, fee_total
+            report = None
+            if self._REPORT_STATE_KEY in saved_order:
+                report = _BookedReport.from_texts(saved_order[self._REPORT_STATE_KEY])
+            return self._order_tracker._restore_order_from_json(saved_order), hold, report
         except Exception:
             return None
 
@@ -1183,21 +1269,44 @@ class PolledExchangeBase(ExchangePyBase):
         """
         One pass over all tracked orders, the lost ones included. An order that cannot be read stops no other one, but the
         pass is not complete then. One that the exchange does not show counts as read: it keeps its state and its hold.
+
+        First everything is read, and only then anything is applied. So reports that contradict each other are seen before
+        one of them has changed an order. See _without_contradictions.
+
+        The next list of changed orders goes back to the time of the request for this one. If something of this one could not
+        be used, it goes back as far as this one did, so that no change is left out.
         """
         async with self._reconcile_lock:
-            for order in await self._orders_to_ask_for():
+            orders = self._orders_in_turn()
+            if not orders:
+                return
+            if self._has_to_wait:
+                self._has_read_failed = True
+                return
+            listed, asked_at = await self._read_list(orders)
+            reports = [(self._order_of(snapshot), snapshot) for snapshot in listed or ()]
+            shown = {order.client_order_id for order, _ in reports if order is not None}
+            for order in orders if listed is None else self._not_shown(orders, shown):
                 if order.client_order_id in self._order_tracker.all_updatable_orders:  # it can have ended meanwhile
-                    await self._read_in_turn(order)
+                    reports += await self._read_in_turn(order)
+            used = await self._use_reports(reports)
+            if asked_at is not None and shown <= used:
+                self._changes_since = asked_at
 
-    async def _read_in_turn(self, order: InFlightOrder):
+    async def _read_in_turn(self, order: InFlightOrder) -> List[Tuple[InFlightOrder, PolledOrderSnapshot]]:
         """
-        Asks for nothing while the exchange has had too many requests. The order keeps its turn then, so the pass after the
-        wait begins with those that this one has left out.
+        The report of this order, or nothing if there is none. Asks for nothing while the exchange has had too many
+        requests. The order keeps its turn then, so the pass after the wait begins with those that this one has left out.
         """
         if self._has_to_wait:
             self._has_read_failed = True
-        else:
-            await self._try_to_read(order, self._read_order(order))
+            return []
+        try:
+            snapshot = await self._read_order(order)
+        except Exception as error:
+            self._note_failed_read(f"Order {order.client_order_id}", error)
+            return []
+        return [] if snapshot is None else [(order, snapshot)]
 
     @property
     def _has_to_wait(self) -> bool:
@@ -1211,31 +1320,36 @@ class PolledExchangeBase(ExchangePyBase):
         return (order.client_order_id not in self._placing_in_progress
                 and order.client_order_id not in self._refused_orders)
 
-    async def _orders_to_ask_for(self) -> List[InFlightOrder]:
+    def _orders_in_turn(self) -> List[InFlightOrder]:
         """
-        Each one, if the exchange cannot list the changed orders. Otherwise that list is applied here, and what is left are
-        those without an exchange order id, and one further order: the one whose turn it is. None at all while the exchange
-        has had too many requests.
+        Each order that may be read, the one that has waited longest first. A new order gets its turn after all that are
+        there, and so does each one that was asked for. So nobody waits longer than for those that were before it, however
+        many new ones come.
 
-        A new order gets its turn after all that are there, and so does each one that was asked for. So nobody waits longer
-        than for those that were before it, however many new ones come. The orders without an exchange order id do not go
-        first either: if a pass gets no further than its first order, the further one would never be asked for.
+        What is kept for orders that are gone is forgotten here.
         """
-        tracked = self._order_tracker.all_updatable_orders
-        for of_orders in (self._turns, self._missing_warned_at, self._fee_totals):
-            for order_id in of_orders.keys() - tracked.keys():
+        tracked, fillable = self._order_tracker.all_updatable_orders, self._order_tracker.all_fillable_orders
+        for of_orders, there in (
+                (self._turns, tracked), (self._missing_warned_at, tracked), (self._fees_without_fill, tracked),
+                (self._booked_reports, fillable)):
+            for order_id in of_orders.keys() - there.keys():
                 del of_orders[order_id]
         orders = [order for order in tracked.values() if self._may_be_read(order)]
         for order in orders:
             if order.client_order_id not in self._turns:
                 self._give_next_turn(order)
-        orders.sort(key=lambda order: self._turns[order.client_order_id])
-        if orders and self._has_to_wait:
-            self._has_read_failed = True
-            return []
-        shown = await self._apply_changes(orders) if orders else None
-        if shown is None:
-            return orders
+        return sorted(orders, key=lambda order: self._turns[order.client_order_id])
+
+    @staticmethod
+    def _not_shown(orders: List[InFlightOrder], shown: Set[str]) -> List[InFlightOrder]:
+        """
+        Which orders are asked for one by one after a list of the changed ones: of those that it does not show, the ones
+        without an exchange order id, and one further order, the one whose turn it is. The orders without an id do not go
+        first: if a pass gets no further than its first order, the further one would never be asked for.
+
+        An order that the list shows is not asked for, also if that report cannot be used. A second report that says
+        something else would only contradict it.
+        """
         left = [order for order in orders if order.client_order_id not in shown]
         further = next((order for order in left if order.exchange_order_id not in _NO_EXCHANGE_ORDER_ID), None)
         return [order for order in left if order is further or order.exchange_order_id in _NO_EXCHANGE_ORDER_ID]
@@ -1244,13 +1358,11 @@ class PolledExchangeBase(ExchangePyBase):
         self._last_turn += 1
         self._turns[order.client_order_id] = self._last_turn
 
-    async def _apply_changes(self, orders: List[InFlightOrder]) -> Optional[Set[str]]:
+    async def _read_list(
+            self, orders: List[InFlightOrder]) -> Tuple[Optional[List[PolledOrderSnapshot]], Optional[float]]:
         """
-        Asks for the changed orders, and applies what the list says about tracked ones. Gives the client order ids of those,
-        and None if the exchange has no such list. A request that fails counts as a list that shows none.
-
-        The next list goes back to the time of this request. If something of this one could not be used, it goes back as far
-        as this one did, so that no change is left out.
+        Asks for the changed orders. Gives the reports, and when they were asked for. None and None if the exchange has no
+        such list. A request that fails counts as a list that shows no order, without a time.
 
         After HTTP 429 for the list, the next pass that may ask again leaves it out once, and begins with the single orders.
         Otherwise an exchange that refuses the list each time would keep all orders from being read. That pass is not
@@ -1259,63 +1371,93 @@ class PolledExchangeBase(ExchangePyBase):
         if self._is_list_put_off:
             self._is_list_put_off = False
             self._has_read_failed = True
-            return set()
+            return [], None
         asked_at = self._time()
         # An order whose creation time is not known can be from any time.
         oldest = min(order.creation_timestamp if _is_time(order.creation_timestamp) else 0.0 for order in orders)
         try:
             snapshots = await self._ask_about_orders(
                 self._request_changed_snapshots(max(self._changes_since, oldest)))
-            self._check_ids_in_list(snapshots or [])
         except Exception as error:
             self._note_failed_read("The list of the changed orders", error)
             self._is_list_put_off = self._has_to_wait  # not by the error: that can be one of the body of the HTTP 429
-            return set()
-        if snapshots is None:
-            return None
-        shown, is_all_used = set(), True
-        for snapshot in snapshots:
-            order = self._order_of(snapshot)
-            if order is None:
-                continue
-            if self._may_be_read(order) and await self._try_to_read(order, self._use_snapshot(order, snapshot)):
-                shown.add(order.client_order_id)
-            else:
-                is_all_used = False
-        if is_all_used:
-            self._changes_since = asked_at
-        return shown
-
-    def _check_ids_in_list(self, snapshots: List[PolledOrderSnapshot]):
-        """
-        Raises PolledAnswerIncompleteError if the list has one exchange order id for two orders, or two for a tracked one.
-        One of the rows is wrong then, and nobody knows which. So this comes before any of them is used: the first one
-        could give an order the fills of another one, and end it.
-        """
-        ids = {(snapshot.client_order_id, snapshot.exchange_order_id) for snapshot in snapshots
-               if snapshot.client_order_id is not None and snapshot.exchange_order_id not in _NO_EXCHANGE_ORDER_ID}
-        tracked = self._order_tracker.all_updatable_orders
-        orders_per_id = Counter(exchange_order_id for _, exchange_order_id in ids)
-        ids_per_order = Counter(client_order_id for client_order_id, _ in ids if client_order_id in tracked)
-        if any(count > 1 for count in (*orders_per_id.values(), *ids_per_order.values())):
-            raise PolledAnswerIncompleteError("It has one exchange order id for two orders, or two for one order.")
+            return [], None
+        return snapshots, None if snapshots is None else asked_at
 
     def _order_of(self, snapshot: PolledOrderSnapshot) -> Optional[InFlightOrder]:
         """The tracked order that this may be about. _check_snapshot says whether it is."""
         tracked = self._order_tracker.all_updatable_orders
         order = tracked.get(snapshot.client_order_id)
-        if order is None and snapshot.exchange_order_id not in _NO_EXCHANGE_ORDER_ID:
-            order = next(
-                (order for order in tracked.values() if order.exchange_order_id == snapshot.exchange_order_id), None)
-        return order
+        return tracked.get(self._owners_of_ids.get(snapshot.exchange_order_id)) if order is None else order
 
-    async def _try_to_read(self, order: InFlightOrder, reading: Awaitable[None]) -> bool:
-        try:
-            await reading
-        except Exception as error:
-            self._note_failed_read(f"Order {order.client_order_id}", error)
-            return False
-        return True
+    async def _use_reports(self, reports: List[Tuple[Optional[InFlightOrder], PolledOrderSnapshot]]) -> Set[str]:
+        """
+        Applies all of these reports that can be used. Gives the client order ids of their orders. An order whose placing is
+        under way can be in a list, and has to wait for the next one.
+        """
+        used = set()
+        for order, snapshot in self._without_contradictions(reports):
+            if self._may_be_read(order):
+                try:
+                    await self._use_snapshot(order, snapshot)
+                    used.add(order.client_order_id)
+                except Exception as error:
+                    self._note_failed_read(f"Order {order.client_order_id}", error)
+        return used
+
+    def _without_contradictions(self, reports: List[Tuple[Optional[InFlightOrder], PolledOrderSnapshot]]) -> List[
+            Tuple[InFlightOrder, PolledOrderSnapshot]]:
+        """
+        The reports about tracked orders, one for each, without those that contradict each other, a tracked order or the
+        register of the exchange order ids. There one id stands for two orders, or two ids for one, or two reports of the
+        same order are not equal. One of them is wrong then, and nobody knows which: the wrong one could give an order the
+        fills of another one, and end it. So all reports that have to do with it are left out, one line names them, and the
+        pass is not complete.
+
+        Orders of somebody else can be in a list, and nobody knows what they have for a client order id. So it is no
+        contradiction if two of those have the same one.
+        """
+        tracked = self._order_tracker.all_updatable_orders
+        says = {(snapshot.client_order_id, snapshot.exchange_order_id) for _, snapshot in reports
+                if _is_exchange_order_id(snapshot.exchange_order_id)}
+        orders, ids = {client_order_id for client_order_id, _ in says}, {exchange_order_id for _, exchange_order_id in says}
+        says = {(client_order_id, exchange_order_id) for client_order_id, exchange_order_id in says
+                if client_order_id is not None}  # that one can be told by its exchange order id alone
+        known = {(client_order_id, order.exchange_order_id) for client_order_id, order in tracked.items()
+                 if order.exchange_order_id not in _NO_EXCHANGE_ORDER_ID
+                 and (client_order_id in orders or order.exchange_order_id in ids)}
+        known |= {(self._owners_of_ids[exchange_order_id], exchange_order_id) for exchange_order_id in ids
+                  if exchange_order_id in self._owners_of_ids}
+        known |= {(client_order_id, self._ids_of_orders[client_order_id]) for client_order_id in orders
+                  if client_order_id in self._ids_of_orders}
+        orders_per_id = Counter(exchange_order_id for _, exchange_order_id in says | known)
+        ids_per_order = Counter(client_order_id for client_order_id, _ in says | known
+                                if client_order_id in tracked or client_order_id in self._ids_of_orders)
+
+        def is_wrong(client_order_id: Optional[str], exchange_order_id: Optional[str]) -> bool:
+            return orders_per_id[exchange_order_id] > 1 or ids_per_order[client_order_id] > 1
+
+        wrong = {pair for pair in says | known if is_wrong(*pair)}
+        # The answer to a question about one order can be about another one. Then it is a report of that other one too.
+        about = [self._order_of(snapshot) or order for order, snapshot in reports]
+        first: Dict[str, PolledOrderSnapshot] = {}
+        unequal = {order.client_order_id for order, (_, snapshot) in zip(about, reports)
+                   if order is not None and first.setdefault(order.client_order_id, snapshot) != snapshot}
+        usable: Dict[str, Tuple[InFlightOrder, PolledOrderSnapshot]] = {}
+        for order_of_report, (order, snapshot) in zip(about, reports):
+            if order_of_report is not None and order_of_report.client_order_id in unequal:
+                wrong.add((order_of_report.client_order_id, snapshot.exchange_order_id))
+            elif order is not None and not is_wrong(snapshot.client_order_id, snapshot.exchange_order_id):
+                usable[order.client_order_id] = order, snapshot
+        if wrong:
+            self._has_read_failed = True
+            names = ", ".join(sorted(
+                f"{client_order_id!r} with the exchange order id {exchange_order_id!r}"
+                for client_order_id, exchange_order_id in wrong))
+            self.logger().error(
+                f"Reports about orders contradict each other, or what is known already: {names}. None of them is used, and "
+                f"these orders are asked for again.")
+        return list(usable.values())
 
     def _note_failed_read(self, what: str, error: Exception):
         """
@@ -1353,20 +1495,29 @@ class PolledExchangeBase(ExchangePyBase):
             if waits:
                 self._no_orders_until = time.monotonic() + max(self.ORDER_POLL_INTERVAL / 2, *waits)
 
-    async def _read_order(self, order: InFlightOrder):
+    async def _read_order(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
         """
-        Asks for this order and applies the answer. Raises if one of the two fails, and without a request while the exchange
-        has had too many. Only for who has the lock.
+        Asks for this order. None if the exchange does not show it, or if it may not be read yet. Raises if the request
+        fails, and without a request while the exchange has had too many. Only for who has the lock.
         """
         if not self._may_be_read(order):
-            return
+            return None
         if self._has_to_wait:
             raise PolledRefusalError(429, "", "There were too many requests, so nothing is asked about orders for a while.")
         self._give_next_turn(order)
         snapshot = await self._ask_about_orders(self._request_order_snapshot(order))
         if snapshot is None:
             self._warn_of_missing_order(order)
-        else:
+        return snapshot
+
+    async def _read_and_use(self, order: InFlightOrder):
+        """For a question about this order alone. Raises if it cannot be read, or if the report cannot be used."""
+        async with self._reconcile_lock:
+            snapshot = await self._read_order(order)
+            if snapshot is None:
+                return
+            if not self._without_contradictions([(order, snapshot)]):
+                raise PolledAnswerIncompleteError("The answer contradicts what is known of the exchange order ids.")
             await self._use_snapshot(order, snapshot)
 
     async def _use_snapshot(self, order: InFlightOrder, snapshot: PolledOrderSnapshot):
@@ -1394,36 +1545,45 @@ class PolledExchangeBase(ExchangePyBase):
         the fills that are missing would never be asked for.
         """
         self._check_snapshot(order, snapshot)
-        fill = self._new_fill(order, snapshot)
-        is_fee_total_new = self._note_fee_total(order, snapshot)
-        is_value_new = self._note_booked_value(order, snapshot)
-        self._owners_of_ids[snapshot.exchange_order_id] = order.client_order_id
+        order_id, report = order.client_order_id, _BookedReport.of(snapshot)
+        kept = self._booked_reports.get(order_id, _BookedReport())
+        fill = self._new_fill(order, snapshot, kept, report)
+        self._enter_exchange_order_id(order_id, snapshot.exchange_order_id)
         is_named_now = order.exchange_order_id in _NO_EXCHANGE_ORDER_ID
         if is_named_now:
             order.update_exchange_order_id(snapshot.exchange_order_id)
         self._order_tracker.report_creation(order)
-        if is_named_now or is_value_new or (is_fee_total_new and fill is None):
-            self._commit_tracking_states()  # nobody else hears of the id, or of a total that comes without a fill
         if is_named_now:
+            self._commit_tracking_states()  # nobody else hears of the id
             self._ask_for_balances_if_a_hold_can_end()
         if fill is not None:
-            # This is what it was, unless the order came back without the value of what had filled. See _new_fill.
-            order.executed_amount_quote = snapshot.cumulative_quote - fill.fill_quote_amount
+            if fill.source_channel == self._FILL_SOURCE_WITH_ESTIMATED_FEE:
+                self.logger().info(
+                    f"The exchange does not say the fee of fill {fill.trade_id}. It is booked with an estimate.")
+            # First the report: the recorder saves the orders in the same step in which it hears of the fill. A fill that is
+            # saved without its report would be booked once more after a restart, as a part of the next one.
+            self._booked_reports[order_id] = report
+            self._fees_without_fill.pop(order_id, None)
             self._order_tracker.process_trade_update(fill)
+        else:
+            risen_by = kept.fee_until(report)
+            if risen_by is not None:
+                self._fees_without_fill[order_id] = report.fee_token, risen_by
 
         new_state, misc_updates = None, None
-        # Not by completely_filled_event: that compares only eight decimals, and the exchange can say more. What is booked is
-        # exactly what the exchange says, see _is_booked_exactly.
-        lacks_fills = snapshot.state is OrderState.FILLED and order.executed_amount_base < order.amount
+        # Whether there is a new fill or not, the kept report has the same filled amount as this one by now. Not by
+        # completely_filled_event: that compares only eight decimals, and the exchange can say more.
+        booked = report.base
+        lacks_fills = snapshot.state is OrderState.FILLED and booked != order.amount
         if snapshot.state in _FINAL_STATES and not lacks_fills:
             new_state = snapshot.state
-            if new_state is OrderState.FAILED and order.executed_amount_base > 0:
+            if new_state is OrderState.FAILED and booked > 0:
                 new_state = OrderState.CANCELED  # what has filled is not undone by the refusal of the rest
             elif new_state is OrderState.FAILED:
                 misc_updates = {
                     "error_type": PolledRefusalError.__name__,
                     "error_message": "The exchange has refused the order after it had accepted it."}
-        elif order.current_state is OrderState.OPEN and order.executed_amount_base > 0:
+        elif order.current_state is OrderState.OPEN and booked > 0:
             new_state = OrderState.PARTIALLY_FILLED
         updating = None
         if new_state is not None:
@@ -1437,19 +1597,16 @@ class PolledExchangeBase(ExchangePyBase):
         return updating
 
     def _check_snapshot(self, order: InFlightOrder, snapshot: PolledOrderSnapshot):
-        """Raises PolledAnswerIncompleteError if this is not about the order, or cannot be true of it."""
+        """
+        Raises PolledAnswerIncompleteError if this is not about the order, or cannot be true of it. What is booked already is
+        what the kept report says. The exchange order id has its own check, see _enter_exchange_order_id.
+        """
         problem = None
-        is_known = order.exchange_order_id not in _NO_EXCHANGE_ORDER_ID
-        names_same_id = is_known and snapshot.exchange_order_id == order.exchange_order_id
-        booked, cumulative = order.executed_amount_base, snapshot.cumulative_base
+        booked = self._booked_reports.get(order.client_order_id, _BookedReport()).base
+        cumulative, value, fee = snapshot.cumulative_base, snapshot.cumulative_quote, snapshot.cumulative_fee
+        names_same_id = self._owners_of_ids.get(snapshot.exchange_order_id) == order.client_order_id
         if snapshot.client_order_id != order.client_order_id and not (snapshot.client_order_id is None and names_same_id):
             problem = "The answer has another client order id, or none that would say which order it is about."
-        elif not _is_text(snapshot.exchange_order_id) or snapshot.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
-            problem = "The answer does not say the exchange order id."
-        elif is_known and not names_same_id:
-            problem = "The answer has a second exchange order id for the order, which keeps the first one."
-        elif self._owners_of_ids.get(snapshot.exchange_order_id, order.client_order_id) != order.client_order_id:
-            problem = "The answer has the exchange order id of another order, whose fills would be booked twice."
         elif snapshot.trading_pair != order.trading_pair:
             problem = "The answer has another pair than the order."
         elif snapshot.is_buy is not (order.trade_type is TradeType.BUY):
@@ -1462,89 +1619,63 @@ class PolledExchangeBase(ExchangePyBase):
             problem = f"The filled amount {cumulative} is lower than the {booked} that are booked already."
         elif cumulative > order.amount:
             problem = f"The filled amount {cumulative} is higher than the amount {order.amount} of the order."
-        elif not self._is_booked_exactly(booked, cumulative):
-            problem = "The filled amount has more digits than can be booked without rounding. The order stays as it is."
+        elif value is not None and not _is_number(value):
+            problem = "The value of the fills is not a number."
+        elif not all(_has_few_digits(number) for number in (cumulative, value, fee) if _is_number(number)):
+            problem = (
+                f"A number has more than {_MAX_REPORT_DECIMAL_PLACES} decimal places or more than {_MAX_REPORT_DIGITS} "
+                f"digits, so it could not be compared exactly. The order stays as it is.")
         if problem is not None:
             raise PolledAnswerIncompleteError(problem)
 
-    @staticmethod
-    def _is_booked_exactly(booked: Decimal, cumulative: Decimal) -> bool:
+    def _enter_exchange_order_id(self, client_order_id: str, exchange_order_id: Any):
         """
-        Whether the tracker has exactly this running total once it has added the increase. Decimal counts with 28 digits and
-        rounds what has more. Then a later total could look as if it was booked already: its fill and its fee would be lost,
-        and two totals could get the same trade id. No exchange is known to say so many digits, so nothing is made of such a
-        total: the order stays open, and each pass says so.
+        The one way in which an order gets its exchange order id, wherever it comes from: from the answer to its placing, from
+        a report, from what was saved, or from an update of the tracker. Raises PolledAnswerIncompleteError, and enters
+        nothing, if that is no id, if the order has another one, or if another order has this one.
         """
-        context = getcontext().copy()
-        context.clear_traps()
-        context.clear_flags()
-        context.add(booked, context.subtract(cumulative, booked))
-        return not context.flags[Inexact]
+        if not _is_exchange_order_id(exchange_order_id):
+            raise PolledAnswerIncompleteError("The answer does not say the exchange order id.")
+        if self._ids_of_orders.get(client_order_id, exchange_order_id) != exchange_order_id:
+            raise PolledAnswerIncompleteError(
+                "The answer has a second exchange order id for the order, which keeps the first one.")
+        if self._owners_of_ids.get(exchange_order_id, client_order_id) != client_order_id:
+            raise PolledAnswerIncompleteError(
+                "The answer has the exchange order id of another order, whose fills would be booked twice.")
+        self._ids_of_orders[client_order_id] = exchange_order_id
+        self._owners_of_ids[exchange_order_id] = client_order_id
 
-    def _new_fill(self, order: InFlightOrder, snapshot: PolledOrderSnapshot) -> Optional[TradeUpdate]:
+    def _new_fill(self, order: InFlightOrder, snapshot: PolledOrderSnapshot, kept: _BookedReport,
+                  report: _BookedReport) -> Optional[TradeUpdate]:
         """
-        One fill for all that has filled since the last snapshot, None if nothing has. Its trade id comes from the running
-        total, so the same answer gives the same id again, also after a restart. Raises if its price cannot be worked out.
+        One fill for all that has filled between the kept report and the new one, None if nothing has. Its trade id comes
+        from the running total, so the same report gives the same id again, also after a restart. Raises if its price cannot
+        be worked out.
 
-        If nobody knows the value of the fills before, that of this one cannot be told from it. Then its price is the average
-        of all, and its value is only that of its own amount. What is left of the value that the exchange says belongs to the
-        fills before: _apply_snapshot gives it to the order, or the price of the next fill would be wrong.
+        If one of the two reports does not say the value of all fills, that of this one cannot be told from it. Then its
+        price is the average of all fills. An average that has more digits than a report may have counts as none. It is
+        looked at only here: nothing is ever compared with it, and it often is a quotient that has no end.
         """
-        amount = snapshot.cumulative_base - order.executed_amount_base
+        amount = _EXACT.subtract(report.base, kept.base)
         if amount == 0:
             return None
-        booked_value, value, price = self._booked_value(order), None, None
-        if _is_positive(snapshot.cumulative_quote):
-            if booked_value is not None:
-                value = snapshot.cumulative_quote - booked_value
-                price = value / amount
-            elif _is_positive(snapshot.average_price):
-                price = snapshot.average_price
-                value = price * amount
+        value, price, average = None, None, snapshot.average_price
+        if report.quote is not None and kept.quote is not None:
+            value = _EXACT.subtract(report.quote, kept.quote)
+            price = value / amount
+        elif _is_positive(average) and _has_few_digits(average):
+            price = average
+            value = price * amount
         if not _is_positive(value) or not _is_positive(price):
             raise PolledAnswerIncompleteError("The price of a new fill cannot be worked out from the answer.")
-        trade_id = self._trade_id(order.client_order_id, snapshot.cumulative_base)
-        fee, is_estimated = self._fee_of_new_fill(order, snapshot, amount, price)
-        if is_estimated:
-            self.logger().info(f"The exchange does not say the fee of fill {trade_id}. It is booked with an estimate.")
+        fee, is_estimated = self._fee_of_new_fill(order, kept, report, amount, price)
         return TradeUpdate(
-            trade_id=trade_id, client_order_id=order.client_order_id, exchange_order_id=snapshot.exchange_order_id,
-            trading_pair=order.trading_pair,
+            trade_id=self._trade_id(order.client_order_id, report.base), client_order_id=order.client_order_id,
+            exchange_order_id=snapshot.exchange_order_id, trading_pair=order.trading_pair,
             fill_timestamp=snapshot.update_time if _is_time(snapshot.update_time) else self._time(),
             fill_price=price, fill_base_amount=amount, fill_quote_amount=value, fee=fee,
             received_timestamp_ms=int(self._time() * 1e3),
             source_channel=self._FILL_SOURCE_WITH_ESTIMATED_FEE if is_estimated else self._FILL_SOURCE)
-
-    @staticmethod
-    def _booked_value(order: InFlightOrder) -> Optional[Decimal]:
-        """
-        The value of all that is booked for the order. It can have come back with a filled amount but without this total. Then
-        its fills say it, if all of them came back too: so the values of all fills still add up to what the exchange says.
-        None if some are missing.
-        """
-        if order.executed_amount_base == 0 or order.executed_amount_quote != 0:
-            return order.executed_amount_quote
-        fills = order.order_fills.values()
-        value = sum(fill.fill_quote_amount for fill in fills)
-        has_all = sum(fill.fill_base_amount for fill in fills) == order.executed_amount_base
-        return value if has_all and _is_positive(value) else None
-
-    def _note_booked_value(self, order: InFlightOrder, snapshot: PolledOrderSnapshot) -> bool:
-        """
-        For the price of the next fill, see _new_fill. An order that came back without the value of its fills gets it back
-        with the first answer that has no new fill: from its fills, or else from the exchange, which says it for the same
-        amount then. It is saved with the order. True if there is something new to save.
-        """
-        if (order.executed_amount_base == 0 or order.executed_amount_quote != 0
-                or snapshot.cumulative_base != order.executed_amount_base):
-            return False
-        value = self._booked_value(order)
-        if value is None:
-            value = snapshot.cumulative_quote
-        if not _is_positive(value):
-            return False
-        order.executed_amount_quote = value
-        return True
 
     @staticmethod
     def _trade_id(client_order_id: str, cumulative_base: Decimal) -> str:
@@ -1552,53 +1683,40 @@ class PolledExchangeBase(ExchangePyBase):
         amount = f"{cumulative_base:f}"
         return f"{client_order_id}-{amount.rstrip('0').rstrip('.') if '.' in amount else amount}"
 
-    @staticmethod
-    def _says_fee(snapshot: PolledOrderSnapshot) -> bool:
-        return _is_number(snapshot.cumulative_fee) and _is_text(snapshot.fee_token)
-
-    def _note_fee_total(self, order: InFlightOrder, snapshot: PolledOrderSnapshot) -> bool:
-        """For the fee of the next fill, see _fee_of_new_fill. True if there is something new to save."""
-        if not self._says_fee(snapshot) or snapshot.cumulative_base == 0:
-            return False
-        fee_total = (snapshot.fee_token, snapshot.cumulative_fee, snapshot.cumulative_base)
-        is_new = self._fee_totals.get(order.client_order_id) != fee_total
-        self._fee_totals[order.client_order_id] = fee_total
-        return is_new
-
-    def _fee_of_new_fill(self, order: InFlightOrder, snapshot: PolledOrderSnapshot, amount: Decimal,
+    def _fee_of_new_fill(self, order: InFlightOrder, kept: _BookedReport, report: _BookedReport, amount: Decimal,
                          price: Decimal) -> Tuple[TradeFeeBase, bool]:
         """
         The fee, and whether it is only an estimate: that of a taker, as in the hold. The exchange says the fee of all fills
-        together. How much of it belongs to the new one is known if the exchange has said it for each fill before, in the
-        same token. Otherwise it is known if the exchange has said the fee of all the fills before in one sum. That sum is
-        saved with the order. A reported fee is an amount of a token, and an estimate is a percentage.
+        together, so that of the new one is what it has risen by since the kept report. A reported fee is an amount of a
+        token, and an estimate is a percentage.
         """
         estimate = self.get_fee(
             order.base_asset, order.quote_asset, order.order_type, order.trade_type, amount, price, is_maker=False)
-        if not self._says_fee(snapshot):
+        risen_by = kept.fee_until(report)
+        if risen_by is None:
             return estimate, True
-        booked_fee, amount_with_fee = Decimal(0), Decimal(0)
-        for fill in order.order_fills.values():
-            if fill.fee.percent == 0 and [flat_fee.token for flat_fee in fill.fee.flat_fees] == [snapshot.fee_token]:
-                booked_fee += fill.fee.flat_fees[0].amount
-                amount_with_fee += fill.fill_base_amount
-        if amount_with_fee != order.executed_amount_base:
-            token, booked_fee, amount_with_fee = self._fee_totals.get(order.client_order_id, (None, None, None))
-            if token != snapshot.fee_token or amount_with_fee != order.executed_amount_base:
-                return estimate, True
-        reported = TokenAmount(snapshot.fee_token, snapshot.cumulative_fee - booked_fee)
-        return type(estimate)(flat_fees=[reported]), False
+        return type(estimate)(flat_fees=[TokenAmount(report.fee_token, risen_by)]), False
+
+    def _name_fee_without_fill(self, order_id: str):
+        """
+        When an order has ended. A fee that rises without a new fill is booked with the next one, but now there is none any
+        more. So it is in no trade, and only this line says it.
+        """
+        token, amount = self._fees_without_fill.pop(order_id, (None, 0))
+        if amount != 0:
+            self.logger().warning(
+                f"The fee of order {order_id} has changed by {amount} {token} after its last fill, and the order has ended. "
+                f"That amount is in no trade.")
 
     async def _update_orders_fills(self, orders: List[InFlightOrder]):
         """The state of an order comes with its fills, so both are applied."""
         for order in orders:
             async with self._reconcile_lock:
-                await self._read_in_turn(order)
+                await self._use_reports(await self._read_in_turn(order))
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         """All of them are booked already when this returns. Whoever books them once more changes nothing."""
-        async with self._reconcile_lock:
-            await self._read_order(order)
+        await self._read_and_use(order)
         return list(order.order_fills.values())
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
@@ -1607,8 +1725,7 @@ class PolledExchangeBase(ExchangePyBase):
         had before, and no error: nobody may take it for lost because of that. While nothing is asked because of too many
         requests, this raises the error of HTTP 429: nobody may take the state from before for an answer.
         """
-        async with self._reconcile_lock:
-            await self._read_order(tracked_order)
+        await self._read_and_use(tracked_order)
         return OrderUpdate(
             client_order_id=tracked_order.client_order_id, exchange_order_id=tracked_order.exchange_order_id,
             trading_pair=tracked_order.trading_pair, update_timestamp=self._time(), new_state=tracked_order.current_state)

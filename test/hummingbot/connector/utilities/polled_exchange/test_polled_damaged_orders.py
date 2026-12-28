@@ -292,7 +292,8 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
         """In the loader, in the tracker or with the hold: wherever that fails, the good order comes back with its hold."""
         for name, value in (
                 ("amount", "no number"), ("trade_type", "SIDEWAYS"), ("last_state", "99"), ("order_fills", []),
-                ("client_order_id", ["no", "text"]), ("polled_hold", None), ("polled_hold", ["USD"])):
+                ("client_order_id", ["no", "text"]), ("polled_hold", None), ("polled_hold", ["USD"]),
+                ("polled_report", None), ("polled_report", ["0.5"]), ("polled_report", ["a", "50", "0.1", "USD"])):
             for is_first in (True, False):
                 with self.subTest(name=name, value=value, is_first=is_first):
                     wrong = with_fingerprint({**self.wrong, name: value}, self.wrong_id)
