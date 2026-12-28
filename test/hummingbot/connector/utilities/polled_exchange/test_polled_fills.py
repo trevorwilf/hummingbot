@@ -7,6 +7,7 @@ from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange i
     with_fingerprint,
 )
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
+from unittest.mock import patch
 
 from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase
 from hummingbot.core.data_type.common import TradeType
@@ -545,7 +546,7 @@ class TestFees(FillsTestCase):
             self.assertTrue(await self.read())
 
     async def test_the_line_comes_too_if_the_fee_has_risen_in_an_answer_that_came_after_the_end(self):
-        """The order was still asked for when the tracker heard of its end. The next pass names the amount."""
+        """The order was still asked for when the tracker heard of its end. The amount is named once."""
         order, request = await self.place(amount="0.2"), self.connector._request_order_snapshot
         await self.assert_fees(order, (True, "0.1", "0.1"))
 
@@ -560,6 +561,45 @@ class TestFees(FillsTestCase):
             for _ in range(3):
                 self.assertTrue(await self.read())
         self.assert_names_amount(logs, order.client_order_id, "0.25")
+
+    async def test_if_the_order_ends_while_it_is_read_the_line_waits_for_that_answer(self):
+        """
+        The fee had risen by 0.25 USD before that. The answer can say so again, say a higher fee or none, or never come. Or it
+        has one more fill, and the amount goes with that one: then no line may say that it is in no trade.
+        """
+        request = self.connector._request_order_snapshot
+
+        async def end_meanwhile(order):
+            try:
+                return await request(order)
+            finally:
+                await self.update(order.client_order_id, OrderState.CANCELED)
+
+        for has_answer, has_filled, total, amount in (
+                (True, False, "0.35", "0.25"), (True, False, "0.45", "0.35"), (True, False, None, "0.25"),
+                (False, False, None, "0.25"), (True, True, "0.35", None)):
+            with self.subTest(has_answer=has_answer, has_filled=has_filled, total=total):
+                order = await self.place(amount="0.3")
+                await self.assert_fees(order, (True, "0.1", "0.1"), (False, "0.35", None))
+                if has_filled:
+                    self.stand_in.fill(order.client_order_id, "0.1", "100")
+                if has_answer:
+                    self.stand_in.change_next_answer(ORDER_PATH, fee=total, fee_token="USD")
+                else:
+                    self.stand_in.refuse_next(ORDER_PATH, 500, "INTERNAL")
+                with self.assertLogs(level="INFO") as logs:
+                    with patch.object(self.connector, "_request_order_snapshot", end_meanwhile):
+                        self.assertEqual(has_answer, await self.read())
+                    for _ in range(2):
+                        self.assertTrue(await self.read())
+                lines = [line for line in (record.getMessage() for record in logs.records) if "is in no trade" in line]
+                self.assertEqual(0 if amount is None else 1, len(lines))
+                if amount is not None:
+                    self.assertIn(f"The fee of order {order.client_order_id} has changed by {amount} USD", lines[0])
+                self.assertEqual((OrderState.CANCELED, 1 + has_filled), (order.current_state, len(order.order_fills)))
+                fees = [fill.fee.flat_fees for fill in order.order_fills.values()]
+                self.assertEqual(
+                    [[TokenAmount("USD", Decimal(fee))] for fee in ("0.1", "0.25")[:1 + has_filled]], fees)
 
     async def test_without_such_a_rise_there_is_no_line(self):
         order = await self.place(amount="0.2")

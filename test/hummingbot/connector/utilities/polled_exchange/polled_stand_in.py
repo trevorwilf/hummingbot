@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Context, Decimal
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
@@ -431,12 +431,23 @@ class PlainDialect:
             "last": None if quote.last is None else f"{quote.last:f}", "time": time.time() - quote.age_seconds}
 
     @staticmethod
+    def _average_price(order: StandInOrder) -> Optional[str]:
+        """
+        Rounded to 27 digits and to eight decimal places: a connector uses no report that has more. A number with fewer
+        places stays as it is. Decimal would need more than its 28 digits to write a large one with eight.
+        """
+        if not order.filled_base:
+            return None
+        average = Context(prec=27).divide(order.filled_quote, order.filled_base)
+        return f"{round(average, 8) if average.as_tuple().exponent < -8 else average:f}"
+
+    @staticmethod
     def _order_row(order: StandInOrder) -> Dict[str, Any]:
         return {
             "order_id": order.exchange_order_id, "client_order_id": order.client_order_id, "pair": order.pair,
             "side": order.side, "type": order.order_type, "price": f"{order.price:f}", "amount": f"{order.amount:f}",
             "state": order.state, "filled_amount": f"{order.filled_base:f}", "filled_value": f"{order.filled_quote:f}",
-            "average_price": f"{round(order.filled_quote / order.filled_base, 8):f}" if order.filled_base else None,
+            "average_price": PlainDialect._average_price(order),
             "fee": None if order.fee is None else f"{order.fee:f}",
             "fee_token": None if order.fee is None else order.pair.split("-")[1], "created_at": order.created_at,
             "updated_at": order.updated_at}

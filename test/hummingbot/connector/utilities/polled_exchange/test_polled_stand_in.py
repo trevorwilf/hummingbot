@@ -204,6 +204,22 @@ class TestOrders(StandInTestCase):
         with self.assertRaises(ValueError):
             self.stand_in.fill("A", "0.1", 96)
 
+    async def test_the_average_price_has_no_more_digits_than_a_connector_uses(self):
+        """That is 27 in all, and here eight decimal places. Decimal cannot write each of these with eight places."""
+        for number, (fills, average) in enumerate((
+                ((("1", "1E+20"),), "100000000000000000000"),
+                ((("1", "1E+20"), ("2", "0.5")), "33333333333333333333.6666667"),
+                ((("1", "1E+26"),), "100000000000000000000000000"),
+                ((("1", "100"), ("2", "99.5")), "99.66666667"),
+                ((("0.5", "99.99999999"),), "99.99999999")), start=1):
+            with self.subTest(fills=fills):
+                await self.place(str(number), amount="3")
+                for amount, price in fills:
+                    self.stand_in.fill(str(number), amount, price)
+                shown = (await self.order(str(number)))["average_price"]
+                self.assertRegex(shown, r"^\d+(\.\d+)?$")
+                self.assertEqual(Decimal(average), Decimal(shown))
+
     async def test_the_fee_is_the_sum_of_all_fills_or_not_known(self):
         for client_order_id, fees, expected in (
             ("A", ("0.1", "0.3"), ("0.1", "0.4")), ("B", (0, "0.3"), ("0", "0.3")),

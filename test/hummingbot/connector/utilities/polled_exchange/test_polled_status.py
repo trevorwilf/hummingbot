@@ -298,15 +298,36 @@ class TestOrdersOfUnknownOutcome(StatusTestCase):
             self.assertEqual(({}, {}), (first.order_fills, second.order_fills))
             self.assertEqual([OrderState.OPEN] * 2, [first.current_state, second.current_state])
         # The register has the id for the first order only. The second one gets no other id through the tracker all the same.
-        for exchange_order_id in ("E-other", self.id_on_exchange(second), shared_id):
-            for state in (OrderState.PARTIALLY_FILLED, OrderState.CANCELED):
-                with self.subTest(exchange_order_id=exchange_order_id, state=state):
+        # And an update with the id that both have can be about either, also if it does not say a client order id.
+        for order_id, exchange_order_id in (
+                (second_id, "E-other"), (second_id, self.id_on_exchange(second)), (second_id, shared_id),
+                (first_id, shared_id), (None, shared_id)):
+            for state in (OrderState.PARTIALLY_FILLED, OrderState.CANCELED, OrderState.FAILED, OrderState.FILLED):
+                with self.subTest(order_id=order_id, exchange_order_id=exchange_order_id, state=state):
                     with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
-                        await self.update(second_id, state, exchange_order_id)
-                    self.assertIn(f"An update of order {second_id} is not used", "\n".join(logs.output))
-                    self.assertEqual((shared_id, OrderState.OPEN), (second.exchange_order_id, second.current_state))
+                        await self.update(order_id, state, exchange_order_id)
+                    [line] = [record.getMessage() for record in logs.records]
+                    self.assertIn(f"An update of order {order_id or first_id} is not used", line)
+                    for order in (first, second):
+                        self.assertEqual((shared_id, OrderState.OPEN), (order.exchange_order_id, order.current_state))
         self.assertEqual({first_id, second_id}, set(self.connector.in_flight_orders))
         self.assertEqual([], self.events)
+        # So it is if one of the two is lost: it is still there, and the id can be its own.
+        tracker = self.connector._order_tracker
+        for _ in range(tracker.lost_order_count_limit + 1):
+            await tracker.process_order_not_found(second_id)
+        self.assertEqual([second_id], list(tracker.lost_orders))
+        with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+            await self.update(None, OrderState.CANCELED, shared_id)
+        self.assertIn("is not used", "\n".join(logs.output))
+        self.assertEqual(OrderState.OPEN, first.current_state)
+        self.assertEqual({first_id, second_id}, set(tracker.all_updatable_orders))
+
+    async def test_an_update_that_says_only_the_id_of_one_order_is_about_that_order(self):
+        first, second = [await self.place(amount="0.5") for _ in range(2)]
+        await self.update(None, OrderState.CANCELED, second.exchange_order_id)
+        self.assertEqual((OrderState.OPEN, OrderState.CANCELED), (first.current_state, second.current_state))
+        self.assertEqual([first.client_order_id], list(self.connector.in_flight_orders))
 
     async def test_an_answer_to_the_placing_with_the_id_of_another_order_leaves_the_outcome_unknown(self):
         """
@@ -993,16 +1014,21 @@ class TestTheListOfChangedOrders(StatusTestCase):
                     [type(event).__name__ for event in self.events if event.order_id == order.client_order_id])
 
     async def test_two_equal_reports_of_one_order_in_one_list_are_used_once(self):
+        """Also if both have a fee that is no number. Decimal calls no NaN equal to another one, and one kind is an error."""
         order, request = await self.place(), self.connector._request_changed_snapshots
-        self.stand_in.fill(order.client_order_id, "0.5", "100", fee="0.1")
+        for number, fee in enumerate(("0.1", "NaN", "sNaN", "Infinity"), start=1):
+            with self.subTest(fee=fee):
+                self.stand_in.fill(order.client_order_id, "0.1", "100", fee="0.1")
 
-        async def say_it_twice(since):
-            return await request(since) + await request(since)
+                async def say_it_twice(since):
+                    rows = await request(since) + await request(since)
+                    return [replace(row, cumulative_fee=Decimal(fee)) for row in rows]
 
-        with patch.object(self.connector, "_request_changed_snapshots", say_it_twice):
-            self.assertTrue(await self.read())
-        self.assertEqual((Decimal("0.5"), 1), (order.executed_amount_base, len(order.order_fills)))
-        self.assertEqual(["BuyOrderCreatedEvent", "OrderFilledEvent"], self.event_names)
+                with patch.object(self.connector, "_request_changed_snapshots", say_it_twice):
+                    self.assertTrue(await self.read())
+                self.assertEqual(
+                    (Decimal("0.1") * number, number), (order.executed_amount_base, len(order.order_fills)))
+                self.assertEqual(["BuyOrderCreatedEvent"] + ["OrderFilledEvent"] * number, self.event_names)
 
     async def test_a_row_without_a_client_order_id_is_about_the_order_that_another_row_gives_its_id_to(self):
         """The order is of unknown outcome, so only the list says whose id that is. It can say the same twice, or not."""
@@ -1046,6 +1072,10 @@ class TestTheListOfChangedOrders(StatusTestCase):
                 ({}, {"state": OrderState.CANCELED}, (of_foreign,)),
                 ({"client_order_id": None}, {"client_order_id": None, "state": OrderState.CANCELED},
                  ((None, foreign.exchange_order_id),)),
+                # A number that is none, and that Decimal does not compare. It must not stop the pass.
+                ({"cumulative_quote": Decimal("sNaN")}, {}, (of_foreign,)),
+                ({}, {"average_price": Decimal("sNaN")}, (of_foreign,)),
+                ({"cumulative_base": Decimal("sNaN")}, {"cumulative_base": Decimal("sNaN")}, ()),
                 ({"client_order_id": ""}, {"client_order_id": "", "exchange_order_id": "E-2"}, ())), start=1):
             with self.subTest(one=one, other=other):
                 await asyncio.sleep(0.05)  # the clock of Windows can show the same time for some milliseconds
@@ -1057,7 +1087,7 @@ class TestTheListOfChangedOrders(StatusTestCase):
                 with patch.object(self.connector, "_request_changed_snapshots", add_both):
                     if names:
                         self.assert_names(await self.read_a_contradiction(), *names)
-                    else:  # two orders that have no client order id
+                    else:  # the same twice, or two orders that have no client order id
                         self.assertTrue(await self.read())
                 self.assertEqual(number, len(order.order_fills))
                 self.assertTrue(await self.read())
