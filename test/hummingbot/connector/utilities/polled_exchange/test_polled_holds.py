@@ -839,6 +839,23 @@ class TestHoldsAfterARestart(HoldsTestCase):
                 self.assertEqual({order_id: ("USD", Decimal(101))} if has_hold else {}, self.connector._holds)
                 self.assertEqual(Decimal(799 if has_hold else 900), self.available)
 
+    async def test_a_partly_filled_sell_order_that_was_saved_without_a_hold_has_one_for_its_full_amount(self):
+        """Nobody knows whether the balance of the exchange has the fill already. So the filled part is in the hold too."""
+        self.stand_in.refuse_next(PLACE_PATH, 503, "BUSY", is_carried_out=True)
+        order = await self.place(TradeType.SELL, "0.75")
+        self.fill(order, "0.25")
+        saved = self.saved_orders()[order.client_order_id]
+        del saved["polled_hold"]
+        for exchange_order_id in (UNKNOWN, None):
+            with self.subTest(exchange_order_id=exchange_order_id):
+                await self.restart_with(
+                    saved, exchange_order_id=exchange_order_id, last_state=str(OrderState.PARTIALLY_FILLED.value))
+                restored = self.connector.in_flight_orders[order.client_order_id]
+                self.assertEqual(Decimal("0.25"), restored.executed_amount_base)
+                self.assertEqual({order.client_order_id: ("COIN", Decimal("0.75"))}, self.connector._holds)
+                self.assertEqual(
+                    {"USD": Decimal(900), "COIN": Decimal("1.25")}, self.connector.available_balances)
+
 
 class TestTheAmountStep(HoldsTestCase):
     async def test_a_step_that_is_too_fine_becomes_the_finest_one_only_if_it_divides_it(self):

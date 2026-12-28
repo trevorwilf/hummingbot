@@ -47,15 +47,18 @@ _SAVED_ENDS = tuple(str(state.value) for state in (OrderState.FILLED, OrderState
 
 def _saved_number(value: Any) -> Decimal:
     """
-    A number of a saved order. NaN if it is missing or no number, and if it has too many digits to be compared with eight
-    decimals, like infinity: an order does that with its amounts, and it would be an error.
+    A number of a saved order. NaN if it is missing, no number or not finite. One that is too large for a float is not
+    finite here: Decimal could fail with it later, wherever something is worked out for all orders together.
     """
     try:
-        number = s_decimal_NaN if isinstance(value, bool) else Decimal(value)
-        number.quantize(CONSTANTS.MIN_AMOUNT_STEP)
-        return number
+        number = Decimal(value) if type(value) in (str, int, float) else s_decimal_NaN  # True is no number here
+        return number if math.isfinite(number) else s_decimal_NaN
     except (ArithmeticError, TypeError, ValueError):
         return s_decimal_NaN
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and value.strip() != ""
 
 
 class _UnseenKey(str):
@@ -285,7 +288,8 @@ class PolledExchangeBase(ExchangePyBase):
 
         Any error counts as an unknown outcome, except for a refusal that _is_place_refusal recognizes. So whatever fails
         here before the request leaves has to raise OrderNotSentError. The request itself raises one too, if the order may
-        no longer be sent after the wait for the rate limit: that one has to get through.
+        no longer be sent after the wait for the rate limit: that one has to get through. Only if this is cancelled or takes
+        too long, the connector knows by itself whether the request had left.
 
         The first request in here that is not a GET counts as the one that places the order. See _check_before_sending. No
         other request may be under way at the same time. One may come later, but from then on every error counts as an
@@ -550,7 +554,8 @@ class PolledExchangeBase(ExchangePyBase):
         order = placing.order
         order_id = order.client_order_id
         try:
-            if order.current_state in _FINAL_STATES:
+            # Its placing can be over a moment before the tracker has its end.
+            if order.current_state in _FINAL_STATES or order_id not in self._placing_in_progress:
                 raise OrderNotSentError("The order has ended before it was sent.")
             if (order.price, order.amount) != self._price_and_amount_to_send(
                     order.trading_pair, order.order_type, order.price, order.amount):
@@ -685,12 +690,16 @@ class PolledExchangeBase(ExchangePyBase):
         try:
             # The time includes the wait for the rate limit and the reading of the answer.
             exchange_order_id = await asyncio.wait_for(self._send_order(order), timeout=CONSTANTS.PLACE_ORDER_TIMEOUT)
-            if not isinstance(exchange_order_id, str) or exchange_order_id in _NO_EXCHANGE_ORDER_ID:
+            if not _is_text(exchange_order_id) or exchange_order_id in _NO_EXCHANGE_ORDER_ID:
                 raise PolledAnswerIncompleteError("The answer does not say the exchange order id.")
         except (Exception, asyncio.CancelledError) as error:
             # Also if this task is cancelled: the request can have left. Nothing is awaited any more after this, so the
             # task ends all the same.
             if not self._is_creation_outcome_unknown(error, placing):
+                if isinstance(error, (asyncio.TimeoutError, asyncio.CancelledError)):
+                    # The base class reports no end of the order if the task is cancelled.
+                    raise OrderNotSentError(
+                        f"The order was given up before its request had left ({type(error).__name__}).") from None
                 raise
             has_safe_text = isinstance(error, (PolledRefusalError, PolledAuthError, PolledAnswerIncompleteError))
             self.logger().warning(
@@ -714,6 +723,8 @@ class PolledExchangeBase(ExchangePyBase):
             return True  # it can be an error of the later request, which says nothing about the order
         if isinstance(error, OrderNotSentError):
             return placing is not None and placing.has_left  # whoever says so after that is wrong
+        if isinstance(error, (asyncio.TimeoutError, asyncio.CancelledError)):
+            return placing is None or placing.has_left  # before that the order has only waited, as for the rate limit
         if isinstance(error, NoConnectionError):
             return False
         is_answer = isinstance(error, PolledAuthError) or (isinstance(error, PolledRefusalError) and error.status < 500)
@@ -763,6 +774,9 @@ class PolledExchangeBase(ExchangePyBase):
         """
         A damaged order goes back as it was saved. The recorder works out the fee totals of each order anew that has saved
         fills, and would write other ones into it. So it must not find the fills of this one.
+
+        One thing the recorder still changes: it writes null for a NaN or an infinity that is no text. JSON has no such
+        numbers and the recorder never writes one, so only somebody else can have put it into the database.
         """
         states = super().tracking_states
         for order_id in self._refused_orders:
@@ -810,32 +824,47 @@ class PolledExchangeBase(ExchangePyBase):
         the order, of its hold or of a fill cannot be true, or if a field is missing or cannot be read.
 
         What is filled has to be the sum of the saved fills. Otherwise a fill is missing or wrong, and nothing could put
-        that right later: a fill that the order has already never counts again.
+        that right later: a fill that the order has already never counts again. The order adds its fills up one by one, and
+        Decimal rounds each sum to its 28 digits. So it is done like that here too: an exact sum could be another one, and
+        an order that the connector has saved itself would count as damaged.
         """
         try:
             order = self._order_tracker._restore_order_from_json(saved_order)  # an error if the loader cannot read it
+            order.to_limit_order()  # an error in here would be one in the list of all open orders
             base_asset, quote_asset = saved_order["trading_pair"].split("-")
+            exchange_order_id = saved_order["exchange_order_id"]
             amount, price = _saved_number(saved_order["amount"]), _saved_number(saved_order["price"])
             fills = list(saved_order["order_fills"].values())
             executed, filled = [], []
             for asset in ("base", "quote"):
                 executed.append(_saved_number(saved_order[f"executed_amount_{asset}"]))
                 filled.append([_saved_number(fill[f"fill_{asset}_amount"]) for fill in fills])
-            others = [saved_order["creation_timestamp"]]  # without it the list of the open orders is an error
+            times = [saved_order["creation_timestamp"], saved_order["last_update_timestamp"]]
+            lists, others = [], []
             for fill in fills:
-                others += [fill["fill_price"], fill["fill_timestamp"], fill["fee"]["percent"]]
+                times.append(fill["fill_timestamp"])
+                if fill.get("received_timestamp_ms") is not None:  # most connectors do not set it
+                    times.append(fill["received_timestamp_ms"])
+                lists.append(fill["fee"]["flat_fees"])
+                others += [fill["fill_price"], fill["fee"]["percent"]]
                 others += [flat_fee["amount"] for flat_fee in fill["fee"]["flat_fees"]]
             held_token = self._token_to_hold(order)
             if self._HOLD_STATE_KEY in saved_order:
+                lists.append(saved_order[self._HOLD_STATE_KEY])
                 held_token, held = saved_order[self._HOLD_STATE_KEY]
                 others.append(held)
             return (
                 order.client_order_id == order_id
                 and (order.is_open or order.is_failure)  # the loader would leave it out in any other state
-                and base_asset != "" and quote_asset != "" and held_token == self._token_to_hold(order)
+                # The loader takes everything for a type that has a name in the class, also a method.
+                and isinstance(order.order_type, OrderType) and order.trade_type in (TradeType.BUY, TradeType.SELL)
+                and (exchange_order_id in _NO_EXCHANGE_ORDER_ID or _is_text(exchange_order_id))
+                and _is_text(base_asset) and _is_text(quote_asset) and held_token == self._token_to_hold(order)
+                and all(isinstance(saved_list, list) for saved_list in lists)
+                and all(isinstance(moment, (int, float)) for moment in times)  # nobody turns them into Decimal
                 and _is_positive(amount) and _is_positive(price)
                 and all(number.is_finite() and number >= 0
-                        for number in (*executed, *filled[0], *filled[1], *map(_saved_number, others)))
+                        for number in (*executed, *filled[0], *filled[1], *map(_saved_number, (*others, *times))))
                 and all(number > 0 for number in filled[0])
                 and executed == [sum(numbers, Decimal(0)) for numbers in filled]
                 and executed[0] <= amount)

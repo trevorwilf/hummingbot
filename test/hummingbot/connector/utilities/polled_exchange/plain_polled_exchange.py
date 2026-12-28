@@ -398,13 +398,13 @@ class PlacingTestCase(PlainExchangeTestCase):
             client_order_id=order_id, exchange_order_id=exchange_order_id, trading_pair=self.PAIR,
             update_timestamp=self.now, new_state=new_state))
 
-    def fill(self, order: InFlightOrder, amount: str):
+    def fill(self, order: InFlightOrder, amount: str, quote_amount: Optional[str] = None):
         """The connector hears of this fill, as from a status request. There is no fee."""
+        value = Decimal(amount) * order.price if quote_amount is None else Decimal(quote_amount)
         self.connector._order_tracker.process_trade_update(TradeUpdate(
             trade_id=f"{order.client_order_id}-{amount}", client_order_id=order.client_order_id,
             exchange_order_id=order.exchange_order_id, trading_pair=order.trading_pair, fill_timestamp=self.now,
-            fill_price=order.price, fill_base_amount=Decimal(amount), fill_quote_amount=Decimal(amount) * order.price,
-            fee=AddedToCostTradeFee()))
+            fill_price=order.price, fill_base_amount=Decimal(amount), fill_quote_amount=value, fee=AddedToCostTradeFee()))
 
     def hold_the_rate_limit(self) -> Tuple[List[str], asyncio.Event]:
         """

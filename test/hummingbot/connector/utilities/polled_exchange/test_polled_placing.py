@@ -197,6 +197,56 @@ class TestBeforeTheRequest(PlacingTestCase):
         self.assertEqual([], self.sent_orders())
         self.assertEqual({}, self.saved_orders())
 
+    async def test_an_order_that_is_given_up_during_that_wait_has_failed(self):
+        """Its request has not left, so nothing about it is unknown. Kept as open it could hold its funds for ever."""
+        for is_cancelled, timeout in ((True, 20.0), (False, 0.3)):
+            with self.subTest(is_cancelled=is_cancelled):
+                self.patch(CONSTANTS, "PLACE_ORDER_TIMEOUT", timeout)
+                waiting, may_go_on = self.hold_the_rate_limit()
+                order_id = f"given-up-{is_cancelled}"
+                placing = asyncio.ensure_future(self.connector._create_order(
+                    trade_type=TradeType.BUY, order_id=order_id, trading_pair=self.PAIR, amount=Decimal(1),
+                    order_type=OrderType.LIMIT, price=Decimal(100)))
+                await self.until(lambda: waiting)
+                self.assertIn(order_id, self.saved_orders())
+                if is_cancelled:
+                    placing.cancel()
+                self.assertEqual(OrderState.FAILED, (await self.outcome_of(order_id)).current_state)
+                self.assertTrue(placing.done())
+                may_go_on.set()
+                failure = self.failed.event_log[-1]
+                self.assertEqual((order_id, "OrderNotSentError"), (failure.order_id, failure.error_type))
+                self.assertIn("before its request had left", failure.error_message)
+                self.assertNotIn(order_id, self.saved_orders())
+                await self.connector._update_balances()
+                self.assertEqual({}, self.connector._holds)
+        self.assertEqual(2, len(self.failed.event_log))
+        self.assertEqual([], self.created.event_log)
+        self.assertEqual([], self.sent_orders())
+
+    async def test_a_request_that_goes_on_by_itself_does_not_leave_once_its_order_was_given_up(self):
+        """An exchange class can have started a task of its own. Here its wait ends just before the order is reported."""
+        self.patch(CONSTANTS, "PLACE_ORDER_TIMEOUT", 0.3)
+        waiting, may_go_on = self.hold_the_rate_limit()
+        send_order, on_order_failure, sending = self.connector._send_order, self.connector._on_order_failure, []
+
+        async def send(order):
+            sending.append(asyncio.ensure_future(send_order(order)))
+            return await asyncio.shield(sending[0])
+
+        def fail(*args, **kwargs):
+            may_go_on.set()
+            on_order_failure(*args, **kwargs)
+
+        self.patch(self.connector, "_send_order", send)
+        self.patch(self.connector, "_on_order_failure", fail)
+        order = await self.place()
+        self.assertEqual([PLACE_PATH], waiting)
+        with self.assertRaisesRegex(OrderNotSentError, "has ended"):
+            await sending[0]
+        self.assertEqual(OrderState.FAILED, order.current_state)
+        self.assertEqual([], self.sent_orders())
+
     async def test_once_the_order_has_left_no_later_request_can_say_that_it_was_not_sent(self):
         """An exchange class may ask for something else after the placing. Here the price is too old by then."""
         send_order = self.connector._send_order
@@ -376,7 +426,7 @@ class TestTheOutcome(PlacingTestCase):
     async def test_an_answer_that_cannot_be_used_is_unknown(self):
         self.stand_in.cut_next_answer(PLACE_PATH)
         self.assert_unknown(await self.place())
-        for changes in ({"order_id": None}, {"order_id": ""}, {"order_id": UNKNOWN}, {"order_id": 7},
+        for changes in ({"order_id": None}, {"order_id": ""}, {"order_id": " "}, {"order_id": UNKNOWN}, {"order_id": 7},
                         {"client_order_id": "another"}):
             with self.subTest(**changes):
                 self.stand_in.change_next_answer(PLACE_PATH, **changes)
