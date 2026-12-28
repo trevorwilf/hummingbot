@@ -6,6 +6,7 @@ from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import (
     PlacingTestCase,
     PlainPolledExchange,
+    with_fingerprint,
 )
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
 from types import SimpleNamespace
@@ -40,7 +41,8 @@ class HoldsTestCase(PlacingTestCase):
         """As after a crash, if this order had been saved with these changes, and no other one."""
         self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR], balance_asset_limit=self.limits)
         self.start_recorder(self.connector)
-        self.connector.restore_tracking_states({saved_order["client_order_id"]: {**saved_order, **changes}})
+        self.connector.restore_tracking_states({
+            saved_order["client_order_id"]: with_fingerprint({**saved_order, **changes})})
         await self.prepare()
 
     def balance_requests(self):

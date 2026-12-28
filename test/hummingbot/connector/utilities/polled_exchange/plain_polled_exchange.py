@@ -70,6 +70,14 @@ def trade_id_of(client_order_id: str, filled: Decimal) -> str:
     return f"{client_order_id}-{filled.normalize():f}"
 
 
+def with_fingerprint(saved_order: Dict[str, Any]) -> Dict[str, Any]:
+    """As if the connector had saved the order like that. This is the rule itself, and not the code of the connector."""
+    covered = {name: value for name, value in saved_order.items() if name not in (
+        "polled_fingerprint", "cumulative_fee_paid_base", "cumulative_fee_paid_quote")}
+    text = json.dumps({saved_order["client_order_id"]: covered}, sort_keys=True)
+    return {**saved_order, "polled_fingerprint": hashlib.sha256(text.encode()).hexdigest()}
+
+
 class PlainAuth(AuthBase):
     def __init__(self, key: str, secret: str):
         self._key = key
@@ -403,14 +411,16 @@ class PlacingTestCase(PlainExchangeTestCase):
             client_order_id=order_id, exchange_order_id=exchange_order_id, trading_pair=self.PAIR,
             update_timestamp=self.now, new_state=new_state))
 
-    def fill(self, order: InFlightOrder, amount: str, quote_amount: Optional[str] = None):
-        """The connector hears of this fill, as from a status request. There is no fee. Its trade id is the one of the rule."""
+    def fill(self, order: InFlightOrder, amount: str, quote_amount: Optional[str] = None,
+             fee: Optional[TradeFeeBase] = None):
+        """The connector hears of this fill, as from a status request. Its trade id is the one of the rule."""
         value = Decimal(amount) * order.price if quote_amount is None else Decimal(quote_amount)
         self.connector._order_tracker.process_trade_update(TradeUpdate(
             trade_id=trade_id_of(order.client_order_id, order.executed_amount_base + Decimal(amount)),
             client_order_id=order.client_order_id,
             exchange_order_id=order.exchange_order_id, trading_pair=order.trading_pair, fill_timestamp=self.now,
-            fill_price=order.price, fill_base_amount=Decimal(amount), fill_quote_amount=value, fee=AddedToCostTradeFee()))
+            fill_price=order.price, fill_base_amount=Decimal(amount), fill_quote_amount=value,
+            fee=fee or AddedToCostTradeFee()))
 
     def hold_the_rate_limit(self) -> Tuple[List[str], asyncio.Event]:
         """

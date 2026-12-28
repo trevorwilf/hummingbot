@@ -170,9 +170,13 @@ class TestBeforeTheRequest(PlacingTestCase):
         async def make_the_step_useless():
             self.connector._trading_rules[self.PAIR].min_base_amount_increment = Decimal(0)
 
+        async def allow_no_limit_orders():
+            self.connector._trading_rules[self.PAIR].supports_limit_orders = False
+
         for change, text in (
                 (refuse_the_key, "refuses the key"), (change_the_step, "no longer fit the steps"),
-                (take_the_rule_away, "There is no trading rule"), (make_the_step_useless, "could not be checked once more")):
+                (take_the_rule_away, "There is no trading rule"), (make_the_step_useless, "could not be checked once more"),
+                (allow_no_limit_orders, "does not allow limit orders")):
             with self.subTest(change.__name__):
                 await self.connector._update_trading_rules()
                 await self.connector._update_balances()
@@ -293,6 +297,17 @@ class TestBeforeTheRequest(PlacingTestCase):
             with self.subTest(order_type):
                 await self.assert_not_sent("is not in the list of supported order types", order_type=order_type)
 
+    async def test_no_order_is_sent_for_a_pair_whose_rule_does_not_allow_limit_orders(self):
+        self.connector._trading_rules[self.PAIR].supports_limit_orders = False
+        for trade_type in (TradeType.BUY, TradeType.SELL):
+            with self.subTest(trade_type):
+                await self.assert_not_sent("COIN-USD does not allow limit orders", trade_type)
+        self.assertEqual({}, self.saved_orders())
+        order = await self.place(amount="20", price="5", trading_pair=self.OTHER_PAIR)
+        self.assertEqual(OrderState.OPEN, order.current_state)
+        await self.connector._update_trading_rules()
+        self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
+
     async def test_an_order_against_the_trading_rules_is_not_sent(self):
         for text, amount, price in (
                 ("lower than minimum order size", "0.0009", "10000"),
@@ -337,8 +352,8 @@ class TestBeforeTheRequest(PlacingTestCase):
 
     async def test_an_order_that_could_not_be_brought_back_is_not_sent(self):
         """
-        The clock of the bot can let go of the connector before the task that places the order begins. The order has no time
-        then. It would be saved without one, and the next start would find it damaged, with nobody to look after it.
+        The clock of the bot can let go of the connector before the task that places the order begins. Then the creation time
+        of the order is no number. It would be saved as null, and not come back as it is.
         """
         for is_let_go in (True, False):
             with self.subTest(is_let_go=is_let_go):
@@ -360,6 +375,16 @@ class TestBeforeTheRequest(PlacingTestCase):
         await self.restart()
         self.assertEqual({}, self.connector._damaged_orders)
         self.assertEqual([order_id], list(self.connector.in_flight_orders))
+
+    async def test_an_order_with_something_that_json_does_not_have_is_not_sent(self):
+        order_id = self.start_order()
+        self.connector.set_order_provenance(order_id, controller_id=Decimal(1))
+        self.assertEqual(OrderState.FAILED, (await self.outcome_of(order_id)).current_state)
+        self.assertEqual([], self.sent_orders())
+        [failure] = self.failed.event_log
+        self.assertEqual((order_id, "OrderNotSentError"), (failure.order_id, failure.error_type))
+        self.assertIn("could not be brought back after a restart", failure.error_message)
+        self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
 
     async def test_a_connector_that_says_nothing_about_placing_sends_nothing(self):
         with self.assertRaises(OrderNotSentError):
@@ -679,7 +704,7 @@ class TestTheOrderTracker(PlacingTestCase):
         self.assertIn(order.client_order_id, self.tracker.lost_orders)
 
     async def test_an_order_that_is_lost_after_the_clock_has_stopped_is_saved_with_a_time(self):
-        """The connector has no time then. Saved without one, the order would count as damaged after the next start."""
+        """The connector has no time then. The order must not be saved without one."""
         order_id = (await self.place_with_unknown_outcome()).client_order_id
         self.connector._set_current_timestamp(math.nan)
         for _ in range(self.tracker.lost_order_count_limit + 1):
