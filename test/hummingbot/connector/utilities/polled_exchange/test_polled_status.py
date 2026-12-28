@@ -1,15 +1,19 @@
 """The status pass: which orders it asks for, how one of unknown outcome is found, and what an answer or a failure changes."""
 
 import asyncio
+import math
+from dataclasses import replace
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import (
     PlainPolledExchange,
     ReadingTestCase,
+    trade_id_of,
 )
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
+from unittest.mock import patch
 
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
-from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledRefusalError
+from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.model.order import Order
@@ -29,6 +33,31 @@ class StatusTestCase(ReadingTestCase):
 
     def id_on_exchange(self, order):
         return self.stand_in.orders[order.client_order_id].exchange_order_id
+
+    @property
+    def is_initialized(self):
+        return self.connector.status_dict["user_stream_initialized"]
+
+    def hold_the_balances(self):
+        """The exchange answers each request for the balances at once, but the answer arrives only after this event."""
+        request_balances, may_arrive = self.connector._request_balances, asyncio.Event()
+
+        async def request():
+            balances = await request_balances()
+            await may_arrive.wait()
+            return balances
+
+        self.patch(self.connector, "_request_balances", request)
+        return may_arrive
+
+    def start_a_pass(self):
+        """A whole one: it asks for the balances and for the orders at the same time."""
+        return asyncio.ensure_future(self.connector._status_polling_loop_fetch_updates())
+
+    async def until_it_may_ask_again(self):
+        """After HTTP 429."""
+        self.assertTrue(self.connector._has_to_wait)
+        await self.until(lambda: not self.connector._has_to_wait)
 
 
 class TestWhichOrdersAreRead(StatusTestCase):
@@ -113,6 +142,53 @@ class TestOrdersOfUnknownOutcome(StatusTestCase):
             self.assertEqual(
                 (self.id_on_exchange(order), Decimal(amount), state),
                 (order.exchange_order_id, order.executed_amount_base, order.current_state))
+
+    async def test_one_whose_placing_answer_never_came_is_found_and_its_fill_is_booked_once(self):
+        """The request arrives, its answer does not. The order fills while the connector still waits for that answer."""
+        self.patch(CONSTANTS, "PLACE_ORDER_TIMEOUT", 1.0)
+        self.stand_in.lose_next_answer(PLACE_PATH)
+        order_id = self.start_order()
+        await self.until(lambda: order_id in self.stand_in.orders)
+        self.stand_in.fill(order_id, "0.5", "99", fee="0.1")
+        self.assertTrue(await self.read())
+        self.assertEqual(0, self.reads_of())
+        order = await self.outcome_of(order_id)
+        self.assertEqual((UNKNOWN, {}), (order.exchange_order_id, order.order_fills))
+        for passes in (1, 2, 3):
+            self.assertTrue(await self.read())
+            self.assertEqual(passes, self.reads_of(order_id))
+            self.assertEqual(
+                (self.id_on_exchange(order), OrderState.PARTIALLY_FILLED), (order.exchange_order_id, order.current_state))
+            self.assertEqual([trade_id_of(order_id, Decimal("0.5"))], list(order.order_fills))
+            self.assertEqual(["BuyOrderCreatedEvent", "OrderFilledEvent"], self.event_names)
+        self.assertEqual([order_id], [body["client_order_id"] for body in self.sent_orders()])
+
+    async def test_the_exchange_order_id_of_another_order_is_not_taken(self):
+        """Both would book the same fills. The other order can be open, or have ended a moment ago."""
+        request = self.connector._request_order_snapshot
+        for has_ended in (False, True):
+            with self.subTest(has_ended=has_ended):
+                other = await self.place(amount="0.5")
+                self.stand_in.fill(other.client_order_id, "0.5" if has_ended else "0.25", "100", fee="0.1")
+                self.assertTrue(await self.read())
+                self.assertEqual(has_ended, other.client_order_id not in self.connector.in_flight_orders)
+                order = await self.place_with_unknown_outcome(amount="0.5")
+                self.stand_in.fill(order.client_order_id, "0.25", "100", fee="0.1")
+
+                async def mix_up(asked_for):
+                    snapshot = await request(asked_for)
+                    return replace(snapshot, exchange_order_id=other.exchange_order_id) if asked_for is order else snapshot
+
+                with patch.object(self.connector, "_request_order_snapshot", mix_up):
+                    with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                        self.assertFalse(await self.read())
+                [line] = [record.getMessage() for record in logs.records]
+                self.assertIn(order.client_order_id, line)
+                self.assertIn("the exchange order id of another order", line)
+                self.assertEqual((UNKNOWN, {}), (order.exchange_order_id, order.order_fills))
+                self.assertEqual((self.id_on_exchange(other), 1), (other.exchange_order_id, len(other.order_fills)))
+                self.assertTrue(await self.read())
+                self.assertEqual((self.id_on_exchange(order), 1), (order.exchange_order_id, len(order.order_fills)))
 
     async def test_one_that_the_exchange_does_not_show_is_kept_and_named_once_per_interval(self):
         never_arrived, hidden = await self.place_without_arriving(), await self.place()
@@ -258,6 +334,7 @@ class TestPassesThatFail(StatusTestCase):
         before = order.to_json()
         for status, code in ((400, "ANY"), (404, "SOMETHING_ELSE"), (429, "TOO_MANY"), (500, "INTERNAL"), (503, "BUSY")):
             with self.subTest(status=status):
+                self.connector._no_orders_until = -math.inf  # the wait after HTTP 429 has a test of its own
                 self.stand_in.refuse_next(ORDER_PATH, status, code)
                 with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
                     self.assertFalse(await self.read())
@@ -271,6 +348,25 @@ class TestPassesThatFail(StatusTestCase):
         self.assertEqual(before, order.to_json())
         self.assertTrue(await self.read())
         self.assertEqual([order.client_order_id], list(self.connector.in_flight_orders))
+
+    async def test_after_too_many_requests_it_waits_and_then_goes_on_with_the_orders_that_it_has_left_out(self):
+        orders = [await self.place(amount="0.1") for _ in range(3)]
+        first, second, third = [order.client_order_id for order in orders]
+        for order in orders:
+            self.stand_in.fill(order.client_order_id, "0.05", "100", fee="0.1")
+        self.patch(PlainPolledExchange, "ORDER_POLL_INTERVAL", 1.0)
+        self.stand_in.refuse_next(ORDER_PATH, 429, "TOO_MANY", retry_after="1")
+        for _ in range(3):  # a pass in the meantime is not complete, and asks for nothing
+            self.assertFalse(await self.read())
+        self.assertEqual((1, 1), (self.reads_of(), self.reads_of(first)))
+        self.assertEqual([OrderState.OPEN] * 3, [order.current_state for order in orders])
+        await self.until_it_may_ask_again()
+        self.assertTrue(await self.read())
+        asked = [(request.parameters["client_order_id"], moment) for request, moment
+                 in zip(self.stand_in.requests, self.stand_in.moments) if request.path == ORDER_PATH]
+        self.assertEqual([first, second, third, first], [order_id for order_id, _ in asked])
+        self.assertGreater(asked[1][1] - asked[0][1], 0.4)  # half of the interval, less what the clock is not exact
+        self.assertEqual([Decimal("0.05")] * 3, [order.executed_amount_base for order in orders])
 
     async def test_a_request_without_an_answer_does_not_hold_up_the_pass_for_ever(self):
         first, second = await self.place(), await self.place()
@@ -293,6 +389,24 @@ class TestPassesThatFail(StatusTestCase):
         self.assertTrue(self.connector.status_dict["account_balance"])
         self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
 
+    async def test_balances_that_were_asked_for_before_the_key_was_refused_do_not_take_the_refusal_back(self):
+        """The pass asks for both at the same time. The exchange refuses the key for the order, and then the balances arrive."""
+        await self.place()
+        may_arrive = self.hold_the_balances()
+        self.stand_in.refuse_next(ORDER_PATH, *PlainDialect.BAD_SIGNATURE)
+        passing = self.start_a_pass()
+        await self.until(lambda: self.connector._is_account_refused)
+        may_arrive.set()
+        await passing
+        self.assertTrue(self.connector._are_balances_good)
+        self.assertFalse(self.connector.status_dict["account_balance"])
+        refused = await self.place()
+        self.assertEqual((OrderState.FAILED, []), (refused.current_state, self.sent_orders(refused.client_order_id)))
+        self.assertIn("refuses the key", self.failed.event_log[-1].error_message)
+        await self.connector._update_balances()
+        self.assertTrue(self.connector.status_dict["account_balance"])
+        self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
+
     async def test_the_balance_is_settling_while_an_order_cannot_be_read_but_not_while_one_is_not_shown(self):
         order = await self.place()
         await self.connector._status_polling_loop_fetch_updates()
@@ -306,9 +420,31 @@ class TestPassesThatFail(StatusTestCase):
 
 
 class TestReadiness(StatusTestCase):
-    @property
-    def is_initialized(self):
-        return self.connector.status_dict["user_stream_initialized"]
+    async def test_a_second_pass_does_not_hide_that_the_first_one_has_failed(self):
+        """The first order cannot be read. While the pass still waits for the second one, somebody starts another pass."""
+        for _ in range(2):
+            await self.place()
+        await self.restart()
+        request, asked, may_arrive = self.connector._request_order_snapshot, [], asyncio.Event()
+
+        async def hold_the_second_one(order):
+            asked.append(order)
+            if len(asked) == 2:
+                await may_arrive.wait()
+            return await request(order)
+
+        self.patch(self.connector, "_request_order_snapshot", hold_the_second_one)
+        self.stand_in.refuse_next(ORDER_PATH, 500, "INTERNAL")
+        first = self.start_a_pass()
+        await self.until(lambda: len(asked) == 2)
+        second = self.start_a_pass()
+        await asyncio.sleep(0.05)
+        may_arrive.set()
+        await first
+        self.assertEqual((True, False), (self.connector.is_balance_settling, self.is_initialized))
+        await second
+        self.assertEqual((False, True), (self.connector.is_balance_settling, self.is_initialized))
+        self.assertEqual(4, len(asked))
 
     async def test_after_a_restart_it_takes_one_complete_pass_of_balances_and_orders(self):
         await self.place()
@@ -398,6 +534,8 @@ class PlainExchangeWithAList(PlainPolledExchange):
 
     async def _request_changed_snapshots(self, since):
         answer = await self._ask_for_account(CHANGED_PATH, params={"since": repr(since)})
+        if len(answer["orders"]) != answer["total"]:
+            raise PolledAnswerIncompleteError("The list lacks some of the orders that have changed.")
         return [self._snapshot_of(row) for row in answer["orders"]]
 
 
@@ -421,6 +559,59 @@ class TestTheListOfChangedOrders(StatusTestCase):
         for further in (first, second, third, first):
             self.assertEqual([missing, further], await self.orders_asked_for())
         self.assertEqual(5, len(self.times_asked_since()))
+
+    async def test_each_order_has_its_turn_although_a_new_one_comes_with_each_pass(self):
+        """The list has each new order in the pass after its placing, and from the next pass on it waits for its turn."""
+        orders, asked = [], []
+        for _ in range(5):
+            orders.append((await self.place(amount="0.1")).client_order_id)
+            await asyncio.sleep(0.05)  # so the list after the next one begins after this placing
+            asked += await self.orders_asked_for()
+        self.assertEqual([orders[0], orders[1], orders[0], orders[2]], asked)
+
+    async def test_a_list_that_lacks_orders_is_not_used_and_the_next_one_has_what_was_left_out(self):
+        in_turn, left_out = await self.place(), await self.place()
+        await asyncio.sleep(0.05)  # so the next lists begin after both placings
+        self.assertEqual([], await self.orders_asked_for())
+        self.stand_in.fill(left_out.client_order_id, "0.5", "100", fee="0.1")
+        self.stand_in.truncate_next_list(CHANGED_PATH)
+        with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+            self.assertFalse(await self.read())
+        self.assertIn("The list of the changed orders could not be read", "\n".join(logs.output))
+        self.assertEqual((1, 0), (self.reads_of(in_turn.client_order_id), self.reads_of(left_out.client_order_id)))
+        self.assertEqual({}, left_out.order_fills)
+        self.assertEqual([in_turn.client_order_id], await self.orders_asked_for())
+        self.assertEqual((Decimal("0.5"), 1), (left_out.executed_amount_base, len(left_out.order_fills)))
+        _, truncated, complete = self.times_asked_since()
+        self.assertEqual(truncated, complete)
+
+    async def test_after_too_many_requests_for_the_list_no_single_order_is_asked_for_either(self):
+        await self.place()
+        self.patch(PlainPolledExchange, "ORDER_POLL_INTERVAL", 1.0)
+        self.stand_in.refuse_next(CHANGED_PATH, 429, "TOO_MANY")
+        for _ in range(2):
+            self.assertFalse(await self.read())
+        self.assertEqual((1, 0), (len(self.times_asked_since()), self.reads_of()))
+        await self.until_it_may_ask_again()
+        self.assertEqual([], await self.orders_asked_for())
+        first, second = self.times_asked_since()
+        self.assertEqual(first, second)
+
+    async def test_a_failed_pass_whose_last_order_ends_does_not_make_the_connector_ready(self):
+        """The list cannot be read, the order is asked for instead and has ended. Only then do the balances arrive."""
+        order_id = (await self.place()).client_order_id
+        await self.restart()
+        self.stand_in.end_order(order_id, PlainDialect.CANCELED)
+        self.stand_in.refuse_next(CHANGED_PATH, 500, "INTERNAL")
+        may_arrive = self.hold_the_balances()
+        passing = self.start_a_pass()
+        await self.until(lambda: not self.connector._order_tracker.all_updatable_orders)
+        may_arrive.set()
+        await passing
+        self.assertTrue(self.connector._are_balances_good)
+        self.assertEqual((True, False), (self.connector.is_balance_settling, self.is_initialized))
+        await self.start_a_pass()
+        self.assertEqual((False, True), (self.connector.is_balance_settling, self.is_initialized))
 
     async def test_what_the_list_shows_is_applied_without_another_request(self):
         filled, unknown = await self.place(), await self.place_with_unknown_outcome()

@@ -404,8 +404,8 @@ class PlainDialect:
                 "next": end if end < len(orders) else None}
         if route == ("GET", self.CHANGED_ORDERS_PATH):
             since = float(parameters["since"])
-            return 200, {"orders": [
-                self._order_row(order) for order in stand_in.shown_orders() if order.updated_at >= since]}
+            orders = [order for order in stand_in.shown_orders() if order.updated_at >= since]
+            return 200, {"orders": [self._order_row(order) for order in orders], "total": len(orders)}
         return self.refusal(404, "NO_SUCH_PATH")
 
     def _place(self, stand_in: PolledStandIn, body: Dict[str, str]) -> Tuple[int, Any]:

@@ -328,19 +328,24 @@ class PolledExchangeBase(ExchangePyBase):
         self._balances_asked_at = -math.inf  # of time.monotonic()
         self._balance_lock = asyncio.Lock()  # one request for the balances at a time, see _update_balances
         self._are_balances_good = False  # whether the last one has worked
-        # True from a refusal of the key or the signature until a later request has worked. Any other error says nothing
-        # about the key.
+        # True from a refusal of the key or the signature until a request for the balances that was made after it has worked.
+        # Any other error says nothing about the key.
         self._is_account_refused = False
+        self._account_refusals = 0  # how many there were
         self._balance_task: Optional[asyncio.Task] = None  # see _ask_for_balances_if_a_hold_can_end
+        self._pass_lock = asyncio.Lock()  # one status pass at a time, so each one knows its own failures
         self._has_read_failed = False  # one of the status pass that runs, or of the last one
         self._is_settled = False  # whether the last status pass since the start was complete
         self._has_read_orders = False  # whether all tracked orders could be read once, together with the balances
         self._reconcile_lock = asyncio.Lock()  # one at a time asks for orders and applies the answers
-        # By client order id, only for orders that are tracked: the number of the last request for this one, and when it was
-        # last named as missing, by time.monotonic().
-        self._last_read: Dict[str, int] = {}
+        self._no_orders_until = -math.inf  # of time.monotonic(), see _ask_about_orders
+        # By client order id, only for orders that are tracked: when it is this one's turn to be asked for, the lowest number
+        # first; when it was last named as missing, by time.monotonic(); and the last total of its fees that the exchange has
+        # said, as token, fee and the filled amount that it is for.
+        self._turns: Dict[str, int] = {}
         self._missing_warned_at: Dict[str, float] = {}
-        self._order_reads = 0  # how many requests for one order there were
+        self._fee_totals: Dict[str, Tuple[str, Decimal, Decimal]] = {}
+        self._last_turn = 0
         self._changes_since = 0.0  # when the last list of changed orders was asked for that could be used as a whole
         super().__init__(balance_asset_limit, rate_limits_share_pct)
         self._set_order_book_tracker(PolledOrderBookTracker(self._orderbook_ds, self.trading_pairs, self.domain))
@@ -400,7 +405,9 @@ class PolledExchangeBase(ExchangePyBase):
         client order id, and never by that text.
 
         None only if the exchange says that it does not have the order, or if a complete answer does not show it. Everything
-        else that goes wrong raises, PolledAuthError if the exchange refuses the signature, the key or the token.
+        else that goes wrong raises, PolledAuthError if the exchange refuses the signature, the key or the token. Too many
+        requests are a PolledRefusalError with HTTP status 429, whatever the exchange calls them: see _ask_about_orders. The
+        same goes for the list below.
         """
         raise NotImplementedError
 
@@ -557,7 +564,7 @@ class PolledExchangeBase(ExchangePyBase):
     def _is_user_stream_initialized(self) -> bool:
         """
         There is no stream to wait for. Instead it takes one pass in which the balances and all tracked orders could be read.
-        Without a tracked order the balances alone are such a pass.
+        Without a tracked order the balances alone are such a pass. But if a pass has failed, only the next one can say so.
         """
         return (self._has_read_balances and self._has_read_orders) or not self.is_trading_required
 
@@ -1102,14 +1109,15 @@ class PolledExchangeBase(ExchangePyBase):
         return not self._is_settled
 
     async def _status_polling_loop_fetch_updates(self):
-        self._has_read_failed = False
-        is_complete = False
-        try:
-            await super()._status_polling_loop_fetch_updates()  # it only logs most errors
-            is_complete = self._are_balances_good and not self._has_read_failed
-        finally:
-            self._is_settled = is_complete
-            self._has_read_orders = self._has_read_orders or is_complete
+        async with self._pass_lock:
+            self._has_read_failed = False
+            is_complete = False
+            try:
+                await super()._status_polling_loop_fetch_updates()  # it only logs most errors
+                is_complete = self._are_balances_good and not self._has_read_failed
+            finally:
+                self._is_settled = is_complete
+                self._has_read_orders = self._has_read_orders or is_complete
 
     async def _update_all_balances(self):
         """
@@ -1139,7 +1147,21 @@ class PolledExchangeBase(ExchangePyBase):
         async with self._reconcile_lock:
             for order in await self._orders_to_ask_for():
                 if order.client_order_id in self._order_tracker.all_updatable_orders:  # it can have ended meanwhile
-                    await self._try_to_read(order, self._read_order(order))
+                    await self._read_in_turn(order)
+
+    async def _read_in_turn(self, order: InFlightOrder):
+        """
+        Asks for nothing while the exchange has had too many requests. The order keeps its turn then, so the pass after the
+        wait begins with those that this one has left out.
+        """
+        if self._has_to_wait:
+            self._has_read_failed = True
+        else:
+            await self._try_to_read(order, self._read_order(order))
+
+    @property
+    def _has_to_wait(self) -> bool:
+        return time.monotonic() < self._no_orders_until
 
     def _may_be_read(self, order: InFlightOrder) -> bool:
         """
@@ -1152,22 +1174,32 @@ class PolledExchangeBase(ExchangePyBase):
     async def _orders_to_ask_for(self) -> List[InFlightOrder]:
         """
         Each one, if the exchange cannot list the changed orders. Otherwise that list is applied here, and what is left are
-        those without an exchange order id, and one further order: the one that was asked for the longest time ago.
+        those without an exchange order id, and one further order: the one whose turn it is.
+
+        A new order gets its turn after all that are there, and so does each one that was asked for. So nobody waits longer
+        than for those that were before it, however many new ones come.
         """
         tracked = self._order_tracker.all_updatable_orders
-        for of_orders in (self._last_read, self._missing_warned_at):
+        for of_orders in (self._turns, self._missing_warned_at, self._fee_totals):
             for order_id in of_orders.keys() - tracked.keys():
                 del of_orders[order_id]
         orders = [order for order in tracked.values() if self._may_be_read(order)]
-        shown = await self._apply_changes(orders) if orders else None
+        for order in orders:
+            if order.client_order_id not in self._turns:
+                self._give_next_turn(order)
+        orders.sort(key=lambda order: self._turns[order.client_order_id])
+        shown = await self._apply_changes(orders) if orders and not self._has_to_wait else None
         if shown is None:
             return orders
         unknown, others = [], []
         for order in orders:
             if order.client_order_id not in shown:
                 (unknown if order.exchange_order_id in _NO_EXCHANGE_ORDER_ID else others).append(order)
-        others.sort(key=lambda order: self._last_read.get(order.client_order_id, 0))
         return unknown + others[:1]
+
+    def _give_next_turn(self, order: InFlightOrder):
+        self._last_turn += 1
+        self._turns[order.client_order_id] = self._last_turn
 
     async def _apply_changes(self, orders: List[InFlightOrder]) -> Optional[Set[str]]:
         """
@@ -1229,19 +1261,28 @@ class PolledExchangeBase(ExchangePyBase):
         log(f"{what} could not be read ({error if has_safe_text else type(error).__name__}). It is asked for again.")
 
     async def _ask_about_orders(self, request: Awaitable[Any]) -> Any:
-        """The time includes the wait for the rate limit. Without an end one request could hold up all passes for ever."""
+        """
+        The time includes the wait for the rate limit. Without an end one request could hold up all passes for ever.
+
+        After HTTP 429 the pass asks for nothing more, and neither does one that begins in the next half of a poll interval.
+        Nothing sleeps for that, so nobody who needs the lock has to wait too. If the exchange still refuses after that, it is
+        one request per pass. What it says in Retry-After is not used: the web layer of all connectors does not pass it on.
+        """
         try:
             return await asyncio.wait_for(request, timeout=self.ORDER_POLL_INTERVAL)
         except PolledAuthError:
-            self._is_account_refused = True  # until the balances can be read again
+            self._note_refused_account()
+            raise
+        except PolledRefusalError as error:
+            if error.status == 429:
+                self._no_orders_until = time.monotonic() + self.ORDER_POLL_INTERVAL / 2
             raise
 
     async def _read_order(self, order: InFlightOrder):
         """Asks for this order and applies the answer. Raises if one of the two fails. Only for who has the lock."""
         if not self._may_be_read(order):
             return
-        self._order_reads += 1
-        self._last_read[order.client_order_id] = self._order_reads
+        self._give_next_turn(order)
         snapshot = await self._ask_about_orders(self._request_order_snapshot(order))
         if snapshot is None:
             self._warn_of_missing_order(order)
@@ -1274,6 +1315,9 @@ class PolledExchangeBase(ExchangePyBase):
         """
         self._check_snapshot(order, snapshot)
         fill = self._new_fill(order, snapshot)
+        if self._says_fee(snapshot):
+            self._fee_totals[order.client_order_id] = (
+                snapshot.fee_token, snapshot.cumulative_fee, snapshot.cumulative_base)
         is_named_now = order.exchange_order_id in _NO_EXCHANGE_ORDER_ID
         if is_named_now:
             order.update_exchange_order_id(snapshot.exchange_order_id)
@@ -1282,10 +1326,13 @@ class PolledExchangeBase(ExchangePyBase):
             self._commit_tracking_states()  # nobody else hears of the id
             self._ask_for_balances_if_a_hold_can_end()
         if fill is not None:
+            # This is what it was, unless the order came back without the value of what had filled. See _new_fill.
+            order.executed_amount_quote = snapshot.cumulative_quote - fill.fill_quote_amount
             self._order_tracker.process_trade_update(fill)
 
         new_state, misc_updates = None, None
-        lacks_fills = snapshot.state is OrderState.FILLED and not order.completely_filled_event.is_set()
+        # Not by completely_filled_event: that compares only eight decimals, and the exchange can say more.
+        lacks_fills = snapshot.state is OrderState.FILLED and order.executed_amount_base < order.amount
         if snapshot.state in _FINAL_STATES and not lacks_fills:
             new_state = snapshot.state
             if new_state is OrderState.FAILED and order.executed_amount_base > 0:
@@ -1307,8 +1354,7 @@ class PolledExchangeBase(ExchangePyBase):
                 "The exchange calls the order filled, but says that less than its amount is. It stays open.")
         return updating
 
-    @staticmethod
-    def _check_snapshot(order: InFlightOrder, snapshot: PolledOrderSnapshot):
+    def _check_snapshot(self, order: InFlightOrder, snapshot: PolledOrderSnapshot):
         """Raises PolledAnswerIncompleteError if this is not about the order, or cannot be true of it."""
         problem = None
         is_known = order.exchange_order_id not in _NO_EXCHANGE_ORDER_ID
@@ -1320,6 +1366,9 @@ class PolledExchangeBase(ExchangePyBase):
             problem = "The answer does not say the exchange order id."
         elif is_known and not names_same_id:
             problem = "The answer has a second exchange order id for the order, which keeps the first one."
+        elif not is_known and (
+                snapshot.exchange_order_id in self._order_tracker.all_fillable_orders_by_exchange_order_id):
+            problem = "The answer has the exchange order id of another order, whose fills would be booked twice."
         elif snapshot.trading_pair != order.trading_pair:
             problem = "The answer has another pair than the order."
         elif snapshot.is_buy is not (order.trade_type is TradeType.BUY):
@@ -1341,19 +1390,22 @@ class PolledExchangeBase(ExchangePyBase):
         total, so the same answer gives the same id again, also after a restart. Raises if its price cannot be worked out.
 
         If the order came back with a filled amount but without its value, the value of this fill cannot be told from that of
-        the ones before. Then its price is the average of all. The booked value still becomes the one of the exchange, or
-        the price of the next fill would be wrong.
+        the ones before. Then its price is the average of all, and its value is only that of its own amount. What is left of
+        the value that the exchange says belongs to the fills before: _apply_snapshot gives it to the order, or the price of
+        the next fill would be wrong.
         """
         amount = snapshot.cumulative_base - order.executed_amount_base
         if amount == 0:
             return None
+        lacks_value = order.executed_amount_base > 0 and order.executed_amount_quote == 0
         value = price = None
         if _is_number(snapshot.cumulative_quote):
             value = snapshot.cumulative_quote - order.executed_amount_quote
-            lacks_value = order.executed_amount_base > 0 and order.executed_amount_quote == 0
             price = snapshot.average_price if lacks_value else value / amount
         if not _is_positive(value) or not _is_positive(price):
             raise PolledAnswerIncompleteError("The price of a new fill cannot be worked out from the answer.")
+        if lacks_value:
+            value = price * amount
         trade_id = self._trade_id(order.client_order_id, snapshot.cumulative_base)
         fee, is_estimated = self._fee_of_new_fill(order, snapshot, amount, price)
         if is_estimated:
@@ -1372,16 +1424,22 @@ class PolledExchangeBase(ExchangePyBase):
         amount = f"{cumulative_base:f}"
         return f"{client_order_id}-{amount.rstrip('0').rstrip('.') if '.' in amount else amount}"
 
+    @staticmethod
+    def _says_fee(snapshot: PolledOrderSnapshot) -> bool:
+        return _is_number(snapshot.cumulative_fee) and _is_text(snapshot.fee_token)
+
     def _fee_of_new_fill(self, order: InFlightOrder, snapshot: PolledOrderSnapshot, amount: Decimal,
                          price: Decimal) -> Tuple[TradeFeeBase, bool]:
         """
         The fee, and whether it is only an estimate: that of a taker, as in the hold. The exchange says the fee of all fills
-        together. How much of it belongs to the new one is known only if the exchange has said it for each fill before, in
-        the same token. A reported fee is an amount of a token, and an estimate is a percentage.
+        together. How much of it belongs to the new one is known if the exchange has said it for each fill before, in the
+        same token. Otherwise it is known if the exchange has said the fee of all the fills before in one sum. That sum is
+        not saved: after a restart such an order needs an answer with it first. A reported fee is an amount of a token, and
+        an estimate is a percentage.
         """
         estimate = self.get_fee(
             order.base_asset, order.quote_asset, order.order_type, order.trade_type, amount, price, is_maker=False)
-        if not _is_number(snapshot.cumulative_fee) or not _is_text(snapshot.fee_token):
+        if not self._says_fee(snapshot):
             return estimate, True
         booked_fee, amount_with_fee = Decimal(0), Decimal(0)
         for fill in order.order_fills.values():
@@ -1389,7 +1447,9 @@ class PolledExchangeBase(ExchangePyBase):
                 booked_fee += fill.fee.flat_fees[0].amount
                 amount_with_fee += fill.fill_base_amount
         if amount_with_fee != order.executed_amount_base:
-            return estimate, True
+            token, booked_fee, amount_with_fee = self._fee_totals.get(order.client_order_id, (None, None, None))
+            if token != snapshot.fee_token or amount_with_fee != order.executed_amount_base:
+                return estimate, True
         reported = TokenAmount(snapshot.fee_token, snapshot.cumulative_fee - booked_fee)
         return type(estimate)(flat_fees=[reported]), False
 
@@ -1397,7 +1457,7 @@ class PolledExchangeBase(ExchangePyBase):
         """The state of an order comes with its fills, so both are applied."""
         for order in orders:
             async with self._reconcile_lock:
-                await self._try_to_read(order, self._read_order(order))
+                await self._read_in_turn(order)
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         """All of them are booked already when this returns. Whoever books them once more changes nothing."""
@@ -1468,7 +1528,8 @@ class PolledExchangeBase(ExchangePyBase):
 
         One request at a time. Who comes while one is under way waits for it, and then asks only for what it has left open.
         So the answers arrive in the order of the requests, and the last one counts for everything: for the balances, for
-        the holds, and for whether the exchange refuses the key.
+        the holds, and for whether the exchange refuses the key. But the orders are asked for at the same time. If the key was
+        refused there while this request was under way, its answer can be older than that, and only the next one counts.
 
         Also raises if the last request has failed and the next one is not due yet. Otherwise it would look as if the
         balances were good again.
@@ -1482,25 +1543,32 @@ class PolledExchangeBase(ExchangePyBase):
                         "The last request for the balances has failed, and the next one is not due yet.")
                 return
             self._balances_asked_at = asked_at
+            refusals = self._account_refusals
             try:
                 balances = await self._read_balances()
             except Exception as error:
                 self._are_balances_good = False
                 if isinstance(error, PolledAuthError):
-                    self._is_account_refused = True
+                    self._note_refused_account()
                 raise
             for order_id in ending:
                 self._holds.pop(order_id, None)
             self._account_balances = {token: total for token, (total, _) in balances.items()}
             self._available_on_exchange = {token: available for token, (_, available) in balances.items()}
             self._has_read_balances = True
-            if not self._order_tracker.all_updatable_orders:
+            if not self._order_tracker.all_updatable_orders and not self._has_read_failed:
                 self._has_read_orders = True  # there is none to read
             self._are_balances_good = True
-            self._is_account_refused = False
+            if refusals == self._account_refusals:
+                self._is_account_refused = False
             if ending:
                 self._commit_tracking_states()  # without the holds that have ended
         self._ask_for_balances_if_a_hold_can_end()
+
+    def _note_refused_account(self):
+        """Until a request for the balances that is made from now on has worked. See _update_balances."""
+        self._is_account_refused = True
+        self._account_refusals += 1
 
     async def _read_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
         try:

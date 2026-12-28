@@ -31,7 +31,7 @@ class FillsTestCase(ReadingTestCase):
     def assert_fills(self, order, *expected, reported=None):
         """
         The order has these fills, each as amount and price, and no other one. So has the database. Their ids are those of
-        the rule. The amounts and the value add up to what the stand-in has.
+        the rule. The value of each fill is that of its own amount. The totals of the order are what the stand-in has.
 
         :param reported: how many of them, the last ones, this connector has reported. All of them, if a test does not say it.
         """
@@ -42,6 +42,8 @@ class FillsTestCase(ReadingTestCase):
             ids.append(trade_id_of(order.client_order_id, total))
         self.assertEqual(ids, list(order.order_fills))
         self.assertEqual(expected, [(fill.fill_base_amount, fill.fill_price) for fill in order.order_fills.values()])
+        self.assertEqual(
+            [amount * price for amount, price in expected], [fill.fill_quote_amount for fill in order.order_fills.values()])
         events = [event for event in self.events if isinstance(event, OrderFilledEvent)]
         first = 0 if reported is None else len(expected) - reported
         self.assertEqual(ids[first:], [event.exchange_trade_id for event in events])
@@ -188,6 +190,7 @@ class TestAnswersThatAreNotUsed(FillsTestCase):
 
 class TestAnOrderThatCameBackWithoutItsValue(FillsTestCase):
     async def test_its_next_fill_has_the_average_price_and_the_one_after_that_its_own(self):
+        """The value of the next fill is 18.4 USD, and not the 55.2 of all of them: an executor adds up the values."""
         order_id = (await self.place()).client_order_id
         self.stand_in.fill(order_id, "0.4", "90", fee="0.1")
         self.assertTrue(await self.read())
@@ -266,6 +269,39 @@ class TestFees(FillsTestCase):
         for fill in order.order_fills.values():
             self.assert_estimated(fill, order)
 
+    async def assert_fees(self, order, *steps):
+        """
+        Each step is whether 0.1 COIN more fill, the total of all fees that the next answer says, and the fee that the new
+        fill has then. None is a total that is not said, and a fee that is an estimate.
+        """
+        for has_filled, total, fee in steps:
+            with self.subTest(has_filled=has_filled, total=total):
+                fills = len(order.order_fills)
+                if has_filled:
+                    self.stand_in.fill(order.client_order_id, "0.1", "100")
+                self.stand_in.change_next_answer(ORDER_PATH, fee=total, fee_token="USD")
+                self.assertTrue(await self.read())
+                self.assertEqual(fills + has_filled, len(order.order_fills))
+                fill = list(order.order_fills.values())[-1]
+                if has_filled and fee is None:
+                    self.assert_estimated(fill, order)
+                elif has_filled:
+                    self.assertEqual(
+                        (Decimal(0), [TokenAmount("USD", Decimal(fee))], REPORTED),
+                        (fill.fee.percent, fill.fee.flat_fees, fill.source_channel))
+
+    async def test_once_the_total_of_all_fills_before_is_known_the_fee_of_the_next_one_is_too(self):
+        """Also if some of them are booked with an estimate, and if that total came without a new fill."""
+        await self.assert_fees(
+            await self.place(), (True, None, None), (True, "0.4", None), (True, "0.45", "0.05"), (True, None, None),
+            (True, "0.7", None), (True, None, None), (False, "0.9", None), (True, "1.0", "0.1"))
+
+    async def test_after_a_restart_that_total_has_to_be_said_once_more(self):
+        order_id = (await self.place()).client_order_id
+        await self.assert_fees(self.connector.in_flight_orders[order_id], (True, None, None), (True, "0.4", None))
+        await self.restart()
+        await self.assert_fees(self.connector.in_flight_orders[order_id], (True, "0.45", None), (True, "0.5", "0.05"))
+
     async def test_a_total_in_another_token_does_not_either(self):
         order = await self.place()
         self.stand_in.fill(order.client_order_id, "0.25", "100", fee="0.1")
@@ -315,6 +351,26 @@ class TestTheEndAfterTheFills(FillsTestCase):
         self.assertTrue(await self.read())
         self.assertEqual(OrderState.FILLED, order.current_state)
         self.assert_fills(order, ("0.5", "100"), ("0.5", "98"))
+        self.assertEqual([CREATED, FILL, FILL, COMPLETED], self.event_names)
+
+    async def test_that_goes_for_an_amount_that_is_too_small_for_the_tracker_too(self):
+        """The tracker compares eight decimals only. By them nothing is missing any more after the first fill."""
+        order = await self.place()
+        self.stand_in.fill(order.client_order_id, "0.999999999", "100", fee="0.1")
+        self.stand_in.change_next_answer(ORDER_PATH, state=PlainDialect.FILLED)
+        with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+            self.assertFalse(await self.read())
+        self.assertIn("less than its amount", "\n".join(logs.output))
+        await self.until(lambda: order.current_state is OrderState.PARTIALLY_FILLED)
+        self.assertTrue(order.completely_filled_event.is_set())
+        self.assertIn(order.client_order_id, self.connector.in_flight_orders)
+        self.assertEqual([CREATED, FILL], self.event_names)
+        self.stand_in.fill(order.client_order_id, "0.000000001", "98", fee="0.1")
+        self.assertTrue(await self.read())
+        self.assertEqual((OrderState.FILLED, Decimal(1)), (order.current_state, order.executed_amount_base))
+        self.assertEqual(
+            [(Decimal("0.999999999"), Decimal(100)), (Decimal("0.000000001"), Decimal(98))],
+            [(fill.fill_base_amount, fill.fill_price) for fill in order.order_fills.values()])
         self.assertEqual([CREATED, FILL, FILL, COMPLETED], self.event_names)
 
     async def test_a_fill_in_an_answer_that_was_under_way_when_the_order_ended_is_booked_all_the_same(self):
