@@ -143,13 +143,15 @@ class PolledStandIn:
     # it once more by itself: a connector sees that error only after two of these faults. It never repeats a POST.
 
     def refuse_next(self, path: str, status: int, code: str, retry_after: Optional[str] = None,
-                    is_carried_out: bool = False, is_cut: bool = False):
+                    is_carried_out: bool = False, is_cut: bool = False, has_body: bool = True, is_closed: bool = False):
         """
         The request gets an error. Its text has a key and an account, which no log line may contain. With is_cut only the
-        first half of it arrives.
+        first half of it arrives. Without a body only the status and the headers do. Then nothing comes any more, or with
+        is_closed the connection ends.
         """
         self._add_fault(
-            path, error=(status, code), retry_after=retry_after, is_carried_out=is_carried_out, is_cut=is_cut)
+            path, error=(status, code), retry_after=retry_after, is_carried_out=is_carried_out, is_cut=is_cut,
+            has_headers=not has_body, is_closed=is_closed)
 
     def redirect_next(self, path: str, status: int):
         """The request is not carried out. The answer wants it to be sent once more, to the same address."""
