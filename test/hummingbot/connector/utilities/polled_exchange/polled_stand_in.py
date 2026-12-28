@@ -321,9 +321,11 @@ class PlainDialect:
     ORDER_PATH = "/orders/get"
     OPEN_ORDERS_PATH = "/orders/open"
     PAST_ORDERS_PATH = "/orders/history"
+    CHANGED_ORDERS_PATH = "/orders/changed"
     PUBLIC_PATHS = (PAIRS_PATH, QUOTES_PATH)
 
     OPEN, PARTIALLY_FILLED, FILLED, CANCELED = "open", "partially_filled", "filled", "canceled"
+    EXPIRED, FAILED = "expired", "failed"  # only end_order makes one of these
     BAD_SIGNATURE = (401, "BAD_SIGNATURE")
     NOT_FOUND = (404, "ORDER_NOT_FOUND")
     DUPLICATE_ID = (409, "DUPLICATE_ID")
@@ -400,6 +402,10 @@ class PlainDialect:
             return 200, {
                 "orders": [self._order_row(order) for order in orders[start:end]], "total": len(orders),
                 "next": end if end < len(orders) else None}
+        if route == ("GET", self.CHANGED_ORDERS_PATH):
+            since = float(parameters["since"])
+            return 200, {"orders": [
+                self._order_row(order) for order in stand_in.shown_orders() if order.updated_at >= since]}
         return self.refusal(404, "NO_SUCH_PATH")
 
     def _place(self, stand_in: PolledStandIn, body: Dict[str, str]) -> Tuple[int, Any]:
@@ -425,6 +431,8 @@ class PlainDialect:
         return {
             "order_id": order.exchange_order_id, "client_order_id": order.client_order_id, "pair": order.pair,
             "side": order.side, "type": order.order_type, "price": f"{order.price:f}", "amount": f"{order.amount:f}",
-            "state": order.state, "filled_amount": f"{order.filled_base:f}",
+            "state": order.state, "filled_amount": f"{order.filled_base:f}", "filled_value": f"{order.filled_quote:f}",
             "average_price": f"{order.filled_quote / order.filled_base:f}" if order.filled_base else None,
-            "fee": None if order.fee is None else f"{order.fee:f}", "created_at": order.created_at}
+            "fee": None if order.fee is None else f"{order.fee:f}",
+            "fee_token": None if order.fee is None else order.pair.split("-")[1], "created_at": order.created_at,
+            "updated_at": order.updated_at}

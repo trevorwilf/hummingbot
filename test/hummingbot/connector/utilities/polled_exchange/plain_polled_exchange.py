@@ -33,7 +33,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAuthError,
     PolledRefusalError,
 )
-from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase
+from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase, PolledOrderSnapshot
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
     PolledBook,
     PolledOrderBookDataSource,
@@ -44,6 +44,7 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState,
 from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TradeFeeBase
+from hummingbot.core.event.event_forwarder import EventForwarder
 from hummingbot.core.event.event_logger import EventLogger
 from hummingbot.core.event.events import MarketEvent
 from hummingbot.core.web_assistant.auth import AuthBase
@@ -58,7 +59,17 @@ REST_URL = "https://plain-exchange.invalid"
 RATE_LIMITS = [
     RateLimit(limit_id=path, limit=1000, time_interval=1) for path in (
         PlainDialect.PAIRS_PATH, PlainDialect.QUOTES_PATH, PlainDialect.BALANCES_PATH, PlainDialect.PLACE_PATH,
-        PlainDialect.CANCEL_PATH, PlainDialect.ORDER_PATH, PlainDialect.OPEN_ORDERS_PATH, PlainDialect.PAST_ORDERS_PATH)]
+        PlainDialect.CANCEL_PATH, PlainDialect.ORDER_PATH, PlainDialect.OPEN_ORDERS_PATH, PlainDialect.PAST_ORDERS_PATH,
+        PlainDialect.CHANGED_ORDERS_PATH)]
+
+ORDER_STATE = {
+    PlainDialect.OPEN: OrderState.OPEN,
+    PlainDialect.PARTIALLY_FILLED: OrderState.PARTIALLY_FILLED,
+    PlainDialect.FILLED: OrderState.FILLED,
+    PlainDialect.CANCELED: OrderState.CANCELED,
+    PlainDialect.EXPIRED: OrderState.CANCELED,
+    PlainDialect.FAILED: OrderState.FAILED,
+}
 
 
 def rest_url(path_url: str, domain: Optional[str] = None) -> str:
@@ -223,14 +234,39 @@ class PlainPolledExchange(PolledExchangeBase):
                 exchange_time=row["time"],
             ) for row in answer["quotes"]}
 
-    async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
+    async def _ask_for_account(self, path_url: str, params: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         try:
-            answer = await self._api_get(path_url=PlainDialect.BALANCES_PATH, is_auth_required=True)
+            return await self._api_get(path_url=path_url, params=params, is_auth_required=True)
         except PolledRefusalError as error:
             if error.status == PlainDialect.BAD_SIGNATURE[0]:
                 raise PolledAuthError("The exchange refused the key or the signature.") from None
             raise
+
+    async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
+        answer = await self._ask_for_account(PlainDialect.BALANCES_PATH)
         return {row["token"]: (Decimal(row["total"]), Decimal(row["available"])) for row in answer["balances"]}
+
+    async def _request_order_snapshot(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
+        try:
+            row = await self._ask_for_account(
+                PlainDialect.ORDER_PATH, params={"client_order_id": order.client_order_id})
+        except PolledRefusalError as error:
+            if (error.status, error.code) == PlainDialect.NOT_FOUND:
+                return None
+            raise
+        return self._snapshot_of(row)
+
+    @staticmethod
+    def _snapshot_of(row: Dict[str, Any]) -> PolledOrderSnapshot:
+        def number(name):
+            return None if row[name] is None else Decimal(row[name])
+
+        return PolledOrderSnapshot(
+            client_order_id=row["client_order_id"], exchange_order_id=row["order_id"], trading_pair=row["pair"],
+            is_buy={"buy": True, "sell": False}.get(row["side"]), state=ORDER_STATE.get(row["state"]),
+            cumulative_base=number("filled_amount"), cumulative_quote=number("filled_value"),
+            average_price=number("average_price"), cumulative_fee=number("fee"), fee_token=row["fee_token"],
+            update_time=row["updated_at"])
 
     async def _send_order(self, order: InFlightOrder) -> str:
         answer = await self._api_post(path_url=PlainDialect.PLACE_PATH, is_auth_required=True, data={
@@ -257,10 +293,26 @@ class PlainPolledExchange(PolledExchangeBase):
             return PolledRefusalError(safe_error.status, code, safe_error.message)
         return safe_error
 
-    # The base class of this phase places orders. No test of it looks one up or cancels one.
+    # The base class of this phase does not say yet how an order is cancelled.
 
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
         raise NotImplementedError
+
+
+class PlainExchangeThatReadsNoOrders(PlainPolledExchange):
+    """
+    For the tests of placing, of holds and of damaged orders. They are older than the status pass, and say themselves what
+    becomes known of an order. So this one asks the exchange for none:
+
+    One of unknown outcome is never shown, and stays so. For any other one the pass depends on the two methods below, which
+    fail unless a test patches them. That way a test decides whether a pass can read its order.
+    """
+
+    async def _request_order_snapshot(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
+        if order.exchange_order_id not in (None, CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID):
+            await self._all_trade_updates_for_order(order)
+            await self._request_order_status(order)
+        return None
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         raise NotImplementedError
@@ -274,6 +326,7 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
 
     PAIR = "COIN-USD"
     OTHER_PAIR = "OTHER-USD"
+    CONNECTOR = PlainPolledExchange
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -302,7 +355,7 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
 
     def new_connector(self, trading_pairs: List[str], **kwargs) -> PlainPolledExchange:
         dialect = self.stand_in.dialect
-        return PlainPolledExchange(dialect.key, dialect.secret, trading_pairs, **kwargs)
+        return self.CONNECTOR(dialect.key, dialect.secret, trading_pairs, **kwargs)
 
     def patch(self, target, attribute: str, *args, **kwargs):
         patcher = patch.object(target, attribute, *args, **kwargs)
@@ -344,6 +397,7 @@ class PlacingTestCase(PlainExchangeTestCase):
     loops of the connector do not run: a test says itself when it asks for something.
     """
 
+    CONNECTOR = PlainExchangeThatReadsNoOrders
     CONFIG_FILE = "polled.yml"
 
     async def asyncSetUp(self):
@@ -459,3 +513,52 @@ class PlacingTestCase(PlainExchangeTestCase):
 
         self.patch(self.connector, "_send_order", send)
         return may_arrive
+
+
+class ReadingTestCase(PlacingTestCase):
+    """
+    The connector looks its orders up at the stand-in. A test fills or ends an order there, and then runs a pass with read().
+    self.events has every event about an order, in the order in which they came.
+    """
+
+    CONNECTOR = PlainPolledExchange
+    ORDER_PATH = PlainDialect.ORDER_PATH
+
+    async def prepare(self):
+        self.events: List[Any] = []
+        self.forwarder = EventForwarder(self.events.append)  # the connector alone would not keep it
+        for tag in (MarketEvent.BuyOrderCreated, MarketEvent.SellOrderCreated, MarketEvent.OrderFilled,
+                    MarketEvent.BuyOrderCompleted, MarketEvent.SellOrderCompleted, MarketEvent.OrderCancelled,
+                    MarketEvent.OrderFailure):
+            self.connector.add_listener(tag, self.forwarder)
+        await super().prepare()
+
+    @property
+    def event_names(self) -> List[str]:
+        return [type(event).__name__ for event in self.events]
+
+    async def restart_with(self, saved_orders: Dict[str, Any]):
+        """As after a crash, if this had been saved last."""
+        self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
+        self.start_recorder(self.connector)
+        self.connector.restore_tracking_states(saved_orders)
+        await self.prepare()
+
+    async def read(self) -> bool:
+        """One pass over the orders. False if one of them could not be read."""
+        self.connector._has_read_failed = False
+        await self.connector._update_order_status()
+        return not self.connector._has_read_failed
+
+    async def place_with_unknown_outcome(self, *args, **kwargs) -> InFlightOrder:
+        """The exchange has the order, but the connector does not know that."""
+        self.stand_in.refuse_next(PlainDialect.PLACE_PATH, 503, "BUSY", is_carried_out=True)
+        order = await self.place(*args, **kwargs)
+        self.assertEqual(CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID, order.exchange_order_id)
+        return order
+
+    def reads_of(self, order_id: Optional[str] = None) -> int:
+        """How often the exchange was asked for this one order, or for any single one."""
+        return sum(
+            order_id in (None, request.parameters["client_order_id"])
+            for request in self.stand_in.requests_for(self.ORDER_PATH))
