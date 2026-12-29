@@ -55,17 +55,15 @@ class WebullAPIOrderBookDataSource(PolledOrderBookDataSource):
         quote = super().quote_to_show(trading_pair)
         return None if quote is None or has_old_quote_time(quote.book) else quote
 
-    async def _ask_for_quotes(self, trading_pairs: List[str]):
-        """
-        Also for the pairs that have to be read again after a refusal of the credentials. The connector is not ready before, and
-        maybe nobody else asks once more for one that is not polled.
-        """
-        again = self._connector._pairs_to_read_again.difference(trading_pairs)
-        await super()._ask_for_quotes([*trading_pairs, *sorted(again)])
-
     async def _order_book_snapshot(self, trading_pair: str) -> OrderBookMessage:
-        """The base class asks if there is no quote or if its own age is too high. Here an old quote_time is a reason too."""
+        """
+        The base class asks if there is no quote or if its own age is too high. Here an old quote_time is a reason too. Whoever
+        has asked because of that does not go on to the base class: by then the quote can be too old by its own age as well,
+        and a second request would leave, even after a stop of the network.
+        """
         quote = self._connector._last_good_quote(trading_pair)
-        if quote is not None and not quote.is_old and has_old_quote_time(quote.book):
-            await self._ask_for_quotes([trading_pair])
-        return await super()._order_book_snapshot(trading_pair)
+        if quote is None or quote.is_old or not has_old_quote_time(quote.book):
+            return await super()._order_book_snapshot(trading_pair)
+        await self._ask_for_quotes([trading_pair])
+        self._put_snapshot(trading_pair)
+        return self._snapshot_message(trading_pair)

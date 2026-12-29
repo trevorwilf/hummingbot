@@ -6,18 +6,19 @@ import json
 import logging
 import re
 import unittest
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from test.hummingbot.connector.exchange.webull.test_webull_dialect import WebullStandInTestCase
 from test.hummingbot.connector.exchange.webull.webull_dialect import WebullDialect
-from typing import Union
+from typing import Any, Union
 from urllib.parse import urlencode
 
 import aiohttp
 
 from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS, webull_web_utils as web_utils
 from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
-from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledRefusalError
+from hummingbot.connector.exchange.webull.webull_exchange import WebullExchange
+from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
+from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 
 ORDER, CANCEL = WebullDialect.ORDER_PATH, WebullDialect.CANCEL_PATH
@@ -113,60 +114,68 @@ class TestTheBudgets(WebullStandInTestCase):
             return await assistant.execute_request(
                 url=web_utils.private_rest_url(path), throttler_limit_id=path, method=method, is_auth_required=True, **sent)
 
-        self.stand_in.lose_next_answer(ORDER, is_closed=True)
+        for _ in range(2):  # aiohttp itself asks a second time, without the budget
+            self.stand_in.lose_next_answer(ORDER, is_closed=True)
         with self.assertRaises(aiohttp.ClientError):
             await ask(ORDER, RESTMethod.GET, params=self.ids)  # it counts, although no answer came
         waiting = asyncio.create_task(ask(ORDER, RESTMethod.GET, params=self.ids))
         await ask(CANCEL, RESTMethod.POST, data=self.ids)
         self.assertFalse(waiting.done())
         self.assertEqual("A", (await waiting)["client_order_id"])
-        self.assertEqual([ORDER, CANCEL, ORDER], [request.path for request in self.stand_in.requests])
-        self.assertGreater(self.stand_in.moments[2] - self.stand_in.moments[0], 0.5)
+        self.assertEqual([ORDER, ORDER, CANCEL, ORDER], [request.path for request in self.stand_in.requests])
+        self.assertGreater(self.stand_in.moments[3] - self.stand_in.moments[0], 0.5)
 
 
 class TestEachRequestIsSentOnce(WebullStandInTestCase):
-    """aiohttp sends some requests again by itself. Each test shows at its end that it does so without the connector."""
+    """The requests of the connector itself: the base class puts its own connections, which follow no redirect, in there."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.patch(CONSTANTS, "RATE_LIMITS", [
+            RateLimit(limit_id=path, limit=1000, time_interval=1) for path in WebullDialect.PATHS])
+        self.connector = WebullExchange(self.dialect.app_key, self.dialect.app_secret)
+
+    async def request(self, path: str, **sent) -> Any:
+        method = RESTMethod.POST if "data" in sent else RESTMethod.GET
+        return await self.connector._api_request(path, method=method, is_auth_required=True, **sent)
 
     async def test_a_redirect_is_an_error_and_is_not_followed(self):
-        address, end_headers = self.stand_in.base_url + CANCEL, BaseHTTPRequestHandler.end_headers
-
-        def end_headers_with_an_address(handler: BaseHTTPRequestHandler):
-            handler.send_header("Location", address)
-            end_headers(handler)
-
-        self.patch(BaseHTTPRequestHandler, "end_headers", end_headers_with_an_address)
         for status in (301, 302, 303, 307, 308):
             for path, sent in (
                 (CANCEL, {"data": self.ids}), (WebullDialect.PLACE_PATH, {"data": self.ids}), (ORDER, {"params": self.ids}),
             ):
                 with self.subTest(status=status, path=path):
                     self.stand_in.requests.clear()
-                    self.stand_in.refuse_next(path, status, "MOVED")
-                    error = await self.refused(path, **sent)
-                    self.assertEqual((status, "MOVED"), (error.status, error.code))
+                    self.stand_in.redirect_next(path, status)
+                    with self.assertRaisesRegex(PolledAnswerIncompleteError, f"another address .HTTP {status}"):
+                        await self.request(path, **sent)
                     self.assertEqual([path], [request.path for request in self.stand_in.requests])
         self.assertEqual("SUBMITTED", self.stand_in.orders["A"].state)
 
+        # Without the connector aiohttp goes on by itself.
         self.stand_in.requests.clear()
-        self.stand_in.refuse_next(CANCEL, 307, "MOVED")
+        self.stand_in.redirect_next(CANCEL, 307)
         self.assertEqual(200, (await self.send(await self.signed(CANCEL, data=self.ids)))[0])
         self.assertEqual(["POST", "POST"], [request.method for request in self.stand_in.requests])
         self.assertEqual("CANCELLED", self.stand_in.orders["A"].state)
 
-    async def test_a_request_whose_connection_breaks_is_not_repeated(self):
-        for path, sent in ((ORDER, {"params": self.ids}), (CANCEL, {"data": self.ids})):
+    async def test_a_request_whose_connection_breaks_is_an_error_and_only_a_read_is_repeated(self):
+        """aiohttp repeats a read once by itself, and the base class lets it. It never repeats what can change something."""
+        for path, sent, requests in ((ORDER, {"params": self.ids}, 2), (CANCEL, {"data": self.ids}, 1)):
             for make_fault in (self.stand_in.drop_next_request, self.stand_in.lose_next_answer):
                 with self.subTest(path=path, fault=make_fault.__name__):
                     self.stand_in.requests.clear()
-                    make_fault(path, is_closed=True)
-                    with self.assertRaises(aiohttp.ClientError):
-                        await self.ask(path, **sent)
-                    self.assertEqual([path], [request.path for request in self.stand_in.requests])
-        self.assertEqual("A", (await self.ask(ORDER, params=self.ids))["client_order_id"])  # the next request goes on
+                    for _ in range(requests):
+                        make_fault(path, is_closed=True)
+                    with self.assertRaises(ConnectionError):
+                        await self.request(path, **sent)
+                    self.assertEqual([path] * requests, [request.path for request in self.stand_in.requests])
+        self.assertEqual("A", (await self.request(ORDER, params=self.ids))["client_order_id"])  # the next request goes on
 
+        # The repeated read is the same request, with the same nonce. Nobody knows yet what Webull says to that.
         self.stand_in.requests.clear()
         self.stand_in.lose_next_answer(ORDER, is_closed=True)
-        self.assertEqual(200, (await self.send(await self.signed(ORDER, params=self.ids)))[0])
+        self.assertEqual("A", (await self.request(ORDER, params=self.ids))["client_order_id"])
         nonces = [request.headers["x-signature-nonce"] for request in self.stand_in.requests]
         self.assertEqual((2, 1), (len(nonces), len(set(nonces))))
 

@@ -56,6 +56,8 @@ class TestAskingForPrices(WebullConnectorTestCase):
     async def test_each_poll_is_one_request_for_all_pairs(self):
         """Each poll puts one snapshot for each pair. So six of them are three polls, whatever was requested."""
         self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", 0.5)  # after the third poll there is time to look
+        # A check right between an answer and its poll would put the same quotes once more.
+        self.patch(WebullAPIOrderBookDataSource, "AGE_CHECK_INTERVAL", 60)
         source, output = self.connector.order_book_tracker.data_source, asyncio.Queue()
         listener = asyncio.ensure_future(source.listen_for_order_book_snapshots(asyncio.get_running_loop(), output))
         try:
@@ -237,6 +239,58 @@ class TestAskingForPrices(WebullConnectorTestCase):
                     await lookup
                 await asyncio.sleep(interval * 1.2)
                 self.assertEqual(asked + 1, self.number_of_requests(SNAPSHOTS))
+
+    async def test_who_has_a_price_does_not_wait_for_the_request_of_another_one(self):
+        """
+        The first request is for the first and the last one of these three. The 20 pairs of the one in between do not fit in,
+        and nothing answers the request for them.
+        """
+        self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 60.0)  # so nothing here ends by it
+        pairs = self.list_coins(22)
+        await self.connector._update_trading_rules()
+        self.stand_in.change_next_answer(SNAPSHOTS)  # the first one of the two is as it has to be
+        self.stand_in.lose_next_answer(SNAPSHOTS)
+        first, many, last = (
+            asyncio.ensure_future(self.connector._update_quotes(asked_for))
+            for asked_for in (pairs[:1], pairs[1:21], pairs[21:]))
+        await asyncio.wait_for(asyncio.gather(first, last), timeout=10)
+        self.assertEqual([pairs[0], pairs[21]], list(self.connector._last_quotes))
+        await self.until(lambda: self.number_of_requests(SNAPSHOTS) == 2)
+        self.assertFalse(many.done())
+        self.assertEqual(
+            [["C1USD", "C22USD"], [f"C{number}USD" for number in range(2, 22)]], self.symbols_asked_for())
+        await self.connector.stop_network()
+        with self.assertRaises(ConnectionError):
+            await asyncio.wait_for(many, timeout=20)
+
+    async def test_a_new_book_never_leads_to_a_second_request(self):
+        """
+        It asks because of the quote_time. While it waits the quote gets too old by its own age as well. Then the network
+        stops, or the request takes too long. The base class would ask once more for a quote like that.
+        """
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", 60)  # no poll in between
+        for has_started, has_stopped in ((True, True), (False, True), (True, False)):
+            with self.subTest(has_started=has_started, has_stopped=has_stopped):
+                self.stand_in.set_quote(self.PAIR, 70, 71, age_seconds=50)
+                await self.make_connector([self.PAIR], has_started)
+                await self.connector._update_quotes([self.PAIR])
+                quote, asked = self.connector._last_good_quote(self.PAIR), self.number_of_requests(SNAPSHOTS)
+                self.stand_in.lose_next_answer(SNAPSHOTS)
+                with patch.object(CONSTANTS, "WEBULL_QUOTE_MAX_AGE", 40.0), \
+                        patch.object(polled_constants, "PRICE_MAX_AGE", 1.0), \
+                        patch.object(polled_constants, "QUOTE_REQUEST_TIMEOUT", 60.0 if has_stopped else 1.5):
+                    source = self.connector.order_book_tracker.data_source
+                    making = asyncio.ensure_future(source.get_new_order_book(self.PAIR))
+                    await self.until(lambda: self.number_of_requests(SNAPSHOTS) == asked + 1)
+                    self.assertFalse(quote.is_old)
+                    await self.until(lambda: quote.is_old)
+                    if has_stopped:
+                        await self.connector.stop_network()
+                    book = await asyncio.wait_for(making, timeout=20)
+                    await asyncio.sleep(0.2)  # long enough for another request
+                    self.assertEqual(([], []), (list(book.bid_entries()), list(book.ask_entries())))
+                self.assertEqual(asked + 1, self.number_of_requests(SNAPSHOTS))
+                await self.connector.stop_network()
 
     async def test_a_second_start_of_the_network_ends_a_request_from_before(self):
         """It begins with a stop, and here there is something to stop."""

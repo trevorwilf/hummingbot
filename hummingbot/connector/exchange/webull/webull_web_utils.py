@@ -6,9 +6,7 @@ from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
 from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledRefusalError
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
-from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
-from hummingbot.core.web_assistant.connections.data_types import RESTRequest, RESTResponse
-from hummingbot.core.web_assistant.connections.rest_connection import RESTConnection
+from hummingbot.core.web_assistant.connections.data_types import RESTResponse
 from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessorBase
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
@@ -68,53 +66,10 @@ class ErrorAnswers(RESTPostProcessorBase):
         raise await read_refusal(response, self._auth)
 
 
-def _send_once():
-    """
-    For one request. aiohttp calls this each time it sends the request. It would repeat a GET whose connection breaks, with the
-    same nonce and without asking the budgets. The second time it gets the error of the first one instead.
-    """
-    failure: Optional[Exception] = None
-
-    async def send(request, handler):
-        nonlocal failure
-        if failure is not None:
-            raise failure
-        try:
-            return await handler(request)
-        except Exception as error:
-            failure = error
-            raise
-
-    return send
-
-
-class SentOnceConnection(RESTConnection):
-    """
-    What is signed once is sent once. A redirect is an answer like any other, and an error: aiohttp would follow it with the same
-    headers and body, and so place an order again.
-    """
-
-    async def call(self, request: RESTRequest) -> RESTResponse:
-        return await self._build_resp(await self._client_session.request(
-            method=request.method.value, url=request.url, params=request.params, data=request.data, headers=request.headers,
-            allow_redirects=False, middlewares=(_send_once(),)))
-
-
-class SentOnceConnections:
-    """Takes the place of the ConnectionsFactory, over the same session. Other exchanges keep their connections as they are."""
-
-    async def get_rest_connection(self) -> RESTConnection:
-        return SentOnceConnection(await ConnectionsFactory()._get_shared_client())
-
-    async def close(self):
-        await ConnectionsFactory().close()
-
-
 def create_throttler() -> AsyncThrottler:
     return AsyncThrottler(CONSTANTS.RATE_LIMITS)
 
 
 def build_api_factory(throttler: Optional[AsyncThrottler] = None, auth: Optional[WebullAuth] = None) -> WebAssistantsFactory:
     return WebAssistantsFactory(
-        throttler=throttler or create_throttler(), auth=auth, rest_post_processors=[ErrorAnswers(auth)],
-        connections_factory=SentOnceConnections())
+        throttler=throttler or create_throttler(), auth=auth, rest_post_processors=[ErrorAnswers(auth)])

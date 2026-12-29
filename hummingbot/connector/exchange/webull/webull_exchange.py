@@ -1,7 +1,8 @@
 import asyncio
 import time
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
-from typing import Any, Dict, List, Optional, Set, Tuple
+from functools import partial
+from typing import Any, Dict, List, Optional, Tuple
 
 from bidict import bidict
 
@@ -16,7 +17,6 @@ from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utilities.polled_exchange import polled_constants
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
-    OrderNotSentError,
     PolledAnswerIncompleteError,
     PolledAuthError,
     PolledRefusalError,
@@ -26,10 +26,9 @@ from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_sourc
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderUpdate, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TradeFeeBase
-from hummingbot.core.event.events import MarketEvent, MarketOrderFailureEvent
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
@@ -62,11 +61,11 @@ def _number(row: Dict[str, Any], name: str) -> Decimal:
 
 
 def _base_token(row: Dict[str, Any]) -> str:
-    """The symbol without its ending, which is the field currency. Empty if the symbol does not end like this."""
-    symbol, currency = row.get("symbol"), row.get("currency")
-    if not isinstance(symbol, str) or not isinstance(currency, str) or not currency or not symbol.endswith(currency):
+    """The symbol without its ending USD. Empty if it does not end like this, or if the field currency is another one."""
+    symbol, ending = row.get("symbol"), CONSTANTS.WEBULL_CURRENCY
+    if row.get("currency") != ending or not isinstance(symbol, str) or not symbol.endswith(ending):
         return ""
-    return symbol[:-len(currency)]
+    return symbol[:-len(ending)]
 
 
 class WebullTradingRule(TradingRule):
@@ -82,11 +81,11 @@ class _PriceLookup:
 
     def __init__(self, pairs: List[str]):
         self.pairs = pairs
-        self.is_over = False
-        self.error: Optional[Exception] = None
+        self.over = asyncio.get_running_loop().create_future()  # its result is the error, None if there was none
 
-    def end(self, error: Optional[Exception]):
-        self.is_over, self.error = True, error
+    def end(self, error: Optional[BaseException]):
+        if not self.over.done():
+            self.over.set_result(error)
 
 
 class WebullExchange(PolledExchangeBase):
@@ -126,14 +125,11 @@ class WebullExchange(PolledExchangeBase):
         self._account_id: Optional[str] = None  # in memory only, and in no text
         self._is_account_confirmed = False  # since the last start, or right before it
         self._account_checked_at: Optional[float] = None  # when the network check confirmed it, by time.monotonic()
-        self._refused_paths: Set[str] = set()  # the ones that refused the credentials and could not be read since
-        self._pairs_to_read_again: Set[str] = set()  # the ones that no answer has named since the prices were refused
-        # The coin and the amount of each sell that the balances do not show: see _hold_open_sells.
-        self._held_sells: Dict[str, Tuple[str, Decimal]] = {}
+        self._has_balances_of_this_start = False
+        self._filled_in_balances: Dict[str, Decimal] = {}  # what the last balances know of each open sell: see _read_balances
         self._is_starting = False
         self._price_lookups: List[_PriceLookup] = []  # of all who wait for prices now, and of nobody else
-        self._turn_to_ask_for_prices = asyncio.Lock()
-        self._asking_for_prices: Optional[asyncio.Task] = None  # the request whose turn it is, or was last
+        self._asking_for_prices: Optional[asyncio.Task] = None  # the request that is under way, or was last
         self._logged_problem = ""  # of the network check
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -184,9 +180,13 @@ class WebullExchange(PolledExchangeBase):
     @property
     def status_dict(self) -> Dict[str, bool]:
         status = super().status_dict
-        status["account_balance"] = (
-            status["account_balance"] and self._is_account_confirmed and not self._refused_paths)
+        status["account_balance"] = status["account_balance"] and self._is_account_confirmed
         return status
+
+    def _is_user_stream_initialized(self) -> bool:
+        """The balances from before the last start do not count here: they can be wrong by now."""
+        has_balances = self._has_balances_of_this_start or not self.is_trading_required
+        return has_balances and super()._is_user_stream_initialized()
 
     def supported_order_types(self) -> List[OrderType]:
         return [OrderType.LIMIT]
@@ -228,22 +228,22 @@ class WebullExchange(PolledExchangeBase):
                 self._asking_for_prices.cancel()  # maybe it has not been sent yet, because it waits for the budget
         await super().stop_network()
         self._is_account_confirmed, self._account_checked_at = False, None
-        self._has_read_balances = False
+        self._has_balances_of_this_start = False
 
     # === Requests ===
 
     async def _api_request(self, path_url: str, *args, **kwargs) -> Any:
         """
-        Each HTTP 401 is about the credentials: the documentation gives it for nothing else. The connector is not ready
-        until the same path could be read again, with all its pages or symbols. So whoever reads them ends the refusal and
-        not this method. For a path that nobody asks regularly see _request_balances.
+        Each HTTP 401 is about the credentials, whatever was asked for: the documentation gives it for nothing else. The base
+        class ends the refusal with the next good balances. Without trading nobody asks for them, so it would never end.
         """
         try:
             return await super()._api_request(path_url, *args, **kwargs)
         except PolledRefusalError as error:
             if error.status != 401:
                 raise
-            self._refused_paths.add(path_url)
+            if self.is_trading_required:
+                self._note_refused_account()
             raise PolledAuthError(CONSTANTS.WEBULL_REFUSED_CREDENTIALS_MESSAGE) from None
 
     async def _signed_get(self, path_url: str, **params: str) -> Any:
@@ -259,7 +259,7 @@ class WebullExchange(PolledExchangeBase):
         While the network runs, the list does not matter: a stop would only end the polls for the account in use.
         """
         try:
-            accounts = await self._list_accounts()
+            accounts = await self._signed_get(self.check_network_request_path)
             if self.network_status is not NetworkStatus.CONNECTED:  # if this check is good, a start comes next
                 self._confirm_account(accounts)
                 self._account_checked_at = time.monotonic()
@@ -273,13 +273,8 @@ class WebullExchange(PolledExchangeBase):
     async def _get_account_id(self) -> str:
         """The network check has confirmed it already, unless nobody has made one right before the start."""
         if not self._is_account_confirmed:
-            self._confirm_account(await self._list_accounts())
+            self._confirm_account(await self._signed_get(self.check_network_request_path))
         return self._account_id
-
-    async def _list_accounts(self) -> Any:
-        accounts = await self._signed_get(self.check_network_request_path)
-        self._refused_paths.discard(self.check_network_request_path)
-        return accounts
 
     def _confirm_account(self, accounts: Any):
         """
@@ -327,7 +322,6 @@ class WebullExchange(PolledExchangeBase):
             answer = await self._signed_get(self.trading_rules_request_path, **params)
             rows += _rows_in(answer, "data")
             if "pagination_key" not in answer:
-                self._refused_paths.discard(self.trading_rules_request_path)
                 return self._rules_by_symbol(rows)
             key = answer["pagination_key"]
             if not isinstance(key, str) or not key or key in keys:
@@ -369,8 +363,9 @@ class WebullExchange(PolledExchangeBase):
         min_quantity, min_value = _number(row, "min_trade_qty"), _number(row, "min_trade_amt")
         if min(lot_size, price_step, max_quantity, max_value) <= 0 or min(min_quantity, min_value) < 0:
             raise ValueError("A number is too low.")
-        amount_step = max(lot_size, polled_constants.MIN_AMOUNT_STEP)
-        if amount_step % min(lot_size, polled_constants.MIN_AMOUNT_STEP) != 0:
+        amount_step = PolledExchangeBase._amount_step(lot_size)
+        # The base class takes a coarser step as it is, also one that is no multiple of the finest one.
+        if amount_step is None or amount_step % polled_constants.MIN_AMOUNT_STEP != 0:
             raise ValueError("The steps do not fit.")
         return WebullTradingRule(
             combine_to_hb_trading_pair(_base_token(row), row["currency"]),
@@ -385,14 +380,19 @@ class WebullExchange(PolledExchangeBase):
 
     # === Balances ===
 
+    async def _read_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
+        """
+        The answer can be from any moment since it was asked for. So only the fills that were known before are in it for sure:
+        what an open sell has sold since then is still held. See _holds_of_today.
+        """
+        filled = {order_id: order.executed_amount_base for order_id, order in self._order_tracker.active_orders.items()
+                  if order.trade_type is TradeType.SELL}
+        balances = await super()._read_balances()
+        self._filled_in_balances, self._has_balances_of_this_start = filled, True
+        return balances
+
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
-        """
-        The answer can be from any moment since it was asked for. So a sell that has ended or was filled since then still
-        counts with all that it had left before, and so does each one that was tracked since. Only what was known before the
-        question is in the answer for sure: see _hold_open_sells.
-        """
-        open_sells, refused_before = self._open_sells(), set(self._refused_paths)
-        ended_before = self._held_sells.keys() - open_sells.keys()
+        """The positions say nothing about open sells or the reserve. So all of a coin counts as available here."""
         account_id = await self._get_account_id()
         answer = await self._signed_get(CONSTANTS.BALANCES_PATH_URL, account_id=account_id)
         positions = _rows(await self._signed_get(CONSTANTS.POSITIONS_PATH_URL, account_id=account_id))
@@ -404,10 +404,9 @@ class WebullExchange(PolledExchangeBase):
                 f"The balances of Webull have to have exactly one row for {CONSTANTS.WEBULL_CURRENCY}.")
         cash, frozen, buying_power = (
             _number(currencies[0], name) for name in ("cash_balance", "frozen_amount", "buying_power"))
+        if frozen < 0:  # it would add to the cash that is there
+            raise PolledAnswerIncompleteError("The frozen_amount in the balances of Webull is below zero.")
         balances = {CONSTANTS.WEBULL_CURRENCY: (cash, min(cash - frozen, buying_power))}
-
-        held_sells = {order_id: sell for order_id, sell in self._held_sells.items() if order_id not in ended_before}
-        held_sells.update(open_sells)
         for row in positions:
             # Of a coin without its type or its name an amount would be missing in the balances, and nobody would notice.
             if row.get("instrument_type") in CONSTANTS.WEBULL_OTHER_POSITION_TYPES:
@@ -417,81 +416,51 @@ class WebullExchange(PolledExchangeBase):
                 raise PolledAnswerIncompleteError(
                     "A position of Webull has no known type or no name of a coin, or its coin comes twice.")
             quantity = _number(row, "quantity")
-            balances[token] = quantity, self._sellable(token, quantity, held_sells)
-        self._held_sells = held_sells
-        # The account could be read, so the credentials are good. A path that nobody asks regularly, like the ones for the
-        # orders, would keep its refusal for ever otherwise. The prices and the rules are asked for again anyway. A refusal
-        # that came during this request stays until the next one: this answer can be from before it.
-        self._refused_paths -= refused_before - {CONSTANTS.SNAPSHOTS_PATH_URL, CONSTANTS.INSTRUMENTS_PATH_URL}
+            balances[token] = quantity, quantity
         return balances
 
-    def get_available_balance(self, currency: str) -> Decimal:
-        self._take_reserves_off_again()
-        return super().get_available_balance(currency)
+    @property
+    def _orders_whose_hold_can_end(self) -> List[str]:
+        """
+        No balance of Webull ever shows what is in an open sell. So its hold goes on until an answer that was asked for after
+        its end, however it ended: the one before can still have the coins in it that this order has sold.
+        """
+        orders = self._order_tracker.active_orders
+        return [order_id for order_id in super()._orders_whose_hold_can_end
+                if order_id not in orders or orders[order_id].trade_type is not TradeType.SELL]
 
     @property
-    def available_balances(self) -> Dict[str, Decimal]:
-        self._take_reserves_off_again()
-        return super().available_balances
-
-    def _take_reserves_off_again(self):
+    def _holds_of_today(self) -> Dict[str, Tuple[str, Decimal]]:
         """
-        Between two answers about the balances the best bid falls or gets too old, so that more has to be left, and new sells
-        are tracked. So both are the ones of this moment each time somebody asks what is available.
+        An open sell holds what the last balances still have of it. And a part of each coin has to stay unsold, which changes
+        with its best bid. So that is in here too, under a name that is the id of no order.
         """
-        for token, quantity in self._account_balances.items():
+        holds = super()._holds_of_today
+        for order_id, filled in self._filled_in_balances.items():
+            if order_id in holds:
+                token, amount = holds[order_id]
+                holds[order_id] = token, max(s_decimal_0, amount - filled)
+        for token, quantity in self._available_on_exchange.items():
             if token != CONSTANTS.WEBULL_CURRENCY:
-                self._account_available_balances[token] = self._sellable(token, quantity, self._held_sells)
+                holds[f"reserve of {token}"] = token, self._reserve(token, quantity)
+        return holds
 
-    def start_tracking_order(self, *args, **kwargs):
-        super().start_tracking_order(*args, **kwargs)
-        self._hold_open_sells()
-
-    def restore_tracking_states(self, saved_states: Dict[str, Any]):
-        super().restore_tracking_states(saved_states)
-        self._hold_open_sells()
-
-    def _hold_open_sells(self):
-        """
-        The balances do not show what is in orders. So each sell takes its amount off from the moment that it is tracked, and
-        not only from the next answer on. It does so until an answer that was asked for after its end, however it ended: the
-        amount from the last answer can still have the coins in it that this order has sold.
-        """
-        for order_id, sell in self._open_sells().items():
-            self._held_sells.setdefault(order_id, sell)
-
-    def _open_sells(self) -> Dict[str, Tuple[str, Decimal]]:
-        """
-        The coin and what is left of each sell that this connector tracks, also of one that it thinks is lost. Only a number
-        above zero counts: a sell with more fills than its amount would add to what is available.
-        """
-        sells = {
-            order_id: (order.base_asset, order.amount - order.executed_amount_base)
-            for order_id, order in self._order_tracker.all_updatable_orders.items() if order.trade_type is TradeType.SELL}
-        return {order_id: (token, left) for order_id, (token, left) in sells.items() if left.is_finite() and left > 0}
-
-    def _sellable(self, token: str, quantity: Decimal, held_sells: Dict[str, Tuple[str, Decimal]]) -> Decimal:
-        """
-        The quantity less what is in sells and less the reserve that has to stay unsold. Nothing if the reserve is not known,
-        because the coin has no trading rule or no good price now.
-        """
+    def _reserve(self, token: str, quantity: Decimal) -> Decimal:
+        """All of the coin if nobody can say how much it is, because there is no trading rule or no good price now."""
         trading_pair = combine_to_hb_trading_pair(token, CONSTANTS.WEBULL_CURRENCY)
         rule, quote = self._trading_rules.get(trading_pair), self._orderbook_ds.quote_to_show(trading_pair)
         if rule is None or quote is None:
-            return s_decimal_0
+            return quantity
         best_bid, step = quote.book.bids[0][0], rule.min_base_amount_increment
         reserve = (CONSTANTS.WEBULL_MIN_REMAINING_USD + CONSTANTS.WEBULL_RESIDUAL_MARGIN) / best_bid
-        reserve = (reserve / step).to_integral_value(rounding=ROUND_CEILING) * step
-        in_orders = sum((amount for base, amount in held_sells.values() if base == token), s_decimal_0)
-        return max(s_decimal_0, quantity - in_orders - reserve)
+        return (reserve / step).to_integral_value(rounding=ROUND_CEILING) * step
 
     # === Prices ===
 
     async def _update_quotes(self, trading_pairs: List[str]):
         """
         One request for each 20 pairs, and each has its own timeout and its own age. An error takes the prices of its own
-        request away and no others. But refused credentials are the same for all, so nothing more is asked then, and all of
-        these pairs have to be read again: see _request_quotes.
+        request away and no others. But refused credentials are the same for all, so nothing more is asked then.
         """
         if self._awaits_trading_rules:
             # Their answer brings the symbols too. Asking for these here would list all instruments twice at each start, and
@@ -505,7 +474,6 @@ class WebullExchange(PolledExchangeBase):
                 try:
                     await self._wait_for_prices(lookup)
                 except PolledAuthError:
-                    self._pairs_to_read_again.update(trading_pairs)
                     raise
                 except Exception as error:
                     problem = problem or error
@@ -525,59 +493,48 @@ class WebullExchange(PolledExchangeBase):
         network ends all lookups, and no request is made for one that has ended.
 
         The budget gives one request every 2 seconds, and the timeout of the base class counts from its start on. With one
-        after the other none of them ever waits for the budget longer than that, however many there are.
+        after the other none of them ever waits for the budget longer than that, however many there are. But whoever has an
+        answer goes on at once, and does not wait for the request that comes next.
         """
         await asyncio.sleep(0)  # all who ask at this same moment are in the list then
-        async with self._turn_to_ask_for_prices:
-            if not lookup.is_over:
-                pairs, answered = dict.fromkeys(lookup.pairs), [lookup]
-                for other in self._price_lookups:
-                    together = {**pairs, **dict.fromkeys(other.pairs)}
-                    if (other is not lookup and not other.is_over
-                            and len(together) <= CONSTANTS.WEBULL_MAX_SYMBOLS_PER_SNAPSHOT):
-                        pairs = together
-                        answered.append(other)
-                asking = self._asking_for_prices = asyncio.ensure_future(super()._update_quotes(list(pairs)))
-                try:
-                    await asyncio.wait({asking})
-                finally:
-                    asking.cancel()  # changes nothing if it is over. If it is not, the one who waits here gives up
-                if asking.cancelled():
-                    error = ConnectionError("The network of the connector has stopped.")
-                else:
-                    error = asking.exception()
-                for one in answered:
-                    one.end(error)
-        if lookup.error is not None:
-            raise lookup.error
+        while not lookup.over.done():
+            asking = self._asking_for_prices
+            if asking is not None and not asking.done():
+                await asyncio.wait({lookup.over, asking}, return_when=asyncio.FIRST_COMPLETED)
+                continue
+            pairs, answered = dict.fromkeys(lookup.pairs), [lookup]
+            for other in self._price_lookups:  # this one is in the list too, which changes nothing
+                together = {**pairs, **dict.fromkeys(other.pairs)}
+                if not other.over.done() and len(together) <= CONSTANTS.WEBULL_MAX_SYMBOLS_PER_SNAPSHOT:
+                    pairs = together
+                    answered.append(other)
+            asking = self._asking_for_prices = asyncio.ensure_future(super()._update_quotes(list(pairs)))
+            asking.add_done_callback(partial(self._end_lookups, answered))
+            try:
+                await asyncio.wait({asking})
+            finally:
+                asking.cancel()  # changes nothing if it is over. If it is not, the one who waits here gives up
+        if lookup.over.result() is not None:
+            raise lookup.over.result()
+
+    @staticmethod
+    def _end_lookups(lookups: List[_PriceLookup], asking: asyncio.Task):
+        """The request is over. If it was given up, those who still wait need another one."""
+        if not asking.cancelled():
+            for lookup in lookups:
+                lookup.end(asking.exception())
 
     async def _request_quotes(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
-        """
-        For 20 pairs at most: see _update_quotes.
-
-        A refusal of the credentials ends when each pair that somebody asked for then has had a row in an answer since, in one
-        request or in more. An answer without its row does not count, but one whose prices are not good does: Webull has let us
-        read it. The polls ask for all of them: see WebullAPIOrderBookDataSource. A pair that Webull no longer lists does not
-        count, because no request can name it. One that it lists and never gives a row for keeps the connector not ready.
-        """
+        """For 20 pairs at most: see _update_quotes."""
         symbols = (await self.trading_pair_symbol_map()).inverse
         pairs = {symbols[trading_pair]: trading_pair for trading_pair in trading_pairs if trading_pair in symbols}
         if not pairs:
             return {}
         names, books = list(pairs), {}
-        try:
-            answer = await self._signed_get(
-                CONSTANTS.SNAPSHOTS_PATH_URL, symbols=",".join(names), category=CONSTANTS.WEBULL_CATEGORY)
-        except PolledAuthError:
-            self._pairs_to_read_again.update(pairs.values())  # here, because who asked for them can have given up by now
-            raise
-        rows = [row for row in _rows(answer) if row.get("symbol") in names]
-        self._pairs_to_read_again.difference_update(pairs[row["symbol"]] for row in rows)
-        if rows and not any(trading_pair in symbols for trading_pair in self._pairs_to_read_again):
-            self._pairs_to_read_again.clear()
-            self._refused_paths.discard(CONSTANTS.SNAPSHOTS_PATH_URL)
-        for row in rows:
-            book = self._book(row)
+        answer = await self._signed_get(
+            CONSTANTS.SNAPSHOTS_PATH_URL, symbols=",".join(names), category=CONSTANTS.WEBULL_CATEGORY)
+        for row in _rows(answer):
+            book = self._book(row) if row.get("symbol") in names else None
             if book is not None:
                 books[pairs[row["symbol"]]] = book
         return books
@@ -644,55 +601,7 @@ class WebullExchange(PolledExchangeBase):
         """
         return AddedToCostTradeFee(percent=self.estimate_fee_pct(bool(is_maker)))
 
-    # === Orders: a later phase. Until then nothing is sent, and no order changes its state ===
-
-    async def _create_order(self,
-                            trade_type: TradeType,
-                            order_id: str,
-                            trading_pair: str,
-                            amount: Decimal,
-                            order_type: OrderType,
-                            price: Optional[Decimal] = None,
-                            **kwargs):
-        """
-        The base class tracks an order before it looks at its numbers. One with a negative amount would be reported as filled
-        then, and one whose amount or price is no number would stay tracked for ever. So an order like this fails here, with
-        the same event as any other one that is refused, and is never tracked or saved.
-        """
-        problem = self._problem_of_order(trading_pair, amount, order_type, price)
-        if problem is None:
-            await super()._create_order(
-                trade_type=trade_type, order_id=order_id, trading_pair=trading_pair, amount=amount, order_type=order_type,
-                price=price, **kwargs)
-            return
-        self._pending_order_provenance.pop(order_id, None)  # nothing else would take it out
-        self.logger().warning(f"The order {order_id} was refused here, and nothing was sent. {problem}")
-        self.trigger_event(MarketEvent.OrderFailure, MarketOrderFailureEvent(
-            timestamp=self.current_timestamp, order_id=order_id, order_type=order_type, error_message=problem,
-            error_type=OrderNotSentError.__name__))
-
-    def _problem_of_order(self, trading_pair: str, amount: Decimal, order_type: OrderType,
-                          price: Optional[Decimal]) -> Optional[str]:
-        """
-        Everything that the base class would stumble over. It refuses an amount or a value that is too low by itself, zero too.
-        Two of the texts are the ones of the base class: the position executor does not try again after these.
-        """
-        rule = self._trading_rules.get(trading_pair)
-        if rule is None:
-            return f"There is no trading rule for the pair {trading_pair}."
-        if order_type not in self.supported_order_types():
-            return f"{order_type} is not in the list of supported order types."
-        try:
-            amount_in_steps = self.quantize_order_amount(trading_pair, amount)
-            price_in_steps = self.quantize_order_price(trading_pair, price)
-            is_usable = amount_in_steps.is_finite() and price_in_steps.is_finite() and price_in_steps > 0
-        except (ArithmeticError, AttributeError, TypeError):  # too many digits, or something that is no Decimal
-            is_usable = False
-        if not is_usable:
-            return f"The amount {amount} or the price {price} cannot be used for an order of {trading_pair}."
-        if amount_in_steps < 0:
-            return f"Order amount {amount} is lower than minimum order size {rule.min_order_size} for the pair {trading_pair}."
-        return None
+    # === Orders: a later phase. Until then the base class sends nothing, and no order changes its state ===
 
     def _is_order_not_found_during_status_update_error(self, status_update_exception: Exception) -> bool:
         return (
@@ -704,15 +613,5 @@ class WebullExchange(PolledExchangeBase):
     def _is_order_not_found_during_cancelation_error(self, cancelation_exception: Exception) -> bool:
         return False  # such an answer to a cancel says nothing about the end of the order
 
-    async def _place_order(self, order_id: str, trading_pair: str, amount: Decimal, trade_type: TradeType,
-                           order_type: OrderType, price: Decimal, **kwargs) -> Tuple[str, float]:
-        raise OrderNotSentError("This connector cannot place orders yet. Nothing was sent.")
-
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
         raise NotImplementedError("This connector cannot cancel orders yet.")
-
-    async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
-        raise NotImplementedError("This connector cannot look up orders yet.")
-
-    async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
-        raise NotImplementedError("This connector cannot look up orders yet.")
