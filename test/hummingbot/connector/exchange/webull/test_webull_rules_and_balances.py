@@ -129,10 +129,18 @@ class WebullConnectorTestCase(IsolatedAsyncioWrapperTestCase):
         await self.until(lambda: self.connector.ready)
         await self.until(lambda: self.ask_price() == 71 and self.ask_price(self.OTHER_PAIR) == 6)
 
+    async def update_quotes(self, trading_pairs: List[str]):
+        """
+        As if each quote were older than the time between two polls: the connector asks for no other ones. Never two of these
+        at the same time, because each one puts the time back that it has found.
+        """
+        with patch.object(WebullExchange, "QUOTE_POLL_INTERVAL", -1.0):
+            await self.connector._update_quotes(trading_pairs)
+
     async def read_everything(self):
         """Once, without the loops that ask again and again."""
         await self.connector._update_trading_rules()
-        await self.connector._update_quotes([self.PAIR, self.OTHER_PAIR])
+        await self.update_quotes([self.PAIR, self.OTHER_PAIR])
         await self.connector._update_balances()
 
     def hold_back(self, path: str, is_first_only: bool = False) -> tuple:
@@ -390,7 +398,8 @@ class TestTheAccount(WebullConnectorTestCase):
         """Everything that an answer can change."""
         return (
             self.connector._is_account_confirmed, self.connector.get_all_balances(), dict(self.connector.trading_rules),
-            self.connector.trading_pair_symbol_map_ready(), dict(self.connector._last_quotes))
+            self.connector.trading_pair_symbol_map_ready(), dict(self.connector._last_quotes),
+            self.connector._is_account_refused)
 
     async def test_an_answer_that_was_asked_for_before_a_stop_changes_nothing_after_it(self):
         """Somebody outside the network asks. The stop comes when one answer is there, also if another request would follow."""
@@ -422,12 +431,18 @@ class TestTheAccount(WebullConnectorTestCase):
                 self.assertNotEqual(known, self.what_is_known())
 
     async def test_a_read_that_waits_for_its_budget_goes_out_after_a_stop_and_changes_nothing(self):
-        """Somebody outside the network has asked, and it is only a read."""
-        for path, read in (
-            (POSITIONS, lambda: self.connector._update_balances()),
-            (SNAPSHOTS, lambda: self.connector._update_quotes([self.PAIR])),
+        """Somebody outside the network has asked, and it is only a read. Refused credentials are such a result too."""
+        def read_balances():
+            return self.connector._update_balances()
+
+        def read_prices():
+            return self.update_quotes([self.PAIR])
+
+        for path, read, is_refused in (
+            (POSITIONS, read_balances, False), (POSITIONS, read_balances, True),
+            (SNAPSHOTS, read_prices, False), (SNAPSHOTS, read_prices, True),
         ):
-            with self.subTest(path=path):
+            with self.subTest(path=path, is_refused=is_refused):
                 self.patch(CONSTANTS, "RATE_LIMITS", [
                     RateLimit(limit_id=budget.limit_id, limit=1 if budget.limit_id == path else 1000, time_interval=1.5)
                     for budget in BUDGETS])
@@ -438,6 +453,8 @@ class TestTheAccount(WebullConnectorTestCase):
                 await asyncio.sleep(0.3)  # it has its turn, and waits
                 self.assertEqual(asked, self.number_of_requests(path))
                 await self.connector.stop_network()
+                if is_refused:
+                    self.stand_in.refuse_next(path, 401, "INVALID_TOKEN")
                 known = self.what_is_known()
                 with self.assertRaises(ConnectionError):
                     await asyncio.wait_for(reading, timeout=20)
@@ -541,7 +558,7 @@ class TestRefusedCredentials(WebullConnectorTestCase):
     async def test_refused_prices_and_rules_keep_it_not_ready_until_the_next_good_balances(self):
         await self.read_everything()
         for path, read in (
-            (SNAPSHOTS, lambda: self.connector._update_quotes([self.PAIR, self.OTHER_PAIR])),
+            (SNAPSHOTS, lambda: self.update_quotes([self.PAIR, self.OTHER_PAIR])),
             (INSTRUMENTS, self.connector._update_trading_rules),
         ):
             with self.subTest(path=path):
@@ -572,7 +589,7 @@ class TestRefusedCredentials(WebullConnectorTestCase):
         self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 60.0)
         self.patch(WebullExchange, "ORDER_POLL_INTERVAL", 120.0)  # the balances may take half of it
         for path, read in (
-            (SNAPSHOTS, lambda: self.connector._update_quotes([self.PAIR])),
+            (SNAPSHOTS, lambda: self.update_quotes([self.PAIR])),
             (BALANCES, self.connector._update_balances), (POSITIONS, self.connector._update_balances),
         ):
             with self.subTest(path=path):
@@ -590,7 +607,7 @@ class TestRefusedCredentials(WebullConnectorTestCase):
         await self.connector._update_trading_rules()
         await self.connector._update_balances()
         for path, read in (
-            (INSTRUMENTS, self.connector._update_trading_rules), (SNAPSHOTS, lambda: self.connector._update_quotes(pairs)),
+            (INSTRUMENTS, self.connector._update_trading_rules), (SNAPSHOTS, lambda: self.update_quotes(pairs)),
         ):
             with self.subTest(path=path):
                 self.assertTrue(self.is_account_good())
@@ -615,11 +632,11 @@ class TestRefusedCredentials(WebullConnectorTestCase):
             self.stand_in.change_next_answer(SNAPSHOTS)  # the first request of the poll is as it has to be
             self.stand_in.refuse_next(SNAPSHOTS, status, "ANY_CODE")
             with self.assertRaises(error):
-                await self.connector._update_quotes(pairs)
+                await self.update_quotes(pairs)
             self.assertFalse(self.is_account_good())
-            await self.connector._update_quotes(pairs[:1])
+            await self.update_quotes(pairs[:1])
             self.assertFalse(self.is_account_good())
-        await self.connector._update_quotes(pairs[20:])  # the only one that is still missing
+        await self.update_quotes(pairs[20:])  # the only one that is still missing
         await self.assert_only_the_balances_end_it()
 
     async def test_a_refusal_of_many_prices_stays_also_if_each_of_them_could_be_read_since(self):
@@ -635,15 +652,15 @@ class TestRefusedCredentials(WebullConnectorTestCase):
                     self.stand_in.change_next_answer(SNAPSHOTS)  # it is as it has to be
                 self.stand_in.refuse_next(SNAPSHOTS, 401, "UNAUTHORIZED")
                 with self.assertRaises(PolledAuthError):
-                    await self.connector._update_quotes(pairs)
+                    await self.update_quotes(pairs)
                 self.stand_in.change_next_answer(SNAPSHOTS)
                 self.stand_in.refuse_next(SNAPSHOTS, 500, "SYSTEM_ERROR")
                 with self.assertRaises(PolledRefusalError):
-                    await self.connector._update_quotes(pairs)
+                    await self.update_quotes(pairs)
                 self.assertFalse(self.is_account_good())
-                await self.connector._update_quotes(pairs[:1])
+                await self.update_quotes(pairs[:1])
                 self.assertFalse(self.is_account_good())
-                await self.connector._update_quotes(pairs[20:])  # the only one that is still missing
+                await self.update_quotes(pairs[20:])  # the only one that is still missing
                 await self.assert_only_the_balances_end_it()
 
     async def test_an_answer_that_does_not_name_a_refused_pair_does_not_end_the_refusal(self):
@@ -655,7 +672,7 @@ class TestRefusedCredentials(WebullConnectorTestCase):
         self.stand_in.change_next_answer(SNAPSHOTS)  # the first one of the two is as it has to be
         self.stand_in.refuse_next(SNAPSHOTS, 401, "UNAUTHORIZED")
         with self.assertRaises(PolledAuthError):
-            await self.connector._update_quotes(pairs)
+            await self.update_quotes(pairs)
         for name, make_fault in (
             ("no row", lambda: self.stand_in.truncate_next_list(SNAPSHOTS)),
             ("another symbol", lambda: self.stand_in.change_next_answer(SNAPSHOTS, symbol="MADEUPUSD")),
@@ -665,12 +682,12 @@ class TestRefusedCredentials(WebullConnectorTestCase):
                 self.stand_in.change_next_answer(SNAPSHOTS)
                 make_fault()
                 asked = self.number_of_requests(SNAPSHOTS)
-                await self.connector._update_quotes(pairs)
+                await self.update_quotes(pairs)
                 self.assertEqual(asked + 2, self.number_of_requests(SNAPSHOTS))
                 self.assertFalse(self.is_account_good())
         # Neither does one that names it, with prices that are not good.
         self.stand_in.change_next_answer(SNAPSHOTS, bid=None)
-        await self.connector._update_quotes(pairs[20:])
+        await self.update_quotes(pairs[20:])
         self.assertIsNone(self.connector._last_good_quote(pairs[20]))
         await self.assert_only_the_balances_end_it()
 
@@ -679,14 +696,14 @@ class TestRefusedCredentials(WebullConnectorTestCase):
         both = [self.PAIR, self.OTHER_PAIR]
         self.stand_in.refuse_next(SNAPSHOTS, 401, "UNAUTHORIZED")
         with self.assertRaises(PolledAuthError):
-            await self.connector._update_quotes(both)
+            await self.update_quotes(both)
         quote = self.stand_in.quotes.pop(self.OTHER_PAIR)
-        await self.connector._update_quotes(both)
+        await self.update_quotes(both)
         self.assertFalse(self.is_account_good())
         self.stand_in.quotes[self.OTHER_PAIR] = quote
-        await self.connector._update_quotes([self.PAIR])
+        await self.update_quotes([self.PAIR])
         self.assertFalse(self.is_account_good())
-        await self.connector._update_quotes([self.OTHER_PAIR])
+        await self.update_quotes([self.OTHER_PAIR])
         await self.assert_only_the_balances_end_it()
 
     async def test_a_refusal_for_a_pair_that_is_none_of_the_connector_ends_without_asking_for_it_again(self):
@@ -697,7 +714,7 @@ class TestRefusedCredentials(WebullConnectorTestCase):
         self.stand_in.refuse_next(SNAPSHOTS, 401, "UNAUTHORIZED")
         with self.assertRaises(PolledAuthError):
             await self.connector.get_last_traded_prices([self.OTHER_PAIR])
-        await self.connector._update_quotes([self.PAIR])
+        await self.update_quotes([self.PAIR])
         self.assertFalse(self.is_account_good())
         asked = self.number_of_requests(SNAPSHOTS)
         await self.connector.start_network()
@@ -711,21 +728,21 @@ class TestRefusedCredentials(WebullConnectorTestCase):
         await self.read_everything()
         self.stand_in.refuse_next(SNAPSHOTS, 401, "UNAUTHORIZED")
         with self.assertRaises(PolledAuthError):
-            await self.connector._update_quotes([self.OTHER_PAIR])
-        await self.connector._update_quotes([self.PAIR])
+            await self.update_quotes([self.OTHER_PAIR])
+        await self.update_quotes([self.PAIR])
         self.assertFalse(self.is_account_good())
-        await self.connector._update_quotes([self.OTHER_PAIR])
+        await self.update_quotes([self.OTHER_PAIR])
         await self.assert_only_the_balances_end_it()
 
     async def test_a_refused_pair_that_webull_no_longer_lists_does_not_keep_the_refusal(self):
         await self.read_everything()
         self.stand_in.refuse_next(SNAPSHOTS, 401, "UNAUTHORIZED")
         with self.assertRaises(PolledAuthError):
-            await self.connector._update_quotes([self.PAIR, self.OTHER_PAIR])
+            await self.update_quotes([self.PAIR, self.OTHER_PAIR])
         self.dialect.instruments = [self.dialect.instrument("BTCUSD")]
         await self.connector._update_trading_rules()
         self.assertFalse(self.is_account_good())
-        await self.connector._update_quotes([self.PAIR, self.OTHER_PAIR])
+        await self.update_quotes([self.PAIR, self.OTHER_PAIR])
         await self.assert_only_the_balances_end_it()
 
     async def test_a_refusal_of_the_rules_stays_after_a_page_with_a_null_for_the_next_one(self):
@@ -745,14 +762,14 @@ class TestRefusedCredentials(WebullConnectorTestCase):
         await self.read_everything()
         self.stand_in.refuse_next(SNAPSHOTS, 401, "UNAUTHORIZED")
         with self.assertRaises(PolledAuthError):
-            await self.connector._update_quotes([self.PAIR])
+            await self.update_quotes([self.PAIR])
         asked = self.number_of_requests(SNAPSHOTS)
         for pairs in (["NONE-USD"], []):
             with self.subTest(pairs=pairs):
-                await self.connector._update_quotes(pairs)
+                await self.update_quotes(pairs)
                 self.assertFalse(self.is_account_good())
         self.assertEqual(asked, self.number_of_requests(SNAPSHOTS))
-        await self.connector._update_quotes(["NONE-USD", self.PAIR, self.OTHER_PAIR])
+        await self.update_quotes(["NONE-USD", self.PAIR, self.OTHER_PAIR])
         self.assertEqual(asked + 1, self.number_of_requests(SNAPSHOTS))
         await self.assert_only_the_balances_end_it()
 
@@ -926,18 +943,26 @@ class TestTradingRules(WebullConnectorTestCase):
         self.assertEqual([self.OTHER_PAIR], await self.connector.all_trading_pairs())
 
     async def test_symbols_that_come_after_those_of_newer_rules_do_not_replace_them(self):
-        """Somebody has asked before the start. By the time that this answer goes on, the rules of the start have come."""
-        has_come, may_go_on = self.hold_back(INSTRUMENTS, is_first_only=True)
-        reading = asyncio.ensure_future(self.connector.all_trading_pairs())
-        await asyncio.wait_for(has_come.wait(), timeout=20)
-        self.dialect.instruments = [self.dialect.instrument("ETHUSD")]
-        await self.connector.start_network()
-        await self.until(lambda: self.connector.trading_rules)
-        self.assertFalse(reading.done())
-        may_go_on.set()
-        self.assertEqual([self.OTHER_PAIR], await asyncio.wait_for(reading, timeout=20))
-        self.assertEqual([self.OTHER_PAIR], await self.connector.all_trading_pairs())
-        self.assertEqual([self.OTHER_PAIR], list(self.connector.trading_rules))
+        """By the time that this answer goes on, newer rules have come: with a start, or without a stop in between."""
+        for is_started in (True, False):
+            with self.subTest(is_started=is_started):
+                self.dialect.instruments = [self.dialect.instrument("BTCUSD"), self.dialect.instrument("ETHUSD")]
+                self.connector = self.new_connector()
+                has_come, may_go_on = self.hold_back(INSTRUMENTS, is_first_only=True)
+                reading = asyncio.ensure_future(self.connector.all_trading_pairs())
+                await asyncio.wait_for(has_come.wait(), timeout=20)
+                self.dialect.instruments = [self.dialect.instrument("ETHUSD")]
+                if is_started:
+                    await self.connector.start_network()
+                    await self.until(lambda: self.connector.trading_rules)
+                else:
+                    await self.connector._update_trading_rules()
+                self.assertFalse(reading.done())
+                may_go_on.set()
+                self.assertEqual([self.OTHER_PAIR], await asyncio.wait_for(reading, timeout=20))
+                self.assertEqual([self.OTHER_PAIR], await self.connector.all_trading_pairs())
+                self.assertEqual([self.OTHER_PAIR], list(self.connector.trading_rules))
+                await self.connector.stop_network()
 
 
 class TestBalances(WebullConnectorTestCase):
@@ -1014,7 +1039,7 @@ class TestBalances(WebullConnectorTestCase):
         for bid, available in ((75, "2.97"), (45, "2.95"), (1, "0.75"), ("0.5", "0"), (70, "2.967")):
             with self.subTest(bid=bid):
                 self.stand_in.set_quote(self.PAIR, bid, 76)
-                await self.connector._update_quotes([self.PAIR])
+                await self.update_quotes([self.PAIR])
                 assert_available(available)
         for module, name in ((polled_constants, "PRICE_MAX_AGE"), (CONSTANTS, "WEBULL_QUOTE_MAX_AGE")):
             with self.subTest(name):
@@ -1117,17 +1142,60 @@ class TestBalances(WebullConnectorTestCase):
         await self.connector._update_balances()
         self.assertEqual((Decimal(3), Decimal("2.717")), self.balance("BTC"))
 
-    async def test_an_order_that_somebody_registers_in_the_tracker_gets_no_hold(self):
-        """Nobody does that with a spot connector of this bot. An order gets its hold when it is placed here or comes back."""
+    async def test_what_a_sell_fills_before_the_positions_are_asked_for_counts_once(self):
+        """They have that fill already. It counts only together with them, so not after an answer that cannot be used."""
         await self.read_everything()
+        for has_ended in (False, True):  # the order, with a part that never fills, before the positions are asked for
+            with self.subTest(has_ended=has_ended):
+                self.stand_in.set_balance("BTC", 3, 3)
+                await self.connector._update_balances()
+                order = await self.place(TradeType.SELL, "1")
+                ask = self.connector._signed_get
+
+                async def ask_while_it_fills(path_url: str, **params):
+                    answer = await ask(path_url, **params)
+                    if path_url == BALANCES:
+                        order.executed_amount_base += Decimal("0.3")
+                        quantity = 3 - order.executed_amount_base
+                        self.stand_in.set_balance("BTC", quantity, quantity)
+                        if has_ended and quantity < Decimal("2.5"):
+                            self.connector.stop_tracking_order(order.client_order_id)
+                    return answer
+
+                with patch.object(self.connector, "_signed_get", ask_while_it_fills):
+                    self.stand_in.refuse_next(POSITIONS, 500, "SYSTEM_ERROR")
+                    with self.assertRaises(PolledRefusalError):
+                        await self.connector._update_balances()
+                    self.assertEqual((Decimal(3), Decimal("1.967")), self.balance("BTC"))
+                    await self.connector._update_balances()
+                self.assertEqual((Decimal("2.4"), Decimal("1.967")), self.balance("BTC"))  # 0.4 of the order is left
+                if not has_ended:
+                    self.connector.stop_tracking_order(order.client_order_id)
+                await self.connector._update_balances()
+                self.assertEqual((Decimal("2.4"), Decimal("2.367")), self.balance("BTC"))
+
+    async def test_an_order_that_somebody_registers_in_the_tracker_gets_no_hold(self):
+        """
+        Nobody does that with a spot connector of this bot. An order gets its hold when it is placed here or comes back. So it
+        does not matter whether Webull has named this one, or does so later.
+        """
+        await self.read_everything()
+        unknown = polled_constants.UNKNOWN_EXCHANGE_ORDER_ID
         for trade_type in (TradeType.SELL, TradeType.BUY):
-            self.connector.start_tracking_order(
-                order_id=trade_type.name, exchange_order_id=f"E-{trade_type.name}", trading_pair=self.PAIR,
-                trade_type=trade_type, price=Decimal(80), amount=Decimal(1), order_type=OrderType.LIMIT)
-        for _ in range(2):
-            self.assertEqual((Decimal(3), Decimal("2.967")), self.balance("BTC"))
-            self.assertEqual((Decimal(1000), Decimal(900)), self.balance("USD"))
-            await self.connector._update_balances()
+            for number, exchange_order_id in enumerate((None, "", unknown, f"E-{trade_type.name}-3")):
+                with self.subTest(trade_type=trade_type, exchange_order_id=exchange_order_id):
+                    order_id = f"{trade_type.name}-{number}"
+                    self.connector.start_tracking_order(
+                        order_id=order_id, exchange_order_id=exchange_order_id, trading_pair=self.PAIR,
+                        trade_type=trade_type, price=Decimal(80), amount=Decimal(1), order_type=OrderType.LIMIT)
+                    for is_named in (False, True):
+                        if is_named:
+                            self.connector._enter_exchange_order_id(order_id, f"E-{order_id}")
+                        for _ in range(2):  # before the next answer about the balances and after it
+                            self.assertEqual((Decimal(3), Decimal("2.967")), self.balance("BTC"))
+                            self.assertEqual((Decimal(1000), Decimal(900)), self.balance("USD"))
+                            await self.connector._update_balances()
+        self.assertEqual(8, len(self.connector.in_flight_orders))
 
     async def test_a_partly_filled_sell_is_held_after_a_restart_until_an_answer_from_after_its_end(self):
         await self.read_everything()
@@ -1202,6 +1270,30 @@ class TestBalances(WebullConnectorTestCase):
         await self.start_until_ready()
         self.assertEqual(Decimal(1), self.connector.get_balance("BTC"))
 
+    async def test_who_asks_after_a_stop_gets_new_balances_also_without_a_start(self):
+        """The interval is not over. The balances from before the stop, or its error, are no answer to that."""
+        self.patch(WebullExchange, "BALANCE_POLL_INTERVAL", 3600.0)
+        await self.connector._update_balances()
+        self.stand_in.set_balance("BTC", 2, 2)
+        await self.connector._update_balances()
+        self.assertEqual(Decimal(3), self.connector.get_balance("BTC"))  # the next request is not due yet
+        await self.connector.stop_network()
+        await self.connector._update_balances()
+        self.assertEqual(Decimal(2), self.connector.get_balance("BTC"))
+        # The next stop comes during a request, which fails because of it.
+        await self.connector.stop_network()
+        has_come, may_go_on = self.hold_back(POSITIONS, is_first_only=True)
+        reading = asyncio.ensure_future(self.connector._update_balances())
+        await asyncio.wait_for(has_come.wait(), timeout=20)
+        await self.connector.stop_network()
+        self.stand_in.set_balance("BTC", 1, 1)
+        may_go_on.set()
+        with self.assertRaises(ConnectionError):
+            await asyncio.wait_for(reading, timeout=20)
+        self.assertEqual(Decimal(2), self.connector.get_balance("BTC"))
+        await self.connector._update_balances()
+        self.assertEqual(Decimal(1), self.connector.get_balance("BTC"))
+
     async def test_a_hold_that_can_end_during_a_request_leads_to_one_more_without_a_pass(self):
         """The answer can be from before Webull had the second order. No pass comes here, and the interval is not over."""
         self.patch(WebullExchange, "BALANCE_POLL_INTERVAL", 3600.0)
@@ -1233,7 +1325,7 @@ class TestBalances(WebullConnectorTestCase):
         self.assertEqual({sell.client_order_id, buy.client_order_id}, set(self.connector.in_flight_orders))
         asked = self.number_of_requests(BALANCES, POSITIONS)
         self.stand_in.set_quote(self.PAIR, 75, 76)
-        await self.connector._update_quotes([self.PAIR])
+        await self.update_quotes([self.PAIR])
         self.assertEqual((Decimal(3), Decimal("1.47")), self.balance("BTC"))
         self.assertEqual(Decimal("1.47"), self.connector.available_balances["BTC"])
         self.assertEqual(asked, self.number_of_requests(BALANCES, POSITIONS))

@@ -10,7 +10,7 @@ from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances im
     SNAPSHOTS,
     WebullConnectorTestCase,
 )
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
 from hummingbot.connector.exchange.webull.webull_api_order_book_data_source import (
@@ -25,10 +25,13 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledDepthNotAvailableError,
     PolledRefusalError,
 )
+from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledQuote
 from hummingbot.core.api_throttler.data_types import RateLimit
 
 
 class TestAskingForPrices(WebullConnectorTestCase):
+    FASTER = 2.5  # than the real times, see shorten_the_times
+
     def symbols_asked_for(self) -> list:
         return [request.parameters["symbols"].split(",") for request in self.stand_in.requests_for(SNAPSHOTS)]
 
@@ -39,10 +42,10 @@ class TestAskingForPrices(WebullConnectorTestCase):
         """
         real = next(budget for budget in BUDGETS if budget.limit_id == SNAPSHOTS)
         self.assertEqual((1, 2, 5.0), (real.limit, real.time_interval, polled_constants.QUOTE_REQUEST_TIMEOUT))
+        short = RateLimit(limit_id=SNAPSHOTS, limit=1, time_interval=real.time_interval / self.FASTER)
         self.patch(CONSTANTS, "RATE_LIMITS", [
-            RateLimit(limit_id=SNAPSHOTS, limit=1, time_interval=0.8) if budget.limit_id == SNAPSHOTS else budget
-            for budget in CONSTANTS.RATE_LIMITS])
-        self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 2.0)
+            short if budget.limit_id == SNAPSHOTS else budget for budget in CONSTANTS.RATE_LIMITS])
+        self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 5.0 / self.FASTER)
 
     async def test_the_book_has_the_best_prices_with_their_sizes(self):
         await self.start_until_ready()
@@ -52,21 +55,30 @@ class TestAskingForPrices(WebullConnectorTestCase):
         self.assertEqual([(71, 4.25)], [(row.price, row.amount) for row in book.ask_entries()])
         self.assertEqual(70.25, book.last_trade_price)
 
-    async def test_each_poll_is_one_request_for_all_pairs(self):
-        """Each poll puts one snapshot for each pair. So six of them are three polls, whatever was requested."""
-        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", 0.5)  # after the third poll there is time to look
+    async def test_a_poll_is_one_request_for_all_pairs_at_most(self):
+        """
+        Each poll puts one snapshot for each pair, whatever was requested. One that comes a moment before the quotes are older
+        than the time between two polls asks for nothing. The clock of Windows is so coarse that this happens. Then the next
+        one asks.
+        """
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", 0.5)  # after each poll there is time to look
         # A check right between an answer and its poll would put the same quotes once more.
         self.patch(WebullAPIOrderBookDataSource, "AGE_CHECK_INTERVAL", 60)
         source, output = self.connector.order_book_tracker.data_source, asyncio.Queue()
         listener = asyncio.ensure_future(source.listen_for_order_book_snapshots(asyncio.get_running_loop(), output))
+        asked = [0]  # before the first poll, and after each one
         try:
-            messages = [await asyncio.wait_for(output.get(), timeout=20) for _ in range(6)]
-            asked = [request.parameters for request in self.stand_in.requests_for(SNAPSHOTS)]
+            while asked[-1] < 3:
+                messages = [await asyncio.wait_for(output.get(), timeout=20) for _ in range(2)]
+                self.assertEqual([self.PAIR, self.OTHER_PAIR], [message.trading_pair for message in messages])
+                asked.append(self.number_of_requests(SNAPSHOTS))
+                self.assertIn(asked[-1] - asked[-2], (0, 1), asked)
+                self.assertLess(0, asked[-1] - asked[max(0, len(asked) - 3)], asked)  # never two in a row without one
+            sent = [request.parameters for request in self.stand_in.requests_for(SNAPSHOTS)]
         finally:
             listener.cancel()
             await asyncio.gather(listener, return_exceptions=True)
-        self.assertEqual([self.PAIR, self.OTHER_PAIR] * 3, [message.trading_pair for message in messages])
-        self.assertEqual([{"symbols": "BTCUSD,ETHUSD", "category": "US_CRYPTO"}] * 3, asked)
+        self.assertEqual([{"symbols": "BTCUSD,ETHUSD", "category": "US_CRYPTO"}] * 3, sent)
 
     async def test_one_request_is_for_20_symbols_at_most(self):
         pairs = self.list_coins(45)
@@ -88,6 +100,28 @@ class TestAskingForPrices(WebullConnectorTestCase):
         self.assertEqual([20, 20, 20, 10], [len(symbols) for symbols in self.symbols_asked_for()[:4]])
         # Each quote has the age of its own request.
         self.assertEqual(4, len({quote.request for quote in self.connector._last_quotes.values()}))
+
+    async def test_the_polls_for_100_pairs_renew_all_prices_within_the_budget(self):
+        """Each poll needs five requests, which take longer than the time between two polls. The next one begins at once."""
+        pairs = self.list_coins(100)
+        self.shorten_the_times()
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", polled_constants.QUOTE_POLL_INTERVAL / self.FASTER)
+        self.connector = self.new_connector(pairs)
+        await self.connector.start_network()
+        # With the first request of the third poll the second one is over.
+        await self.until(lambda: self.number_of_requests(SNAPSHOTS) >= 11, seconds=60)
+        symbols = [trading_pair.replace("-", "") for trading_pair in pairs]
+        one_poll = [symbols[start:start + 20] for start in range(0, 100, 20)]
+        self.assertEqual([*one_poll, *one_poll, one_poll[0]], self.symbols_asked_for()[:11])
+        # Webull takes one of them in a second.
+        moments = [moment for request, moment in zip(self.stand_in.requests, self.stand_in.moments)
+                   if request.path == SNAPSHOTS]
+        self.assertLess(1 / self.FASTER, min(later - earlier for earlier, later in zip(moments, moments[1:])))
+        quotes = self.connector._last_quotes
+        self.assertEqual(set(pairs), set(quotes))
+        self.assertLess(5, min(quote.request for quote in quotes.values()))  # none of them is from the first poll
+        for bid, trading_pair in enumerate(pairs, start=1):
+            self.assertEqual(bid + 1, self.ask_price(trading_pair))
 
     async def test_who_asks_for_one_pair_each_at_the_same_time_gets_one_request_each(self):
         """All five together need longer than one of them may take. So the time of each one counts from its own turn on."""
@@ -113,15 +147,47 @@ class TestAskingForPrices(WebullConnectorTestCase):
         self.assertEqual([["C1USD", "C2USD", "C3USD"], ["C4USD", "C5USD"]], self.symbols_asked_for())
         self.assertEqual(pairs, list(self.connector._last_quotes))
 
-    async def test_a_poll_asks_also_if_the_clock_calls_it_a_moment_early(self):
-        """Otherwise it would ask for nothing now and then, and the prices would get twice as old."""
+    async def test_only_a_quote_that_is_older_than_the_time_between_two_polls_is_asked_for_again(self):
+        self.assertEqual(5.0, polled_constants.QUOTE_POLL_INTERVAL)
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", polled_constants.QUOTE_POLL_INTERVAL)
         await self.connector._update_quotes([self.PAIR])
-        for seconds_left, number_of_requests in ((5, 1), (0.05, 2)):
-            with self.subTest(seconds_left=seconds_left):
-                interval = self.connector._last_good_quote(self.PAIR).age + seconds_left
-                with patch.object(WebullExchange, "QUOTE_POLL_INTERVAL", interval):
-                    await self.connector._update_quotes([self.PAIR])
+        for age, number_of_requests in ((4.95, 1), (5.0, 1), (5.01, 2)):
+            with self.subTest(age=age), patch.object(PolledQuote, "age", PropertyMock(return_value=age)):
+                await self.connector._update_quotes([self.PAIR])
                 self.assertEqual(number_of_requests, self.number_of_requests(SNAPSHOTS))
+
+    async def test_a_stop_ends_the_calls_that_wait_for_their_turn(self):
+        """The first one needs a second request after the one that is under way. The other one waits for its only one."""
+        pairs = self.list_coins(21)
+        await self.connector._update_trading_rules()
+        has_come, may_go_on = self.hold_back(SNAPSHOTS, is_first_only=True)
+        asking = [
+            asyncio.ensure_future(self.connector._update_quotes(asked_for)) for asked_for in (pairs, pairs[20:])]
+        await asyncio.wait_for(has_come.wait(), timeout=20)
+        await self.connector.stop_network()
+        may_go_on.set()
+        results = await asyncio.wait_for(asyncio.gather(*asking, return_exceptions=True), timeout=20)
+        self.assertEqual([ConnectionError] * 2, [type(result) for result in results])
+        self.assertEqual({}, self.connector._last_quotes)
+        self.assertEqual(1, self.number_of_requests(SNAPSHOTS))
+        await self.connector._update_quotes(pairs)  # the next one who asks is not concerned
+        self.assertEqual(pairs, list(self.connector._last_quotes))
+
+    async def test_prices_that_waited_for_the_symbols_during_a_stop_do_not_count(self):
+        """Somebody else has asked for the symbols, and the stop comes before they are there. The read has begun before it."""
+        has_come, may_go_on = self.hold_back(INSTRUMENTS)
+        listing = asyncio.ensure_future(self.connector.all_trading_pairs())
+        await asyncio.wait_for(has_come.wait(), timeout=20)
+        asking = asyncio.ensure_future(self.connector._update_quotes([self.PAIR]))
+        await asyncio.sleep(0.05)  # from now on it waits for them too
+        await self.connector.stop_network()
+        may_go_on.set()
+        self.assertEqual([], await asyncio.wait_for(listing, timeout=20))
+        with self.assertRaises(ConnectionError):
+            await asyncio.wait_for(asking, timeout=20)
+        self.assertEqual({}, self.connector._last_quotes)
+        await self.connector._update_quotes([self.PAIR])  # the next one who asks is not concerned
+        self.assertEqual([self.PAIR], list(self.connector._last_quotes))
 
     async def test_who_gives_up_does_not_take_the_price_of_another_one_away(self):
         await self.connector._update_trading_rules()
@@ -230,6 +296,7 @@ class TestAskingForPrices(WebullConnectorTestCase):
         It asks because of the quote_time. While it waits the quote gets too old by its own age as well. Then the network
         stops, or the request takes too long. The base class would ask once more for a quote like that.
         """
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", -1.0)  # no quote is too new to be asked for again
         for has_stopped in (True, False):
             with self.subTest(has_stopped=has_stopped):
                 self.connector = self.new_connector([self.PAIR])  # nobody starts it, so nothing polls
@@ -436,6 +503,8 @@ class TestOldPrices(WebullConnectorTestCase):
 
     async def test_who_asks_for_a_price_with_an_old_quote_time_gets_a_new_one_at_once(self):
         """Nothing polls here. By the time that has passed since its request the quote is good for many seconds more."""
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", -1.0)  # no quote is too new to be asked for again
+
         async def last_price():
             return await self.connector._get_last_traded_price(self.PAIR)
 
@@ -481,6 +550,7 @@ class TestOldPrices(WebullConnectorTestCase):
 
     async def test_who_asks_for_a_missing_price_gets_new_ones_for_the_others_too(self):
         """The ones that are still good could be too old when the answer is there."""
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", -1.0)  # no quote is too new to be asked for again
         await self.connector._update_quotes([self.PAIR])
         self.stand_in.set_quote(self.PAIR, 80, 81, last="80.5")
         self.assertEqual({self.PAIR: 70.25}, await self.connector.get_last_traded_prices([self.PAIR]))
@@ -508,6 +578,7 @@ class TestOldPrices(WebullConnectorTestCase):
         self.assertEqual(1, self.number_of_requests(SNAPSHOTS))
 
     async def test_a_new_answer_with_an_old_quote_time_too_gives_no_price_after_one_request(self):
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", -1.0)  # no quote is too new to be asked for again
         self.stand_in.set_quote(self.PAIR, 70, 71, last="70.25", age_seconds=50)
         await self.connector._update_quotes([self.PAIR])
         asked = self.number_of_requests(SNAPSHOTS)
@@ -533,7 +604,7 @@ class TestOldPrices(WebullConnectorTestCase):
         quote = self.connector._last_good_quote(self.PAIR)
         self.stand_in.refuse_next(SNAPSHOTS, 429, "TOO_MANY")
         with self.assertRaises(PolledRefusalError):
-            await self.connector._update_quotes([self.PAIR])
+            await self.update_quotes([self.PAIR])
         self.assertIs(quote, self.connector._last_good_quote(self.PAIR))
 
 

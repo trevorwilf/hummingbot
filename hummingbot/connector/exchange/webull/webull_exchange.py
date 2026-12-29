@@ -113,9 +113,10 @@ class WebullExchange(PolledExchangeBase):
         self._account_id: Optional[str] = None  # in memory only, and in no text
         self._is_account_confirmed = False  # since the last start, or right before it
         self._account_checked_at = -math.inf  # when the network check confirmed it, by time.monotonic()
-        self._stops = 0  # of the network. Each start begins with one too. See _signed_get
+        self._stops = 0  # of the network. Each start begins with one too. See _drop_after_a_stop
         self._price_lock = asyncio.Lock()  # one request for prices at a time, see _update_quotes
-        self._filled_in_balances: Dict[str, Decimal] = {}  # what the last balances know of each open sell: see _read_balances
+        self._filled_in_balances: Dict[str, Decimal] = {}  # what the last balances know of each sell: see _request_balances
+        self._filled_before_request: Dict[str, Decimal] = {}  # the same for the last request, whatever comes of it
         self._logged_problem = ""  # of the network check
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -190,32 +191,40 @@ class WebullExchange(PolledExchangeBase):
         self._is_account_confirmed = is_just_checked
 
     async def stop_network(self):
-        """The next start has to read the account and the balances again: the ones from before can be wrong by then."""
+        """Whoever asks next reads the account and the balances again: the ones from before can be wrong by then."""
         self._stops += 1
         self._is_account_confirmed, self._account_checked_at = False, -math.inf
-        self._has_read_balances = False
+        self._has_read_balances, self._balances_asked_at = False, -math.inf
         await super().stop_network()
 
     # === Requests ===
 
-    def _refuse_credentials(self):
-        """
-        For each HTTP 401, whatever was asked for: the documentation gives it for nothing else. The base class ends the refusal
-        with the next good balances, and only so.
-        """
-        self._note_refused_account()
+    @staticmethod
+    def _refuse_credentials():
+        """For each HTTP 401, whatever was asked for: the documentation gives it for nothing else."""
         raise PolledAuthError(CONSTANTS.WEBULL_REFUSED_CREDENTIALS_MESSAGE)
 
-    async def _signed_get(self, path_url: str, **params: str) -> Any:
+    def _drop_after_a_stop(self, stops: int):
         """
-        Every read goes through here. What was asked for before a stop of the network counts for nobody after it: it can be
-        wrong by the next start, and can come after it. The base class ends its own reads at a stop. One of somebody else goes
-        on, and is sent also if it still waits for its budget, but its answer is dropped here.
+        The one place where the result of a read is dropped, also a refusal. What was asked for before a stop of the network
+        counts for nobody after it: it can be wrong by the next start, and can come after it. The base class ends its own reads
+        at a stop. One of somebody else goes on, and is sent also if it still waits for its budget.
+
+        :param stops: what the counter was when the read began
         """
-        stops = self._stops
-        answer = await self._api_get(path_url=path_url, params=params, is_auth_required=True)
         if stops != self._stops:
             raise ConnectionError("The network of the connector has stopped since this was asked for.")
+
+    async def _signed_get(self, path_url: str, **params: str) -> Any:
+        """Every read goes through here. The base class ends a refusal with the next good balances, and only so."""
+        stops = self._stops
+        try:
+            answer = await self._api_get(path_url=path_url, params=params, is_auth_required=True)
+        except PolledAuthError:
+            self._drop_after_a_stop(stops)
+            self._note_refused_account()
+            raise
+        self._drop_after_a_stop(stops)
         return answer
 
     # === The account ===
@@ -311,7 +320,9 @@ class WebullExchange(PolledExchangeBase):
         But refused credentials are the same for all requests. So that error goes on to whoever asked: see _update_quotes.
         """
         try:
-            self._initialize_trading_pair_symbols_from_exchange_info(await self._make_trading_pairs_request())
+            instruments = await self._make_trading_pairs_request()
+            if not self.trading_pair_symbol_map_ready():  # otherwise newer rules have brought theirs in the meantime
+                self._initialize_trading_pair_symbols_from_exchange_info(instruments)
         except PolledAuthError:
             raise
         except Exception:
@@ -361,21 +372,18 @@ class WebullExchange(PolledExchangeBase):
 
     # === Balances ===
 
-    async def _read_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
-        """
-        The answer can be from any moment since it was asked for. So only the fills that were known before are in it for sure:
-        what an open sell has sold since then is still held. See _holds_of_today.
-        """
-        filled = {order_id: order.executed_amount_base for order_id, order in self._order_tracker.active_orders.items()
-                  if order.trade_type is TradeType.SELL}
-        balances = await super()._read_balances()
-        self._filled_in_balances = filled
-        return balances
-
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
-        """The positions say nothing about open sells or the reserve. So all of a coin counts as available here."""
+        """
+        The positions say nothing about open sells or the reserve. So all of a coin counts as available here.
+
+        They can be from any moment since they were asked for. So only the fills that were known right before are in them for
+        sure: what a sell has sold since then is still held. See _holds_of_today.
+        """
         account_id = await self._get_account_id()
         answer = await self._signed_get(CONSTANTS.BALANCES_PATH_URL, account_id=account_id)
+        self._filled_before_request = {
+            order_id: order.executed_amount_base for order_id, order in self._order_tracker.all_orders.items()
+            if order.trade_type is TradeType.SELL}
         positions = _rows(await self._signed_get(CONSTANTS.POSITIONS_PATH_URL, account_id=account_id))
 
         currencies = [row for row in _rows_in(answer, "account_currency_assets")
@@ -398,6 +406,11 @@ class WebullExchange(PolledExchangeBase):
                     "A position of Webull has no known type or no name of a coin, or its coin comes twice.")
             quantity = _number(row, "quantity")
             balances[token] = quantity, quantity
+        return balances
+
+    async def _read_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
+        balances = await super()._read_balances()
+        self._filled_in_balances = self._filled_before_request  # in the step in which the base class takes the balances
         return balances
 
     @property
@@ -443,15 +456,16 @@ class WebullExchange(PolledExchangeBase):
         count from its turn on. So none of them waits for the budget longer than the 2 seconds that it takes.
 
         An error takes the prices of its own request away and no others. But refused credentials are the same for all, so
-        this call asks for nothing more then.
+        this call asks for nothing more then. Neither does it after a stop, also if it has only waited for its turn until then.
         """
         if self._awaits_trading_rules:
             # Their answer brings the symbols too. Asking for these here would list all instruments twice at each start, and
             # the budget for that is small.
             return
-        size, problem = CONSTANTS.WEBULL_MAX_SYMBOLS_PER_SNAPSHOT, None
+        size, problem, stops = CONSTANTS.WEBULL_MAX_SYMBOLS_PER_SNAPSHOT, None, self._stops
         for start in range(0, len(trading_pairs), size):
             async with self._price_lock:
+                self._drop_after_a_stop(stops)
                 due = [trading_pair for trading_pair in trading_pairs[start:start + size] if self._is_quote_due(trading_pair)]
                 try:
                     if due:
@@ -464,12 +478,16 @@ class WebullExchange(PolledExchangeBase):
             raise problem
 
     def _is_quote_due(self, trading_pair: str) -> bool:
-        """Another one can have asked for the pair while this one has waited for its turn. Then it is not asked for again."""
+        """
+        Another one can have asked for the pair while this one has waited for its turn. Then it is not asked for again. A poll
+        can find a quote a moment too new as well. The next poll asks for it then, long before it is too old to be shown.
+        """
         quote = self._last_good_quote(trading_pair)
-        return quote is None or quote.age > self.QUOTE_POLL_INTERVAL - CONSTANTS.WEBULL_POLL_TOLERANCE
+        return quote is None or quote.age > self.QUOTE_POLL_INTERVAL
 
     async def _request_quotes(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
-        """For 20 pairs at most: see _update_quotes."""
+        """For 20 pairs at most: see _update_quotes. The read begins before the wait for the symbols."""
+        stops = self._stops
         symbols = (await self.trading_pair_symbol_map()).inverse
         pairs = {symbols[trading_pair]: trading_pair for trading_pair in trading_pairs if trading_pair in symbols}
         if not pairs:
@@ -477,6 +495,7 @@ class WebullExchange(PolledExchangeBase):
         names, books = list(pairs), {}
         answer = await self._signed_get(
             CONSTANTS.SNAPSHOTS_PATH_URL, symbols=",".join(names), category=CONSTANTS.WEBULL_CATEGORY)
+        self._drop_after_a_stop(stops)
         for row in _rows(answer):
             book = self._book(row) if row.get("symbol") in names else None
             if book is not None:

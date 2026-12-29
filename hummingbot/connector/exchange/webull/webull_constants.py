@@ -66,9 +66,6 @@ WEBULL_MIN_REMAINING_USD = Decimal("2")
 WEBULL_RESIDUAL_MARGIN = Decimal("0.25")
 WEBULL_QUOTE_MAX_AGE = 60.0
 WEBULL_MAX_SYMBOLS_PER_SNAPSHOT = 20
-# A quote that is younger than QUOTE_POLL_INTERVAL is not asked for again. The next poll begins just that long after the last one,
-# but the clock can call it a moment early. Without this it would ask for nothing then, and the prices would get twice as old.
-WEBULL_POLL_TOLERANCE = 0.1
 
 # The first of these two can mean the second one: question 19 of docs/webull/trade-api_faq.md.
 WEBULL_REFUSED_CREDENTIALS_MESSAGE = (
