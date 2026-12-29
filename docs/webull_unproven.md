@@ -55,13 +55,13 @@ This file lists what is assumed, what happens if it is wrong, and how the owner 
 
 ### W-4 The prices
 
-**Assumed:** One request gives the prices of up to 20 coins. `quote_time` is the time of the quote in milliseconds, and it moves on also when a coin is quiet.
+**Assumed:** One request gives the prices of up to 20 coins. Each snapshot gives the amounts at the best prices too, in `bid_size` and `ask_size`. `quote_time` is the time of the quote in milliseconds. It moves on even when a coin is quiet.
 
-**If it is wrong:** The order book of the pair is empty and orders for it are refused before they are sent, because `quote_time` is more than 60 seconds away from the clock of the computer. So the bot does not trade a quiet coin. Apart from that no price is used for longer than 15 seconds. If the answer leaves out a coin that was asked for, that coin has no price either after 15 seconds at the latest. When a pair loses its price, one warning in the log names it, but not which of these causes it was.
+**If it is wrong:** If either amount is missing or zero, the bot uses neither price from that snapshot. It also drops a snapshot if `quote_time` is more than 60 seconds away from the clock of the computer. So a quiet coin can lose its price. If a coin is missing or has no good snapshot, its last good price lasts at most 15 seconds from the request that brought it. Then the book is empty and the bot refuses new orders for that pair before sending them. One warning in the log names the pair without saying which of these causes it was.
 
 **How to check:** Two checks, both with `/market-data/crypto/snapshots/list` and never more than one request in 2 seconds.
 
-1. Ask for nine coins in one request, and for the same nine once more after 10 seconds. Each answer has to have all nine, each with `bid`, `ask` and `quote_time`. This proves nine coins in one request, not 20.
+1. Ask for nine coins in one request, and for the same nine once more after 10 seconds. Check all nine in both answers for `bid`, `ask`, `bid_size`, `ask_size` and `quote_time`. Both amounts must be above zero. This checks nine coins in one request. It leaves 20 unproven.
 2. Read BTC and one quiet coin for ten minutes. Compare the prices with the app and `quote_time` with the clock.
 
 ### W-5 The height of the fee

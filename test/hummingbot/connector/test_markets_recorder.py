@@ -1,4 +1,5 @@
 import asyncio
+import secrets
 import time
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
@@ -10,9 +11,11 @@ from sqlalchemy import create_engine
 
 from hummingbot.client.config.client_config_map import ClientConfigMap, MarketDataCollectionConfigMap
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
+from hummingbot.connector.exchange.robinhood.robinhood_api_order_book_data_source import RobinhoodOrderBook
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
 from hummingbot.core.data_type.order_book import OrderBook
+from hummingbot.core.data_type.order_book_row import OrderBookRow
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
@@ -437,6 +440,86 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(MarketEvent.BuyOrderCreated.name, order_status[0].status)
         self.assertEqual(MarketEvent.BuyOrderCompleted.name, order_status[1].status)
         self.assertEqual(0, len(trade_fills))
+
+    async def test_empty_book_spares_other_rows_and_is_logged_once_until_recovery(self):
+        robinhood = MagicMock(display_name="robinhood", ready=True, trading_pairs=["BTC-USD", "ETH-USD"])
+        other = MagicMock(display_name="other", ready=True, trading_pairs=["BTC-USD"])
+        recorder = MarketsRecorder(
+            sql=self.manager, markets=[other, robinhood], config_file_path=self.config_file_path,
+            strategy_name=self.strategy_name, market_data_collection=MarketDataCollectionConfigMap(
+                market_data_collection_enabled=True, market_data_collection_depth=2))
+        bids = [OrderBookRow(99 - i, 2 + i, 7) for i in range(4)]
+        asks = [OrderBookRow(101 + i, 3 + i, 7) for i in range(4)]
+        full, best, empty = OrderBook(), RobinhoodOrderBook(), RobinhoodOrderBook()
+        full.apply_snapshot(bids, asks, 7)
+        best.apply_snapshot(bids[:1], asks[:1], 7)
+        other.get_order_book.return_value = full
+        btc_books = iter([empty, empty, best, empty])
+        robinhood.get_order_book.side_effect = lambda pair: next(btc_books) if pair == "BTC-USD" else best
+        # The book can lose its price between reading the prices and listing the sides.
+        prices = {PriceType.MidPrice: Decimal(100), PriceType.BestBid: Decimal(99), PriceType.BestAsk: Decimal(101)}
+        for market in (robinhood, other):
+            market.get_price_by_type.side_effect = lambda pair, kind: prices[kind]
+
+        errors = []
+
+        async def end_of_pass(delay):
+            errors.append(len(logs.records))
+            if len(errors) == 4:
+                raise asyncio.CancelledError
+
+        with self.assertLogs(recorder.logger(), "ERROR") as logs, patch.object(recorder, "_sleep", end_of_pass):
+            with self.assertRaises(asyncio.CancelledError):
+                await recorder._record_market_data()
+        self.assertEqual([1, 1, 1, 2], errors)
+        for record in logs.records:
+            self.assertIn("robinhood", record.getMessage())
+            self.assertIn("BTC-USD", record.getMessage())
+            self.assertIsNone(record.exc_info)
+        with self.manager.get_new_session() as session:
+            rows = session.query(MarketData).all()
+            self.assertCountEqual(
+                [("other", "BTC-USD"), ("robinhood", "ETH-USD")] * 4 + [("robinhood", "BTC-USD")],
+                [(row.exchange, row.trading_pair) for row in rows])
+            for row in rows:
+                self.assertEqual((100, 99, 101), (row.mid_price, row.best_bid, row.best_ask))
+                if row.exchange == "robinhood":
+                    self.assertEqual({"bid": [[99, None, 7]], "ask": [[101, None, 7]]}, row.order_book)
+                else:
+                    self.assertEqual({"bid": [list(level) for level in bids[:3]],
+                                      "ask": [list(level) for level in asks[:3]]}, row.order_book)
+
+    async def test_missing_prices_on_two_exchanges_are_logged_separately_before_commit(self):
+        markets = [MagicMock(display_name=name, ready=True, trading_pairs=["BTC-USD", "ETH-USD"])
+                   for name in ("first", "second")]
+        key = f"FAKE-KEY-{secrets.token_hex(8)}"
+
+        def read_price(pair, kind):
+            if pair == "BTC-USD":
+                raise ValueError(key)
+            return Decimal(10)
+
+        book = OrderBook()
+        book.apply_snapshot([OrderBookRow(10, 1, 7)], [OrderBookRow(10, 2, 7)], 7)
+        markets[0].get_price_by_type.side_effect = read_price
+        markets[1].get_price_by_type.side_effect = lambda pair, kind: Decimal("NaN" if pair == "BTC-USD" else "10")
+        for market in markets:
+            market.get_order_book.return_value = book
+        recorder = MarketsRecorder(
+            sql=self.manager, markets=markets, config_file_path=self.config_file_path, strategy_name=self.strategy_name,
+            market_data_collection=MarketDataCollectionConfigMap(market_data_collection_enabled=True))
+        with self.assertLogs(recorder.logger(), "ERROR") as logs, patch.object(
+                recorder, "_sleep", side_effect=[None, asyncio.CancelledError]):
+            with self.assertRaises(asyncio.CancelledError):
+                await recorder._record_market_data()
+        self.assertEqual(2, len(logs.records))
+        self.assertNotIn(key, "".join(logs.output))
+        for market, record in zip(markets, logs.records):
+            self.assertIn(market.display_name, record.getMessage())
+            self.assertIn("BTC-USD", record.getMessage())
+        with self.manager.get_new_session() as session:
+            self.assertCountEqual([("first", "ETH-USD"), ("second", "ETH-USD")] * 2,
+                                  [(row.exchange, row.trading_pair) for row in session.query(MarketData)])
 
     @patch("hummingbot.connector.markets_recorder.MarketsRecorder._sleep")
     def test_market_data_collection_enabled(self, sleep_mock):

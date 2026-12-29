@@ -71,6 +71,15 @@ class PricesTestCase(RobinhoodExchangeTestCase):
 
 
 class TestQuotes(PricesTestCase):
+    async def test_mid_prices_without_a_last_trade(self):
+        pairs = ["BTC-USD", "ETH-USD"]
+        prices = await self.connector.get_fresh_mid_prices(pairs)
+        self.assertEqual([self.target(*pairs)], self.targets())
+        self.assertEqual({"BTC-USD": Decimal("100.5"), "ETH-USD": Decimal("5.5")},
+                         {pair: mid for pair, (mid, age) in prices.items()})
+        for pair in pairs:
+            self.assertIsNone(self.connector._last_good_quote(pair).book.last_price)
+
     async def test_one_request_asks_for_all_pairs(self):
         self.stand_in.set_quote("DOGE-USD", "0.00000012", "0.25")
         self.connector = self.new_connector("BTC-USD", "ETH-USD", "DOGE-USD")

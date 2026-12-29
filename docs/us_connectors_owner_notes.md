@@ -14,7 +14,7 @@ means the Exchange of Crypto.com here, and "the app" is the place where you see 
 | A fill comes after the end of an order | 3 |
 | Switching an exchange on or off | 4 |
 | Keys, and a key that is refused | 5 |
-| More than one bot | 6 |
+| More than one bot, and the portfolio in the API | 6 |
 | No price, no connection, and questions about depth | 7 |
 | Paper trading | 8 |
 | Fees, and what to set in the ladder | 9 |
@@ -34,38 +34,50 @@ If the first line says `PENDING_CREATE` in place of `OPEN`, the bot ended before
 The bot does not send it a second time. The order stays open in the bot, and its money stays reserved. The bot asks for it again
 and again, until the exchange says what became of it. A ladder leaves the place of this order empty until then.
 
-**What to do on Robinhood.** Robinhood has no answer that says "there is no such order". So the bot never ends such an order by
-itself. If the line keeps coming, do this:
+**What to do on Robinhood.** Robinhood has no answer that says "there is no such order". The bot keeps asking under the old
+configuration. If the line keeps coming, follow these six steps. **Keep the bot stopped until you know for certain that each
+order in doubt has ended or never existed.** That the app does not show an order proves nothing. A new configuration knows
+nothing of these orders. An old order can still fill, and the bot can place a second one.
 
-1. Stop the bot.
-2. Read what the stop says. It names each order that is left, with the exchange and the order id:
-   `Order … on robinhood may still be open.` The stop record has the same two things. This is the id that the bot has given the
-   order, the client order id. The app can show another one for the same order.
+1. Stop the bot in the usual way so it tries to cancel its open orders. Do not use a stop that leaves them open.
+2. Keep a list of all orders in doubt. Add each order whose cancel failed or was never confirmed. The stop names the exchange
+   and the order id in a line like `Order … on robinhood may still be open.` The stop record has the same two things.
+   This is the client order id that the bot gave the order. The app can show another id for the same order.
 3. Look for this order id in the log. The line from its placing has the rest:
    `Created LIMIT BUY order … for 0.001 BTC-USD at 60000.` That is the side, the amount, the pair and the price. The order was
    sent before the time at the beginning of the line, never after it. This is the time of the bot's own clock. The app has the
    clock of the exchange, so the same order can stand a few seconds later there. Mostly it was sent at most about 15 seconds before. But if
    the bot was started again after it had sent the order, the line can come only when the exchange shows the order to the bot for
    the first time. That can be hours after the sending, and the line looks the same.
-4. Look in the Robinhood app for an order with this pair, side, price and amount. It can be from the time of the line or from any
-   time before it, so do not leave out an order because it is older. If it is open there, cancel it there. If more than one open
-   order fits, do not choose by the time, but go on with "If you cannot tell which order it is" below. If it has filled, the app
-   is right: the list of trades of the bot does not have it.
-5. Do steps 3 and 4 for each order that the stop has named. After that no order of the bot may be open in the app.
-6. Only then start the bot with a new configuration. Do not use a resume, and do not start the old configuration again. Both
-   bring the saved order back.
+4. Look among the open and past orders in the app. Include older orders too. Match the client order id from step 2 wherever
+   it is shown. Check the pair, side, price and amount against what you found in the log. If the app shows only the exchange's
+   id or several orders fit, see "How to check by the client order id" below.
+   - If it is open, cancel it in the app. Wait until the app shows it as cancelled or filled. Asking for a cancel is no proof.
+   - If it is missing, look again on the next day. Check both the app and the order list at Robinhood. At Webull and
+     Crypto.com, check the app and ask for this one order. Use the client order id as shown below. If the order is still
+     missing, give the exchange's support that id and the pair. Ask them to confirm that the order never existed.
+     If it turns up, check how it ended or cancel it as above.
+5. Do steps 3 and 4 for every order in doubt, including each one named at the stop. While you wait for one, check the others.
+   Compare each fill in the app with the bot's trades. Include partial fills, even on cancelled orders. Note the amount, price
+   and fee of any missing fill in your own records. The balance includes it. No later start adds it to the bot's trades.
+   Allow for it in the new settings.
+6. If even one order is still in doubt, leave the bot stopped. Once you know each one has ended or never existed, start
+   the bot once with a new configuration. Do not resume or start the old configuration again. Both bring the saved orders back.
 
-**If you cannot tell which order it is.** If the bot went on from an earlier one, the line from step 3 can be in the log of the
-earlier bot. If there is no such line at all, the log has only the order id and the pair. Do not guess then. A ladder places
-several orders of one pair at the same moment. And the time of the line "The exchange does not show order …" is not the time of
-the order.
+**How to check by the client order id.** The line from step 3 can be in the log of an earlier bot. Even if you have only
+the client order id and the pair, you can still look for that exact order.
 
-Go by this instead: the bot is stopped, and no other bot uses this account (section 6). So each order that is open in the app and
-that you have not placed yourself is from the bot. Cancel all of these. At Webull a second bot with an app key of its own can use
-the same account. Its orders are in the app too, so stop that bot first.
+- At Robinhood, look for the id under `client_order_id` on all pages of the order list in [R-6](robinhood_unproven.md).
+- At Webull, ask for one order by `client_order_id` as in [W-7](webull_unproven.md).
+- At Crypto.com, ask for one order by `client_oid` as in [C-5](crypto_com_unproven.md).
 
-If you do not know of an open order whether it is yours, leave the bot stopped until you know. A new configuration knows nothing
-of the old orders. If one of them is still open then, nobody looks after it, and it can fill.
+If the answer also gives the exchange's id, use it to find the order in the app. If you cannot make the check or still
+cannot tell which order it is, give support the client order id and the pair. Do not guess. A ladder can place several
+orders of one pair at the same moment. The warning in the log can come hours later.
+
+At Webull another bot with its own app key can use the same account. Stop that bot first. Once all bots are stopped, cancel
+each open order of theirs in the app. Wait for the app to show how each ended. If you cannot tell whether an order is yours,
+keep the bots stopped until you know. Even if nothing is open in the app, follow steps 4 and 5 for every order still in doubt.
 
 **The new configuration.** Three things in it count:
 
@@ -92,14 +104,15 @@ An order that the exchange has never shown ends by itself as failed, at the earl
 - none counts any more once the exchange has shown the order when the bot asked for exactly this one, where a list with the order
   in it is no such sign, and an answer that the bot could not use is none any more after the next start of the bot;
 
-and then the log says `Order … of BTC-USD has failed. The exchange does not know the order. It has said so 3 times in a row, over 310 seconds, and has never shown the order.`, and you look in the app once whether that is right, and cancel the order there if it is open after all.
+and then the log says `Order … of BTC-USD has failed. The exchange does not know the order. It has said so 3 times in a row, over 310 seconds, and has never shown the order.` Check the app. If the order is open after all, cancel it there. Wait until the app shows it as cancelled or filled. Note any fills as in step 5.
 
 Wait at least a quarter of an hour, and count it anew from each start of the bot. That is no limit: it can take longer, and the
-bot goes on asking for the order. If you do not want to wait any longer, do the six steps from above in the app of that exchange.
+bot goes on asking for the order. If you decide to stop waiting, follow the six steps above. In step 4 use the check for
+one order in W-7 or C-5. Keep the bot stopped while any order is in doubt.
 
 **On all three:** once the bot has saved the id that the exchange has given an order, or has booked a fill of it, the order never
 ends only because the exchange does not show it any more. The line from above then has this id in place of `UNKNOWN`. If it keeps
-coming for such an order, do the six steps too.
+coming for such an order, follow the same six steps. Include this order even if the stop does not name it.
 
 ## 2. The bot says that a saved order is damaged
 
@@ -112,8 +125,8 @@ The status display of a running strategy does not show it. Only the log does.
 **What it means.** The database of the bot is damaged at this order. The bot changes nothing about the order and does not ask
 the exchange for it. It sends no new order on this exchange. It still looks after the other orders that it had.
 
-**What to do.** The six steps from section 1. The stop does not name this order. Take its order id and its pair from the error
-line.
+**What to do.** Follow the six steps in section 1. The stop does not name the damaged order. Add its id and pair from the
+error line to the orders you check. Keep the bot stopped until you know what became of every one of them.
 
 ## 3. A fill comes after the end of an order
 
@@ -175,8 +188,16 @@ Use one bot for each account at Robinhood and Crypto.com, and one for each app k
 **What it means.** Each exchange allows only so many requests in a minute. Each bot counts only its own. Two bots together go over
 the limit, and then a cancel can be refused too.
 
-**What to do.** Stop one of the two. The API may stay on: it only reads the balances every five minutes, and there is room for
-that.
+**What to do.** Stop one of the two bots. The API may stay on alongside one bot. It reads balances every five minutes.
+It also asks for lists of coins and for prices. It has a counter of its own. The exchange counts the requests of the API
+and the bot together against the same limit.
+
+If the log still speaks of too many requests with one bot, check what else uses that account or app key. Check open orders
+in the app. If you need to cancel one there, wait until the app shows it as cancelled or filled.
+
+**The portfolio in the API.** While the bot has open buys at Robinhood, the portfolio shows too little USD in total. While
+the bot has open sells at Webull, it shows too many coins as available. The API does not know the bot's orders. The bot
+itself counts them correctly. Check the app before you use the money or the coins.
 
 ## 7. No price, no connection, and questions about depth
 
@@ -212,10 +233,10 @@ that.
 
 **Robinhood and Webull give the best prices only.**
 
-- How it shows: an order book has one buy price and one sell price, each with the amount 1. A strategy that asks for more gets the
-  answer `The order books of … have the best bid and the best ask only, so they say nothing about volumes.`
-- What it means: the 1 only fills the place. It is no size on offer. The two exchanges do not say how much is on offer, so every
-  question about depth is refused.
+- Each book shows one buy price and one sell price. Webull gives the amount on offer at each of these prices.
+  Robinhood gives no amount. If you see a 1 there, it only fills the place.
+- Neither exchange says how much is on offer beyond those two prices. The bot refuses questions about depth on both.
+  A strategy can get the answer `The order books of … have the best bid and the best ask only, so they say nothing about volumes.`
 - What to do: use no strategy there that needs depth. The range ladder needs none. It reads only the best buy price, the best
   sell price and the middle of the two. Crypto.com has depth, as a picture that is taken every two seconds.
 

@@ -37,6 +37,22 @@ class TestRequests(CryptoComExchangeTestCase):
         await self.connector._update_quotes(pairs or self.pairs)
         return [self.connector._last_good_quote(pair) for pair in pairs or self.pairs]
 
+    async def test_mid_price_uses_the_best_levels_of_the_fresh_book_even_with_an_old_trade(self):
+        self.dialect.results[TICKERS_PATH] = {"data": [
+            {**DOCUMENTED_TICKER, "i": self.SYMBOL, "a": "75", "t": "1600000000000"}]}
+        self.dialect.results[BOOK_PATH] = {
+            "instrument_name": self.SYMBOL, "depth": "20",
+            "data": [{"bids": [["90", "2", "1"], ["100", "1", "1"]],
+                      "asks": [["105", "3", "1"], ["101", "2", "1"]]}]}
+        prices = await self.connector.get_fresh_mid_prices([self.PAIR, self.PAIR])
+        self.assertEqual(1, len(self.stand_in.requests_for(BOOK_PATH)))
+        self.assertEqual(1, len(self.stand_in.requests_for(TICKERS_PATH)))
+        self.assertEqual(Decimal(75), self.connector._last_good_quote(self.PAIR).book.last_price)
+        mid, age = prices[self.PAIR]
+        self.assertEqual(Decimal("100.5"), mid)
+        self.assertLessEqual(0, age)
+        self.assertLessEqual(age, POLLED_CONSTANTS.PRICE_MAX_AGE)
+
     async def test_the_documented_answers(self):
         """The examples are about a perpetual, which this connector does not trade. So a spot instrument borrows its symbol."""
         self.dialect.instruments = [spot_instrument("BTC", symbol="BTCUSD-PERP")]

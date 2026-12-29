@@ -2300,20 +2300,32 @@ class PolledExchangeBase(ExchangePyBase):
         pair, and its age in seconds, counted from the request that brought it. Not the last trade: that can be old, and not
         every exchange names one.
 
-        All pairs without a good price are asked for together. A pair that has none after that is left out, for whatever
-        reason, and takes nothing from the others.
+        One poll covers the pairs without a good price at the start. A pair without a good price at the end is left out
+        and takes nothing from the others. Even on a healthy exchange a cached quote can expire while we wait for another
+        pair. We leave it out of this result and ask for it on the next call if it still needs a price.
         """
-        missing = [trading_pair for trading_pair in trading_pairs if self._orderbook_ds.quote_to_show(trading_pair) is None]
+        pairs = dict.fromkeys(trading_pairs)
+        missing = [pair for pair in pairs if self._orderbook_ds.quote_to_show(pair) is None]
         if missing:
             try:
                 await self._update_quotes(missing)
             except Exception as error:
                 self.logger().warning(f"No new prices of {self.name} for {len(missing)} pairs ({type(error).__name__}).")
             self._orderbook_ds.update_books()  # the books must not go on showing a quote that was too old
-        quotes = {trading_pair: self._orderbook_ds.quote_to_show(trading_pair) for trading_pair in trading_pairs}
-        return {
-            trading_pair: ((quote.book.bids[0][0] + quote.book.asks[0][0]) / 2, quote.age)
-            for trading_pair, quote in quotes.items() if quote is not None}
+        prices = {}
+        for pair in pairs:
+            # Even a quote we did not ask for can have expired while we waited.
+            quote = self._orderbook_ds.quote_to_show(pair)
+            if quote is None:
+                continue
+            try:
+                mid = (quote.book._best_bid + quote.book._best_ask) / 2
+            except ArithmeticError:
+                continue  # a sum outside the range of Decimal spoils only this price
+            age = quote.age
+            if _is_positive(mid) and age <= CONSTANTS.PRICE_MAX_AGE:
+                prices[pair] = mid, age
+        return prices
 
     # === Requests ===
 
