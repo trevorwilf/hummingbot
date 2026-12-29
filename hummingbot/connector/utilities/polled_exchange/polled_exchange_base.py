@@ -599,6 +599,10 @@ class PolledExchangeBase(ExchangePyBase):
         which the exchange says that it does not have this order. In any other class None is also a complete answer that does
         not show the order.
 
+        An answer that has one of the two ids is a report, and always becomes a snapshot. A part of it that is missing or
+        cannot be read is None there, or a NaN if it should be a number, and never an error: that would hide from
+        _note_shown that the exchange has shown the order.
+
         Everything else that goes wrong raises, PolledAuthError if the exchange refuses the signature, the key or the token.
         Too many requests are a PolledRefusalError with HTTP status 429, whatever the exchange calls them: see
         _ask_about_orders. The same goes for the list below.
@@ -1580,13 +1584,19 @@ class PolledExchangeBase(ExchangePyBase):
         """
         For each report, at the moment at which it arrives. It makes no difference what becomes of it later: it can turn out
         that it cannot be used, and the pass can be broken off before that. The order that it names, by one of the two ids,
-        has no misses any more and never ends as a missing one, see _was_shown. Neither does the one that was asked for,
-        whatever the report says: an exchange that does not have an order has no report to give.
+        has no misses any more and never ends as a missing one, see _was_shown.
+
+        For the order that was asked for each report starts the count over. If the report names another order that is known
+        here, open or ended, it shows only that one. If it names no order that is known here, its ids can be wrong ones of
+        the order that was asked for, so it counts as a report about that.
         """
-        for order_id, order in self._order_tracker.active_orders.items():
-            if order_id == asked_for or snapshot.is_about(order):
-                self._misses.pop(order_id, None)
-                self._shown_orders.add(order_id)
+        orders = self._order_tracker.active_orders
+        shown = {order_id for order_id, order in orders.items() if snapshot.is_about(order)}
+        if not shown and not self._is_late(None, snapshot) and asked_for in orders:
+            shown = {asked_for}
+        self._shown_orders |= shown
+        for order_id in shown | {asked_for}:
+            self._misses.pop(order_id, None)
 
     def _use_reports(self, reports: List[Tuple[Optional[str], PolledOrderSnapshot]]) -> bool:
         """

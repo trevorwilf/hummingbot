@@ -3,6 +3,7 @@
 import asyncio
 import math
 import time
+from dataclasses import replace
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import (
     PlainExchangeThatCannotSayNotFound,
@@ -99,7 +100,8 @@ class MissingOrdersTestCase(ReadingTestCase):
     async def assert_never_ends(self, order):
         """
         For an hour the exchange says that it does not have this order. Another one that it has never shown ends meanwhile,
-        by the same questions. This one is named, and stays as it is, with its hold.
+        by the same questions. This one is named, and stays as it is, with its hold. None of these answers ends that, only a
+        balance can, see assert_hold_after_a_balance.
         """
         order_id, state = order.client_order_id, order.current_state
         hold = self.connector._holds.get(order_id)
@@ -116,6 +118,29 @@ class MissingOrdersTestCase(ReadingTestCase):
         self.assertEqual(hold, self.connector._holds.get(order_id))
         self.assertNotIn(order_id, [failure.order_id for failure in self.failed.event_log])
         self.assertEqual(1, len(self.sent_orders(order_id)))
+        await self.assert_hold_after_a_balance(order)
+        self.assert_open(order, state)
+
+    async def assert_hold_after_a_balance(self, order):
+        """
+        If the exchange order id is known, a balance that is asked for now has the order already. So the hold ends here,
+        although the order goes on. Any other order keeps its hold: it stays saved and is taken off the available balance,
+        whatever else the exchange has said about the order.
+        """
+        order_id = order.client_order_id
+        hold = ("USD", Decimal("10.1")) if order.exchange_order_id == UNKNOWN else None
+        await self.connector._update_balances()
+        self.assertEqual(hold, self.connector._holds.get(order_id))
+        saved = self.saved_orders()[order_id].get("polled_hold")
+        self.assertEqual(hold, None if saved is None else (saved[0], Decimal(saved[1])))
+        held = sum(amount for _, amount in self.connector._holds.values())
+        self.assertEqual(Decimal(900) - held, self.connector.get_available_balance("USD"))
+
+    def assert_only_asked_for(self, orders, since):
+        """After so many requests there was one question about each of these orders, by its client order id, and no other."""
+        self.assertCountEqual(
+            [("GET", ORDER_PATH, f"client_order_id={order.client_order_id}") for order in orders],
+            [(request.method, request.path, request.query) for request in self.stand_in.requests[since:]])
 
     def before_asking_for(self, order, set_up):
         """For a with block. This is done right before each question about the order, and not for another one."""
@@ -153,13 +178,17 @@ class TestTheEndOfAMissingOrder(MissingOrdersTestCase):
                                 CONSTANTS.MISSING_ORDER_CHECK_INTERVAL))
         order = await self.place_without_arriving()
         order_id = order.client_order_id
-        await self.place_others()
+        other = await self.place_others()
         for seconds, misses in ((10, 0), (299.5, 0), (300, 1), (310, 1), (449.5, 1), (450, 2), (599.5, 2)):
             with self.subTest(seconds=seconds):
+                requests = len(self.stand_in.requests)
                 await self.passes_at(order, seconds)
                 self.assertEqual(misses, len(self.connector._misses.get(order_id, [])))
+                self.assert_only_asked_for([order, other], since=requests)
         self.assertIn(order_id, self.connector._holds)
+        requests = len(self.stand_in.requests)
         line = await self.assert_ends_at(order, 600)
+        self.assert_only_asked_for([order, other], since=requests)  # nothing else confirms the end
         self.assertIn("The exchange does not know the order. It has said so 3 times in a row, over 300 seconds", line)
         [failure] = self.failed.event_log
         self.assertEqual((order_id, "PolledOrderMissingError"), (failure.order_id, failure.error_type))
@@ -204,7 +233,10 @@ class TestTheEndOfAMissingOrder(MissingOrdersTestCase):
         may_go_on.set()
         order = await self.outcome_of(order_id)
         self.assertEqual((UNKNOWN, self.sent_at + 200), (order.exchange_order_id, self.clock))
-        await self.passes_at(order, 200, 299.5, 300, 450, 599.5)
+        for seconds, misses in ((200, 0), (299.5, 0), (300, 1), (449.5, 1), (450, 2), (599.5, 2)):
+            with self.subTest(seconds=seconds):
+                await self.passes_at(order, seconds)
+                self.assertEqual(misses, len(self.connector._misses.get(order_id, [])))
         await self.assert_ends_at(order, 600)
 
     async def test_nothing_counts_while_the_placing_is_under_way_however_long_that_takes(self):
@@ -293,6 +325,7 @@ class TestTheEndOfAMissingOrder(MissingOrdersTestCase):
 
 class TestWhatStartsTheCountOver(MissingOrdersTestCase):
     async def test_a_read_that_fails_and_an_answer_that_cannot_be_read(self):
+        """When the third miss is due, and also soon after the second one, when no answer would have been a miss."""
         def close_the_connection():
             for _ in range(2):  # aiohttp itself asks a second time
                 self.stand_in.drop_next_request(ORDER_PATH, is_closed=True)
@@ -301,6 +334,7 @@ class TestWhatStartsTheCountOver(MissingOrdersTestCase):
         refuse = self.stand_in.refuse_next
         for name, set_up in (
                 ("an error of the server", lambda: refuse(ORDER_PATH, 500, "INTERNAL")),
+                ("one with the code for not found", lambda: refuse(ORDER_PATH, 500, PlainDialect.NOT_FOUND[1])),
                 ("too many requests", lambda: refuse(ORDER_PATH, 429, "TOO_MANY")),
                 ("the key is refused", lambda: refuse(ORDER_PATH, *PlainDialect.BAD_SIGNATURE)),
                 ("another HTTP 404", lambda: refuse(ORDER_PATH, 404, "SOMETHING_ELSE")),
@@ -308,17 +342,45 @@ class TestWhatStartsTheCountOver(MissingOrdersTestCase):
                 ("a good status, but no report", lambda: refuse(ORDER_PATH, 200, "OK")),
                 ("a good status, but half an answer", lambda: refuse(ORDER_PATH, 200, "OK", is_cut=True)),
                 ("no connection", close_the_connection)):
-            with self.subTest(name):
+            for seconds in (460, 600):
+                with self.subTest(name, seconds=seconds):
+                    order = await self.place_without_arriving()
+                    await self.passes_at(order, 300, 450)
+                    self.clock = self.sent_at + seconds
+                    with (self.before_asking_for(order, set_up),
+                          self.assertLogs(self.connector.logger(), level="WARNING") as logs):
+                        self.assertFalse(await self.read())
+                    self.assertIn(f"Order {order.client_order_id} could not be read", "\n".join(logs.output))
+                    self.assert_open(order)
+                    await self.assert_count_has_started_over(order)
+                    # So a refusal of the key does not keep the next order from leaving.
+                    await self.connector._update_balances()
+
+    async def test_a_report_that_names_another_order_which_is_known_here(self):
+        """It shows that one, and nothing of the order that was asked for. So that one can still end."""
+        await self.place_others()
+        still_open, ended = await self.place(amount="0.1"), await self.place(amount="0.1")
+        self.stand_in.end_order(ended.client_order_id, PlainDialect.CANCELED)
+        self.assertTrue(await self.read())
+        self.assertEqual((OrderState.OPEN, OrderState.CANCELED), (still_open.current_state, ended.current_state))
+        request = self.connector._request_order_snapshot
+        for named, changes in (
+                (still_open, {}), (still_open, {"client_order_id": None}), (ended, {}), (ended, {"client_order_id": None})):
+            with self.subTest(state=named.current_state, **changes):
                 order = await self.place_without_arriving()
                 await self.passes_at(order, 300, 450)
-                self.clock = self.sent_at + 600
-                with (self.before_asking_for(order, set_up),
-                      self.assertLogs(self.connector.logger(), level="WARNING") as logs):
+                self.clock = self.sent_at + 460
+
+                async def answer_about_the_named_one(asked_for):
+                    if asked_for is order:
+                        return replace(await request(named), **changes)
+                    return await request(asked_for)
+
+                with patch.object(self.connector, "_request_order_snapshot", answer_about_the_named_one):
                     self.assertFalse(await self.read())
-                self.assertIn(f"Order {order.client_order_id} could not be read", "\n".join(logs.output))
                 self.assert_open(order)
                 await self.assert_count_has_started_over(order)
-                await self.connector._update_balances()  # so a refusal of the key does not keep the next order from leaving
+        self.assert_open(still_open)
 
     async def test_a_pass_that_is_broken_off_while_it_asks_for_the_order(self):
         await self.place_others()
@@ -362,7 +424,6 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
         self.assertIn(order_id, self.connector._holds)
         self.stand_in.hide_order(order_id)
         await self.assert_never_ends(order)
-        self.assertIn(order_id, self.connector._holds)
         self.stand_in.fill(order_id, "0.1", "100", fee="0.01")
         self.stand_in.hide_order(order_id, seconds=0)
         self.assertTrue(await self.read())
@@ -370,13 +431,17 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
             (OrderState.FILLED, [trade_id_of(order_id, Decimal("0.1"))]), (order.current_state, list(order.order_fills)))
 
     async def test_one_about_which_there_was_one_report_whether_it_could_be_used_or_not(self):
-        """The two misses before the report do not count any more, and there are no new ones."""
+        """
+        The two misses before the report do not count any more, and there are no new ones. In the last two cases the ids are
+        those of no order that is known here, so the report can be about this one.
+        """
         await self.place_others()
         change = self.stand_in.change_next_answer
         for changes, is_usable in (
-                ({}, True), ({"state": "a new word"}, False), ({"pair": self.OTHER_PAIR}, False),
-                ({"filled_amount": True}, False), ({"client_order_id": None, "order_id": None}, False),
-                ({"client_order_id": "of-somebody-else"}, False)):
+                ({}, True), ({"state": "a new word"}, False), ({"state": ["open"]}, False), ({"side": {"buy": 1}}, False),
+                ({"pair": self.OTHER_PAIR}, False), ({"filled_amount": True}, False),
+                ({"filled_amount": "no number"}, False), ({"filled_value": "no number"}, False),
+                ({"client_order_id": None, "order_id": None}, False), ({"client_order_id": "of-somebody-else"}, False)):
             with self.subTest(**changes):
                 order = await self.place_hidden()
                 order_id = order.client_order_id
@@ -390,6 +455,22 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
                 self.assertEqual({}, self.connector._misses)
                 self.assertEqual(is_usable, order.exchange_order_id != UNKNOWN)
                 self.assertIn(order_id, self.connector._holds)
+                await self.assert_never_ends(order)
+
+    async def test_one_whose_only_report_has_nothing_but_one_of_its_ids(self):
+        await self.place_others()
+        whole_row = self.stand_in.dialect._order_row
+        for name in ("client_order_id", "order_id"):
+            with self.subTest(name):
+                order = await self.place_hidden()
+                order_id = order.client_order_id
+                await self.passes_at(order, 300, 450)
+                self.clock = self.sent_at + 460
+                self.stand_in.hide_order(order_id, seconds=0)
+                with patch.object(self.stand_in.dialect, "_order_row", lambda shown: {name: whole_row(shown)[name]}):
+                    self.assertFalse(await self.read())
+                self.stand_in.hide_order(order_id)
+                self.assertEqual(({}, UNKNOWN), (self.connector._misses, order.exchange_order_id))
                 await self.assert_never_ends(order)
 
     async def test_one_that_somebody_else_has_asked_for(self):
@@ -458,6 +539,9 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
             with self.subTest(sign):
                 self.assertNotEqual(without[sign], saved[sign])
                 await self.assert_never_ends(await come_back_with(**{sign: saved[sign]}))
+        for report in (["0.05", "0", {}], ["0", "5", {}], ["0", "0", {"USD": "0.01"}], ["0", "0", {"USD": "-0.01"}]):
+            with self.subTest(report=report):  # each part of the kept report on its own
+                await self.assert_never_ends(await come_back_with(polled_report=report))
         order = await come_back_with()
         await self.passes_at(order, 300, 450, 599.5, state=order.current_state)
         await self.assert_ends_at(order, 600)

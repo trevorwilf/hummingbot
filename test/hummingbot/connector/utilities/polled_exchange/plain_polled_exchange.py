@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from contextlib import asynccontextmanager, contextmanager
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect, PolledStandIn
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from types import SimpleNamespace
@@ -247,26 +247,39 @@ class PlainPolledExchange(PolledExchangeBase):
             if self._is_not_found(error):
                 return None
             raise
+        if "client_order_id" not in row and "order_id" not in row:
+            raise PolledAnswerIncompleteError("The answer is no report about an order.")
         return self._snapshot_of(row)
 
     @staticmethod
     def _snapshot_of(row: Dict[str, Any]) -> PolledOrderSnapshot:
+        """
+        Whatever is missing or cannot be read spoils only its own field. An error would hide that the exchange has shown the
+        order that the row names.
+        """
+        def word(name, words):
+            value = row.get(name)
+            return words.get(value) if isinstance(value, str) else None  # no list can be looked up
+
         def number(name):
             """
             This exchange writes each number as a text. Decimal would take the true of JSON for 1, and an order would be
             filled by that. So what is no text is no number. It becomes a NaN, which spoils this report and no other one.
             """
-            value = row[name]
+            value = row.get(name)
             if value is None:
                 return None
-            return Decimal(value) if isinstance(value, str) else Decimal("NaN")
+            try:
+                return Decimal(value) if isinstance(value, str) else Decimal("NaN")
+            except InvalidOperation:
+                return Decimal("NaN")
 
         return PolledOrderSnapshot(
-            client_order_id=row["client_order_id"], exchange_order_id=row["order_id"], trading_pair=row["pair"],
-            is_buy={"buy": True, "sell": False}.get(row["side"]), state=ORDER_STATE.get(row["state"]),
-            cumulative_base=number("filled_amount"), cumulative_quote=number("filled_value"),
-            average_price=number("average_price"), cumulative_fee=number("fee"), fee_token=row["fee_token"],
-            update_time=row["updated_at"])
+            client_order_id=row.get("client_order_id"), exchange_order_id=row.get("order_id"),
+            trading_pair=row.get("pair"), is_buy=word("side", {"buy": True, "sell": False}),
+            state=word("state", ORDER_STATE), cumulative_base=number("filled_amount"),
+            cumulative_quote=number("filled_value"), average_price=number("average_price"), cumulative_fee=number("fee"),
+            fee_token=row.get("fee_token"), update_time=row.get("updated_at"))
 
     async def _send_order(self, order: InFlightOrder) -> str:
         answer = await self._api_post(path_url=PlainDialect.PLACE_PATH, is_auth_required=True, data={
