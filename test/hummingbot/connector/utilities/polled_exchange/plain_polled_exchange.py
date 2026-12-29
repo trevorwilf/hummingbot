@@ -318,6 +318,33 @@ class PlainPolledExchange(PolledExchangeBase):
             raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
         return True
 
+    async def _request_open_orders(self, trading_pair: str) -> List[Tuple[List[PolledOrderSnapshot], Optional[int]]]:
+        """The pages go by position, and each of them says how many open orders there are at its moment."""
+        symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
+        pages, start = [], 0
+        while start is not None:
+            answer = await self._ask_for_account(
+                PlainDialect.OPEN_ORDERS_PATH, params={"pair": symbol, "start": str(start)})
+            rows, total, following = answer["orders"], answer["total"], answer["next"]
+            if type(rows) is not list:
+                raise PolledAnswerIncompleteError("A page of the open orders has no list of them.")
+            if type(total) is not int:
+                raise PolledAnswerIncompleteError("A page of the open orders does not say how many there are.")
+            if following is not None and (type(following) is not int or following <= start):
+                raise PolledAnswerIncompleteError("A page of the open orders names a next one that is not after it.")
+            pages.append(([self._snapshot_of(row) for row in rows], total))
+            start = following
+        return pages
+
+
+class PlainExchangeWithDepth(PlainPolledExchange):
+    """
+    For the tests of the prices and the order books. They are older than the guard that refuses each question about volumes in
+    a class with the best prices only, and one of them asks for a volume. The guard is tested in test_polled_depth_guard.py.
+    """
+
+    ORDER_BOOK_IS_BEST_PRICES_ONLY = False
+
 
 class PlainExchangeThatCannotSayNotFound(PlainPolledExchange):
     """
@@ -343,9 +370,16 @@ class PlainExchangeThatReadsNoOrders(PlainPolledExchange):
     They are older than the cancelling too, and one of them brings its own _place_cancel, whose answer it believes. The
     cancel_all of the connector believes only a pass. So this class keeps the one of Hummingbot. That of the connector is
     tested in test_polled_cancelling.py, also next to a damaged order.
+
+    And they are older than the rule that new orders wait until the orders from before a restart were looked up. Nothing is
+    looked up here, so nothing waits for it. The rule is tested in test_polled_restart.py.
     """
 
     cancel_all = ExchangePyBase.cancel_all
+
+    def restore_tracking_states(self, saved_states: Dict[str, Any]):
+        super().restore_tracking_states(saved_states)
+        self._not_looked_up.clear()
 
     async def _request_order_snapshot(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
         if order.exchange_order_id not in (None, CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID):
@@ -366,7 +400,7 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
     PAIR = "COIN-USD"
     OTHER_PAIR = "OTHER-USD"
     UTILS = "hummingbot.connector.exchange.plain_polled.plain_polled_utils"  # see set_default_fees
-    CONNECTOR = PlainPolledExchange
+    CONNECTOR = PlainExchangeWithDepth
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -391,12 +425,18 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
         """
         The settings know this exchange until the end of the test, with these DEFAULT_FEES: 1 percent for a taker, and another
         percentage for a maker, so that a test sees which one was taken. For a connector that is made from now on.
-
-        As for a real one they are in a file of their own, and the settings have the very object of the imported module. Each
-        call writes a new file: Python could take an old compiled one for one that is written in the same second.
         """
         schema = TradeFeeSchema(**{
             "maker_percent_fee_decimal": Decimal("0.002"), "taker_percent_fee_decimal": Decimal("0.01"), **changes})
+        self.write_utils(f"DEFAULT_FEES = {schema!r}\n")
+        self.assertEqual(repr(schema), repr(sys.modules[self.UTILS].DEFAULT_FEES))
+
+    def write_utils(self, text: str):
+        """
+        The utils file of this exchange has this text. As for a real one it is a file of its own, and the settings make of it
+        what they make of any other: they have the very object of the imported module, or 0 percent if there is none. Each
+        call writes a new file: Python could take an old compiled one for one that is written in the same second.
+        """
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         path = os.path.join(folder.name, "plain_polled_utils.py")
@@ -404,15 +444,15 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
             file.write(
                 "from decimal import Decimal\n\n"
                 "from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeSchema\n\n"
-                f"DEFAULT_FEES = {schema!r}\n")
+                f"{text}")
         spec = importlib.util.spec_from_file_location(self.UTILS, path)
         utils = sys.modules[self.UTILS] = importlib.util.module_from_spec(spec)
         self.addCleanup(sys.modules.pop, self.UTILS, None)
         spec.loader.exec_module(utils)
-        self.assertEqual(repr(schema), repr(utils.DEFAULT_FEES))
+        fees = AllConnectorSettings._validate_trade_fee_schema("plain_polled", getattr(utils, "DEFAULT_FEES", None))
         setting = ConnectorSetting(
             name="plain_polled", type=ConnectorType.Exchange, example_pair=self.PAIR, centralised=True,
-            use_ethereum_wallet=False, trade_fee_schema=utils.DEFAULT_FEES, config_keys=None, is_sub_domain=False,
+            use_ethereum_wallet=False, trade_fee_schema=fees, config_keys=None, is_sub_domain=False,
             parent_name=None, domain_parameter=None, use_eth_gas_lookup=False)
         patcher = patch.dict(AllConnectorSettings.get_connector_settings(), {"plain_polled": setting})
         patcher.start()
@@ -644,6 +684,12 @@ class ReadingTestCase(PlacingTestCase):
         self.connector._has_read_failed = False
         await self.connector._update_order_status()
         return not self.connector._has_read_failed
+
+    async def place(self, *args, **kwargs) -> InFlightOrder:
+        """After a restart a pass comes first: no new order is accepted before the old ones were looked up."""
+        if self.connector._not_looked_up:
+            await self.read()
+        return await super().place(*args, **kwargs)
 
     async def place_with_unknown_outcome(self, *args, **kwargs) -> InFlightOrder:
         """The exchange has the order, but the connector does not know that."""
