@@ -193,7 +193,8 @@ class TestLostAnswers(UnknownOutcomeTestCase):
             lambda order_id: {"client_oid": "another", "order_id": "7"}, lambda order_id: {"client_oid": order_id},
             # The documentation has a whole number of 64 bits. With another text as its id no look-up would fit the order.
             *(lambda order_id, value=value: {"client_oid": order_id, "order_id": value}
-              for value in (None, "", True, 7.5, [], UNKNOWN, "null", "E-1", "0", 0, "-7", "7.0", "1e5", " 7", "7" * 20)),
+              for value in (None, "", True, 7.5, [], UNKNOWN, "null", "E-1", "0", 0, "-7", "7.0", "1e5", " 7", "7" * 20,
+                            2 ** 63, str(2 ** 63), "9" * 19)),
         ):
             order_id = self.start_order(amount="0.1")
             with self.subTest(result=make_result(order_id)):
@@ -203,6 +204,20 @@ class TestLostAnswers(UnknownOutcomeTestCase):
         self.assertTrue(await self.read())
         for order in orders:
             self.assert_found(order)
+
+    async def test_a_look_up_without_an_id_that_can_be_right_leaves_the_order_unknown(self):
+        """The order would keep the wrong id, and no later report would fit it. The last one here is the largest there can be."""
+        order = await self.place_with_error(503, "50001", is_carried_out=True)
+        for value in (2 ** 63, str(2 ** 63), "9" * 19, "7" * 20, "null", None):
+            with self.subTest(value=value):
+                self.change_next_row(order, order_id=value)
+                self.assertFalse(await self.read())
+                self.assert_nobody_knows(order)
+        self.stand_in.orders[order.client_order_id].exchange_order_id = str(2 ** 63 - 1)
+        self.stand_in.fill(order.client_order_id, "0.1", 99, "0.01")
+        self.assertTrue(await self.read())
+        self.assert_found(order)
+        self.assertIs(OrderState.FILLED, order.current_state)
 
     async def test_an_unknown_order_that_was_rejected_fails_when_the_look_up_says_so(self):
         order = await self.place_with_error(503, "50001", is_carried_out=True, price="101", order_type=OrderType.LIMIT_MAKER)

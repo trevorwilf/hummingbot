@@ -12,6 +12,7 @@ from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import (
     CryptoComOrdersTestCase,
     spot_instrument,
 )
+from typing import List, Set
 
 from hummingbot.client.config.trade_fee_schema_loader import TradeFeeSchemaLoader
 from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
@@ -134,12 +135,28 @@ class TestPlacing(CryptoComOrdersTestCase):
         self.assertEqual([], self.stand_in.requests_for(PLACE_PATH))
         self.assertEqual(({}, {}), (self.connector.in_flight_orders, self.saved_orders()))
 
-    async def test_an_order_whose_symbol_changes_while_it_waits_for_the_rate_limit_is_not_sent(self):
-        """Its request has the old symbol. The price and the steps are checked after the wait, and are those of the new one."""
+    def allow_one_order_per_minute(self):
+        """For each connector that is made from now on."""
         self.patch(CONSTANTS, "RATE_LIMITS", [
             RateLimit(
                 limit_id=limit.limit_id, limit=1 if limit.limit_id == CONSTANTS.CREATE_ORDER_METHOD else 1000, time_interval=60)
             for limit in CONSTANTS.RATE_LIMITS])
+
+    async def test_an_order_that_leaves_the_tracker_while_it_waits_for_the_rate_limit_is_not_sent(self):
+        self.allow_one_order_per_minute()
+        await self.restart()
+        sent = (await self.place_order(amount="0.1")).client_order_id
+        order_id = self.start_order(amount="0.1")
+        await self.until(lambda: order_id in self.connector._waiting_to_be_sent)
+        self.connector.stop_tracking_order(order_id)
+        self.connector._throttler._task_logs.clear()  # as if the minute was over
+        await self.until(lambda: order_id not in self.connector._placing_in_progress)
+        self.assert_only_these_were_sent(sent)
+        self.assertEqual({sent}, set(self.connector.in_flight_orders))
+
+    async def test_an_order_whose_symbol_changes_while_it_waits_for_the_rate_limit_is_not_sent(self):
+        """Its request has the old symbol. The price and the steps are checked after the wait, and are those of the new one."""
+        self.allow_one_order_per_minute()
         sent = []
         for symbol, state in ((self.SYMBOL, OrderState.OPEN), ("COIN_USD_2", OrderState.FAILED)):
             with self.subTest(symbol=symbol):
@@ -327,6 +344,33 @@ class TestFills(CryptoComOrdersTestCase):
         self.stand_in.fill(order.client_order_id, "0.6", 99, "0.2")
         self.assertTrue(await self.read())
         self.assertEqual([("USD", Decimal("0.3")), ("USD", Decimal("0.2"))], self.fees_of(order))
+
+    async def test_a_total_fee_is_saved_only_with_the_fill_that_is_booked_with_it(self):
+        """
+        An order whose placing had no answer gets its id from the first look at it, and is saved with that at once. If the bot
+        stops right then, the fee that this look has named is booked nowhere, so nothing may be counted from it later.
+        """
+        for filled in ("0", "0.1"):
+            with self.subTest(filled=filled):
+                self.stand_in.refuse_next(PLACE_PATH, 503, "50001", is_carried_out=True)
+                order_id = (await self.place_order(amount="0.1")).client_order_id
+                self.assertEqual("UNKNOWN", self.saved_orders()[order_id]["exchange_order_id"])
+                if filled != "0":
+                    self.stand_in.fill(order_id, filled, 99, "0.2")
+                self.change_next_row(self.connector.in_flight_orders[order_id], cumulative_fee="0.3")
+                # The bot stops before the fill is booked, if there is one.
+                self.patch(self.connector._order_tracker, "process_trade_update", side_effect=RuntimeError("made up"))
+                self.assertIs(filled == "0", await self.read())
+                saved = self.saved_orders()[order_id]
+                self.assertEqual(
+                    (self.stand_in.orders[order_id].exchange_order_id, {}), (saved["exchange_order_id"], saved["order_fills"]))
+                await self.restart()
+                order = self.connector.in_flight_orders[order_id]
+                if filled == "0":
+                    self.stand_in.fill(order_id, "0.1", 99, "0.2")
+                self.assertTrue(await self.read())
+                self.assertIs(OrderState.FILLED, order.current_state)
+                self.assertEqual([("USD", Decimal("0.2"))], self.fees_of(order))
 
     async def test_the_next_total_after_an_estimate_makes_the_sum_right(self):
         """Whatever sign the exchange gives to a fee: after the last fill the order has cost 0.9 USD."""
@@ -533,3 +577,64 @@ class TestLookUp(CryptoComOrdersTestCase):
                 self.assertTrue(await self.read())
                 self.assertIs(OrderState.FILLED, order.current_state)
                 self.assertEqual({}, self.connector.in_flight_orders)
+
+
+class TestEnds(CryptoComOrdersTestCase):
+    def known_orders(self) -> List[Set[str]]:
+        """Of which orders the connector has a symbol, a total fee, and that a look-up has shown them."""
+        return [set(self.connector._sent_symbols), set(self.connector._fee_totals), set(self.connector._shown_orders)]
+
+    async def test_what_only_this_connector_knows_of_an_order_goes_with_its_end(self):
+        resting = (await self.place_order(amount="0.1")).client_order_id
+        self.stand_in.fill(resting, "0.05", 99, "0.01")
+        self.assertTrue(await self.read())
+        self.assertEqual([{resting}] * 3, self.known_orders())
+        # The exchange refuses the first one. The second one is never sent, as there is not enough money for it.
+        self.stand_in.refuse_next(PLACE_PATH, 400, "213")
+        for amount in ("0.1", "50"):
+            with self.subTest(amount=amount):
+                self.assertIs(OrderState.FAILED, (await self.place_order(amount=amount)).current_state)
+                self.assertEqual([{resting}] * 3, self.known_orders())
+        self.assertEqual(2, len(self.stand_in.requests_for(PLACE_PATH)))
+        for filled, word, total_fee in (
+            ("0.1", "FILLED", "0.02"), ("0", "REJECTED", None), ("0", "EXPIRED", None), ("0.04", "CANCELED", "0.02"),
+            ("0.04", "CANCELED", "0.05"),  # the total has changed since the fill
+        ):
+            with self.subTest(filled=filled, word=word, total_fee=total_fee):
+                order = await self.place_order(amount="0.1")
+                order_id = order.client_order_id
+                if filled != "0":
+                    self.stand_in.fill(order_id, filled, 99, "0.02")
+                if word != "FILLED":  # that one ends with the first look at it
+                    self.assertTrue(await self.read())
+                    with_fee = {resting} if filled == "0" else {resting, order_id}
+                    self.assertEqual([{resting, order_id}, with_fee, {resting, order_id}], self.known_orders())
+                self.stand_in.end_order(order_id, word)
+                if total_fee is not None:
+                    self.stand_in.orders[order_id].fee = Decimal(total_fee)
+                self.assertTrue(await self.read())
+                self.assertFalse(order.is_open)
+                self.assertEqual([{resting}] * 3, self.known_orders())
+        # The last save is from the moment of the last end, so it still has that order.
+        self.assertEqual({resting, order_id}, set(self.saved_orders()))
+        await self.restart()
+        self.assertEqual({resting}, set(self.connector.in_flight_orders))
+        self.assertEqual([{resting}, {resting}, set()], self.known_orders())
+
+    async def test_an_answer_that_comes_after_the_end_of_its_order_is_still_about_its_instrument(self):
+        """So the one line about what is not booked any more comes, and not one about another pair."""
+        order_id = (await self.place_order()).client_order_id
+        self.stand_in.fill(order_id, "0.4", 99, "0.1")
+        read_account = self.connector._read_account
+
+        async def read_account_too_late(*args):
+            answer = await read_account(*args)
+            self.connector.stop_tracking_order(order_id)
+            return answer
+
+        self.patch(self.connector, "_read_account", side_effect=read_account_too_late)
+        with self.assertLogs(level="ERROR") as logs:
+            self.assertTrue(await self.read())
+        self.assertIn(
+            f"Order {order_id} has ended with a filled amount of 0, but now the exchange says 0.4.", "".join(logs.output))
+        self.assertEqual([], self.fills)

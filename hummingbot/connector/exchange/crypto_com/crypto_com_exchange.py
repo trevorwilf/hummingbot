@@ -32,6 +32,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import 
     _PLACING,
     PolledExchangeBase,
     PolledOrderSnapshot,
+    _BookedReport,
     _has_few_digits,
 )
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledBook, PolledQuote
@@ -78,9 +79,9 @@ class CryptoComExchange(PolledExchangeBase):
         self.markets: Dict[str, SpotMarket] = {}  # of each pair that has a trading rule
         # One read at a time. The last one that was sent is then the last one that is taken, whatever takes how long.
         self._instruments_lock = asyncio.Lock()
-        # Three by client order id. The first two are saved with the order: the symbol that it was sent for, and of its fees
-        # the token, the total that the exchange had named with the last fill, and the sizes of all changes of that total
-        # added up. The last one has the orders that a look-up has shown since the start.
+        # Three by client order id, until the order ends. The first two are saved with it: the symbol that it was sent for, and
+        # of its fees the token, the total that the exchange had named with the last fill, and the sizes of all changes of
+        # that total added up. The last one has the orders that a look-up has shown since the start.
         self._sent_symbols: Dict[str, str] = {}
         self._fee_totals: Dict[str, Tuple[str, Decimal, Decimal]] = {}
         self._shown_orders: Set[str] = set()
@@ -349,22 +350,36 @@ class CryptoComExchange(PolledExchangeBase):
         """
         The request of an order has its symbol since before the wait for the rate limit. If the pair has another one by now,
         the price and the steps that the shared base checks here are the ones of another instrument, so nothing is sent.
+        Nor is an order that has left the tracker in that time: nobody would look after it.
         """
         placing = _PLACING.get()
         if placing is not None and not placing.has_left:
             order, market = placing.order, self.markets.get(placing.order.trading_pair)
-            if market is None or market.symbol != self._sent_symbols.get(order.client_order_id):
+            symbol = self._sent_symbols.get(order.client_order_id)
+            if symbol is None:
+                raise OrderNotSentError("The order has ended before it was sent.")
+            if market is None or market.symbol != symbol:
                 raise OrderNotSentError(f"The symbol of {order.trading_pair} has changed since the order was started.")
         super()._check_before_sending(request)
 
-    def _to_save(self, order_id: str, order: Dict[str, Any], *args) -> Dict[str, Any]:
-        """The fingerprint of the shared base covers what is added here, too."""
-        fees = self._fee_totals.get(order_id)
+    def _to_save(self, order_id: str, order: Dict[str, Any], hold: Optional[Tuple[str, Decimal]],
+                 report: Optional[_BookedReport] = None) -> Dict[str, Any]:
+        """
+        The fingerprint of the shared base covers what is added here, too.
+
+        The fees go only with a booked report. While the first report with a fill is applied, the order can be saved before
+        that fill is booked: at once with its exchange order id, and with its creation. The total of that report counts for
+        nothing then, as after a restart the fill is still to come, and by then the exchange can name another total.
+        """
+        fees = None if report is None else self._fee_totals.get(order_id)
         state = [self._sent_symbols.get(order_id), None if fees is None else [fees[0], str(fees[1]), str(fees[2])]]
-        return super()._to_save(order_id, {**order, self._ORDER_STATE_KEY: state}, *args)
+        return super()._to_save(order_id, {**order, self._ORDER_STATE_KEY: state}, hold, report)
 
     def _bring_back(self, order_id: str, saved_order: Any) -> bool:
-        """An order that lacks what _to_save adds is damaged, like any other one that cannot be read."""
+        """
+        An order that lacks what _to_save adds is damaged, like any other one that cannot be read. One that has ended is sound,
+        but is not tracked again, so nothing is kept of it here.
+        """
         try:
             symbol, fees = saved_order[self._ORDER_STATE_KEY]
             fees = None if fees is None else (fees[0], Decimal(fees[1]), Decimal(fees[2]))
@@ -372,10 +387,18 @@ class CryptoComExchange(PolledExchangeBase):
             return False
         if not super()._bring_back(order_id, saved_order):
             return False
-        self._sent_symbols[order_id] = symbol
-        if fees is not None:
-            self._fee_totals[order_id] = fees
+        if order_id in self._order_tracker.active_orders:
+            self._sent_symbols[order_id] = symbol
+            if fees is not None:
+                self._fee_totals[order_id] = fees
         return True
+
+    def _note_end(self, order: InFlightOrder):
+        """Every order that ends comes through here once, whatever ends it, also one that was never sent."""
+        super()._note_end(order)
+        self._sent_symbols.pop(order.client_order_id, None)
+        self._fee_totals.pop(order.client_order_id, None)
+        self._shown_orders.discard(order.client_order_id)
 
     async def _send_order(self, order: InFlightOrder) -> Optional[str]:
         """
@@ -424,6 +447,7 @@ class CryptoComExchange(PolledExchangeBase):
 
     async def _request_order_snapshot(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
         """Always by the client order id: it is known from the start, whatever became of the answer to the placing."""
+        symbol = self._sent_symbols.get(order.client_order_id)  # now: it is gone if the order ends while this waits
         try:
             answer = await self._read_account(CONSTANTS.ORDER_DETAIL_METHOD, {"client_oid": order.client_order_id})
         except PolledRefusalError as error:
@@ -435,9 +459,9 @@ class CryptoComExchange(PolledExchangeBase):
         row = answer.get("result")
         if not isinstance(row, dict):
             raise PolledAnswerIncompleteError("The answer about the order lacks the order.")
-        return self._snapshot_of(order, row)
+        return self._snapshot_of(order, symbol, row)
 
-    def _snapshot_of(self, order: InFlightOrder, row: Dict[str, Any]) -> PolledOrderSnapshot:
+    def _snapshot_of(self, order: InFlightOrder, symbol: Optional[str], row: Dict[str, Any]) -> PolledOrderSnapshot:
         """
         Without the filled amount nothing can be said. A new fill needs the value of all fills, too: a report that lacks it is
         not used, and the order is asked for again. The average price is no substitute. It is the one of all fills together, so
@@ -447,6 +471,8 @@ class CryptoComExchange(PolledExchangeBase):
 
         The fee is as the exchange names it, with its sign. If it or its token is missing or cannot be read, a new fill has an
         estimate. See _apply_snapshot.
+
+        :param symbol: the one that the order was sent for
         """
         def text(name: str) -> str:
             value = row.get(name)
@@ -456,7 +482,7 @@ class CryptoComExchange(PolledExchangeBase):
             return None if row.get(name) is None else read_number(row[name])
 
         filled, average_price = read_number(row.get("cumulative_quantity")), number("avg_price")
-        is_its_instrument = text("instrument_name") == self._sent_symbols.get(order.client_order_id)
+        is_its_instrument = text("instrument_name") == symbol
         fee_token = text("fee_instrument_name")
         try:
             fee = read_number(row.get("cumulative_fee"))
@@ -490,12 +516,14 @@ class CryptoComExchange(PolledExchangeBase):
             is_same_token = before is not None and before[0] == snapshot.fee_token
             last, sizes = before[1:] if is_same_token else (Decimal(0), Decimal(0))
             sizes = _EXACT.add(sizes, _EXACT.subtract(named, last).copy_abs())
-            # Before the fill is booked, because the recorder saves the order in the same step.
+            # Before the fill is booked, because the recorder saves the order in the same step. Until then it is not saved, see
+            # _to_save.
             self._fee_totals[order_id] = snapshot.fee_token, named, sizes
             snapshot = replace(snapshot, cumulative_fee=sizes)
         try:
             super()._apply_snapshot(order, snapshot)
-            self._shown_orders.add(order_id)
+            if order_id in self._order_tracker.active_orders:
+                self._shown_orders.add(order_id)
         finally:
             if len(order.order_fills) > fills:
                 if snapshot.names_fee:
@@ -503,8 +531,8 @@ class CryptoComExchange(PolledExchangeBase):
                         f"Order {order_id}: for the {snapshot.cumulative_base} that have filled so far the exchange reports a "
                         f"fee of {named:f} {snapshot.fee_token}. What its sign means is not proven, so the size of each "
                         f"change is booked.")
-            elif before is not None:  # a total that changes without a fill counts with the next one
-                self._fee_totals[order_id] = before
+            elif before is not None and order_id in self._order_tracker.active_orders:
+                self._fee_totals[order_id] = before  # a total that changes without a fill counts with the next one
             else:
                 self._fee_totals.pop(order_id, None)
         self._ask_for_balances_if_a_hold_can_end()
@@ -526,7 +554,8 @@ class CryptoComExchange(PolledExchangeBase):
         """
         order_id = row.get("order_id")
         text = str(order_id) if type(order_id) in (int, str) else ""
-        return text if re.fullmatch(CONSTANTS.ORDER_ID_PATTERN, text) else None
+        is_id = re.fullmatch(CONSTANTS.ORDER_ID_PATTERN, text) is not None and int(text) <= CONSTANTS.MAX_ORDER_ID
+        return text if is_id else None
 
     @staticmethod
     def _seconds(milliseconds: Any) -> Optional[float]:
