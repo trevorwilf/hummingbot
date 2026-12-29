@@ -95,6 +95,34 @@ class TestCancelsOfOneOrder(CancellingTestCase):
         for request in self.stand_in.requests:
             self.assertNotIn(self.UNKNOWN, request.target + request.body.decode("utf-8"))
 
+    async def test_an_exchange_order_id_with_a_blank_at_one_of_its_ends_is_none(self):
+        """Neither from the answer to the placing nor from a list. So no cancel leaves until a list has the id without it."""
+        order = None
+        for form in (" {}", "{} ", "\t{}", "{}\n"):
+            with self.subTest(form):
+                self.stand_in.change_next_answer(self.PLACE, id=form.format(uuid.uuid4()))
+                order = await self.new_order(amount="0.1")
+                self.assert_unknown(order)
+                self.show_next(self.row(order, id=form.format(self.id_on_exchange(order))))
+                self.assertFalse(await self.read())
+                self.assert_unknown(order)
+                self.assertIsNone(await self.cancel(order))
+                self.assertEqual([], self.cancelled_ids())
+                self.assertTrue(await self.read())
+                self.assert_found(order)
+        self.assertEqual(order.client_order_id, await self.cancel(order))
+        self.assertEqual(([self.id_on_exchange(order)], 4), (self.cancelled_ids(), len(self.sent_orders())))
+
+    async def test_a_report_with_only_the_exchange_order_id_ends_the_order_after_its_cancel(self):
+        """The cancel is followed by the question for this order alone. What has filled is booked before the end."""
+        order = await self.new_order()
+        self.fill(order, "0.4", "99", fee="0.38")
+        self.show_next(self.row(order, state=RobinhoodDialect.CANCELED, client_order_id=None))
+        self.assertEqual(order.client_order_id, await self.cancel(order))
+        self.assertEqual([], self.stand_in._faults)
+        self.assertEqual((OrderState.CANCELED, Decimal("0.4")), (order.current_state, order.executed_amount_base))
+        self.assertEqual([self.CREATED, self.FILL, self.CANCELLED], self.event_names)
+
     async def test_a_cancel_before_the_placing_is_answered_sends_nothing_and_waits_for_nothing(self):
         self.patch(POLLED_CONSTANTS, "PLACE_ORDER_TIMEOUT", 1.5)
         self.stand_in.lose_next_answer(self.PLACE)
@@ -556,6 +584,45 @@ class TestOpenOrders(CancellingTestCase):
                     self.assertEqual([order.client_order_id], await self.ask())
         self.assert_unknown(order)
 
+    async def test_two_answers_with_two_client_order_ids_for_one_exchange_order_id_make_no_list(self):
+        """One of the two is wrong, and nobody knows which. So it is no matter whether the bot follows one of them."""
+        own = await self.new_order(amount="0.1")
+        foreign = self.dialect._order_row(self.stand_in.orders[await self.place_elsewhere()])
+        before = own.to_json()
+        for name, row in (("own", self.row(own)), ("foreign", foreign)):
+            other = {**row, "client_order_id": str(uuid.uuid4())}
+            for first, second in ((row, other), (other, row)):
+                with self.subTest(name, is_the_other_one_pending=first is other):
+                    self.show_next({**first, "state": self.PENDING})
+                    self.show_next({**second, "state": self.OPEN})
+                    await self.assert_no_list(self.TWO_PAGES)
+        self.assertCountEqual([own.client_order_id, foreign["client_order_id"]], await self.ask())
+        self.assertEqual((before, [self.CREATED]), (own.to_json(), self.event_names))
+
+    async def test_an_order_that_one_page_has_twice_counts_once_also_if_it_goes_from_pending_to_open(self):
+        order_id = await self.place_elsewhere()
+        whole = self.dialect._order_row(self.stand_in.orders[order_id])
+        without = {**whole, "client_order_id": None}
+        for name, pending, working in (
+            ("only pending", [whole] * 2, []), ("only open", [], [whole] * 2),
+            ("twice open", [whole], [whole] * 2), ("twice open without its id", [whole], [without] * 2),
+            ("twice pending", [whole] * 2, [whole]), ("twice pending without its id", [without] * 2, [whole]),
+            ("twice in both", [whole] * 2, [without] * 2),
+        ):
+            with self.subTest(name):
+                self.show_next(*({**row, "state": self.PENDING} for row in pending))
+                self.show_next(*({**row, "state": self.OPEN} for row in working))
+                self.assertEqual([order_id], await self.ask())
+
+    async def test_a_pair_that_robinhood_does_not_have_is_an_error_and_no_empty_list(self):
+        await self.new_order(amount="0.1")
+        asked = len(self.lists())
+        for trading_pair in ("btc-usd", "BTCUSD", "NO-PAIR"):
+            with self.subTest(trading_pair):
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.ask(trading_pair)
+        self.assertEqual(asked, len(self.lists()))
+
     async def test_an_order_with_the_same_client_order_id_and_another_exchange_order_id_is_another_order(self):
         """So it does not hide the one that the bot follows, if both answers lack that."""
         order = await self.new_order(amount="0.5")
@@ -680,7 +747,7 @@ class TestOpenOrders(CancellingTestCase):
             *(({"symbol": pair}, "does not say its pair as it has to") for pair in ("btc-usd", None, ["BTC-USD"])),
             *(({"state": word}, "has another state") for word in (*self.ENDED, "expired", None, self.dialect.account)),
             *(({"id": wrong}, [own, other["client_order_id"]]) for wrong in (None, "", "FAKE", self.dialect.account)),
-            *(({"client_order_id": wrong}, [own, no_client_id]) for wrong in (None, "FAKE")),
+            *(({"client_order_id": wrong}, [own, no_client_id]) for wrong in (None, "FAKE", f" {other['client_order_id']}")),
             ({"id": None, "client_order_id": None}, "has none of the two ids"),
         ):
             for is_in_the_second in (False, True):
@@ -698,10 +765,14 @@ class TestOpenOrders(CancellingTestCase):
     async def test_an_own_order_with_a_wrong_pair_or_without_a_usable_exchange_order_id_is_not_left_out(self):
         """The bot follows it as an open one of this pair. So there is an error, and no list that lacks it or has it twice."""
         order = await self.new_order(amount="0.1")
-        before = order.to_json()
-        for changes in ({"symbol": "ETH-USD"}, {"id": None}, {"id": ""}, {"id": "FAKE"}):
+        before, exchange_id = order.to_json(), order.exchange_order_id
+        for changes in (
+            {"symbol": "ETH-USD"},
+            *({"id": wrong} for wrong in (None, "", "FAKE", f" {exchange_id}", f"{exchange_id} ", f"{exchange_id}\n")),
+        ):
             for is_in_the_second in (False, True):
                 with self.subTest(changes=changes, is_in_the_second=is_in_the_second):
+                    self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                     if is_in_the_second:
                         self.show_next()
                     self.show_next(self.row(order, **changes))

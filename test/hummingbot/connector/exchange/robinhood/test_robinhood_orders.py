@@ -260,6 +260,55 @@ class TestLookup(RobinhoodOrdersTestCase):
         self.assertNotIn("does not show order", "\n".join(logs.output))
         self.assertEqual((self.UNKNOWN, OrderState.OPEN), (order.exchange_order_id, order.current_state))
 
+    async def test_a_window_with_a_page_without_a_row_says_nothing_about_the_order(self):
+        """A page names a next one only if there is more. So such a page lacks its rows, and the order can be one of them."""
+        order = await self.order_of_unknown_outcome()  # the oldest one, so it is on the last page
+        for _ in range(4):
+            await self.place()
+        self.dialect.PAGE_SIZE = 2
+        for page, name, fault in (
+            (0, "names a next one", lambda: self.stand_in.change_next_answer(self.LIST, results=[])),
+            (1, "names a next one", lambda: self.stand_in.change_next_answer(self.LIST, results=[])),
+            (1, "calls itself the last one", lambda: self.stand_in.truncate_next_list(self.LIST)),
+            (2, "calls itself the last one", lambda: self.stand_in.truncate_next_list(self.LIST)),
+        ):
+            with self.subTest(name, page=page):
+                for _ in range(page):
+                    self.stand_in.change_next_answer(self.LIST)  # a good page
+                fault()
+                with self.assertRaisesRegex(PolledAnswerIncompleteError, "has a page without a row"):
+                    await self.look_up(order)
+                self.assertEqual([], self.stand_in._faults)
+        snapshot, _ = await self.look_up(order)
+        self.assertEqual(self.id_on_exchange(order), snapshot.exchange_order_id)
+
+    async def test_a_report_with_only_the_exchange_order_id_is_about_the_order_that_has_it(self):
+        order = await self.new_order()
+        whole, without = self.row(order), self.row(order, client_order_id=None)
+        for rows in ((without,), (without, without), (whole, without), (without, whole)):
+            with self.subTest(ids=[row["client_order_id"] for row in rows]):
+                self.show_next(*rows)
+                snapshot, _ = await self.look_up(order)
+                self.assertEqual(
+                    (order.client_order_id, order.exchange_order_id), (snapshot.client_order_id, snapshot.exchange_order_id))
+        ended = {**without, "state": "canceled"}
+        for rows in (
+            (whole, ended), (ended, whole), ({**whole, "client_order_id": "FAKE"},),
+            (without, {**whole, "client_order_id": str(uuid.uuid4())}),
+        ):
+            with self.subTest(rows=[(row["client_order_id"], row["state"]) for row in rows]):
+                self.show_next(*rows)
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.look_up(order)
+
+        # As long as the exchange order id of an order is not known, only a row with both ids says whose it is.
+        unknown = await self.order_of_unknown_outcome()
+        whole, without = self.row(unknown), self.row(unknown, client_order_id=None)
+        self.show_next(without)
+        self.assertIsNone((await self.look_up(unknown))[0])
+        self.show_next(without, whole)
+        self.assertEqual(unknown.client_order_id, (await self.look_up(unknown))[0].client_order_id)
+
     async def test_a_window_is_read_to_its_end_also_after_the_order_was_seen(self):
         """The order is on the first of two pages. What the second one says can contradict that, or never arrive."""
         for _ in range(3):

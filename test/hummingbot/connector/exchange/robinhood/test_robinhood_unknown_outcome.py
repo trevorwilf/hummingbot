@@ -43,6 +43,18 @@ class UnknownOutcomeTestCase(RobinhoodOrdersTestCase):
     def assert_found(self, order: InFlightOrder):
         self.assertEqual((self.id_on_exchange(order), OrderState.OPEN), (order.exchange_order_id, order.current_state))
 
+    async def assert_new_orders_wait(self):
+        """For the look up of the orders from before the start. So a new one fails, and nothing is sent for it."""
+        sent = len(self.sent_orders())
+        order = await self.new_order(amount="0.1")
+        self.assertEqual((OrderState.FAILED, sent), (order.current_state, len(self.sent_orders())))
+        self.assertIn("before each order that came back with the start was looked up once", self.events[-1].error_message)
+
+    async def assert_new_orders_leave(self):
+        sent = len(self.sent_orders())
+        order = await self.new_order(amount="0.1")
+        self.assertEqual((OrderState.OPEN, sent + 1), (order.current_state, len(self.sent_orders())))
+
     def saved_trades(self):
         with self.sql.get_new_session() as session:
             return sorted((trade.order_id, Decimal(trade.amount)) for trade in session.query(TradeFill).all())
@@ -346,6 +358,46 @@ class TestRestart(UnknownOutcomeTestCase):
         self.assertEqual(
             sorted((order.client_order_id, Decimal("0.5")) for order in (known, unknown)), self.saved_trades())
         self.assertEqual(3, len(self.sent_orders()))
+
+    async def test_new_orders_wait_until_the_window_of_a_restored_order_was_read_as_a_whole(self):
+        """The order is on the second page. If that one comes without a row, the window does not say that the order is not there."""
+        order_id = (await self.order_of_unknown_outcome(amount="0.1")).client_order_id
+        for _ in range(2):
+            await self.place()  # by somebody else, and newer
+        self.dialect.PAGE_SIZE = 2
+        self.restore()
+        await self.prepare()
+        order = self.connector.in_flight_orders[order_id]
+        await self.assert_new_orders_wait()
+
+        self.stand_in.truncate_next_list(self.LIST)  # the list of the changes, which has one page then and shows nothing
+        self.stand_in.change_next_answer(self.LIST)  # the first page of the window as it is
+        self.stand_in.truncate_next_list(self.LIST)  # and the second one
+        self.assertFalse(await self.read())
+        self.assertEqual([], self.stand_in._faults)
+        self.assert_unknown(order)
+        await self.assert_new_orders_wait()
+
+        self.assertTrue(await self.read())
+        self.assert_found(order)
+        await self.assert_new_orders_leave()
+
+    async def test_the_question_for_all_open_orders_is_no_look_up(self):
+        """Robinhood shows the order in that list. That neither counts as shown nor lets a new order go."""
+        order_id = (await self.order_of_unknown_outcome(amount="0.1")).client_order_id
+        self.restore()
+        await self.prepare()
+        order, asked = self.connector.in_flight_orders[order_id], len(self.lists())
+        self.assertEqual([order_id], await self.connector.open_order_ids_on_exchange("BTC-USD"))
+        self.assertEqual(["pending", "open"], [query["state"] for query in self.lists()[asked:]])
+        self.assert_unknown(order)
+        self.assertFalse(self.connector._was_shown(order))
+        await self.assert_new_orders_wait()
+
+        self.assertTrue(await self.read())
+        self.assert_found(order)
+        self.assertTrue(self.connector._was_shown(order))
+        await self.assert_new_orders_leave()
 
     async def test_a_crash_before_the_answer_to_a_placing_loses_no_order(self):
         self.patch(POLLED_CONSTANTS, "PLACE_ORDER_TIMEOUT", 2.0)
