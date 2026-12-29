@@ -751,8 +751,11 @@ class RobinhoodExchange(PolledExchangeBase):
         pending page, see _merge_copies. Only of one: if two pending pages have it, they have moved, and the base class has to
         see that.
 
-        One page can have two rows for one order, which is the same one by the rule of the base class for two pages. If they are
-        equal in all that is read of them, the order counts once. If not, one of them is wrong, and nobody knows which.
+        One page can have the same row twice. If the two are equal in each field that came, the order counts once. A report lacks
+        some of these fields, as the limit price, so the rows are compared before they become reports. Any other two rows about
+        one order, by the rule of the base class for two pages, contradict each other: one of them is wrong, and nobody knows
+        which. That is looked at before the copies are merged, because this takes rows away, and once more after it, because a
+        row can get its client order id only there.
 
         UNPROVEN: the documentation does not say whether the filter "open" also gives orders that are partly filled. So those
         that the bot itself follows as open are added, as a page of their own, if no row of this pair has their id. One of
@@ -761,26 +764,34 @@ class RobinhoodExchange(PolledExchangeBase):
         The base class looks at the ids and the pairs, but not at the states. If the pages move and no order comes twice by that,
         or if the first one is empty and calls itself the last one, nothing tells that.
         """
+        def refuse_two_rows_for_one_order(pages: List[List[PolledOrderSnapshot]]):
+            for page in pages:
+                for number, row in enumerate(page):
+                    if any(row.exchange_order_id == other.exchange_order_id
+                           if row.exchange_order_id and other.exchange_order_id
+                           else row.client_order_id and row.client_order_id == other.client_order_id
+                           and row.trading_pair == other.trading_pair for other in page[:number]):
+                        raise PolledAnswerIncompleteError("A page of Robinhood says two different things about one order.")
+
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
-        pending, working = [
-            await self._request_order_pages(refuses_empty_pages=True, symbol=symbol, state=state)
+        if self._account_number is None:  # all of this as in _request_order_pages, which does not give the rows as they came
+            await self._update_balances()
+        account_number = self._account_number
+        answers = [
+            await self._request_all_pages(
+                CONSTANTS.ORDERS_PATH_URL, refuses_empty_pages=True, account_number=account_number, symbol=symbol,
+                state=state)
             for state in ("pending", "open")]
+        if any(row.get("account_number") != account_number for pages in answers for page in pages for row in page):
+            raise PolledAnswerIncompleteError("An order at Robinhood is not one of this account.")
+        pending, working = [
+            [[self._with_booked_value(self._snapshot_of(row))
+              for number, row in enumerate(page) if row not in page[:number]] for page in pages]
+            for pages in answers]
         if any(row.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
                for page in (*pending, *working) for row in page):
             raise PolledAnswerIncompleteError("An open order at Robinhood has another state.")
-        for page in (*pending, *working):
-            rows: List[PolledOrderSnapshot] = []
-            for row in page:
-                same_order = [
-                    other for other in rows
-                    if (row.exchange_order_id == other.exchange_order_id if row.exchange_order_id and other.exchange_order_id
-                        else row.client_order_id and row.client_order_id == other.client_order_id
-                        and row.trading_pair == other.trading_pair)]
-                if not all(row.says_the_same_as(other) for other in same_order):
-                    raise PolledAnswerIncompleteError("A page of Robinhood says two different things about one order.")
-                if not same_order:
-                    rows.append(row)
-            page[:] = rows
+        refuse_two_rows_for_one_order([*pending, *working])
         open_pages = {  # by the exchange order id of each open order
             row.exchange_order_id: page for page in working for row in page
             if row.exchange_order_id and row.trading_pair == trading_pair}
@@ -788,6 +799,7 @@ class RobinhoodExchange(PolledExchangeBase):
             for exchange_id in {row.exchange_order_id for row in pending_page if row.trading_pair == trading_pair}:
                 if exchange_id in open_pages:
                     self._merge_copies(exchange_id, trading_pair, pending_page, open_pages.pop(exchange_id))
+        refuse_two_rows_for_one_order(working)  # no pending row gets an id by the merging
         # Two orders can have the same client order id. So that one counts only as long as the other id is not known.
         listed = [row for page in (*pending, *working) for row in page if row.trading_pair == trading_pair]
         exchange_ids, own_ids = {row.exchange_order_id for row in listed}, {row.client_order_id for row in listed}

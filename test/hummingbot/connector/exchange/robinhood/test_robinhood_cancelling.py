@@ -544,6 +544,13 @@ class TestOpenOrders(CancellingTestCase):
         self.assertEqual([other_pair], await self.ask("ETH-USD"))
         self.assertEqual([], await self.ask("DOGE-USD"))  # there is none, so two empty pages are right
 
+    async def test_after_a_restart_the_balances_tell_first_which_account_it_is(self):
+        order_id = (await self.new_order(amount="0.1")).client_order_id
+        self.restore()
+        self.assertIsNone(self.connector._account_number)
+        self.assertEqual([order_id], await self.ask())
+        self.assertEqual(self.dialect.account, self.connector._account_number)
+
     async def test_an_order_that_goes_from_pending_to_open_between_the_two_answers_is_in_both_and_counts_once(self):
         """If the open ones were read first, neither of the two answers would have it."""
         own, foreign = await self.new_order(amount="0.1"), await self.place_elsewhere()
@@ -617,16 +624,20 @@ class TestOpenOrders(CancellingTestCase):
     async def test_two_rows_of_one_page_about_one_order_count_once_only_if_they_are_equal_in_all_fields(self):
         """
         Otherwise one of them is wrong, and nobody knows which. That one order is meant is seen by either of the two ids, and it
-        is no matter which answer has the page, or whether the bot follows the order.
+        is no matter which answer has the page, or whether the bot follows the order. A field counts too if the connector does
+        not use it, or if it means the same to the bot, as the two words for an open order.
         """
         own = await self.new_order(amount="0.5")
         foreign = self.dialect._order_row(self.stand_in.orders[await self.place_elsewhere()])
         ids = {own.client_order_id, foreign["client_order_id"]}
         for name, whole in (("own", self.row(own)), ("foreign", foreign)):
             for word in (self.PENDING, self.OPEN):
-                row = {**whole, "state": word}
+                row, config = {**whole, "state": word}, whole["limit_order_config"]
                 empty_answers = [()] if word == self.OPEN else []  # the pending ones are asked for first
                 for changes in (
+                    {"limit_order_config": {**config, "limit_price": 99.0}},
+                    {"limit_order_config": {**config, "asset_quantity": 0.25}},
+                    {"state": self.OPEN if word == self.PENDING else self.PENDING}, {"created_at": "2026-01-01T00:00:00Z"},
                     {"side": "sell"}, {"filled_asset_quantity": 0.1, "average_price": 99.0}, {"fee_charged": 0.5},
                     {"updated_at": "2026-01-01T00:00:00Z"}, {"symbol": "ETH-USD"}, {"id": None}, {"client_order_id": None},
                     {"client_order_id": str(uuid.uuid4())},
@@ -646,6 +657,37 @@ class TestOpenOrders(CancellingTestCase):
         self.connector._throttler._task_logs.clear()
         self.assertCountEqual(ids, await self.ask())
         self.assertEqual([self.CREATED], self.event_names)
+
+    async def test_two_equal_rows_give_one_report_and_another_order_with_the_same_client_order_id_gives_its_own(self):
+        """The base class counts two equal reports once by itself. So this looks at what it gets, and then at the result."""
+        row = self.dialect._order_row(self.stand_in.orders[await self.place_elsewhere()])
+        other = {**row, "id": str(uuid.uuid4())}
+        for word in (self.PENDING, self.OPEN):
+            with self.subTest(word):
+                page, found = [{**shown, "state": word} for shown in (row, row, other)], []
+                for look in (self.rows, self.ask):
+                    for shown in (page, ()) if word == self.PENDING else ((), page):
+                        self.show_next(*shown)
+                    found.append(await look())
+                reports, order_ids = found
+                self.assertEqual([row["id"], other["id"]], [report.exchange_order_id for report in reports])
+                self.assertEqual([row["client_order_id"]] * 2, order_ids)
+
+    async def test_two_open_rows_that_only_the_pending_answer_shows_to_be_about_one_order_make_no_list(self):
+        """
+        Each of them has another one of the two ids. The pending row has both, so by it the one with the exchange order id gets
+        its client order id. Only then the two are about one order, which would be in the list twice.
+        """
+        foreign = self.dialect._order_row(self.stand_in.orders[await self.place_elsewhere()])
+        unknown = self.row(await self.order_of_unknown_outcome(amount="0.1"))
+        for name, whole in (("foreign", foreign), ("of unknown outcome", unknown)):
+            by_one_id = [{**whole, "state": self.OPEN, lacking: None} for lacking in ("client_order_id", "id")]
+            for rows in (by_one_id, by_one_id[::-1]):
+                with self.subTest(name, is_the_one_without_its_client_order_id_first=rows is by_one_id):
+                    self.show_next({**whole, "state": self.PENDING})
+                    self.show_next(*rows)
+                    await self.assert_no_list("says two different things about one order")
+        self.assertCountEqual([foreign["client_order_id"], unknown["client_order_id"]], await self.ask())
 
     async def test_a_pair_that_robinhood_does_not_have_is_an_error_and_no_empty_list(self):
         await self.new_order(amount="0.1")
@@ -782,6 +824,7 @@ class TestOpenOrders(CancellingTestCase):
             *(({"id": wrong}, [own, other["client_order_id"]]) for wrong in (None, "", "FAKE", self.dialect.account)),
             *(({"client_order_id": wrong}, [own, no_client_id]) for wrong in (None, "FAKE", f" {other['client_order_id']}")),
             ({"id": None, "client_order_id": None}, "has none of the two ids"),
+            *(({"account_number": wrong}, "is not one of this account") for wrong in (None, "FAKE-ACCOUNT-second")),
         ):
             for is_in_the_second in (False, True):
                 with self.subTest(changes=changes, is_in_the_second=is_in_the_second):

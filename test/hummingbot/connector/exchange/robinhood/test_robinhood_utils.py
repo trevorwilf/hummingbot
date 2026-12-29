@@ -5,11 +5,15 @@ import os
 import sys
 import unittest
 from decimal import Decimal
-from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodTestCase, give_back_the_fees
+from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import (
+    RobinhoodTestCase,
+    find_connectors,
+    give_back_the_fees,
+)
 from test.stack_files.test_stack_invariants import NO_VPN_STACK, env_map, load_stack
 from test.stack_files.test_us_gate import us_gate
 from types import SimpleNamespace
-from typing import Dict, Optional
+from typing import Dict
 from unittest.mock import patch
 
 import yaml
@@ -22,13 +26,7 @@ from hummingbot.client.config.config_helpers import (
 )
 from hummingbot.client.config.fee_overrides_config_map import fee_overrides_config_map, fee_overrides_dict
 from hummingbot.client.config.trade_fee_schema_loader import TradeFeeSchemaLoader
-from hummingbot.client.settings import (
-    TEMPLATE_PATH,
-    AllConnectorSettings,
-    ConnectorSetting,
-    ConnectorType,
-    connectable_exchange_names,
-)
+from hummingbot.client.settings import TEMPLATE_PATH, AllConnectorSettings, ConnectorType, connectable_exchange_names
 from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_utils
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAuthError
@@ -38,22 +36,6 @@ from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.user.user_balances import UserBalances
 
 KEY_NAMES = ["robinhood_api_key", "robinhood_private_key"]
-
-
-def find_connectors(test_case: unittest.TestCase, only: Optional[str] = None) -> Dict[str, ConnectorSetting]:
-    """
-    Looks for the connectors as a bot does when it starts, with the one robinhood_utils that all tests have. After the test the
-    settings are those from before.
-
-    :param only: what HUMMINGBOT_ONLY_EXCHANGES says, None if it is not set
-    """
-    test_case.addCleanup(
-        setattr, AllConnectorSettings, "all_connector_settings", AllConnectorSettings.all_connector_settings)
-    with patch.dict(os.environ):
-        os.environ.pop("HUMMINGBOT_ONLY_EXCHANGES", None)
-        if only is not None:
-            os.environ["HUMMINGBOT_ONLY_EXCHANGES"] = only
-        return AllConnectorSettings.create_connector_settings()
 
 
 class TestTheListing(unittest.TestCase):
@@ -91,6 +73,20 @@ class TestTheListing(unittest.TestCase):
         self.assertTrue(other.doCleanups())
         self.assertIs(before, AllConnectorSettings.all_connector_settings)
         self.assertIs(robinhood_utils, sys.modules[robinhood_utils.__name__])
+
+    def test_the_tests_run_also_in_a_process_that_does_not_list_the_exchange(self):
+        """The common test case looks for it by itself then. After the test the settings lack it as before."""
+        class OneTest(RobinhoodTestCase):
+            async def runTest(self):
+                connector = RobinhoodExchange(self.dialect.key, self.dialect.private_key, trading_pairs=["BTC-USD"])
+                self.assertEqual(Decimal("0.0095"), connector._default_fee_percent)  # only the settings lead to it
+
+        narrow, result = find_connectors(self, only="kraken"), unittest.TestResult()
+        with patch.dict(os.environ, {"HUMMINGBOT_ONLY_EXCHANGES": "kraken"}):
+            unittest.TestSuite([OneTest()]).run(result)
+        self.assertEqual((1, [], []), (result.testsRun, result.errors, result.failures))
+        self.assertIs(narrow, AllConnectorSettings.all_connector_settings)
+        self.assertEqual({"kraken"}, set(narrow))
 
     def test_what_the_settings_write_into_the_fees_is_taken_back_after_a_test(self):
         """Otherwise a later test would find the percentage of an earlier one, because all have the same module."""

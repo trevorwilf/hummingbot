@@ -31,6 +31,7 @@ import base64
 import dataclasses
 import json
 import math
+import os
 import re
 import secrets
 import time
@@ -55,7 +56,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
-from hummingbot.client.settings import AllConnectorSettings
+from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting
 from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_web_utils as web_utils
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
 from hummingbot.connector.markets_recorder import MarketsRecorder
@@ -404,6 +405,22 @@ class RobinhoodDialect:
         return datetime.fromtimestamp(moment, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def find_connectors(test_case: TestCase, only: Optional[str] = None) -> Dict[str, ConnectorSetting]:
+    """
+    Looks for the connectors as a bot does when it starts, with the one robinhood_utils that all tests have. After the test the
+    settings are those from before.
+
+    :param only: what HUMMINGBOT_ONLY_EXCHANGES says, None if it is not set
+    """
+    test_case.addCleanup(
+        setattr, AllConnectorSettings, "all_connector_settings", AllConnectorSettings.all_connector_settings)
+    with patch.dict(os.environ):
+        os.environ.pop("HUMMINGBOT_ONLY_EXCHANGES", None)
+        if only is not None:
+            os.environ["HUMMINGBOT_ONLY_EXCHANGES"] = only
+        return AllConnectorSettings.create_connector_settings()
+
+
 def give_back_the_fees(test_case: TestCase):
     """
     All tests have the real robinhood_utils and the real settings. The settings have the very DEFAULT_FEES of that module, and
@@ -421,6 +438,8 @@ class RobinhoodTestCase(IsolatedAsyncioWrapperTestCase):
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        if "robinhood" not in AllConnectorSettings.get_connector_settings():  # the tests run for a stack that does not name it
+            find_connectors(self)
         give_back_the_fees(self)
         self.dialect = RobinhoodDialect()
         self.stand_in = PolledStandIn(self.dialect)
