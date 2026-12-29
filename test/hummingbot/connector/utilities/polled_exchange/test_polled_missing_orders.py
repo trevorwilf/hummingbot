@@ -666,13 +666,56 @@ class TestACancelThatIsUnderWay(HeldCancels, MissingOrdersTestCase):
         await self.place_others()
         order = await self.place_hidden_with_a_fill()
         await self.passes_at(order, 300, 450)
-        answers = self.hold_back_the_answers_to_cancels()
-        cancelling = await self.begin_to_cancel(order)
+        order_id, answers = order.client_order_id, self.hold_back_the_answers_to_cancels()
+        cancelling, reads = await self.begin_to_cancel(order), self.reads_of(order_id)
         await self.passes_at(order, 600, 750)
-        self.assertEqual((False, 2), (cancelling.done(), len(self.connector._misses[order.client_order_id])))
+        self.assertEqual(reads + 2, self.reads_of(order_id))  # each pass has asked for it, and was told not found
+        self.assertEqual((False, 2), (cancelling.done(), len(self.connector._misses[order_id])))
         answers[0].set()
         self.assertIsNone(await cancelling)
         await self.assert_goes_on_to_its_real_end(order)
+
+    async def test_nor_while_a_cancel_has_not_even_left(self):
+        """
+        It waits for the rate limit, and the exchange carries it out as soon as it has come. The cancels of cancel_all do not
+        go through _place_cancel as a single one does.
+        """
+        other = await self.place_others()
+        self.report(other.client_order_id, PlainDialect.CANCELED)  # so cancel_all finds only the order of this test
+        for name, cancel in (
+                ("a single one", lambda order_id: self.connector._execute_cancel(self.PAIR, order_id)),
+                ("one of cancel_all", lambda _: self.connector.cancel_all(20))):
+            with self.subTest(name):
+                order = await self.place_hidden_with_a_fill()
+                order_id = order.client_order_id
+                await self.passes_at(order, 300, 450)
+                waiting, may_go_on = self.hold_the_rate_limit(CANCEL_PATH)
+                sent, reads = len(self.stand_in.requests_for(CANCEL_PATH)), self.reads_of(order_id)
+                cancelling = asyncio.ensure_future(cancel(order_id))
+                await self.until(lambda: waiting)
+                await self.passes_at(order, 600, 750)
+                self.assertEqual((False, 1), (cancelling.done(), len(waiting)))
+                self.assertEqual(
+                    (sent, reads + 2), (len(self.stand_in.requests_for(CANCEL_PATH)), self.reads_of(order_id)))
+                self.assertEqual(2, len(self.connector._misses[order_id]))
+                may_go_on.set()
+                await cancelling
+                self.assertEqual(PlainDialect.CANCELED, self.stand_in.orders[order_id].state)
+                await self.assert_goes_on_to_its_real_end(order)
+
+    async def test_a_report_about_the_order_is_used_at_once_although_a_cancel_waits(self):
+        """Only the answers of not found do not count meanwhile. A fill and an end do not wait for the answer to the cancel."""
+        order = await self.place_hidden_with_a_fill()
+        order_id, answers = order.client_order_id, self.hold_back_the_answers_to_cancels()
+        cancelling = await self.begin_to_cancel(order)
+        await self.until(lambda: self.stand_in.orders[order_id].state == PlainDialect.CANCELED)
+        self.stand_in.hide_order(order_id, seconds=0)
+        self.assertTrue(await self.read())
+        self.assertEqual((False, OrderState.CANCELED), (cancelling.done(), order.current_state))
+        self.assertEqual([trade_id_of(order_id, Decimal("0.05"))], list(order.order_fills))
+        answers[0].set()
+        self.assertEqual(order_id, await cancelling)
+        self.assertEqual({}, self.cancels_under_way())
 
     async def test_nor_does_the_order_end_by_a_third_answer_that_came_before_the_cancel_began(self):
         """The answer has counted, and the pass still asks for another order when the cancel begins."""

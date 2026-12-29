@@ -619,6 +619,28 @@ class TestAnOrderThatWebullDoesNotHave(MissingOrderTestCase):
             self.assertEqual([(Decimal("0.04"), Decimal(100))], self.fills_of(order))
         self.assert_known(other)
 
+    async def test_a_good_answer_to_a_placing_that_names_another_open_order_shows_neither_of_them(self):
+        """
+        The other one never arrived, and two answers have counted for it. It keeps them, and the third one ends it. The one
+        that was placed ends too, by three answers of its own.
+        """
+        await self.find_an_order()
+        for order_id in ({}, {"order_id": None}, {"order_id": "MADE-UP-1"}):
+            with self.subTest(answer=order_id):
+                named, sent_at = await self.place_without_arriving(), self.clock
+                await self.passes_at(sent_at, 300, 450)
+                answer = {"client_order_id": named.client_order_id, **order_id}
+                with patch.object(self.dialect, "_place", lambda *_: (200, answer)):  # nothing is carried out
+                    placed = await self.place(amount="0.1")
+                self.assert_unknown(placed, is_on_exchange=False)
+                self.assertEqual((2, set()), (self.misses_of(named.client_order_id), self.connector._shown_orders))
+                await self.passes_at(sent_at, 600)
+                await self.assert_failed_as_missing(named)
+                await self.passes_at(sent_at, 750, 900, 1049.5)
+                self.assert_unknown(placed, is_on_exchange=False)
+                await self.passes_at(sent_at, 1050)
+                await self.assert_failed_as_missing(placed)
+
     async def test_a_good_status_without_any_order_starts_the_count_over_and_shows_nothing(self):
         """
         It has no id of an order, wherever its text stands. So it is no sign that Webull has this one, which would hold its

@@ -280,7 +280,7 @@ class TestACancelThatIsUnderWay(HeldCancels, MissingOrdersTestCase):
         self.assert_open(order)
         self.assertEqual(1, len(self.connector._misses[order_id]))
         answers[0].set()
-        self.assertFalse(await cancelling)
+        self.assertIsNone(await cancelling)
         await self.assert_goes_on_to_its_real_end(order, never_arrived_id)
 
     async def test_the_third_answer_does_not_count_while_a_cancel_is_under_way(self):
@@ -293,7 +293,7 @@ class TestACancelThatIsUnderWay(HeldCancels, MissingOrdersTestCase):
         await self.passes_at(order, 600, 740)
         self.assertEqual((False, 2), (cancelling.done(), len(self.connector._misses[order_id])))
         answers[0].set()
-        self.assertFalse(await cancelling)
+        self.assertIsNone(await cancelling)
         self.assertEqual("CANCELED", self.stand_in.orders[order_id].state)
         await self.assert_goes_on_to_its_real_end(order)
 
@@ -328,11 +328,11 @@ class TestACancelThatIsUnderWay(HeldCancels, MissingOrdersTestCase):
         second = await self.begin_to_cancel(order)
         self.clock = self.sent_at + 600
         answers[1].set()
-        self.assertFalse(await second)  # it has asked for the order after its cancel, and that was the third answer
+        self.assertIsNone(await second)  # it has asked for the order after its cancel, and that was the third answer
         await self.passes_at(order, 610)
         self.assertEqual((False, 2), (first.done(), len(self.connector._misses[order.client_order_id])))
         answers[0].set()
-        self.assertFalse(await first)
+        self.assertIsNone(await first)
         await self.assert_goes_on_to_its_real_end(order)
 
     async def test_a_cancel_that_does_not_show_the_order_only_puts_off_its_end(self):
@@ -348,7 +348,7 @@ class TestACancelThatIsUnderWay(HeldCancels, MissingOrdersTestCase):
                 await self.passes_at(order, 600)
                 self.assertEqual(2, len(self.connector._misses[order.client_order_id]))
                 answers[-1].set()
-                self.assertFalse(await cancelling)
+                self.assertIsNone(await cancelling)
                 self.assert_open(order)
                 await self.assert_ends_at(order, 610)
 

@@ -292,8 +292,10 @@ class TestACancelThatIsUnderWay(HeldCancels, MissingOrderTestCase):
         order_id = order.client_order_id
         await self.passes_at(sent_at, 300, 450)
         answers = self.hold_back_the_answers_to_cancels()
-        cancelling = await self.begin_to_cancel(order)
+        cancelling, asked = await self.begin_to_cancel(order), self.number_of_requests(ORDER)
         await self.passes_at(sent_at, 600, 740)
+        self.assertEqual([order_id] * 2, [  # each pass has asked for it, and was told that there is no such order
+            request.parameters["client_order_id"] for request in self.stand_in.requests_for(ORDER)[asked:]])
         self.assertEqual((False, 2), (cancelling.done(), self.misses_of(order_id)))
         self.assert_unknown(order)
         answers[0].set()

@@ -649,16 +649,16 @@ class PlacingTestCase(PlainExchangeTestCase):
             fill_price=order.price, fill_base_amount=Decimal(amount), fill_quote_amount=value,
             fee=fee or AddedToCostTradeFee()))
 
-    def hold_the_rate_limit(self) -> Tuple[List[str], asyncio.Event]:
+    def hold_the_rate_limit(self, path: str = PlainDialect.PLACE_PATH) -> Tuple[List[str], asyncio.Event]:
         """
-        Each request that places an order waits for this event before it leaves, as for the rate limit. The list has one
-        entry for each of them that has come so far. No other request waits.
+        Each request with this path, by default each one that places an order, waits for this event before it leaves, as for
+        the rate limit. The list has one entry for each of them that has come so far. No other request waits.
         """
         execute_task, waiting, may_go_on = self.connector._throttler.execute_task, [], asyncio.Event()
 
         @asynccontextmanager
         async def wait_for_capacity(limit_id):
-            if limit_id == PlainDialect.PLACE_PATH:
+            if limit_id == path:
                 waiting.append(limit_id)
                 await may_go_on.wait()
             async with execute_task(limit_id=limit_id):
