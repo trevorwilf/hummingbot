@@ -433,8 +433,10 @@ def check(_):
     ours = {service["container_name"] for service in wanted.values() if service["container_name"] in states} | set(bots())
     try:
         users = sharing_networks()
+        ours |= set(bots())  # one can have come up between the two questions
     except (ValueError, OSError, subprocess.TimeoutExpired):
-        expect(False, "cannot check which containers share networks", leak=True)
+        # No answer is no leak: start would close the gate for it, and then no bot could cancel its orders.
+        expect(False, "cannot check which containers share networks")
         users = None
     for side in ("inside", "outside"):
         network = config["networks"][side].get("name", f"{PROJECT}_{side}")
@@ -449,7 +451,7 @@ def check(_):
                         pending.append(user)
             others = sorted(members - ours)
         except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):
-            expect(False, f"cannot check the containers on {network}", leak=True)
+            expect(False, f"cannot check the containers on {network}")
             continue
         if others or users is not None:
             expect(not others, f"other containers on {network}: {', '.join(others) or 'none'}", leak=True)

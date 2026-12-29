@@ -360,7 +360,7 @@ class TestTheToolForTheNas(unittest.TestCase):
                 self.assertEqual(self.tool.NOT_CLOSED, result)
                 self.assertIn(f"BAD other containers on {network}: hummingbot-us-bot-impostor", output)
         result, output = self.check(unreadable="outer")
-        self.assertEqual(self.tool.NOT_CLOSED, result)
+        self.assertEqual(1, result)  # wrong, but no reason to close the gate: then no bot could cancel its orders
         self.assertIn("BAD cannot check the containers on outer", output)
 
     def test_a_container_sharing_a_network_has_no_endpoint_but_is_still_seen(self):
@@ -374,9 +374,16 @@ class TestTheToolForTheNas(unittest.TestCase):
                 else:
                     self.assertIn("ok  other containers on outer: none", output)
         result, output = self.check(unreadable="modes")
-        self.assertEqual(self.tool.NOT_CLOSED, result)
+        self.assertEqual(1, result)
         self.assertIn("BAD cannot check which containers share networks", output)
         self.assertNotIn("other containers on inner: none", output)
+
+    def test_a_bot_that_comes_up_between_the_two_questions_is_ours(self):
+        answers = [["worker"], ["worker", "visitor"]]
+        with patch.object(self.tool, "bots", lambda: answers.pop(0) if len(answers) > 1 else answers[0]):
+            result, output = self.check(sharing=self.tool.NET)
+        self.assertEqual(0, result, output)
+        self.assertIn("ok  other containers on inner: none", output)
 
     def test_a_check_with_every_exchange_closed_leaves_room_for_other_names(self):
         gate = us_gate.Gate("127.0.0.1", "")
