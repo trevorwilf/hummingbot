@@ -423,6 +423,11 @@ class CryptoComExchange(PolledExchangeBase):
         The answer confirms only that the request has arrived. Whether the exchange takes the order is what the look-up says: one
         that is post-only and would take liquidity ends there as REJECTED.
 
+        But a success that has one of the two ids shows that the exchange has the order, as the answer to a look does. It can have
+        filled by the time that no look finds it. So as long as this process runs, such an order never ends as a missing one. That
+        is noted first, because it is so also if the answer cannot be used and the outcome is unknown. Which order it shows is
+        decided by _note_shown of the shared base.
+
         Every order says SPOT for `spot_margin`, so that none can borrow. No other field about margin is ever sent.
         """
         try:
@@ -452,7 +457,11 @@ class CryptoComExchange(PolledExchangeBase):
             # Only our own signer raises this one, before the request leaves. What the exchange says is a PolledRefusalError.
             raise OrderNotSentError(str(error)) from None
         result = answer.get("result")
-        if not isinstance(result, dict) or result.get("client_oid") != order.client_order_id:
+        if not isinstance(result, dict):
+            result = {}
+        if "client_oid" in result or "order_id" in result:
+            self._note_shown(self._snapshot_of(order.trading_pair, None, result), order.client_order_id)
+        if result.get("client_oid") != order.client_order_id:
             raise PolledAnswerIncompleteError("The answer to the placing is not about this order.")
         return self._exchange_order_id_in(result)
 

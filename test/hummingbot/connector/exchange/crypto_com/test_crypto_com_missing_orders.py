@@ -1,8 +1,8 @@
 """An order that the exchange says it does not have: when that ends the order, and when it does not.
 
 The rule is the one of the shared base, which has its own tests. Here is what this connector gives to it: only one answer of the
-exchange says that it does not have an order, and what the look at the order or the answer to its cancel says about the order
-shows that it was there. A list shows nothing here, and none of this is saved.
+exchange says that it does not have an order, and what the look at the order or the answer to its placing or its cancel says
+about the order shows that it was there. A list shows nothing here, and none of this is saved.
 """
 
 import asyncio
@@ -569,6 +569,67 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
             self.stand_in.hide_order(order.client_order_id, seconds=0)
         self.assertTrue(await self.read())
         self.assertEqual({OrderState.CANCELED}, {order.current_state for order in hidden})
+        self.assertCountEqual(
+            [(order_id, Decimal("0.04")) for order_id in hidden_ids], [(fill.order_id, fill.amount) for fill in self.fills])
+        self.assert_only_these_were_sent(found.client_order_id, *hidden_ids, *never_arrived_ids)
+
+    async def place_hidden_with_result(self, change: Callable[[Dict[str, Any]], Any]) -> InFlightOrder:
+        """The exchange carries out the placing and says success, but not with the result that it should have. No look shows it."""
+        place = self.dialect._place
+
+        def place_and_change(*args):
+            status, answer = place(*args)
+            return status, {**answer, "result": change(answer["result"])}
+
+        with patch.object(self.dialect, "_place", place_and_change):
+            order = await self.place_order(amount="0.1")
+        self.stand_in.hide_order(order.client_order_id)
+        return order
+
+    async def test_an_answer_to_a_placing_shows_the_order_also_if_it_cannot_be_used(self):
+        """
+        The exchange has each of the first orders, and says so with one of the two ids at least. The other one is missing or
+        wrong, so the outcome is unknown. A part of each has filled, and no look shows it for an hour: if it ended as a missing
+        one, that fill would be lost. The answers after them say success too, but they name another order or none at all. They show
+        nothing about the order that was placed, so one that never arrived still ends.
+        """
+        found = await self.place_and_find()
+        hidden, never_arrived = [], []
+        for change in (
+            lambda ids: {"order_id": ids["order_id"]},
+            *(lambda ids, value=value: {**ids, "client_oid": value} for value in (None, "", 7)),
+            lambda ids: {"client_oid": ids["client_oid"]},
+            *(lambda ids, value=value: {**ids, "order_id": value} for value in (None, "null", found.exchange_order_id)),
+        ):
+            hidden.append(await self.place_hidden_with_result(change))
+            self.stand_in.fill(hidden[-1].client_order_id, "0.04", 99, "0.01")
+        for result in ({"order_id": found.exchange_order_id}, {"client_oid": "another", "order_id": "7"}, {}, [], None):
+            with patch.dict(self.dialect.results, {PLACE_PATH: result}):  # nothing is carried out
+                never_arrived.append(await self.place_order(amount="0.1"))
+        hidden_ids, never_arrived_ids = [[order.client_order_id for order in orders] for orders in (hidden, never_arrived)]
+        self.assertEqual({found.client_order_id, *hidden_ids}, set(self.stand_in.orders))
+        self.assertEqual({found.client_order_id, *hidden_ids}, self.connector._shown_orders)
+        for order in (*hidden, *never_arrived):
+            self.assert_open(order)
+            self.assertEqual(UNKNOWN, order.exchange_order_id)
+
+        self.sent_at = self.clock
+        await self.passes_at(found, 300, 450, 599.5)
+        self.assertEqual(dict.fromkeys(never_arrived_ids, 2), {
+            order_id: len(misses) for order_id, misses in self.connector._misses.items()})
+        for order in never_arrived:
+            await self.assert_ends_at(order, 600)
+        await self.passes_at(found, *AN_HOUR)
+        self.assertCountEqual(never_arrived_ids, self.failed_orders())
+        for order in hidden:
+            self.assert_open(order)
+            self.assertEqual((UNKNOWN, Decimal(0)), (order.exchange_order_id, order.executed_amount_base))
+            self.assertEqual(self.hold, self.connector._holds[order.client_order_id][1])
+            self.stand_in.hide_order(order.client_order_id, seconds=0)
+        self.assertTrue(await self.read())
+        for order in hidden:
+            self.assert_open(order, OrderState.PARTIALLY_FILLED)
+            self.assertEqual(self.stand_in.orders[order.client_order_id].exchange_order_id, order.exchange_order_id)
         self.assertCountEqual(
             [(order_id, Decimal("0.04")) for order_id in hidden_ids], [(fill.order_id, fill.amount) for fill in self.fills])
         self.assert_only_these_were_sent(found.client_order_id, *hidden_ids, *never_arrived_ids)

@@ -337,6 +337,7 @@ class TestHolds(UnknownOutcomeTestCase):
         left = 900 - 5 * 99 * (1 + self.TAKER_FEE)
         for changes in ({"status": "DONE"}, {"cumulative_quantity": "abc"}, {"instrument_name": self.OTHER_SYMBOL}):
             with self.subTest(changes=changes):
+                self.connector._shown_orders.clear()  # the answer to the placing or the report before has shown it already
                 self.change_next_row(order, **changes)
                 self.assertFalse(await self.read())
                 self.assertIn(order.client_order_id, self.connector._shown_orders)
