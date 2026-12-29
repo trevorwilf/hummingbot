@@ -1,6 +1,6 @@
 import json
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any, Mapping, Optional
@@ -189,4 +189,4 @@ class WSBinaryRequest(WSRequest):
 
 @dataclass
 class WSResponse:
-    data: Any
+    data: Any = field(repr=False)  # an answer to a login can carry private things

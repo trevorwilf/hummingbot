@@ -128,6 +128,10 @@ the exchange for it. It sends no new order on this exchange. It still looks afte
 **What to do.** Follow the six steps in section 1. The stop does not name the damaged order. Add its id and pair from the
 error line to the orders you check. Keep the bot stopped until you know what became of every one of them.
 
+**The id in this line can be wrong itself**, because it comes from the damaged entry. So "there is no order with this id" proves
+nothing here, also if the support of the exchange says it. Go by "If you cannot tell which order it is" in section 1: with the bot
+stopped, no order may be open in the app that you have not placed yourself.
+
 ## 3. A fill comes after the end of an order
 
 **How it shows.** One error line in the log:
@@ -185,7 +189,11 @@ it does not know what has been booked since.
 
 ## 6. One bot for each account or key
 
-Use one bot for each account at Robinhood and Crypto.com, and one for each app key at Webull. That bot can trade several pairs.
+Use one bot for each account. That bot can trade several pairs.
+
+At Webull a second bot with an app key of its own has a limit of its own for its requests. But both use the same money and the same
+coins, and neither knows the orders of the other. So they can both want to sell the same coins. Let two bots use one Webull account
+only if they trade different coins, and give each a part of the USD that you have set in its configuration.
 
 **How it shows if there are two.** The log speaks of too many requests, and orders and balances are read late or not at all.
 
@@ -217,6 +225,9 @@ itself counts them correctly. Check the app before you use the money or the coin
   `cancel_orders_on_market_data_hard_pause` is on. Such a cancel can fail. It has worked only when the log says
   `Successfully canceled order …`. Until then the order can still be open, and can fill. When the price is back and the old
   orders are gone, the ladder places new ones.
+- **Not for orders from before a new start of the bot.** If the bot was started again and still has open orders from before, the ladder
+  asks for no cancel of these when the price is missing. The bot still looks after them, but they stay open and can fill. Cancel them
+  in the app if you do not want that.
 - What to do: mostly nothing. `BTC-USD has a price again.` says that it is over. If it does not come, look whether the exchange
   is allowed at the gate (section 4) and whether its app works. If you want to know which orders are still open, look in the app.
 
@@ -278,8 +289,15 @@ in the US.
 **What the distance means.** At this distance you earn nothing, and below it you lose. An example for Robinhood: if you buy at 100,
 the sell has to be above 101.92. Leave some room.
 
-**What `fee_rate` does, and what it does not do.** The ladder keeps this part of the money back for the fee of its buys. It also
-books with it if a fill comes without a fee. **It does not change your prices.** The ladder buys and sells at the prices that you
+**The bot rounds your prices to the price step of the exchange**, a buy and a sell each for itself. With a cheap coin that can take
+away more than your profit. An example with a step of 0.01: you write a buy at 0.60 and a sell at 0.615, which is 2.5 % apart. The
+sell goes out at 0.61, and that is only 1.67 % apart: a loss at Robinhood. So write prices that fit the step, and look in the app
+at what the first orders really say.
+
+**What `fee_rate` does, and what it does not do.** The ladder keeps this part of the money back for the fee of its buys.
+**It does not change the fee that is booked.** If one of these three exchanges does not name the fee of a fill, the bot books a fixed
+estimate that is in the program, see below. If the real fee of Webull is another one than 1 %, this estimate has to be changed in the
+program too. Tell whoever looks after the program. **It does not change your prices.** The ladder buys and sells at the prices that you
 write into `buy_prices` and `sell_prices`, also at a loss. It does not check the distance. You have to do that.
 
 **If `fee_rate` stays at its default of 0.002.** The ladder keeps back too little. Its last buys can then be refused with
