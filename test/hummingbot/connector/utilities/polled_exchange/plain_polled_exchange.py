@@ -6,8 +6,10 @@ A test points it at the stand-in by patching REST_URL. The address below leads n
 import asyncio
 import hashlib
 import hmac
+import json
 import sys
 import time
+from contextlib import asynccontextmanager, contextmanager
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect, PolledStandIn
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
@@ -18,37 +20,78 @@ from urllib.parse import urlencode
 
 import aiohttp
 from bidict import bidict
+from sqlalchemy import create_engine, event
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
+from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
 from hummingbot.connector.constants import s_decimal_NaN
+from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
-from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAuthError, PolledRefusalError
-from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase
+from hummingbot.connector.utilities.polled_exchange.polled_errors import (
+    PolledAnswerIncompleteError,
+    PolledAuthError,
+    PolledRefusalError,
+)
+from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase, PolledOrderSnapshot
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
     PolledBook,
     PolledOrderBookDataSource,
 )
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderUpdate, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TradeFeeBase
+from hummingbot.core.event.event_forwarder import EventForwarder
+from hummingbot.core.event.event_logger import EventLogger
+from hummingbot.core.event.events import MarketEvent
 from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTRequest, WSRequest
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
+from hummingbot.model import HummingbotBase
+from hummingbot.model.market_state import MarketState
 
 REST_URL = "https://plain-exchange.invalid"
 
 RATE_LIMITS = [
     RateLimit(limit_id=path, limit=1000, time_interval=1) for path in (
         PlainDialect.PAIRS_PATH, PlainDialect.QUOTES_PATH, PlainDialect.BALANCES_PATH, PlainDialect.PLACE_PATH,
-        PlainDialect.CANCEL_PATH, PlainDialect.ORDER_PATH, PlainDialect.OPEN_ORDERS_PATH, PlainDialect.PAST_ORDERS_PATH)]
+        PlainDialect.CANCEL_PATH, PlainDialect.ORDER_PATH, PlainDialect.OPEN_ORDERS_PATH, PlainDialect.PAST_ORDERS_PATH,
+        PlainDialect.CHANGED_ORDERS_PATH)]
+
+ORDER_STATE = {
+    PlainDialect.OPEN: OrderState.OPEN,
+    PlainDialect.PARTIALLY_FILLED: OrderState.PARTIALLY_FILLED,
+    PlainDialect.FILLED: OrderState.FILLED,
+    PlainDialect.CANCELED: OrderState.CANCELED,
+    PlainDialect.EXPIRED: OrderState.CANCELED,
+    PlainDialect.FAILED: OrderState.FAILED,
+}
 
 
 def rest_url(path_url: str, domain: Optional[str] = None) -> str:
     return REST_URL + path_url
+
+
+def trade_id_of(client_order_id: str, filled: Decimal) -> str:
+    """By the rule for trade ids: with everything that is filled up to this fill, as a plain decimal."""
+    return f"{client_order_id}-{filled.normalize():f}"
+
+
+def with_fingerprint(saved_order: Dict[str, Any], order_id: Optional[str] = None) -> Dict[str, Any]:
+    """
+    As if the connector had saved the order like that. This is the rule itself, and not the code of the connector.
+
+    :param order_id: the id under which it is saved, if that is not the one that the order itself says.
+    """
+    covered = {name: value for name, value in saved_order.items() if name not in (
+        "polled_fingerprint", "cumulative_fee_paid_base", "cumulative_fee_paid_quote")}
+    text = json.dumps({order_id or saved_order["client_order_id"]: covered}, sort_keys=True)
+    return {**saved_order, "polled_fingerprint": hashlib.sha256(text.encode()).hexdigest()}
 
 
 class PlainAuth(AuthBase):
@@ -82,12 +125,13 @@ class PlainPolledExchange(PolledExchangeBase):
 
     web_utils = SimpleNamespace(public_rest_url=rest_url, private_rest_url=rest_url)
 
-    def __init__(self, key: str, secret: str, trading_pairs: List[str], trading_required: bool = True):
+    def __init__(self, key: str, secret: str, trading_pairs: List[str], trading_required: bool = True,
+                 balance_asset_limit: Optional[Dict[str, Dict[str, Decimal]]] = None):
         self._key = key
         self._secret = secret
         self._trading_pairs = trading_pairs
         self._trading_required = trading_required
-        super().__init__()
+        super().__init__(balance_asset_limit)
 
     @property
     def name(self) -> str:
@@ -152,14 +196,17 @@ class PlainPolledExchange(PolledExchangeBase):
         self._set_trading_pair_symbol_map(bidict({row["pair"]: row["pair"] for row in exchange_info["pairs"]}))
 
     async def _format_trading_rules(self, exchange_info_dict: Dict[str, Any]) -> List[TradingRule]:
-        return [
-            TradingRule(
-                row["pair"],
-                min_order_size=Decimal(row["min_amount"]),
-                min_price_increment=Decimal(row["price_step"]),
-                min_base_amount_increment=Decimal(row["amount_step"]),
-                min_notional_size=Decimal(row["min_value"]),
-            ) for row in exchange_info_dict["pairs"]]
+        rules = []
+        for row in exchange_info_dict["pairs"]:
+            amount_step = self._amount_step(Decimal(row["amount_step"]))
+            if amount_step is not None:
+                rules.append(TradingRule(
+                    row["pair"],
+                    min_order_size=Decimal(row["min_amount"]),
+                    min_price_increment=Decimal(row["price_step"]),
+                    min_base_amount_increment=amount_step,
+                    min_notional_size=Decimal(row["min_value"])))
+        return rules
 
     async def _update_trading_fees(self):
         pass
@@ -188,23 +235,92 @@ class PlainPolledExchange(PolledExchangeBase):
                 exchange_time=row["time"],
             ) for row in answer["quotes"]}
 
-    async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
+    async def _ask_for_account(self, path_url: str, params: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         try:
-            answer = await self._api_get(path_url=PlainDialect.BALANCES_PATH, is_auth_required=True)
+            return await self._api_get(path_url=path_url, params=params, is_auth_required=True)
         except PolledRefusalError as error:
             if error.status == PlainDialect.BAD_SIGNATURE[0]:
                 raise PolledAuthError("The exchange refused the key or the signature.") from None
             raise
+
+    async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
+        answer = await self._ask_for_account(PlainDialect.BALANCES_PATH)
         return {row["token"]: (Decimal(row["total"]), Decimal(row["available"])) for row in answer["balances"]}
 
-    # The base class of this phase has the lifecycle only. No test of it places, looks up or cancels an order.
+    async def _request_order_snapshot(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
+        try:
+            row = await self._ask_for_account(
+                PlainDialect.ORDER_PATH, params={"client_order_id": order.client_order_id})
+        except PolledRefusalError as error:
+            if (error.status, error.code) == PlainDialect.NOT_FOUND:
+                return None
+            raise
+        return self._snapshot_of(row)
 
-    async def _place_order(self, order_id: str, trading_pair: str, amount: Decimal, trade_type: TradeType,
-                           order_type: OrderType, price: Decimal, **kwargs) -> Tuple[str, float]:
-        raise NotImplementedError
+    @staticmethod
+    def _snapshot_of(row: Dict[str, Any]) -> PolledOrderSnapshot:
+        def number(name):
+            """
+            This exchange writes each number as a text. Decimal would take the true of JSON for 1, and an order would be
+            filled by that. So what is no text is no number. It becomes a NaN, which spoils this report and no other one.
+            """
+            value = row[name]
+            if value is None:
+                return None
+            return Decimal(value) if isinstance(value, str) else Decimal("NaN")
+
+        return PolledOrderSnapshot(
+            client_order_id=row["client_order_id"], exchange_order_id=row["order_id"], trading_pair=row["pair"],
+            is_buy={"buy": True, "sell": False}.get(row["side"]), state=ORDER_STATE.get(row["state"]),
+            cumulative_base=number("filled_amount"), cumulative_quote=number("filled_value"),
+            average_price=number("average_price"), cumulative_fee=number("fee"), fee_token=row["fee_token"],
+            update_time=row["updated_at"])
+
+    async def _send_order(self, order: InFlightOrder) -> str:
+        answer = await self._api_post(path_url=PlainDialect.PLACE_PATH, is_auth_required=True, data={
+            "client_order_id": order.client_order_id,
+            "pair": order.trading_pair,
+            "side": order.trade_type.name.lower(),
+            "type": order.order_type.name.lower(),
+            "price": f"{order.price:f}",
+            "amount": f"{order.amount:f}",
+        })
+        if answer.get("client_order_id") != order.client_order_id:
+            raise PolledAnswerIncompleteError("The answer to the placing is not about this order.")
+        return answer.get("order_id")
+
+    def _is_place_refusal(self, error: Exception) -> bool:
+        return isinstance(error, PolledRefusalError) and (error.status, error.code) in PlainDialect.PLACE_REFUSALS
+
+    @staticmethod
+    def _without_details(error: Exception) -> Exception:
+        """The base class knows only the HTTP status. Where the code stands differs from exchange to exchange."""
+        safe_error, answer = PolledExchangeBase._without_details(error), PolledExchangeBase._answer_of(error)
+        code = answer.get("code") if isinstance(answer, dict) else None
+        if isinstance(safe_error, PolledRefusalError) and isinstance(code, str):
+            return PolledRefusalError(safe_error.status, code, safe_error.message)
+        return safe_error
+
+    # The base class of this phase does not say yet how an order is cancelled.
 
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
         raise NotImplementedError
+
+
+class PlainExchangeThatReadsNoOrders(PlainPolledExchange):
+    """
+    For the tests of placing, of holds and of damaged orders. They are older than the status pass, and say themselves what
+    becomes known of an order. So this one asks the exchange for none:
+
+    One of unknown outcome is never shown, and stays so. For any other one the pass depends on the two methods below, which
+    fail unless a test patches them. That way a test decides whether a pass can read its order.
+    """
+
+    async def _request_order_snapshot(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
+        if order.exchange_order_id not in (None, CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID):
+            await self._all_trade_updates_for_order(order)
+            await self._request_order_status(order)
+        return None
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         raise NotImplementedError
@@ -218,6 +334,7 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
 
     PAIR = "COIN-USD"
     OTHER_PAIR = "OTHER-USD"
+    CONNECTOR = PlainPolledExchange
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -232,6 +349,7 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
         # Another test can have left its session behind, which belongs to an event loop that no longer runs.
         self.patch(ConnectionsFactory, "_instance", None)
         self.patch(OrderBookTracker, "_sleep", AsyncMock())
+        self.patch(PlainPolledExchange, "BALANCE_POLL_INTERVAL", 0.0)  # each status pass asks for the balances
         self.ws_connect = self.patch(aiohttp.ClientSession, "ws_connect", side_effect=AssertionError("a WebSocket"))
         self.now = 1_000_000.0
         self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
@@ -245,7 +363,7 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
 
     def new_connector(self, trading_pairs: List[str], **kwargs) -> PlainPolledExchange:
         dialect = self.stand_in.dialect
-        return PlainPolledExchange(dialect.key, dialect.secret, trading_pairs, **kwargs)
+        return self.CONNECTOR(dialect.key, dialect.secret, trading_pairs, **kwargs)
 
     def patch(self, target, attribute: str, *args, **kwargs):
         patcher = patch.object(target, attribute, *args, **kwargs)
@@ -279,3 +397,199 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
         await self.connector.start_network()
         await self.one_status_pass()
         await self.until(lambda: self.connector.ready)
+
+
+class PlacingTestCase(PlainExchangeTestCase):
+    """
+    The connector has its rules, prices and balances, and the real recorder saves its orders in a database in memory. The
+    loops of the connector do not run: a test says itself when it asks for something.
+    """
+
+    CONNECTOR = PlainExchangeThatReadsNoOrders
+    CONFIG_FILE = "polled.yml"
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.patch(MarketsRecorder, "_shared_instance", None)  # another test can have left one
+        self.patch(CONSTANTS, "PRICE_MAX_AGE", 300.0)  # nobody polls for the prices here
+        engine = create_engine("sqlite:///:memory:")
+        HummingbotBase.metadata.create_all(engine)
+        self.addCleanup(engine.dispose)
+        self.sql = SimpleNamespace(get_new_session=lambda: Session(bind=engine))
+        self.answered: List[str] = []  # see hold_the_answers
+        self.start_recorder(self.connector)
+        await self.prepare()
+
+    def start_recorder(self, *connectors: PlainPolledExchange):
+        self.recorder = MarketsRecorder(
+            sql=self.sql, markets=list(connectors), config_file_path=self.CONFIG_FILE, strategy_name="polled",
+            market_data_collection=MarketDataCollectionConfigMap(market_data_collection_enabled=False))
+        self.recorder.start()
+
+    async def prepare(self):
+        self.created, self.failed = EventLogger(), EventLogger()
+        self.connector.add_listener(MarketEvent.BuyOrderCreated, self.created)
+        self.connector.add_listener(MarketEvent.SellOrderCreated, self.created)
+        self.connector.add_listener(MarketEvent.OrderFailure, self.failed)
+        self.connector._set_current_timestamp(self.now)
+        await self.connector._update_trading_rules()
+        await self.connector._update_quotes([self.PAIR, self.OTHER_PAIR])
+        await self.connector._update_balances()
+
+    def restore(self):
+        """As after a crash: a new connector gets what was saved last, and nothing else. It has asked for nothing yet."""
+        self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
+        self.start_recorder(self.connector)
+        self.recorder.restore_market_states(self.CONFIG_FILE, self.connector)
+
+    async def restart(self):
+        self.restore()
+        await self.prepare()
+
+    def saved_orders(self) -> Dict[str, Any]:
+        with self.sql.get_new_session() as session:
+            row = session.query(MarketState).one_or_none()
+            return {} if row is None else row.saved_state
+
+    @contextmanager
+    def without_saves(self):
+        """For a with block. The database takes nothing, as if another program had locked it."""
+        open_session = self.sql.get_new_session
+
+        def refuse(*_):
+            raise OperationalError("INSERT INTO a-statement", {}, Exception("database is locked"))
+
+        def session_that_cannot_commit():
+            session = open_session()
+            event.listen(session, "before_commit", refuse)
+            return session
+
+        with patch.object(self.sql, "get_new_session", session_that_cannot_commit):
+            yield
+
+    def sent_orders(self, order_id: Optional[str] = None) -> List[Dict[str, str]]:
+        """The body of each request to place an order, or to place this one."""
+        bodies = [json.loads(request.body) for request in self.stand_in.requests_for(PlainDialect.PLACE_PATH)]
+        return [body for body in bodies if order_id in (None, body["client_order_id"])]
+
+    def start_order(self, trade_type: TradeType = TradeType.BUY, amount: Any = "1", price: Any = "100",
+                    order_type: OrderType = OrderType.LIMIT, trading_pair: str = PlainExchangeTestCase.PAIR) -> str:
+        start = self.connector.buy if trade_type is TradeType.BUY else self.connector.sell
+        amount, price = (Decimal(value) if isinstance(value, str) else value for value in (amount, price))
+        return start(trading_pair, amount, order_type, price)
+
+    async def outcome_of(self, order_id: str) -> InFlightOrder:
+        orders = self.connector._order_tracker
+        await self.until(lambda: order_id in orders.all_orders and not orders.all_orders[order_id].is_pending_create)
+        return orders.all_orders[order_id]
+
+    async def place(self, *args, **kwargs) -> InFlightOrder:
+        """See start_order. Waits until the connector has reported what became of the order."""
+        return await self.outcome_of(self.start_order(*args, **kwargs))
+
+    async def update(self, order_id: str, new_state: OrderState, exchange_order_id: Optional[str] = None):
+        """The tracker hears this about the order, and not from a status pass."""
+        await self.connector._order_tracker.process_order_update(OrderUpdate(
+            client_order_id=order_id, exchange_order_id=exchange_order_id, trading_pair=self.PAIR,
+            update_timestamp=self.now, new_state=new_state))
+
+    def report(self, order_id: str, end: Optional[str] = None):
+        """A status pass applies what the exchange says about the order. Before that the order ends there, if a test says how."""
+        if end is not None:
+            self.stand_in.end_order(order_id, end)
+        row = self.stand_in.dialect._order_row(self.stand_in.orders[order_id])
+        self.assertTrue(self.connector._use_reports([(order_id, self.connector._snapshot_of(row))]))
+
+    def fill(self, order: InFlightOrder, amount: str, quote_amount: Optional[str] = None,
+             fee: Optional[TradeFeeBase] = None):
+        """The connector hears of this fill, as from a status request. Its trade id is the one of the rule."""
+        value = Decimal(amount) * order.price if quote_amount is None else Decimal(quote_amount)
+        self.connector._order_tracker.process_trade_update(TradeUpdate(
+            trade_id=trade_id_of(order.client_order_id, order.executed_amount_base + Decimal(amount)),
+            client_order_id=order.client_order_id,
+            exchange_order_id=order.exchange_order_id, trading_pair=order.trading_pair, fill_timestamp=self.now,
+            fill_price=order.price, fill_base_amount=Decimal(amount), fill_quote_amount=value,
+            fee=fee or AddedToCostTradeFee()))
+
+    def hold_the_rate_limit(self) -> Tuple[List[str], asyncio.Event]:
+        """
+        Each request that places an order waits for this event before it leaves, as for the rate limit. The list has one
+        entry for each of them that has come so far. No other request waits.
+        """
+        execute_task, waiting, may_go_on = self.connector._throttler.execute_task, [], asyncio.Event()
+
+        @asynccontextmanager
+        async def wait_for_capacity(limit_id):
+            if limit_id == PlainDialect.PLACE_PATH:
+                waiting.append(limit_id)
+                await may_go_on.wait()
+            async with execute_task(limit_id=limit_id):
+                yield
+
+        self.patch(self.connector._throttler, "execute_task", wait_for_capacity)
+        return waiting, may_go_on
+
+    def hold_the_answers(self) -> asyncio.Event:
+        """
+        Each order reaches the exchange, but its answer reaches the connector only after this event. self.answered has the
+        orders that the exchange has answered.
+        """
+        send_order, may_arrive = self.connector._send_order, asyncio.Event()
+
+        async def send(order):
+            exchange_order_id = await send_order(order)
+            self.answered.append(order.client_order_id)
+            await may_arrive.wait()
+            return exchange_order_id
+
+        self.patch(self.connector, "_send_order", send)
+        return may_arrive
+
+
+class ReadingTestCase(PlacingTestCase):
+    """
+    The connector looks its orders up at the stand-in. A test fills or ends an order there, and then runs a pass with read().
+    self.events has every event about an order, in the order in which they came.
+    """
+
+    CONNECTOR = PlainPolledExchange
+    ORDER_PATH = PlainDialect.ORDER_PATH
+
+    async def prepare(self):
+        self.events: List[Any] = []
+        self.forwarder = EventForwarder(self.events.append)  # the connector alone would not keep it
+        for tag in (MarketEvent.BuyOrderCreated, MarketEvent.SellOrderCreated, MarketEvent.OrderFilled,
+                    MarketEvent.BuyOrderCompleted, MarketEvent.SellOrderCompleted, MarketEvent.OrderCancelled,
+                    MarketEvent.OrderFailure):
+            self.connector.add_listener(tag, self.forwarder)
+        await super().prepare()
+
+    @property
+    def event_names(self) -> List[str]:
+        return [type(event).__name__ for event in self.events]
+
+    async def restart_with(self, saved_orders: Dict[str, Any]):
+        """As after a crash, if this had been saved last."""
+        self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
+        self.start_recorder(self.connector)
+        self.connector.restore_tracking_states(saved_orders)
+        await self.prepare()
+
+    async def read(self) -> bool:
+        """One pass over the orders. False if one of them could not be read."""
+        self.connector._has_read_failed = False
+        await self.connector._update_order_status()
+        return not self.connector._has_read_failed
+
+    async def place_with_unknown_outcome(self, *args, **kwargs) -> InFlightOrder:
+        """The exchange has the order, but the connector does not know that."""
+        self.stand_in.refuse_next(PlainDialect.PLACE_PATH, 503, "BUSY", is_carried_out=True)
+        order = await self.place(*args, **kwargs)
+        self.assertEqual(CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID, order.exchange_order_id)
+        return order
+
+    def reads_of(self, order_id: Optional[str] = None) -> int:
+        """How often the exchange was asked for this one order, or for any single one."""
+        return sum(
+            order_id in (None, request.parameters["client_order_id"])
+            for request in self.stand_in.requests_for(self.ORDER_PATH))

@@ -665,6 +665,7 @@ class TestOrderBooks(PlainExchangeTestCase):
 
     async def test_another_book_that_the_tracker_has_for_a_pair_gets_its_price_without_a_poll(self):
         self.patch(PlainPolledExchange, "QUOTE_POLL_INTERVAL", 60)
+        self.patch(CONSTANTS, "QUOTE_REQUEST_TIMEOUT", 5.0)  # no later poll repairs a first one that was too slow
         self.patch(PolledOrderBookDataSource, "AGE_CHECK_INTERVAL", 0.05)
         await self.start_until_ready()
         await self.until(lambda: self.ask_price() == 101)
