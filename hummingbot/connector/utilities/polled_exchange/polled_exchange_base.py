@@ -534,7 +534,7 @@ class PolledExchangeBase(ExchangePyBase):
         # _count_miss.
         self._sent_at: Dict[str, float] = {}
         self._misses: Dict[str, List[float]] = {}
-        # And whether there was a report about the order, usable or not. Never saved, see _note_shown and _was_shown.
+        # And whether a question about one order has given a report about it, usable or not. Never saved, see _was_shown.
         self._shown_orders: Set[str] = set()
         # Whether a direct question has given a report about its order that could be used, since the start.
         self._has_found_an_order = False
@@ -669,7 +669,9 @@ class PolledExchangeBase(ExchangePyBase):
         gives all of them: its rows, each as a snapshot as in _request_order_snapshot, and the number of rows that the whole
         list has by the word of the exchange, None if it names none. Rows of other pairs may be among them.
 
-        Raises if a page cannot be read. Whether the pages make a list is looked at in open_order_ids_on_exchange.
+        Raises if a page cannot be read, also if its rows are no list: an empty text would look like a page without orders. And
+        raises if the next page is not after this one, instead of reading one twice. Whether the pages make a list is looked
+        at in open_order_ids_on_exchange.
         """
         raise NotImplementedError
 
@@ -1528,7 +1530,7 @@ class PolledExchangeBase(ExchangePyBase):
         One pass over all tracked orders. First everything is read, and only then anything is applied, so reports that
         contradict each other are seen before one of them has changed an order. An order that cannot be read stops no other
         one, but the pass is not complete then. One that the exchange does not show keeps its state and its hold, until it
-        ends by the rule for missing orders. That comes last, when it is known that no report of this pass shows it.
+        ends by the rule for missing orders. That comes last, when all that can be used of this pass is applied.
 
         The next list of changed orders goes back to the time of the request for this one, or as far as this one did if
         something of this pass could not be used.
@@ -1657,15 +1659,14 @@ class PolledExchangeBase(ExchangePyBase):
             self._note_failed_read("The list of the changed orders", error)
             self._is_list_put_off = self._has_to_wait
             return [], None
-        for snapshot in snapshots or ():
-            self._note_shown(snapshot)
         return snapshots, None if snapshots is None else asked_at
 
-    def _note_shown(self, snapshot: PolledOrderSnapshot, asked_for: Optional[str] = None):
+    def _note_shown(self, snapshot: PolledOrderSnapshot, asked_for: str):
         """
-        For each report, at the moment at which it arrives. It makes no difference what becomes of it later: it can turn out
-        that it cannot be used, and the pass can be broken off before that. The order that it names, by one of the two ids,
-        has no misses any more and never ends as a missing one, see _was_shown.
+        For each report that answers the question about one order, at the moment at which it arrives. It makes no difference
+        what becomes of it later: it can turn out that it cannot be used, and the pass can be broken off before that. The
+        order that it names, by one of the two ids, has no misses any more and never ends as a missing one, see _was_shown.
+        The row of a list does not come here. Only what is entered or booked from it counts.
 
         For the order that was asked for each report starts the count over. But one with another client order id shows only the
         order that it names, also if nobody here knows that. So does one that has only the exchange order id of another order
@@ -1883,9 +1884,10 @@ class PolledExchangeBase(ExchangePyBase):
     def _was_shown(self, order: InFlightOrder) -> bool:
         """
         Whether the exchange has ever shown this order. Then it had the order, and its absence says nothing. The signs are a
-        real exchange order id, a booked fill, a kept report that is not all zero, and any report about the order, usable or
-        not, see _note_shown. The last one is not saved: what was neither booked nor entered before a restart does not count
-        after it. A row that only open_order_ids_on_exchange has read is no sign.
+        real exchange order id, a booked fill, a kept report that is not all zero, and a report about the order that came as
+        the answer to the question about one order, usable or not, see _note_shown. The last one is not saved: what was
+        neither booked nor entered before a restart does not count after it. The row of a list alone is no sign, neither of
+        the list of the changed orders nor of that of all open ones.
         """
         order_id = order.client_order_id
         kept = self._booked_reports.get(order_id, _BookedReport())
@@ -2198,22 +2200,25 @@ class PolledExchangeBase(ExchangePyBase):
             rows = sum(len(page) for page, _ in pages)
             if any(total not in (None, rows) for _, total in pages):
                 raise PolledAnswerIncompleteError("The exchange names another number of orders than its pages have.")
-            orders: Dict[Tuple[Optional[str], Optional[str]], PolledOrderSnapshot] = {}
+            orders: Dict[Tuple[str, str, str], None] = {}  # client order id, exchange order id and pair of each row, once
             for page, _ in pages:
-                on_earlier_pages = set(orders)
+                on_earlier_pages = list(orders)
                 for snapshot in page:
-                    ids, pair = (snapshot.client_order_id, snapshot.exchange_order_id), snapshot.trading_pair
-                    if not any(ids):
+                    own_id, exchange_id = snapshot.client_order_id or "", snapshot.exchange_order_id or ""
+                    pair = snapshot.trading_pair
+                    if not own_id and not exchange_id:
                         raise PolledAnswerIncompleteError("An order in the list has none of the two ids.")
-                    if ids in on_earlier_pages:
-                        raise PolledAnswerIncompleteError("An order is on two pages, so the list has moved meanwhile.")
                     # A pair that is only written badly can be this one. If its order was left out, the list would lack it.
                     if not _is_trading_pair(pair) or (pair != trading_pair and pair.casefold() == trading_pair.casefold()):
                         raise PolledAnswerIncompleteError("An order in the list does not say its pair as it has to.")
-                    orders[ids] = snapshot
-            return [
-                snapshot.client_order_id or f"{CONSTANTS.NO_CLIENT_ID_MARKER}{snapshot.exchange_order_id}"
-                for snapshot in orders.values() if snapshot.trading_pair == trading_pair]
+                    # Two orders can have the same client order id. So it counts only if a row lacks the exchange order id.
+                    if any(exchange_id == other_id if exchange_id and other_id
+                           else (own_id, pair) == (other_own_id, other_pair)
+                           for other_own_id, other_id, other_pair in on_earlier_pages):
+                        raise PolledAnswerIncompleteError("An order is on two pages, so the list has moved meanwhile.")
+                    orders[own_id, exchange_id, pair] = None
+            return [own_id or f"{CONSTANTS.NO_CLIENT_ID_MARKER}{exchange_id}"
+                    for own_id, exchange_id, pair in orders if pair == trading_pair]
         except Exception as error:
             raise PolledAnswerIncompleteError(
                 f"The open orders of {trading_pair} could not be read completely ({_safe_text(error)}).") from None

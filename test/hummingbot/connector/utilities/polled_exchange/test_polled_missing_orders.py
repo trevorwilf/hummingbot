@@ -517,11 +517,11 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
 
     async def test_one_that_is_named_only_in_the_pass_that_would_have_ended_it(self):
         """
-        By a report that cannot be used: the row of a list, or the answer to the question about another order. Or by an update
-        of the tracker that brings its exchange order id. The last two come after its own third miss.
+        By a report that cannot be used, the answer to the question about another order. Or by an update of the tracker that
+        brings its exchange order id. Both come after its own third miss.
         """
         await self.place_others()
-        for name in ("list", "answer", "update"):
+        for name in ("answer", "update"):
             with self.subTest(name):
                 order = await self.place_hidden()
                 order_id = order.client_order_id
@@ -537,18 +537,35 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
                     else:
                         asyncio.ensure_future(self.update(order_id, OrderState.OPEN, exchange_order_id))
 
-                if name == "list":
-                    row = self.stand_in.dialect._order_row(self.stand_in.orders[order_id])
-                    snapshot = self.connector._snapshot_of({**row, "state": "a new word"})
-                    with patch.object(self.connector, "_request_changed_snapshots", AsyncMock(return_value=[snapshot])):
-                        self.assertFalse(await self.read())
-                else:
-                    with self.before_asking_for(last, name_it):
-                        self.assertEqual(name == "update", await self.read())
-                    self.assertEqual([3], misses)
+                with self.before_asking_for(last, name_it):
+                    self.assertEqual(name == "update", await self.read())
+                self.assertEqual([3], misses)
                 self.assert_open(order)
                 self.assertEqual(name == "update", order.exchange_order_id == exchange_order_id)
                 await self.assert_never_ends(order)
+
+    async def test_the_row_of_a_list_counts_only_by_what_is_entered_from_it(self):
+        """
+        An order that only a list shows is no sighting. So a row that cannot be used neither starts the count over nor keeps
+        the order: the next clear answer to the question about the order is its third one. A row that is used brings the
+        exchange order id, and such an order never ends as a missing one.
+        """
+        await self.place_others()
+        for changes, is_usable in (({"state": "a new word"}, False), ({}, True)):
+            with self.subTest(**changes):
+                order = await self.place_hidden()
+                shown = self.stand_in.orders[order.client_order_id]
+                await self.passes_at(order, 300, 450)
+                self.clock = self.sent_at + 600
+                snapshot = self.connector._snapshot_of({**self.stand_in.dialect._order_row(shown), **changes})
+                with patch.object(self.connector, "_request_changed_snapshots", AsyncMock(return_value=[snapshot])):
+                    self.assertEqual(is_usable, await self.read())
+                self.assert_open(order)
+                self.assertEqual(shown.exchange_order_id if is_usable else UNKNOWN, order.exchange_order_id)
+                if is_usable:
+                    await self.assert_never_ends(order)
+                else:
+                    await self.assert_ends_at(order, 610)
 
     async def test_after_a_restart_each_sign_that_was_saved_with_the_order_is_enough(self):
         """Each time the order comes back with one of the signs only. Without any of them it ends."""

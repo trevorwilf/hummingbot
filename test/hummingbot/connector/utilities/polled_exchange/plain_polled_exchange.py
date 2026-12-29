@@ -325,10 +325,15 @@ class PlainPolledExchange(PolledExchangeBase):
         while start is not None:
             answer = await self._ask_for_account(
                 PlainDialect.OPEN_ORDERS_PATH, params={"pair": symbol, "start": str(start)})
-            if type(answer["total"]) is not int:
+            rows, total, following = answer["orders"], answer["total"], answer["next"]
+            if type(rows) is not list:
+                raise PolledAnswerIncompleteError("A page of the open orders has no list of them.")
+            if type(total) is not int:
                 raise PolledAnswerIncompleteError("A page of the open orders does not say how many there are.")
-            pages.append(([self._snapshot_of(row) for row in answer["orders"]], answer["total"]))
-            start = answer["next"]
+            if following is not None and (type(following) is not int or following <= start):
+                raise PolledAnswerIncompleteError("A page of the open orders names a next one that is not after it.")
+            pages.append(([self._snapshot_of(row) for row in rows], total))
+            start = following
         return pages
 
 
