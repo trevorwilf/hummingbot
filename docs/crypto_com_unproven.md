@@ -36,6 +36,7 @@ something else. No key, account number or balance belongs in this file or in a r
 | C-14 | `reserved_qty` in `position_balances` is what the open orders hold. The available amount is `quantity` less `reserved_qty`. | If open orders are not in it, the available amount is too high, and the exchange refuses an order for lack of money. That is code 306, which the documentation has under HTTP 500, so the outcome counts as unknown. If something else is in it, less is traded than could be. | Read the balances before and after the order of C-4. |
 | C-15 | `next_cursor` in the list of the instruments is a text, and missing or empty on the last page. | With any other form that list is not used at all, and the bot goes on asking for a new one. As long as there was no good list since the start, there are no trading rules, and nothing is traded. After a good one trading does not stop: its rules and symbols stay, and orders are sent by them while the prices are fresh. A new step, or a coin that is no longer tradable, is not noticed then. The log says "Could not fetch new trading rules". | See the answer of C-2. |
 | C-16 | When the exchange calls an order ended, `cumulative_quantity` has all its fills. | The fills that are missing are in no trade. See below. | After each check compare the trades in the bot with the app. |
+| C-17 | Each answer to a signed request carries the `id` and the `method` of its request, as the common reference documents, also an error. The `id` can come as a number or as a text. | An answer that lacks one of the two, or has another one, proves nothing: no order fails, ends or counts as cancelled by it. If the exchange leaves them out always, the balances cannot be read, the connector does not get ready, and no order is sent. If only errors lack them, a refused order stays open with its hold until the look-ups end it, and if the answers of C-6 lack them, a missing order never ends by itself. HTTP 401 and 403 count without them. | Look at the raw answers of C-1, C-4 and C-6: are `id` and `method` there, and are they the ones of the request? Note only yes or no. |
 
 ## What was decided
 
@@ -54,8 +55,8 @@ something else. No key, account number or balance belongs in this file or in a r
 - **No order without fees.** Without `DEFAULT_FEES` in the connector no order is sent, because a fill whose fee the exchange does
   not name could not be booked.
 - **A refused key.** After one of these answers no order is sent until the balances can be read again: HTTP 401 or 403 to any
-  signed request, or one of the codes 40101 to 40104, with whatever HTTP status, to a signed request that only reads, so for the
-  balances, an order or the open orders. The requests for the instruments, the books and the last prices have no key. So no
+  signed request, or one of the codes 40101 to 40104, with whatever other HTTP status and with the `id` and `method` of the request
+  (C-17), to a signed request that only reads, so for the balances, an order or the open orders. The requests for the instruments, the books and the last prices have no key. So no
   answer to them stops new orders in this way, also not HTTP 401 or 403.
 - **A fill after the end.** What Crypto.com reports as filled after it has called the order ended is not booked. One error line
   names the order and both amounts. The connector does not ask for an order again that has ended, so only an answer that was
