@@ -7,6 +7,11 @@ import os
 import tempfile
 from decimal import Decimal
 from pathlib import Path
+from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import (
+    INSTRUMENTS,
+    SNAPSHOTS,
+    WebullConnectorTestCase,
+)
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from typing import Any, Dict
 from unittest.mock import patch
@@ -20,6 +25,7 @@ from hummingbot.client.config import config_crypt
 from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
 from hummingbot.client.config.config_helpers import (
     ClientConfigAdapter,
+    ConfigValidationError,
     api_keys_from_connector_config_map,
     get_connector_class,
     load_connector_config_map_from_file,
@@ -39,13 +45,14 @@ from hummingbot.connector.exchange.webull.webull_exchange import WebullExchange
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.trade_fee import TradeFeeSchema
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
+from hummingbot.data_feed.market_data_provider import MarketDataProvider
 
 APP_KEY, APP_SECRET, TOKEN = "FAKE-KEY-made-up", "FAKE-SECRET-made-up", "FAKE-TOKEN-made-up"
 KEYS = {"webull_app_key": APP_KEY, "webull_app_secret": APP_SECRET}
 
 
 class WebullUtilsTestCase(IsolatedAsyncioWrapperTestCase):
-    """With settings that are read anew for each test, as at the start of the bot. No test sends a request."""
+    """With settings that are read anew for each test, as at the start of the bot. Only the last class sends requests."""
 
     def setUp(self):
         super().setUp()
@@ -103,7 +110,9 @@ class TestTheKeys(WebullUtilsTestCase):
     def test_there_are_three_settings_and_all_of_them_are_secret(self):
         items = {item.attr: item for item in ClientConfigAdapter(webull_utils.KEYS).traverse()}
         self.assertEqual(["connector", "webull_app_key", "webull_app_secret", "webull_access_token"], list(items))
-        self.assertEqual("webull", items.pop("connector").value)
+        connector = items.pop("connector")
+        self.assertEqual(("webull", False, False), (  # nobody is asked for it
+            connector.value, connector.client_field_data.prompt_on_new, connector.client_field_data.is_connect_key))
         for name, item in items.items():
             with self.subTest(name=name):
                 self.assertIs(SecretStr, item.type_)
@@ -120,6 +129,37 @@ class TestTheKeys(WebullUtilsTestCase):
         self.assertEqual("", webull_utils.WebullConfigMap(**KEYS).webull_access_token.get_secret_value())
         # Who presses Enter at the question for the token gets this as its value.
         self.assertEqual("", ClientConfigAdapter(webull_utils.KEYS).get_default_str_repr("webull_access_token"))
+
+    def test_an_empty_key_or_secret_is_refused_and_the_one_from_before_stays(self):
+        """So nobody who presses Enter at one of these two questions loses settings that were good."""
+        for name, value in KEYS.items():
+            for empty in ("", "  "):
+                with self.subTest(name=name, empty=empty):
+                    config = ClientConfigAdapter(webull_utils.WebullConfigMap(**KEYS))
+                    with self.assertRaisesRegex(ConfigValidationError, "It must not be empty"):
+                        setattr(config, name, empty)
+                    self.assertEqual(value, getattr(config, name).get_secret_value())
+                    with self.assertRaises(ValidationError) as caught:
+                        webull_utils.WebullConfigMap(**{**KEYS, name: empty})
+                    self.assertEqual([(name,)], [error["loc"] for error in caught.exception.errors()])
+
+    def test_the_command_connect_can_fill_in_the_settings_one_by_one(self):
+        """It begins with none, as in KEYS. The connector for prices gets them only when the key and the secret are there."""
+        config = ClientConfigAdapter(webull_utils.WebullConfigMap.model_construct())
+        answers = {**KEYS, "webull_access_token": ""}
+        has_keys = [config.use_auth_for_public_endpoints]
+        for name, value in answers.items():
+            setattr(config, name, value)
+            has_keys.append(config.use_auth_for_public_endpoints)
+        self.assertEqual([False, False, True, True], has_keys)
+        self.assertEqual(answers, api_keys_from_connector_config_map(config))
+
+    def test_the_json_schema_can_be_made(self):
+        schema = webull_utils.WebullConfigMap.model_json_schema()
+        self.assertEqual(
+            ["connector", "webull_app_key", "webull_app_secret", "webull_access_token"], list(schema["properties"]))
+        self.assertEqual("webull", schema["properties"]["connector"]["default"])
+        self.assertEqual(["webull_app_key", "webull_app_secret"], schema["required"])
 
     def test_no_secret_is_in_what_is_shown(self):
         config = ClientConfigAdapter(webull_utils.WebullConfigMap(**KEYS, webull_access_token=TOKEN))
@@ -155,6 +195,7 @@ class TestTheKeys(WebullUtilsTestCase):
                 self.assertIn("connector: webull\n", text)
                 for secret in (APP_KEY, APP_SECRET, TOKEN):
                     self.assertNotIn(secret, text)
+                self.assertTrue(loaded.use_auth_for_public_endpoints)
                 api_keys = api_keys_from_connector_config_map(loaded)
                 self.assertEqual({**KEYS, "webull_access_token": token}, api_keys)
                 connector = WebullExchange(**self.setting.conn_init_parameters(
@@ -167,11 +208,14 @@ class TestTheKeys(WebullUtilsTestCase):
 class TestTheFees(WebullUtilsTestCase):
     @contextlib.contextmanager
     def with_overrides(self, **values: Any):
-        """As if the owner had filled in these fields of conf_fee_overrides.yml. It needs a copy: the loader changes the fees."""
+        """
+        As if the owner had filled in these fields of conf_fee_overrides.yml. The fees are a copy of those that the settings
+        have found, because the loader changes them.
+        """
         overrides = {name: field for name, field in fee_overrides_dict().items() if name.startswith("webull_")}
         for name, value in values.items():
             overrides[f"webull_{name}"].value = value
-        setting = self.setting._replace(trade_fee_schema=copy.deepcopy(webull_utils.DEFAULT_FEES))
+        setting = self.setting._replace(trade_fee_schema=copy.deepcopy(self.setting.trade_fee_schema))
         settings = AllConnectorSettings.get_connector_settings()
         with patch.dict(fee_overrides_config_map, overrides), patch.dict(settings, {"webull": setting}):
             yield
@@ -185,8 +229,10 @@ class TestTheFees(WebullUtilsTestCase):
         return maker.percent, taker.percent, connector._default_fee_percent
 
     async def test_the_estimate_is_one_percent_for_both_sides(self):
+        """In the file, in the settings that were read from it, and in what a connector makes of these."""
         percent = Decimal("0.01")
-        self.assertEqual(TradeFeeSchema(None, percent, percent), webull_utils.DEFAULT_FEES)
+        for fees in (webull_utils.DEFAULT_FEES, self.setting.trade_fee_schema):
+            self.assertEqual(TradeFeeSchema(None, percent, percent), fees)
         with self.with_overrides():
             self.assertEqual((percent, percent, percent), self.percentages(WebullExchange(**KEYS)))
 
@@ -224,3 +270,28 @@ class TestTheGate(WebullUtilsTestCase):
         with tempfile.TemporaryDirectory() as folder:
             allowed = us_gate.read_list(str(Path(folder) / "exchanges.json"))
         self.assertNotIn(host, us_gate.hosts_of(allowed))
+
+
+class TestTheMarketDataProvider(WebullUtilsTestCase, WebullConnectorTestCase):
+    """If the bot has no connector for Webull, a controller gets the prices from one that is made here. It asks the stand-in."""
+
+    async def test_the_connector_for_prices_signs_with_the_saved_keys(self):
+        self.dialect.access_token = TOKEN  # each request needs all three then
+        AllConnectorSettings.update_connector_config_keys(webull_utils.WebullConfigMap(
+            webull_app_key=self.dialect.app_key, webull_app_secret=self.dialect.app_secret, webull_access_token=TOKEN))
+        provider = MarketDataProvider({})
+        connector = provider.get_connector_with_fallback("webull")
+        self.assertEqual((WebullExchange, False), (type(connector), connector.is_trading_required))
+        self.assertEqual(
+            {self.PAIR: Decimal("70.25")}, await provider._safe_get_last_traded_prices(connector, [self.PAIR]))
+        self.assertEqual([INSTRUMENTS, SNAPSHOTS], [request.path for request in self.stand_in.requests])
+        for request in self.stand_in.requests:
+            self.assertTrue(self.dialect.is_signed(request), request.path)
+
+    async def test_without_saved_keys_it_can_be_made_and_sends_nothing(self):
+        provider = MarketDataProvider({})
+        connector = provider.get_connector_with_fallback("webull")
+        self.assertIs(WebullExchange, type(connector))
+        self.assertEqual(("", "", ""), (connector._app_key, connector._app_secret, connector._access_token))
+        self.assertEqual({}, await provider._safe_get_last_traded_prices(connector, [self.PAIR]))
+        self.assertEqual([], self.stand_in.requests)

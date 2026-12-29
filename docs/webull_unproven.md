@@ -19,11 +19,13 @@ This file lists what is assumed, what happens if it is wrong, and how the owner 
 - The owner does each check, and only after live tests have been allowed.
 - No check risks more than 5 USD.
 - Orders are limit buys far below the market, and are cancelled afterwards, unless the check says otherwise.
-- The app key, the app secret, the token and the account id go into the encrypted settings of the bot and nowhere else. A result is noted without them.
+- The app key, the app secret and the token go into the encrypted settings of the bot and nowhere else.
+- The account id is never entered or saved. The connector finds it itself and keeps it in memory only. There is no setting for it, and a settings file that has one cannot be loaded.
+- A result is noted without any of these four.
 - One app key is used by one bot only. Webull counts the requests per key, and each bot counts only its own.
 - In the stack without a VPN, Webull can be reached only after the owner has allowed it at the gate. That is a decision of its own, and nothing here makes it.
 
-`hbot connect webull` asks for the key, the secret and the token. The token stays empty without two-factor authentication. With `--keys-stdin` its field has to be there all the same: `"webull_access_token": ""`.
+`hbot connect webull` asks for the key, the secret and the token. An empty key or secret is refused. The token stays empty without two-factor authentication. With `--keys-stdin` its field has to be there all the same: `"webull_access_token": ""`.
 
 ## The checks
 
@@ -55,9 +57,12 @@ This file lists what is assumed, what happens if it is wrong, and how the owner 
 
 **Assumed:** One request gives the prices of up to 20 coins. `quote_time` is the time of the quote in milliseconds, and it moves on also when a coin is quiet.
 
-**If it is wrong:** The order book of the pair is empty and orders for it are refused before they are sent, because `quote_time` is more than 60 seconds away from the clock of the computer. So the bot does not trade a quiet coin. Apart from that no price is used for longer than 15 seconds.
+**If it is wrong:** The order book of the pair is empty and orders for it are refused before they are sent, because `quote_time` is more than 60 seconds away from the clock of the computer. So the bot does not trade a quiet coin. Apart from that no price is used for longer than 15 seconds. If the answer leaves out a coin that was asked for, that coin has no price either after 15 seconds at the latest. When a pair loses its price, one warning in the log names it, but not which of these causes it was.
 
-**How to check:** Read `/market-data/crypto/snapshots/list` for BTC and one quiet coin for ten minutes. Compare the prices with the app and `quote_time` with the clock.
+**How to check:** Two checks, both with `/market-data/crypto/snapshots/list` and never more than one request in 2 seconds.
+
+1. Ask for nine coins in one request, and for the same nine once more after 10 seconds. Each answer has to have all nine, each with `bid`, `ask` and `quote_time`. This proves nine coins in one request, not 20.
+2. Read BTC and one quiet coin for ten minutes. Compare the prices with the app and `quote_time` with the clock.
 
 ### W-5 The height of the fee
 
@@ -81,7 +86,7 @@ In `conf_fee_overrides.yml` only `webull_maker_percent_fee` and `webull_taker_pe
 
 **Assumed:** `/trading/orders/get` finds an order by its `client_order_id` a few seconds after it was placed.
 
-**If it is wrong:** The order stays open with its money set aside until Webull shows it. If that took longer than about ten minutes, a real order could be called failed although it exists. That takes all of this: Webull has never shown the order or named it in an answer to a cancel, and the same question has found another order since the start.
+**If it is wrong:** The order stays open with its money set aside until Webull shows it. If that took longer than about ten minutes, a real order could be called failed although it exists. W-8 says what that takes. It also names two cases in which this can happen to an order that Webull has shown before.
 
 **How to check:** Read the order of W-6 right after it was placed, and note how long it takes until it is found.
 
@@ -94,8 +99,15 @@ An order ends as failed by it only if all of this is true:
 1. The answer has come three times in a row, with at least 150 seconds between two of them.
 2. The first one came at least 5 minutes after the order was sent, or after the start if the order is from before a restart.
 3. The last one came at least 5 minutes after the first one.
-4. Webull has never shown the order: no id, no fill, no report and no answer to a cancel that names it.
+4. The bot knows of no sign that Webull has the order. A sign is a saved order id of Webull, a booked fill, or, since the start of the bot, a report about this order or an answer to a cancel that names it.
 5. The same question has found another order since the start.
+
+So an order that exists can still end as failed here, although Webull has shown it before, in two cases:
+
+- **After a restart.** A report that can be used brings the order id, which is saved. But a report that cannot be used, and an answer to a cancel, are only remembered until the bot stops. After a restart they do not count any more.
+- **If only the list of the open orders shows it.** That list is no sign, whoever has read it. The order can end as failed here while the list and the app show it as open.
+
+If the log says that an order has failed because the exchange does not know it, look into the app at once whether it is there. If it is, cancel it there: the bot does not follow it any more.
 
 **If it is wrong:** With another code or text an order that Webull never had does not end by itself. It stays open with its money set aside, warnings name it, and the status passes count as incomplete.
 
@@ -113,9 +125,9 @@ An order ends as failed by it only if all of this is true:
 
 **Assumed:** `filled_quantity` is the running total of an order and `filled_price` the average price of all its fills. The fee so far is `actual_commission` together with the `actual_value` of all fees. The connector rounds these numbers only behind the 18th decimal place.
 
-**If it is wrong:** Amounts, prices or fees are booked wrongly. If one part of the fee is missing, the fill is booked with the estimate of W-5. If Webull shows a fee of zero first and the real one later, the fill is booked with zero. The next fill of the same order makes up for it. After the last one nothing does: one warning names the amount that is missing. A fill that is reported after the end of its order is not booked, and one error names it.
+**If it is wrong:** Amounts, prices or fees are booked wrongly. If one part of the fee is missing, the fill is booked with the estimate of W-5. If Webull shows a fee of zero first and the real one later, the fill is booked with zero. The next fill of the same order makes up for it. After the last one nothing does, and mostly nothing says so: an order that has filled completely ends with the report of its last fill, and the bot does not ask for it again. There is a warning with the missing amount only if the end comes in a later report than the last fill and that report has the higher fee, for example after a cancel. So a log without a warning does not prove that the fees are right. A fill that is reported after the end of its order is not booked. If such a report still arrives, one error names it.
 
-**How to check:** One limit buy at the market, worth 2 to 5 USD. **This is a real purchase.** Read the order right after it has filled, then again after one minute and after ten. Note when the fees appear and whether they change, and compare amount, price and fee with the app. Because of W-11 the bot does not sell all of this coin again. The app may.
+**How to check:** One limit buy at the market, worth 2 to 5 USD. **This is a real purchase.** Read the order right after it has filled, then again after one minute and after ten, also if the log is clean: the bot does not do this by itself. Note when the fees appear and whether they change, and compare amount, price and fee with the app and with what the bot has booked. Because of W-11 the bot does not sell all of this coin again. The app may.
 
 ### W-11 What has to stay of a coin
 
@@ -135,11 +147,16 @@ An order ends as failed by it only if all of this is true:
 
 ### W-13 The list of open orders
 
-**Assumed:** `/trading/orders/open-orders/list` has the open orders of all pairs, and only its last page has no `pagination_key`.
+**Assumed:** `/trading/orders/open-orders/list` has the open orders of all pairs, and only its last page has no `pagination_key`. The documentation says that it can be behind. Assumed is that this takes seconds only.
 
-**If it is wrong:** Nothing happens to an order. The list decides nothing about one. It is read only when the API asks before a bot is retired whether anything is still open. All pages have to come within 5 seconds, at one request in 2 seconds, so more than about three pages are an error and never a part of the list. But if Webull left an order out, the bot could be retired with that order still open.
+**If it is wrong:** Nothing happens to an order. The list decides nothing about one. It is read only when the API asks before a bot is retired whether anything is still open. All pages have to come within 5 seconds, at one request in 2 seconds, so more than about three pages are an error and never a part of the list. But if Webull leaves an order out, or shows a new one only after minutes, the bot could be retired with that order still open. If a cancelled order stays in the list, the bot looks as if something were still open.
 
-**How to check:** Read the list while the order of W-6 is open and compare it with the app. Look into the app before a bot is retired.
+**How to check:** With the order of W-6, one request in 2 seconds and no more, because that is the budget of the connector:
+
+1. Read the list from right before the order is placed until the list shows it. Note how long that took, and compare the list with the app.
+2. Read it again from right before the cancel until the order is gone from the list. Note how long that took too.
+
+End each of the two after ten minutes at the latest, and note that as the result. Look into the app before a bot is retired, whatever comes out.
 
 ## Found while the connector was written
 
