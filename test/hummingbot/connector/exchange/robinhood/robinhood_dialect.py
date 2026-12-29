@@ -11,7 +11,8 @@ Made up, because the documentation does not say it:
 - that a client order id is taken with hyphens and small letters only: the documentation says "uuid" and no more
 - that the filter for the state "open" leaves out an order that is partly filled: no filter is documented for that state
 - that a timestamp may be ahead by 30 seconds too
-- that an order is cancelled at once, and that the word for a pair that can be traded is "tradable"
+- that an order is cancelled at once, unless a test wants its cancel to be accepted only: see only_accepts_cancels_of
+- that the word for a pair that can be traded is "tradable"
 
 Not shown, because the stand-in does not have it:
 - how old a price is: the documented answer has no time either, so the age that a test sets has no effect here
@@ -46,7 +47,7 @@ from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import 
 )
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlencode
 
@@ -58,11 +59,9 @@ from sqlalchemy.orm import Session
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
 from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
 from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_web_utils as web_utils
-from hummingbot.connector.exchange.robinhood.robinhood_auth import RobinhoodAuth
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.utilities.polled_exchange import polled_constants as POLLED_CONSTANTS
-from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
@@ -145,6 +144,7 @@ class RobinhoodDialect:
         self.takes_numbers = False  # in an order, besides texts
         self.writes_texts = False  # in the row of an order, in place of numbers
         self.executions: Dict[str, List[Dict[str, str]]] = {}  # each single fill of an order, by its client order id
+        self.only_accepts_cancels_of: Set[str] = set()  # client order ids: the answer is good, but the order stays open
 
     # -- What the stand-in uses ---------------------------------------------------
 
@@ -274,7 +274,8 @@ class RobinhoodDialect:
         order = stand_in.find_order(order_id)
         if order is None or order.exchange_order_id != order_id or order.is_ended:
             raise _Invalid("id", "There is no open order with this id.")
-        stand_in.end_order(order.client_order_id, self.CANCELED)
+        if order.client_order_id not in self.only_accepts_cancels_of:
+            stand_in.end_order(order.client_order_id, self.CANCELED)
         return 200, self._order_row(order)
 
     def _quotes(self, stand_in: PolledStandIn, symbols: List[str]) -> Tuple[int, Any]:
@@ -416,13 +417,22 @@ class RobinhoodTestCase(IsolatedAsyncioWrapperTestCase):
         self.addCleanup(self.stand_in.stop)
         self.patch(CONSTANTS, "REST_URL", self.stand_in.base_url)
         self.forget_connections()
-        self.throttler = AsyncThrottler(CONSTANTS.RATE_LIMITS)
-        self.auth = RobinhoodAuth(self.dialect.key, self.dialect.private_key)
-        # The one of the other connectors comes first, as in a bot that has started another connector before.
+        self.factory = self.new_factory()
+        self.addAsyncCleanup(self.factory.close)
+        self.throttler, self.auth = self.factory.throttler, self.factory.auth
+        # As that of another connector, which does nothing to a request but sign it, and follows a redirect.
         self.plain_factory = WebAssistantsFactory(throttler=self.throttler, auth=self.auth)
         self.addAsyncCleanup(self.plain_factory.close)
-        self.factory = web_utils.build_api_factory(self.throttler, self.auth)
-        self.addAsyncCleanup(self.factory.close)
+
+    def new_factory(self, api_key: Optional[str] = None, private_key: Optional[str] = None) -> WebAssistantsFactory:
+        """
+        That of a real connector, which is not started: nothing else makes one that has the keys. Without a word about them it
+        gets the good ones.
+        """
+        connector = RobinhoodExchange(
+            self.dialect.key if api_key is None else api_key,
+            self.dialect.private_key if private_key is None else private_key, trading_pairs=["BTC-USD"])
+        return connector._web_assistants_factory
 
     def forget_connections(self):
         """Another test can have left its session behind, which belongs to an event loop that no longer runs."""

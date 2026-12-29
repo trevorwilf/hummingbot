@@ -67,8 +67,8 @@ class RobinhoodExchange(PolledExchangeBase):
     The crypto account of Robinhood, over version 2 of its Crypto Trading API. Built from the documentation, nothing was tried
     with an account.
 
-    It has the account, the trading rules, the balances, the prices, and limit orders with their states and fills. It cannot
-    cancel an order yet.
+    It has the account, the trading rules, the balances, the prices, and limit orders with their states, their fills and their
+    cancels.
     """
 
     ORDER_BOOK_IS_BEST_PRICES_ONLY = True
@@ -77,6 +77,8 @@ class RobinhoodExchange(PolledExchangeBase):
     # because it is not shown.
     ONLY_NOT_FOUND_LOSES_AN_ORDER = True
     RECOGNIZES_NOT_FOUND_ORDERS = False
+    # The request for a cancel has the exchange order id in its path. As long as that is not known, none is sent.
+    CAN_CANCEL_BY_CLIENT_ORDER_ID = False
     ORDER_POLL_INTERVAL = 10.0
 
     web_utils = web_utils
@@ -165,9 +167,18 @@ class RobinhoodExchange(PolledExchangeBase):
         return False
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
-        factory = web_utils.build_api_factory(throttler=self._throttler, auth=self._auth)
-        factory._rest_post_processors.insert(0, RefusedReads())  # before the one that waits for the body of an error
-        return factory
+        """
+        Nothing else makes a factory that has the keys. The base class puts its own connections into this one, which follow no
+        redirect. With others an order would be sent once more to where a redirect points.
+
+        Robinhood has no request for its time, so requests are signed with the clock of this computer.
+        """
+        return WebAssistantsFactory(
+            throttler=self._throttler,
+            auth=self._auth,
+            rest_pre_processors=[web_utils.SignedRequests()],
+            rest_post_processors=[RefusedReads(), web_utils.ErrorAnswers()],  # the second one waits for the body of an error
+        )
 
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
         return RobinhoodAPIOrderBookDataSource(trading_pairs=self._trading_pairs, connector=self)
@@ -411,15 +422,16 @@ class RobinhoodExchange(PolledExchangeBase):
             coins[token] = amounts
         return coins
 
-    @staticmethod
-    def _is_open_buy(order: InFlightOrder) -> bool:
+    def _is_open_buy(self, order: InFlightOrder) -> bool:
         """
         Only one that Robinhood has named. While its placing is under way, or if nobody can say whether it has arrived, its money
-        can still be in the buying power, and would count twice.
+        can still be in the buying power, and would count twice. So it is with one whose cancel was accepted: its money can be
+        back there before a list shows its end.
         """
         return (
             order.trade_type is TradeType.BUY and order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
-            and order.exchange_order_id not in (None, "", POLLED_CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID))
+            and order.exchange_order_id not in (None, "", POLLED_CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID)
+            and order.client_order_id not in self._accepted_cancellations)
 
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
         """
@@ -687,7 +699,49 @@ class RobinhoodExchange(PolledExchangeBase):
             return None
         return None if moment.tzinfo is None else moment.timestamp()
 
-    # === Cancelling: not built yet ===
+    # === Cancelling and open orders ===
 
-    async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
-        raise NotImplementedError
+    async def _send_cancel(self, order: InFlightOrder) -> bool:
+        """
+        A good answer means that Robinhood has accepted the request, and no more. It shows the order too, but whatever state
+        that has, only a list says that the order has ended: the base class reads one after this.
+
+        HTTP 400 in the documented form refuses the cancel. The documentation does not say when. The order can have filled or
+        ended, so it is asked for at once too. Any other error leaves open what has become of the cancel.
+        """
+        try:
+            answer = await self._api_post(
+                path_url=CONSTANTS.CANCEL_ORDER_PATH_URL.format(id=order.exchange_order_id),
+                limit_id=CONSTANTS.CANCEL_ORDER_PATH_URL, is_auth_required=True)
+        except PolledRefusalError as error:
+            if error.status != 400 or error.code == "":
+                raise
+            self.logger().warning(
+                f"Robinhood has refused to cancel order {order.client_order_id} ({error}). Now it is asked for the order.")
+            return False
+        if not isinstance(answer, dict) or self._order_id(answer.get("id")) != order.exchange_order_id:
+            raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
+        return True
+
+    async def _request_open_orders(self, trading_pair: str) -> List[PolledOrderSnapshot]:
+        """
+        The orders of this pair that are pending, open or partly filled, also those of somebody else. The filter for the state
+        has no word for an order that is partly filled. So all orders of the pair are read, which can be many pages. If a new
+        one moves the pages while they are read, an order can be in here twice.
+
+        Raises PolledAnswerIncompleteError if an open order could be missing here: if the list does not say that it is at its
+        end, if an order has a state that is not known, or if the list lacks an order that Robinhood has named before. That one
+        has to be there in whatever state it is, so rows are missing. If all that is missing are orders of somebody else,
+        nothing tells that.
+
+        This changes no order of the bot, and none ends because it is not in here.
+        """
+        named = {
+            self._ids_of_orders[order_id] for order_id, order in self.in_flight_orders.items()
+            if order.trading_pair == trading_pair and order_id in self._ids_of_orders}
+        listed = await self._request_orders(symbol=trading_pair)
+        if not named <= {snapshot.exchange_order_id for snapshot in listed}:
+            raise PolledAnswerIncompleteError("The list of all orders of a pair at Robinhood lacks one that has to be there.")
+        if any(snapshot.state is None for snapshot in listed):
+            raise PolledAnswerIncompleteError("An order at Robinhood has a word for its state that is not in the list.")
+        return [snapshot for snapshot in listed if snapshot.state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)]

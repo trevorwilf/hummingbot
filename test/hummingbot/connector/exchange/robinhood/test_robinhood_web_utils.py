@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock
 import aiohttp
 
 from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_web_utils as web_utils
-from hummingbot.connector.exchange.robinhood.robinhood_auth import RobinhoodAuth
+from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAnswerIncompleteError,
     PolledAuthError,
@@ -122,8 +122,26 @@ class TestLimits(RobinhoodTestCase):
 
 class TestTheFactory(RobinhoodTestCase):
     async def test_it_has_the_throttler_and_the_signer_of_the_connector(self):
-        self.assertIs(self.throttler, self.factory.throttler)
-        self.assertIs(self.auth, self.factory.auth)
+        connector = RobinhoodExchange(self.dialect.key, self.dialect.private_key, trading_pairs=["BTC-USD"])
+        factory = connector._web_assistants_factory
+        self.assertIs(connector._throttler, factory.throttler)
+        self.assertIs(connector.authenticator, factory.auth)
+
+    async def test_nothing_but_the_connector_makes_a_factory(self):
+        """One that is made without the connector has other connections, which follow a redirect."""
+        self.assertFalse(hasattr(web_utils, "build_api_factory"))
+        self.assertNotIn("WebAssistantsFactory", Path(web_utils.__file__).read_text(encoding="utf-8"))
+
+    async def test_a_redirected_post_is_sent_once(self):
+        """With HTTP 307 and 308 aiohttp would send the order once more by itself, with its body."""
+        for status in (307, 308):
+            with self.subTest(status):
+                self.stand_in.requests.clear()
+                self.stand_in.redirect_next(CONSTANTS.ORDERS_PATH_URL, status)
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.ask(self.orders_path(), data=self.order(), method=RESTMethod.POST)
+                self.assertEqual(["POST"], [request.method for request in self.stand_in.requests])
+                self.assertEqual({}, self.stand_in.orders)
 
     async def test_one_request_is_sent_and_none_for_the_time(self):
         answer = await self.ask(CONSTANTS.ACCOUNTS_PATH_URL)
@@ -146,7 +164,7 @@ class TestTheFactory(RobinhoodTestCase):
                 self.assertTrue(self.dialect.is_signed(self.stand_in.requests[-1]))
 
     async def test_what_cannot_be_signed_is_not_sent_even_if_the_caller_does_not_ask_for_it(self):
-        without_keys = web_utils.build_api_factory(self.throttler, RobinhoodAuth("", ""))
+        without_keys = self.new_factory("", "")
         with self.assertRaises(PolledAuthError):
             await self.ask_without_a_word_about_signing(CONSTANTS.ACCOUNTS_PATH_URL, factory=without_keys)
         with self.assertRaises(ValueError):
@@ -251,30 +269,34 @@ class TestErrorAnswers(RobinhoodTestCase):
 
     async def refusal_for(self, status: int, answer) -> PolledRefusalError:
         """The error for an answer that the stand-in does not give."""
-        (processor,) = self.factory._rest_post_processors
+        _, processor = self.factory._rest_post_processors
         response = SimpleNamespace(status=status, text=AsyncMock(return_value=json.dumps(answer)))
         return await self.refusal_of(processor.post_process(response))
 
     async def test_each_documented_error(self):
-        for status, code, message in (
+        """A read whose key is refused ends before the body of the answer is there. So its error has no code."""
+        for status, documented_code, message in (
             (400, "validation_error", "Bad request"), (400, "client_error", "Bad request"), (401, "client_error", "Unauthorized"),
             (403, "client_error", "Forbidden"), (404, "client_error", "Not found"), (422, "client_error", "Unprocessable entity"),
             (429, "client_error", "Too many requests"), (500, "server_error", "Internal server error"),
             (503, "server_error", "Service unavailable"),
         ):
             for method in (RESTMethod.GET, RESTMethod.POST):
-                with self.subTest(status=status, code=code, method=method):
-                    self.stand_in.refuse_next(CONSTANTS.ORDERS_PATH_URL, status, code)
+                with self.subTest(status=status, code=documented_code, method=method):
+                    self.stand_in.refuse_next(CONSTANTS.ORDERS_PATH_URL, status, documented_code)
                     data = self.order() if method == RESTMethod.POST else None
                     error = await self.refusal_of(self.ask(self.orders_path(), data=data, method=method))
+                    code = "" if method == RESTMethod.GET and status in (401, 403) else documented_code
                     self.assertEqual((status, code, message), (error.status, error.code, error.message))
-                    self.assertEqual(f"HTTP {status}, code {code}: {message}", str(error))
+                    self.assertEqual(f"HTTP {status}, code {code or 'not known'}: {message}", str(error))
         self.assertEqual({}, self.stand_in.orders)
 
     async def test_a_caller_who_wants_to_see_errors_gets_the_same_one(self):
-        self.stand_in.refuse_next(CONSTANTS.ACCOUNTS_PATH_URL, 403, "client_error")
-        error = await self.refusal_of(self.ask(CONSTANTS.ACCOUNTS_PATH_URL, return_err=True))
-        self.assertEqual((403, "client_error"), (error.status, error.code))
+        for status, code in ((403, ""), (404, "client_error")):  # see the test above
+            with self.subTest(status):
+                self.stand_in.refuse_next(CONSTANTS.ACCOUNTS_PATH_URL, status, "client_error")
+                error = await self.refusal_of(self.ask(CONSTANTS.ACCOUNTS_PATH_URL, return_err=True))
+                self.assertEqual((status, code), (error.status, error.code))
 
     async def test_a_status_and_a_type_that_are_not_documented(self):
         self.stand_in.refuse_next(CONSTANTS.ACCOUNTS_PATH_URL, 418, "a new type")
@@ -283,7 +305,7 @@ class TestErrorAnswers(RobinhoodTestCase):
 
     async def test_an_answer_of_another_form_has_no_code(self):
         """Something between here and Robinhood can answer too. That must not look like a refusal by Robinhood."""
-        (processor,) = self.factory._rest_post_processors
+        _, processor = self.factory._rest_post_processors
         for text in (
             "<html>FAKE-DETAIL</html>", "", "[]", '"client_error"', '{"type": "client_error"}', '{"errors": []}',
             '{"type": "client_error", "errors": "FAKE-DETAIL"}', '{"type": ["client_error"], "errors": []}',
@@ -379,7 +401,7 @@ class TestErrorAnswers(RobinhoodTestCase):
                 self.assertNotIn("FAKE-DETAIL", f"{error} {vars(error)!r}")
 
     async def test_the_status_counts_even_if_the_answer_breaks_off(self):
-        (processor,) = self.factory._rest_post_processors
+        _, processor = self.factory._rest_post_processors
         for problem in (
             aiohttp.ClientPayloadError("FAKE-DETAIL"), ConnectionResetError("FAKE-DETAIL"), asyncio.TimeoutError(),
             UnicodeDecodeError("utf-8", b"FAKE-DETAIL", 0, 1, "FAKE-DETAIL"),
@@ -392,7 +414,7 @@ class TestErrorAnswers(RobinhoodTestCase):
 
     async def test_a_good_answer_is_left_alone(self):
         """It only gets another reader. What came is the same, and has not been read yet."""
-        (processor,) = self.factory._rest_post_processors
+        _, processor = self.factory._rest_post_processors
         came = SimpleNamespace(status=201, text=AsyncMock(return_value='{"price": 0.10}'))
         response = await processor.post_process(RESTResponse(came))
         came.text.assert_not_awaited()

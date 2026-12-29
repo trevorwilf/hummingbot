@@ -14,7 +14,7 @@ from unittest.mock import Mock
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-from hummingbot.connector.exchange.robinhood import robinhood_auth, robinhood_constants as CONSTANTS, robinhood_web_utils
+from hummingbot.connector.exchange.robinhood import robinhood_auth, robinhood_constants as CONSTANTS
 from hummingbot.connector.exchange.robinhood.robinhood_auth import RobinhoodAuth
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAuthError, PolledRefusalError
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
@@ -210,7 +210,7 @@ class TestTheSigner(AuthTestCase):
                 self.assertNotIn(private_key, str(error))
 
     async def test_with_an_empty_key_nothing_is_sent(self):
-        factory = robinhood_web_utils.build_api_factory(self.throttler, RobinhoodAuth("", ""))
+        factory = self.new_factory("", "")
         error = await self.error_of(self.ask(CONSTANTS.ACCOUNTS_PATH_URL, factory=factory))
         self.assertIsInstance(error, PolledAuthError)
         self.assertEqual([], self.stand_in.requests)
@@ -225,16 +225,15 @@ class TestTheSigner(AuthTestCase):
                 self.assertIsNone(error.__context__)
 
     async def test_blanks_around_the_keys_do_not_count(self):
-        factory = robinhood_web_utils.build_api_factory(
-            self.throttler, RobinhoodAuth(f" {self.dialect.key}\n", f"{self.dialect.private_key} \r\n"))
+        factory = self.new_factory(f" {self.dialect.key}\n", f"{self.dialect.private_key} \r\n")
         answer = await self.ask(CONSTANTS.ACCOUNTS_PATH_URL, factory=factory)
         self.assertEqual(self.dialect.account, answer["results"][0]["account_number"])
 
     async def test_the_private_key_is_read_once_and_not_kept(self):
         decoder = self.patch(robinhood_auth, "base64", Mock(wraps=base64))
         reader = self.patch(robinhood_auth, "Ed25519PrivateKey", Mock(wraps=Ed25519PrivateKey))
-        auth = RobinhoodAuth(self.dialect.key, self.dialect.private_key)
-        factory = robinhood_web_utils.build_api_factory(self.throttler, auth)
+        factory = self.new_factory()
+        auth = factory.auth
         for _ in range(3):
             await self.ask(CONSTANTS.ACCOUNTS_PATH_URL, factory=factory)
         self.assertEqual(3, decoder.b64encode.call_count)  # one for each signature, so the signer does use this one
@@ -266,8 +265,8 @@ class TestSecrets(AuthTestCase):
         root.debug("the first line")
 
         # The good key is read here too, while each log line is kept.
-        self.auth = RobinhoodAuth(self.dialect.key, self.dialect.private_key)
-        self.factory = robinhood_web_utils.build_api_factory(self.throttler, self.auth)
+        self.factory = self.new_factory()
+        self.auth = self.factory.auth
         order = self.order()
         await self.ask(self.orders_path(), data=order, method=RESTMethod.POST)
         self.assertIn(order["client_order_id"], self.stand_in.orders)
@@ -279,7 +278,7 @@ class TestSecrets(AuthTestCase):
         self.assertEqual([400, 401], [error.status for error in errors])
         broken_key = self.dialect.private_key[:-6]
         for keys in ((self.dialect.key, ""), ("", self.dialect.private_key), (self.dialect.key, broken_key)):
-            factory = robinhood_web_utils.build_api_factory(self.throttler, RobinhoodAuth(*keys))
+            factory = self.new_factory(*keys)
             errors.append(await self.error_of(self.ask(self.orders_path(), factory=factory)))
             self.assertIsInstance(errors[-1], PolledAuthError)
 

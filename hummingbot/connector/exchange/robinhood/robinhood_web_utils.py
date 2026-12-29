@@ -6,12 +6,9 @@ import aiohttp
 
 import hummingbot.connector.exchange.robinhood.robinhood_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
-from hummingbot.core.api_throttler.async_throttler_base import AsyncThrottlerBase
-from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.connections.data_types import RESTRequest, RESTResponse
 from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessorBase
 from hummingbot.core.web_assistant.rest_pre_processors import RESTPreProcessorBase
-from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 # From the documentation, "Error Responses". Its table gives client_error to 4XX without 400, but the definition of the
 # requests shows it for 400 too.
@@ -120,20 +117,3 @@ def public_rest_url(path_url: str, domain: Optional[str] = None) -> str:
 
 def private_rest_url(path_url: str, domain: Optional[str] = None) -> str:
     return public_rest_url(path_url, domain)
-
-
-def build_api_factory(throttler: AsyncThrottlerBase, auth: AuthBase) -> WebAssistantsFactory:
-    """
-    Only for RobinhoodExchange: PolledExchangeBase puts its own connections into this factory, which follow no redirect. Without
-    them it would send an order once more to where a redirect points.
-
-    Robinhood has no request for its time, so requests are signed with the clock of this computer.
-
-    :param throttler: the one of the connector, so that all its requests count together
-    """
-    return WebAssistantsFactory(
-        throttler=throttler,
-        auth=auth,
-        rest_pre_processors=[SignedRequests()],
-        rest_post_processors=[ErrorAnswers()],
-    )
