@@ -1,11 +1,14 @@
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import aiohttp
 
 from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
 from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledRefusalError
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTResponse
 from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessorBase
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
@@ -57,19 +60,39 @@ class ErrorAnswers(RESTPostProcessorBase):
     body of the answer in its text.
     """
 
-    def __init__(self, auth: Optional[WebullAuth] = None):
+    def __init__(self, auth: Optional[WebullAuth] = None, on_refused_credentials: Optional[Callable[[], None]] = None):
+        """:param on_refused_credentials: called for each HTTP 401 at once, because its text can come late or never"""
         self._auth = auth
+        self._on_refused_credentials = on_refused_credentials
 
     async def post_process(self, response: RESTResponse) -> RESTResponse:
         if 200 <= response.status < 300:
             return response
+        if response.status == 401 and self._on_refused_credentials is not None:
+            self._on_refused_credentials()
         raise await read_refusal(response, self._auth)
+
+
+class SentOnceConnections(ConnectionsFactory):
+    """
+    If the connection of a read breaks, aiohttp sends it once more by itself: with the same nonce, and without asking the
+    budget. The base class of the connector lets it. So Webull has a session of its own, which does not do that.
+    """
+
+    _instance = None  # without this line it would be the one that all other connectors share
+
+    async def _get_shared_client(self) -> aiohttp.ClientSession:
+        client = await super()._get_shared_client()
+        client._retry_connection = False
+        return client
 
 
 def create_throttler() -> AsyncThrottler:
     return AsyncThrottler(CONSTANTS.RATE_LIMITS)
 
 
-def build_api_factory(throttler: Optional[AsyncThrottler] = None, auth: Optional[WebullAuth] = None) -> WebAssistantsFactory:
+def build_api_factory(throttler: Optional[AsyncThrottler] = None, auth: Optional[WebullAuth] = None,
+                      on_refused_credentials: Optional[Callable[[], None]] = None) -> WebAssistantsFactory:
     return WebAssistantsFactory(
-        throttler=throttler or create_throttler(), auth=auth, rest_post_processors=[ErrorAnswers(auth)])
+        throttler=throttler or create_throttler(), auth=auth, connections_factory=SentOnceConnections(),
+        rest_post_processors=[ErrorAnswers(auth, on_refused_credentials)])

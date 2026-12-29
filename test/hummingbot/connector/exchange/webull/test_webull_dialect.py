@@ -25,7 +25,6 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledR
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.in_flight_order import OrderState
-from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
 
 ORDER, CANCEL = WebullDialect.ORDER_PATH, WebullDialect.CANCEL_PATH
@@ -47,13 +46,13 @@ class WebullStandInTestCase(IsolatedAsyncioWrapperTestCase):
         self.addCleanup(self.stand_in.stop)
         self.patch(CONSTANTS, "REST_URL", self.stand_in.base_url)
         # Another test can have left its session behind, which belongs to an event loop that no longer runs.
-        self.patch(ConnectionsFactory, "_instance", None)
+        self.patch(web_utils.SentOnceConnections, "_instance", None)
         self.auth = WebullAuth(self.dialect.app_key, self.dialect.app_secret)
         self.stand_in.place_order("A", "BTC-USD", "BUY", "LIMIT", "100", "2")
         self.ids = {"account_id": self.dialect.account_id, "client_order_id": "A"}
 
     async def asyncTearDown(self):
-        await ConnectionsFactory().close()
+        await web_utils.SentOnceConnections().close()
         await super().asyncTearDown()
 
     def patch(self, target, attribute: str, *args, **kwargs):

@@ -263,6 +263,35 @@ class TestAskingForPrices(WebullConnectorTestCase):
         with self.assertRaises(ConnectionError):
             await asyncio.wait_for(many, timeout=20)
 
+    async def test_after_refused_credentials_nobody_who_waits_asks_again(self):
+        """The first request has the pair of the first one and the last pair of the other one, whose 20 others wait."""
+        pairs = self.list_coins(22)
+        await self.connector._update_trading_rules()
+        self.stand_in.refuse_next(SNAPSHOTS, 401, "INVALID_TOKEN")
+        results = await asyncio.gather(
+            self.connector._update_quotes(pairs[:1]), self.connector._update_quotes(pairs[1:]), return_exceptions=True)
+        self.assertEqual([PolledAuthError] * 2, [type(result) for result in results])
+        self.assertEqual([["C1USD", "C22USD"]], self.symbols_asked_for())
+        await self.connector._update_quotes(pairs)  # the next ones who ask are not concerned
+        self.assertEqual(22, len(self.connector._last_quotes))
+
+    async def test_what_has_its_answer_is_not_asked_for_by_one_who_comes_at_that_moment(self):
+        """The second one gets its turn right after the end of the request, before anybody else hears of it."""
+        await self.connector._update_trading_rules()
+        request, late = self.connector._request_quotes, []
+
+        async def request_while_another_one_comes(trading_pairs):
+            books = await request(trading_pairs)
+            if not late:
+                late.append(asyncio.ensure_future(self.connector._update_quotes([self.OTHER_PAIR])))
+                await asyncio.sleep(0)  # it has begun, and goes on after the next step of this request, which is the last one
+            return books
+
+        with patch.object(self.connector, "_request_quotes", request_while_another_one_comes):
+            await self.connector._update_quotes([self.PAIR])
+            await late[0]
+        self.assertEqual([["BTCUSD"], ["ETHUSD"]], self.symbols_asked_for())
+
     async def test_a_new_book_never_leads_to_a_second_request(self):
         """
         It asks because of the quote_time. While it waits the quote gets too old by its own age as well. Then the network
@@ -377,7 +406,9 @@ class TestAskingForPrices(WebullConnectorTestCase):
         source = self.connector.order_book_tracker.data_source
         self.assertIsInstance(source, WebullAPIOrderBookDataSource)
         with self.assertLogs(source.logger(), level="WARNING") as logs:
-            await self.start_until_ready()
+            await self.connector.start_network()
+            await self.pass_until_ready()
+            await self.until(lambda: self.ask_price() == 71 and self.ask_price(self.OTHER_PAIR) == 6)
         lines = [line for line in logs.output if "could not be read" in line]
         self.assertEqual(1, len(lines), logs.output)
         self.assertIn("The token", lines[0])

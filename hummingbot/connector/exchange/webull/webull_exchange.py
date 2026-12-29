@@ -1,7 +1,6 @@
 import asyncio
 import time
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
-from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
 from bidict import bidict
@@ -125,7 +124,9 @@ class WebullExchange(PolledExchangeBase):
         self._account_id: Optional[str] = None  # in memory only, and in no text
         self._is_account_confirmed = False  # since the last start, or right before it
         self._account_checked_at: Optional[float] = None  # when the network check confirmed it, by time.monotonic()
-        self._has_balances_of_this_start = False
+        self._is_refused_without_trading = False  # the credentials, see _note_refused_credentials
+        self._stops = 0  # of the network. Each start begins with one
+        self._stops_before_balances: Optional[int] = None  # how many there were when the last balances were asked for
         self._filled_in_balances: Dict[str, Decimal] = {}  # what the last balances know of each open sell: see _read_balances
         self._is_starting = False
         self._price_lookups: List[_PriceLookup] = []  # of all who wait for prices now, and of nobody else
@@ -180,19 +181,23 @@ class WebullExchange(PolledExchangeBase):
     @property
     def status_dict(self) -> Dict[str, bool]:
         status = super().status_dict
-        status["account_balance"] = status["account_balance"] and self._is_account_confirmed
+        is_account_good = self._is_account_confirmed and not self._is_refused_without_trading
+        status["account_balance"] = status["account_balance"] and is_account_good
         return status
 
     def _is_user_stream_initialized(self) -> bool:
-        """The balances from before the last start do not count here: they can be wrong by now."""
-        has_balances = self._has_balances_of_this_start or not self.is_trading_required
+        """
+        Balances that were asked for before the last start do not count here, also if their answer has come since: they can
+        be wrong by now.
+        """
+        has_balances = self._stops_before_balances == self._stops or not self.is_trading_required
         return has_balances and super()._is_user_stream_initialized()
 
     def supported_order_types(self) -> List[OrderType]:
         return [OrderType.LIMIT]
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
-        return webull_web_utils.build_api_factory(throttler=self._throttler, auth=self._auth)
+        return webull_web_utils.build_api_factory(self._throttler, self._auth, self._note_refused_credentials)
 
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
         return WebullAPIOrderBookDataSource(trading_pairs=self._trading_pairs, connector=self)
@@ -228,23 +233,29 @@ class WebullExchange(PolledExchangeBase):
                 self._asking_for_prices.cancel()  # maybe it has not been sent yet, because it waits for the budget
         await super().stop_network()
         self._is_account_confirmed, self._account_checked_at = False, None
-        self._has_balances_of_this_start = False
+        self._stops += 1
 
     # === Requests ===
 
+    def _note_refused_credentials(self):
+        """
+        For each HTTP 401, whatever was asked for: the documentation gives it for nothing else. The base class ends the refusal
+        with the next good balances. Without trading nobody asks for them, so there the next good answer ends it.
+        """
+        if self.is_trading_required:
+            self._note_refused_account()
+        else:
+            self._is_refused_without_trading = True
+
     async def _api_request(self, path_url: str, *args, **kwargs) -> Any:
-        """
-        Each HTTP 401 is about the credentials, whatever was asked for: the documentation gives it for nothing else. The base
-        class ends the refusal with the next good balances. Without trading nobody asks for them, so it would never end.
-        """
         try:
-            return await super()._api_request(path_url, *args, **kwargs)
+            answer = await super()._api_request(path_url, *args, **kwargs)
         except PolledRefusalError as error:
             if error.status != 401:
                 raise
-            if self.is_trading_required:
-                self._note_refused_account()
             raise PolledAuthError(CONSTANTS.WEBULL_REFUSED_CREDENTIALS_MESSAGE) from None
+        self._is_refused_without_trading = False  # each request is signed
+        return answer
 
     async def _signed_get(self, path_url: str, **params: str) -> Any:
         return await self._api_get(path_url=path_url, params=params, is_auth_required=True)
@@ -385,10 +396,11 @@ class WebullExchange(PolledExchangeBase):
         The answer can be from any moment since it was asked for. So only the fills that were known before are in it for sure:
         what an open sell has sold since then is still held. See _holds_of_today.
         """
+        stops = self._stops
         filled = {order_id: order.executed_amount_base for order_id, order in self._order_tracker.active_orders.items()
                   if order.trade_type is TradeType.SELL}
         balances = await super()._read_balances()
-        self._filled_in_balances, self._has_balances_of_this_start = filled, True
+        self._filled_in_balances, self._stops_before_balances = filled, stops
         return balances
 
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
@@ -418,6 +430,16 @@ class WebullExchange(PolledExchangeBase):
             quantity = _number(row, "quantity")
             balances[token] = quantity, quantity
         return balances
+
+    def _register_order(self, order: InFlightOrder):
+        """
+        A sell that comes with its exchange order id, from somebody who tracks it or without a hold from a saved state, gets
+        its hold here. For the base class the balances know such an order already, but those of Webull never do.
+        """
+        super()._register_order(order)
+        is_known = order.exchange_order_id not in (None, "", polled_constants.UNKNOWN_EXCHANGE_ORDER_ID)
+        if is_known and order.is_open and order.trade_type is TradeType.SELL:
+            self._holds.setdefault(order.client_order_id, self._new_hold(order))
 
     @property
     def _orders_whose_hold_can_end(self) -> List[str]:
@@ -508,8 +530,7 @@ class WebullExchange(PolledExchangeBase):
                 if not other.over.done() and len(together) <= CONSTANTS.WEBULL_MAX_SYMBOLS_PER_SNAPSHOT:
                     pairs = together
                     answered.append(other)
-            asking = self._asking_for_prices = asyncio.ensure_future(super()._update_quotes(list(pairs)))
-            asking.add_done_callback(partial(self._end_lookups, answered))
+            asking = self._asking_for_prices = asyncio.ensure_future(self._ask_for_prices(list(pairs), answered))
             try:
                 await asyncio.wait({asking})
             finally:
@@ -517,12 +538,19 @@ class WebullExchange(PolledExchangeBase):
         if lookup.over.result() is not None:
             raise lookup.over.result()
 
-    @staticmethod
-    def _end_lookups(lookups: List[_PriceLookup], asking: asyncio.Task):
-        """The request is over. If it was given up, those who still wait need another one."""
-        if not asking.cancelled():
-            for lookup in lookups:
-                lookup.end(asking.exception())
+    async def _ask_for_prices(self, trading_pairs: List[str], answered: List[_PriceLookup]):
+        """
+        One request. It ends the lookups that it was for before it is over itself, so nobody can put them into the next one
+        in between. If it is given up it ends none: those who still wait need another one.
+        """
+        error = None
+        try:
+            await super()._update_quotes(trading_pairs)
+        except Exception as problem:
+            error = problem
+        # Refused credentials are the same for all who wait, also for the ones whose pairs did not fit in.
+        for lookup in self._price_lookups if isinstance(error, PolledAuthError) else answered:
+            lookup.end(error)
 
     async def _request_quotes(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
         """For 20 pairs at most: see _update_quotes."""

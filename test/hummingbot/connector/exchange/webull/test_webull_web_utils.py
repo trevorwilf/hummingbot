@@ -114,20 +114,22 @@ class TestTheBudgets(WebullStandInTestCase):
             return await assistant.execute_request(
                 url=web_utils.private_rest_url(path), throttler_limit_id=path, method=method, is_auth_required=True, **sent)
 
-        for _ in range(2):  # aiohttp itself asks a second time, without the budget
-            self.stand_in.lose_next_answer(ORDER, is_closed=True)
+        self.stand_in.lose_next_answer(ORDER, is_closed=True)
         with self.assertRaises(aiohttp.ClientError):
             await ask(ORDER, RESTMethod.GET, params=self.ids)  # it counts, although no answer came
         waiting = asyncio.create_task(ask(ORDER, RESTMethod.GET, params=self.ids))
         await ask(CANCEL, RESTMethod.POST, data=self.ids)
         self.assertFalse(waiting.done())
         self.assertEqual("A", (await waiting)["client_order_id"])
-        self.assertEqual([ORDER, ORDER, CANCEL, ORDER], [request.path for request in self.stand_in.requests])
-        self.assertGreater(self.stand_in.moments[3] - self.stand_in.moments[0], 0.5)
+        self.assertEqual([ORDER, CANCEL, ORDER], [request.path for request in self.stand_in.requests])
+        self.assertGreater(self.stand_in.moments[2] - self.stand_in.moments[0], 0.5)
 
 
 class TestEachRequestIsSentOnce(WebullStandInTestCase):
-    """The requests of the connector itself: the base class puts its own connections, which follow no redirect, in there."""
+    """
+    The requests of the connector itself. The base class puts its own connections in there, which follow no redirect. They use
+    the session of Webull, which repeats nothing.
+    """
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -159,25 +161,29 @@ class TestEachRequestIsSentOnce(WebullStandInTestCase):
         self.assertEqual(["POST", "POST"], [request.method for request in self.stand_in.requests])
         self.assertEqual("CANCELLED", self.stand_in.orders["A"].state)
 
-    async def test_a_request_whose_connection_breaks_is_an_error_and_only_a_read_is_repeated(self):
-        """aiohttp repeats a read once by itself, and the base class lets it. It never repeats what can change something."""
-        for path, sent, requests in ((ORDER, {"params": self.ids}, 2), (CANCEL, {"data": self.ids}, 1)):
+    async def test_a_request_whose_connection_breaks_is_an_error_and_is_not_repeated(self):
+        """aiohttp would repeat a read by itself: the same request, with the same nonce and without asking the budget."""
+        nonces = []
+        for path, sent in ((ORDER, {"params": self.ids}), (CANCEL, {"data": self.ids})):
             for make_fault in (self.stand_in.drop_next_request, self.stand_in.lose_next_answer):
                 with self.subTest(path=path, fault=make_fault.__name__):
                     self.stand_in.requests.clear()
-                    for _ in range(requests):
-                        make_fault(path, is_closed=True)
+                    make_fault(path, is_closed=True)
                     with self.assertRaises(ConnectionError):
                         await self.request(path, **sent)
-                    self.assertEqual([path] * requests, [request.path for request in self.stand_in.requests])
+                    self.assertEqual([path], [request.path for request in self.stand_in.requests])
+                    nonces.append(self.stand_in.requests[0].headers["x-signature-nonce"])
+        self.stand_in.requests.clear()
         self.assertEqual("A", (await self.request(ORDER, params=self.ids))["client_order_id"])  # the next request goes on
+        nonces.append(self.stand_in.requests[0].headers["x-signature-nonce"])
+        self.assertEqual((5, 5), (len(nonces), len(set(nonces))))
 
-        # The repeated read is the same request, with the same nonce. Nobody knows yet what Webull says to that.
+        # A session of aiohttp that nobody has told anything else asks a second time.
         self.stand_in.requests.clear()
         self.stand_in.lose_next_answer(ORDER, is_closed=True)
-        self.assertEqual("A", (await self.request(ORDER, params=self.ids))["client_order_id"])
-        nonces = [request.headers["x-signature-nonce"] for request in self.stand_in.requests]
-        self.assertEqual((2, 1), (len(nonces), len(set(nonces))))
+        self.assertEqual(200, (await self.send(await self.signed(ORDER, params=self.ids)))[0])
+        repeated = [request.headers["x-signature-nonce"] for request in self.stand_in.requests]
+        self.assertEqual((2, 1), (len(repeated), len(set(repeated))))
 
 
 class Answer:
