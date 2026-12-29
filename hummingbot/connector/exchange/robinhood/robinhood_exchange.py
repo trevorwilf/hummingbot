@@ -104,6 +104,8 @@ class RobinhoodExchange(PolledExchangeBase):
         self._starts = 0  # of the network, how many there were
         self._good_start: Optional[int] = None  # the last one in which the balances were asked for with a good answer
         self._orders_of_unknown_account = set()  # their client order ids: see restore_tracking_states
+        # By exchange order id, only if that was above the filled amount: the most that the executions of an order have shown.
+        self._most_executed: Dict[Optional[str], Decimal] = {}
         self._network_problem = ""  # what the log says already
         self._has_logged_estimate = False
         self._account_task: Optional[asyncio.Task] = None  # only without trading: see start_network
@@ -656,10 +658,12 @@ class RobinhoodExchange(PolledExchangeBase):
         order has ended without. So the value is a NaN then, and the order stays open until a later report. An execution without
         a price has filled all the same, and one whose amount cannot be read has filled something. The filled amount is
         documented as a double. If that has rounded it down, nobody can tell it from one that is too old by its last digit.
+
+        The same goes for an end with less than the executions of an earlier report had, unless its own ones add up to it.
         """
         is_end = CONSTANTS.ORDER_STATE.get(str(row.get("state"))) in (
             OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
-        executions = row.get("executions")
+        executions, order_id = row.get("executions"), self._order_id(row.get("id"))
         listed, value, lacks_amount, lacks_price = Decimal(0), Decimal(0), False, False
         with localcontext(_EXACT):
             for execution in executions if isinstance(executions, list) else ():
@@ -670,9 +674,12 @@ class RobinhoodExchange(PolledExchangeBase):
                 elif quantity > 0:
                     listed, lacks_price = listed + quantity, lacks_price or price.is_nan() or price <= 0
                     value += price * quantity
-            if is_end and (listed > filled or (listed == filled and lacks_amount)):
+            if listed > filled:
+                self._most_executed[order_id] = max(listed, self._most_executed.get(order_id, listed))
+            adds_up = listed == filled and not lacks_amount
+            if is_end and not adds_up and (listed == filled or self._most_executed.get(order_id, listed) > filled):
                 return s_decimal_NaN
-            return self._rounded(value) if listed == filled and not (lacks_amount or lacks_price) else None
+            return self._rounded(value) if adds_up and not lacks_price else None
 
     @staticmethod
     def _rounded(number: Decimal) -> Decimal:

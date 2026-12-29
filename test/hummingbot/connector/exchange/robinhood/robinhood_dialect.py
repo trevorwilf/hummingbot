@@ -26,6 +26,7 @@ A test can change the rows of the accounts and of the pairs. Orders and prices f
 
 import asyncio
 import base64
+import copy
 import importlib.util
 import json
 import math
@@ -526,10 +527,13 @@ class RobinhoodExchangeTestCase(RobinhoodTestCase):
 
 
 class _Utils(Loader):
-    """Makes a robinhood_utils with nothing but the DEFAULT_FEES of the connector. See enter_into_the_settings."""
+    """
+    Makes a robinhood_utils with nothing but the DEFAULT_FEES of the connector. See enter_into_the_settings. Each run of it makes
+    a new object, as that of a real file does: the settings write what the owner has set over the one that they have.
+    """
 
     def exec_module(self, module):
-        module.DEFAULT_FEES = CONSTANTS.DEFAULT_FEES
+        module.DEFAULT_FEES = copy.deepcopy(CONSTANTS.DEFAULT_FEES)
 
 
 class RobinhoodOrdersTestCase(RobinhoodExchangeTestCase):
@@ -570,11 +574,12 @@ class RobinhoodOrdersTestCase(RobinhoodExchangeTestCase):
         robinhood_utils. That file comes with the last phase of the connector. Until then this module stands in for it.
         """
         name = "hummingbot.connector.exchange.robinhood.robinhood_utils"
-        sys.modules[name] = importlib.util.module_from_spec(ModuleSpec(name, _Utils()))
+        utils = sys.modules[name] = importlib.util.module_from_spec(ModuleSpec(name, _Utils()))
         self.addCleanup(sys.modules.pop, name, None)
+        utils.__loader__.exec_module(utils)
         setting = ConnectorSetting(
             name="robinhood", type=ConnectorType.Exchange, example_pair="BTC-USD", centralised=True, use_ethereum_wallet=False,
-            trade_fee_schema=CONSTANTS.DEFAULT_FEES, config_keys=None, is_sub_domain=False, parent_name=None,
+            trade_fee_schema=utils.DEFAULT_FEES, config_keys=None, is_sub_domain=False, parent_name=None,
             domain_parameter=None, use_eth_gas_lookup=False)
         patcher = patch.dict(AllConnectorSettings.get_connector_settings(), {"robinhood": setting})
         patcher.start()
