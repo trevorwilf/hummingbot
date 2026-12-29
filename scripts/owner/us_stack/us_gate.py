@@ -43,6 +43,7 @@ LIST = "/mnt/sharedrive/.hummingbot-us/whitelist/exchanges.json"
 EXCHANGES = {
     "bitstamp": ("www.bitstamp.net", "ws.bitstamp.net"),
     "coinbase_advanced_trade": ("api.coinbase.com", "advanced-trade-ws.coinbase.com", "advanced-trade-ws-user.coinbase.com"),
+    "crypto_com": ("api.crypto.com",),
     "gemini": ("api.gemini.com", "ws.gemini.com"),
     "kraken": ("api.kraken.com", "ws.kraken.com", "ws-auth.kraken.com"),
     "webull": ("api.webull.com",),
