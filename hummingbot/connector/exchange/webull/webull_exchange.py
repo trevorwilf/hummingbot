@@ -156,6 +156,8 @@ class WebullExchange(PolledExchangeBase):
     MARKET_DATA_NEEDS_KEYS = True
     ONLY_NOT_FOUND_LOSES_AN_ORDER = True
     RECOGNIZES_NOT_FOUND_ORDERS = True
+    # The highest total of the fees that Webull has said of an open order is saved with the order, under this key.
+    _FEE_TOTAL_STATE_KEY = "webull_fee_total"
 
     web_utils = webull_web_utils
 
@@ -646,15 +648,20 @@ class WebullExchange(PolledExchangeBase):
         it is higher, the fee of the fill is what the total has more than what is booked. That is below zero if an estimate
         before was too high by more than that: then the fees of the order are what Webull says again.
 
-        The totals are not saved. So the first one after a restart has to be higher than all that is booked, estimates too.
+        What Webull has said is noted apart from what is booked, which has the estimates in it too. Only a report that is
+        used may change it. The last thing for which the base class can refuse one is its exchange order id, right after
+        this. So the id is entered here already, and only then the total is noted.
 
         The base class says so in the log for an estimate only.
         """
-        order_id, total = order.client_order_id, snapshot.cumulative_fee if snapshot.names_fee else s_decimal_0
-        if total <= self._fee_totals.get(order_id, kept.fees.get(CONSTANTS.WEBULL_CURRENCY, s_decimal_0)):
-            snapshot = replace(snapshot, cumulative_fee=None)
-        fill = super()._new_fill(order, snapshot, kept)
-        self._fee_totals[order_id] = max(total, self._fee_totals.get(order_id, s_decimal_0))
+        order_id = order.client_order_id
+        has_risen = snapshot.names_fee and snapshot.cumulative_fee > self._fee_totals.get(order_id, s_decimal_0)
+        fill = super()._new_fill(order, snapshot if has_risen else replace(snapshot, cumulative_fee=None), kept)
+        self._enter_exchange_order_id(order_id, snapshot.exchange_order_id)
+        if has_risen:
+            self._fee_totals[order_id] = snapshot.cumulative_fee
+            if fill is None:
+                self._commit_tracking_states()  # with a fill the recorder saves the order when it hears of the fill
         if fill is not None and fill.source_channel == self._FILL_SOURCE:
             self.logger().info(f"Fill {fill.trade_id} has the fee that Webull reports.")
         return fill
@@ -662,6 +669,19 @@ class WebullExchange(PolledExchangeBase):
     def _note_end(self, order: InFlightOrder):
         super()._note_end(order)
         self._fee_totals.pop(order.client_order_id, None)
+
+    def _to_save(self, order_id: str, order: Dict[str, Any], *args, **kwargs) -> Dict[str, Any]:
+        """With what Webull has said of its fees. The fingerprint covers that too."""
+        if order_id in self._fee_totals:
+            order = {**order, self._FEE_TOTAL_STATE_KEY: str(self._fee_totals[order_id])}
+        return super()._to_save(order_id, order, *args, **kwargs)
+
+    def _bring_back(self, order_id: str, saved_order: Any) -> bool:
+        """The fingerprint of a sound order matches. So the text of the total is the one that was written here."""
+        is_sound = super()._bring_back(order_id, saved_order)
+        if is_sound and order_id in self._order_tracker.active_orders and self._FEE_TOTAL_STATE_KEY in saved_order:
+            self._fee_totals[order_id] = Decimal(saved_order[self._FEE_TOTAL_STATE_KEY])
+        return is_sound
 
     # === Orders. Cancelling is a later phase ===
 
@@ -699,11 +719,12 @@ class WebullExchange(PolledExchangeBase):
     def _order_id(self, answer: Dict[str, Any]) -> str:
         """
         The one that Webull has given the order. It goes into events and into the log. So it has to have the form of the
-        documented ones, which are letters and digits, and nothing in it that may not be there. The error does not name it.
+        documented ones, which are letters and digits, and nothing in it that may not be there. Nor may it be the text that
+        stands for an unknown one. The error does not name it.
         """
         order_id = answer.get("order_id")
         if (not isinstance(order_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", order_id)
-                or self._auth.has_secret(order_id)):
+                or order_id == polled_constants.UNKNOWN_EXCHANGE_ORDER_ID or self._auth.has_secret(order_id)):
             raise PolledAnswerIncompleteError("The answer of Webull has no order_id that can be used.")
         return order_id
 
@@ -774,11 +795,16 @@ class WebullExchange(PolledExchangeBase):
         Webull says the average price of all fills, and not their value. Without a fill it can be missing. If it is missing
         with one, or if anything else in here does not fit the order, the base class uses nothing of the answer.
 
-        What it has no place for is compared here: without a fill nothing else would show that the amount is another one. So
-        is the client order id, which the base class would name in the log as it came.
+        What it has no place for is compared here with what _send_order has sent: without a fill nothing else would show that
+        the answer is about another order. So is the client order id, which the base class would name in the log as it came.
+        Of these fields only the instrument_type can be missing by the documentation. The limit_price is not compared: it can
+        be changed on Webull (docs/webull/trade-api_faq.md, question 15), and the fills of the order count all the same.
         """
         if row.get("client_order_id") != order.client_order_id or _number(row, "total_quantity") != order.amount:
             raise PolledAnswerIncompleteError("The answer has another client order id or another amount than the order.")
+        kind = row.get("order_type"), row.get("time_in_force"), row.get("entrust_type")
+        if row.get("instrument_type") not in (None, "CRYPTO") or kind != ("LIMIT", "GTC", "QTY"):
+            raise PolledAnswerIncompleteError("The answer has another type of instrument or of order than the order.")
         filled = _number(row, "filled_quantity")
         price = None if row.get("filled_price") is None else _number(row, "filled_price")
         return PolledOrderSnapshot(

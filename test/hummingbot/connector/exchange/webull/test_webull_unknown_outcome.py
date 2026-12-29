@@ -3,6 +3,7 @@
 import asyncio
 import math
 import time
+from dataclasses import replace
 from decimal import Decimal
 from test.hummingbot.connector.exchange.webull.test_webull_orders import (
     CANCELLED,
@@ -307,6 +308,27 @@ class TestTheLookup(UnknownOutcomeTestCase):
         self.stand_in.hide_order(order.client_order_id)
         self.assertIsNone(await self.connector._request_order_snapshot(order))
         self.assertEqual(before, self.what_is_known(order))
+
+    async def test_an_answer_that_is_not_used_takes_no_fee_from_the_next_one(self):
+        """All of them name the fee of the fill. If one of them counted, the fee would not be new in the good answer."""
+        order = await self.place_with_unknown_outcome(amount="1")
+        self.stand_in.fill(order.client_order_id, "1", "100", fee="0.4")
+        before = self.what_is_known(order)
+        for changes in (
+            {"order_id": UNKNOWN}, {"order_id": None}, {"status": "NEW"}, {"side": "SELL"}, {"symbol": "ETHUSD"},
+            {"total_quantity": "2"}, {"order_type": "MARKET"}, {"filled_price": None}, {"filled_quantity": "1.1"},
+        ):
+            with self.subTest(changes=changes):
+                self.change_row(order, **changes)
+                self.assertFalse(await self.read())
+                self.assertEqual(before, self.what_is_known(order))
+        # The connector does not let such an id through. The base class refuses it too, and only after it has seen the fill.
+        report = await self.connector._request_order_snapshot(order)
+        with self.assertRaises(PolledAnswerIncompleteError):
+            self.connector._apply_snapshot(order, replace(report, exchange_order_id=UNKNOWN))
+        self.assertEqual(before, self.what_is_known(order))
+        self.assertTrue(await self.read())
+        self.assertEqual((OrderState.FILLED, [(Decimal("0.4"), REPORTED)]), (order.current_state, self.fees_of(order)))
 
     async def test_refused_credentials_during_a_read_change_no_order(self):
         """One is partly filled, one is unknown and one is open. No new order is accepted until the balances can be read."""

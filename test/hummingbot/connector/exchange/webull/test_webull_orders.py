@@ -210,7 +210,8 @@ class WebullOrdersTestCase(WebullConnectorTestCase):
         order_id = order.client_order_id
         return (
             order.to_json(), self.names_of(order_id), self.connector._holds.get(order_id),
-            self.connector._booked_reports.get(order_id), order_id in self.connector.in_flight_orders)
+            self.connector._booked_reports.get(order_id), self.connector._fee_totals.get(order_id),
+            order_id in self.connector.in_flight_orders)
 
     def row_of(self, order: InFlightOrder, **changes) -> Dict[str, Any]:
         return self.dialect.order_detail(self.stand_in.orders[order.client_order_id], **changes)["orders"][0]
@@ -574,6 +575,11 @@ class TestReading(WebullOrdersTestCase):
             changes += [{"combo_type": combo_type} for combo_type in ("MASTER", "normal", "", None, ["NORMAL"])]
             changes += [{"orders": [{**row, "total_quantity": quantity}]} for quantity in (
                 "2", "0.5", "0", "-1", "some", "NaN", None, True, 1.0)]
+            changes += [{"orders": [{**row, name: value}]} for name, value in (
+                ("instrument_type", "EQUITY"), ("instrument_type", "crypto"), ("instrument_type", ""),
+                ("instrument_type", ["CRYPTO"]), ("order_type", "MARKET"), ("order_type", "STOP_LOSS_LIMIT"),
+                ("order_type", None), ("time_in_force", "DAY"), ("time_in_force", None), ("entrust_type", "AMOUNT"),
+                ("entrust_type", None))]
             for change in changes:
                 with self.subTest(state=state, change=change):
                     self.stand_in.change_next_answer(ORDER, **{"orders": [row], **change})
@@ -584,6 +590,17 @@ class TestReading(WebullOrdersTestCase):
         self.assertTrue(await self.read())
         self.assertEqual((OrderState.FAILED, [CREATED, FAILURE]), (
             order.current_state, self.names_of(order.client_order_id)))
+
+    async def test_an_answer_counts_without_the_type_of_the_instrument_and_with_another_limit_price(self):
+        """The documentation does not call the first one required, and the second one can be changed on Webull."""
+        for changes in ({"instrument_type": None}, {"limit_price": "99.5"}, {"limit_price": None}):
+            with self.subTest(changes=changes):
+                order = await self.place()
+                self.stand_in.fill(order.client_order_id, "1", "99", fee="0.1")
+                self.change_row(order, **changes)
+                self.assertTrue(await self.read())
+                self.assertEqual(
+                    (OrderState.FILLED, [(Decimal(1), Decimal(99))]), (order.current_state, self.fills_of(order)))
 
     async def test_an_answer_with_a_field_that_comes_twice_changes_nothing(self):
         """The last one of the two would count, and the first of these would end the order."""
@@ -794,14 +811,53 @@ class TestFees(WebullOrdersTestCase):
         self.assertEqual({}, self.connector._fee_totals)
 
     async def test_a_total_that_has_risen_before_the_next_fill_is_not_the_fee_of_that_fill(self):
-        """Webull says the fee of the first fill only later. The second fill comes with the same total."""
-        order = await self.place(amount="4", price="120")
-        await self.book_fills(order, (None, "1", ESTIMATED))
-        self.change_row(order, commission=self.commission("0.4"), fees=[])
-        self.assertTrue(await self.read())
-        self.assertEqual(1, len(order.order_fills))
-        await self.book_fills(order, ("0.4", "1", ESTIMATED), ("1.2", "-0.8", REPORTED))
-        self.assertEqual(Decimal("1.2"), order.cumulative_fee_paid("USD"))
+        """
+        Webull says the fee of the first fill only later. The second fill comes with the same total. It is the same if there
+        is a restart between the two: no fill has saved the total then.
+        """
+        for is_restarted in (False, True):
+            with self.subTest(is_restarted=is_restarted):
+                order = await self.place(amount="4", price="120")
+                await self.book_fills(order, (None, "1", ESTIMATED))
+                self.change_row(order, commission=self.commission("0.4"), fees=[])
+                self.assertTrue(await self.read())
+                self.assertEqual(1, len(order.order_fills))
+                if is_restarted:
+                    order = await self.after_a_restart(order)
+                await self.book_fills(order, ("0.4", "1", ESTIMATED), ("1.2", "-0.8", REPORTED))
+                self.assertEqual(Decimal("1.2"), order.cumulative_fee_paid("USD"))
+                self.stand_in.end_order(order.client_order_id, self.dialect.CANCELED)
+                self.assertTrue(await self.read())
+
+    async def after_a_restart(self, order: InFlightOrder) -> InFlightOrder:
+        await self.start_anew()
+        return self.connector.in_flight_orders[order.client_order_id]
+
+    async def test_the_total_corrects_an_estimate_also_right_after_a_restart(self):
+        """The first answer after it has the next fill already. The total is lower than what is booked, but it has risen."""
+        order = await self.place(amount="3", price="120")
+        await self.book_fills(order, ("0.5", "0.5", REPORTED), (None, "1", ESTIMATED))
+        order = await self.after_a_restart(order)
+        await self.book_fills(order, ("1.25", "-0.25", REPORTED))
+        self.assertEqual((OrderState.FILLED, Decimal("1.25")), (order.current_state, order.cumulative_fee_paid("USD")))
+        self.assertEqual({}, self.connector._fee_totals)
+
+    async def test_a_lower_total_after_a_restart_gives_nothing_back(self):
+        """Also if the first answers after it say nothing of a fee and have no new fill. There was no estimate before."""
+        for answers_without_a_fee in (0, 1, 2):
+            with self.subTest(answers_without_a_fee=answers_without_a_fee):
+                order = await self.place(amount="3", price="120")
+                await self.book_fills(order, ("0.5", "0.5", REPORTED))
+                order = await self.after_a_restart(order)
+                for _ in range(answers_without_a_fee):
+                    self.change_row(order, commission=None, fees=None)
+                    self.assertTrue(await self.read())
+                self.assertEqual(1, len(order.order_fills))
+                await self.book_fills(order, ("0.4", "1", ESTIMATED))
+                order = await self.after_a_restart(order)
+                await self.book_fills(order, ("1.75", "0.25", REPORTED))
+                self.assertEqual(
+                    (OrderState.FILLED, Decimal("1.75")), (order.current_state, order.cumulative_fee_paid("USD")))
 
     async def test_the_same_total_takes_no_estimate_back_after_a_restart_either(self):
         order = await self.place(amount="5", price="120")
