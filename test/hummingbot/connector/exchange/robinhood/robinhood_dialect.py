@@ -15,9 +15,11 @@ Made up, because the documentation does not say it:
 
 Not shown, because the stand-in does not have it:
 - how old a price is: the documented answer has no time either, so the age that a test sets has no effect here
-- each single fill: "executions" has one row for all of them, with their average price
+- each single fill: "executions" has one row for all of them, with their average price. A test that needs them says them itself
 
-An order is refused if an amount or a price is no plain text. The definition calls them numbers, the sample program sends texts.
+The definition calls amounts and prices numbers, the sample program sends texts. An order is refused if one of them is no plain
+text, so that a test sees which form the connector sends. With takes_numbers the numbers of JSON are taken too, and with
+writes_texts the rows of orders have texts in place of their numbers.
 
 A test can change the rows of the accounts and of the pairs. Orders and prices follow what the row of the pair says then.
 """
@@ -38,21 +40,32 @@ from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import 
     StandInRequest,
 )
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlencode
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
+from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
 from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_web_utils as web_utils
 from hummingbot.connector.exchange.robinhood.robinhood_auth import RobinhoodAuth
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
+from hummingbot.connector.markets_recorder import MarketsRecorder
+from hummingbot.connector.utilities.polled_exchange import polled_constants as POLLED_CONSTANTS
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
+from hummingbot.core.event.event_forwarder import EventForwarder
+from hummingbot.core.event.events import MarketEvent
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
+from hummingbot.model import HummingbotBase
 
 Query = Dict[str, List[str]]
 
@@ -123,6 +136,9 @@ class RobinhoodDialect:
         # What a test changes: one item for each account, and one for a pair, with the fields that differ from the usual ones.
         self.account_changes: List[Dict[str, Any]] = [{}]
         self.pair_changes: Dict[str, Dict[str, Any]] = {}
+        self.takes_numbers = False  # in an order, besides texts
+        self.writes_texts = False  # in the row of an order, in place of numbers
+        self.executions: Dict[str, List[Dict[str, str]]] = {}  # each single fill of an order, by its client order id
 
     # -- What the stand-in uses ---------------------------------------------------
 
@@ -225,6 +241,8 @@ class RobinhoodDialect:
             raise _Invalid("time_in_force", "Not a time in force.")
         for name, step in (("asset_quantity", pair["asset_increment"]), ("limit_price", pair["quote_increment"])):
             value = config[name]
+            if self.takes_numbers and type(value) in (int, float):
+                value = config[name] = f"{Decimal(str(value)):f}"
             if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(\.[0-9]+)?", value):
                 raise _Invalid(name, "Not a plain number as text.")
             if Decimal(value) == 0 or Decimal(value) % Decimal(step) != 0:
@@ -335,21 +353,25 @@ class RobinhoodDialect:
         row = {
             "id": order.exchange_order_id, "account_number": self.account, "symbol": order.pair,
             "client_order_id": order.client_order_id, "side": order.side,
-            "executions": [] if average is None else [{
+            "executions": self.executions.get(order.client_order_id, [] if average is None else [{
                 "effective_price": f"{average:f}", "quantity": f"{order.filled_base:f}",
-                "timestamp": self._time_text(order.updated_at)}],
+                "timestamp": self._time_text(order.updated_at)}]),
             "type": order.order_type, "state": order.state,
-            "average_price": None if average is None else float(average),
-            "filled_asset_quantity": float(order.filled_base),
+            "average_price": None if average is None else self._number_to_show(average),
+            "filled_asset_quantity": self._number_to_show(order.filled_base),
             "created_at": self._time_text(order.created_at), "updated_at": self._time_text(order.updated_at),
-            "limit_order_config": {"asset_quantity": float(order.amount), "limit_price": float(order.price)},
-            "estimated_fee_remaining": float(remaining * order.price * self.FEE_RATIO),
+            "limit_order_config": {
+                "asset_quantity": self._number_to_show(order.amount), "limit_price": self._number_to_show(order.price)},
+            "estimated_fee_remaining": self._number_to_show(remaining * order.price * self.FEE_RATIO),
         }
         if average is None:
-            row["fee_charged"] = 0.0
+            row["fee_charged"] = self._number_to_show(Decimal(0))
         elif order.fee is not None:  # otherwise it is not known, and the field is missing
-            row["fee_charged"] = float(order.fee)
+            row["fee_charged"] = self._number_to_show(order.fee)
         return row
+
+    def _number_to_show(self, number: Decimal) -> Any:
+        return f"{number:f}" if self.writes_texts else float(number)
 
     # -- Values -------------------------------------------------------------------
 
@@ -496,3 +518,124 @@ class RobinhoodExchangeTestCase(RobinhoodTestCase):
         await self.connector.start_network()
         await self.one_status_pass()
         await self.until(lambda: self.connector.ready)
+
+
+class RobinhoodOrdersTestCase(RobinhoodExchangeTestCase):
+    """
+    The connector has its rules, prices and balances, and the real recorder saves its orders in a database in memory. The loops
+    of the connector do not run: a test says itself when it asks for something. self.events has every event about an order.
+
+    The clock of the bot is right here, because the exchange is asked for orders by the time at which they were sent. A list has
+    all its rows on one page, unless a test wants more pages.
+    """
+
+    PLACE = f"POST {RobinhoodDialect.ORDERS_PATH}"
+    LIST = f"GET {RobinhoodDialect.ORDERS_PATH}"
+    UNKNOWN = POLLED_CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID
+    CONFIG_FILE = "robinhood.yml"
+    CREATED, FILL, COMPLETED = "BuyOrderCreatedEvent", "OrderFilledEvent", "BuyOrderCompletedEvent"
+    CANCELLED, FAILURE = "OrderCancelledEvent", "MarketOrderFailureEvent"
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.patch(MarketsRecorder, "_shared_instance", None)  # another test can have left one
+        self.patch(POLLED_CONSTANTS, "PRICE_MAX_AGE", 300.0)  # nobody polls for the prices here
+        self.dialect.PAGE_SIZE = 50
+        engine = create_engine("sqlite:///:memory:")
+        HummingbotBase.metadata.create_all(engine)
+        self.addCleanup(engine.dispose)
+        self.sql = SimpleNamespace(get_new_session=lambda: Session(bind=engine))
+        self.now = time.time()
+        self.connector = self.new_connector()
+        self.start_recorder()
+        await self.prepare()
+
+    def start_recorder(self):
+        self.recorder = MarketsRecorder(
+            sql=self.sql, markets=[self.connector], config_file_path=self.CONFIG_FILE, strategy_name="robinhood",
+            market_data_collection=MarketDataCollectionConfigMap(market_data_collection_enabled=False))
+        self.recorder.start()
+        self.events: List[Any] = []
+        self.forwarder = EventForwarder(self.events.append)  # the connector alone would not keep it
+        for tag in (MarketEvent.BuyOrderCreated, MarketEvent.SellOrderCreated, MarketEvent.OrderFilled,
+                    MarketEvent.BuyOrderCompleted, MarketEvent.SellOrderCompleted, MarketEvent.OrderCancelled,
+                    MarketEvent.OrderFailure):
+            self.connector.add_listener(tag, self.forwarder)
+
+    async def prepare(self):
+        await self.connector._update_trading_rules()
+        await self.connector._update_quotes(["BTC-USD", "ETH-USD"])
+        await self.connector._update_balances()
+
+    def restore(self):
+        """As after a crash: a new connector gets what was saved last, and nothing else. It has asked for nothing yet."""
+        self.now = time.time()
+        self.connector = self.new_connector()
+        self.start_recorder()
+        self.recorder.restore_market_states(self.CONFIG_FILE, self.connector)
+
+    @property
+    def event_names(self) -> List[str]:
+        return [type(event).__name__ for event in self.events]
+
+    # -- What the bot does --------------------------------------------------------
+
+    def start_order(self, trade_type: TradeType = TradeType.BUY, amount: str = "1", price: str = "100",
+                    trading_pair: str = "BTC-USD") -> str:
+        start = self.connector.buy if trade_type is TradeType.BUY else self.connector.sell
+        return start(trading_pair, Decimal(amount), OrderType.LIMIT, Decimal(price))
+
+    async def outcome_of(self, order_id: str) -> InFlightOrder:
+        orders = self.connector._order_tracker
+        await self.until(lambda: order_id in orders.all_orders and not orders.all_orders[order_id].is_pending_create)
+        return orders.all_orders[order_id]
+
+    async def new_order(self, *args, **kwargs) -> InFlightOrder:
+        """See start_order. Waits until the connector has reported what became of the order."""
+        return await self.outcome_of(self.start_order(*args, **kwargs))
+
+    async def order_of_unknown_outcome(self, *args, **kwargs) -> InFlightOrder:
+        """The exchange has the order, but the connector does not know that."""
+        self.stand_in.refuse_next(self.PLACE, 503, "server_error", is_carried_out=True)
+        order = await self.new_order(*args, **kwargs)
+        self.assertEqual(self.UNKNOWN, order.exchange_order_id)
+        return order
+
+    async def read(self) -> bool:
+        """One pass over the orders. False if something could not be read or used."""
+        self.connector._has_read_failed = False
+        await self.connector._update_order_status()
+        return not self.connector._has_read_failed
+
+    # -- What the exchange does and says ------------------------------------------
+
+    def fill(self, order: InFlightOrder, amount: str, price: str, fee: Optional[str] = None):
+        """A little more of the order fills, and the list of its executions has a row for that. All have the same time."""
+        self.stand_in.fill(order.client_order_id, amount, price, fee)
+        self.dialect.executions.setdefault(order.client_order_id, []).append(
+            {"effective_price": price, "quantity": amount, "timestamp": "2026-01-01T00:00:00Z"})
+
+    def row(self, order: InFlightOrder, **changes) -> Dict[str, Any]:
+        """What a list shows of the order now, with other values in these fields."""
+        return {**self.dialect._order_row(self.stand_in.orders[order.client_order_id]), **changes}
+
+    def show_next(self, *rows: Dict[str, Any]):
+        """The next list of orders has these rows and no other ones."""
+        self.stand_in.change_next_answer(self.LIST, results=list(rows), next=None)
+
+    # -- What a test looks at -----------------------------------------------------
+
+    def id_on_exchange(self, order: InFlightOrder) -> str:
+        return self.stand_in.orders[order.client_order_id].exchange_order_id
+
+    def sent_orders(self) -> List[Dict[str, Any]]:
+        """The body of each request that places an order."""
+        return [json.loads(request.body) for request in self.stand_in.requests_for(self.PLACE)]
+
+    def lists(self) -> List[Dict[str, str]]:
+        """The query of each request for a list of orders."""
+        return [request.parameters for request in self.stand_in.requests_for(self.LIST)]
+
+    @staticmethod
+    def fills_of(order: InFlightOrder) -> List[TradeUpdate]:
+        return list(order.order_fills.values())

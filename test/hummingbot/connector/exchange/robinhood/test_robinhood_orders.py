@@ -1,0 +1,512 @@
+"""How an order is sent, what the words for its state mean, how the lists of orders are read, and how fills are booked."""
+
+import json
+import math
+import time
+import uuid
+from datetime import datetime, timezone
+from decimal import Decimal, localcontext
+from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodOrdersTestCase
+from test.hummingbot.connector.utilities.polled_exchange import polled_stand_in
+from types import SimpleNamespace
+
+from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS
+from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
+from hummingbot.connector.utilities.polled_exchange.polled_errors import (
+    OrderNotSentError,
+    PolledAnswerIncompleteError,
+    PolledRefusalError,
+)
+from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.data_type.trade_fee import TokenAmount
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod
+from hummingbot.model.trade_fill import TradeFill
+
+REPORTED, ESTIMATED = "rest_poll", "rest_poll (fee estimated)"
+SECOND_ACCOUNT = "FAKE-ACCOUNT-second"
+
+
+def iso(seconds: int) -> str:
+    return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class TestPlacing(RobinhoodOrdersTestCase):
+    async def test_a_limit_order_has_the_documented_fields(self):
+        for trade_type, side in ((TradeType.BUY, "buy"), (TradeType.SELL, "sell")):
+            with self.subTest(side):
+                order = await self.new_order(trade_type, amount="1.5", price="99.95")
+                request = self.stand_in.requests_for(self.PLACE)[-1]
+                self.assertEqual({"account_number": self.dialect.account}, request.parameters)
+                self.assertTrue(self.dialect.is_signed(request))
+                self.assertEqual({
+                    "client_order_id": order.client_order_id, "side": side, "type": "limit", "symbol": "BTC-USD",
+                    "limit_order_config": {"asset_quantity": "1.50000", "limit_price": "99.95", "time_in_force": "gtc"},
+                }, json.loads(request.body))
+                self.assertEqual(
+                    (self.id_on_exchange(order), OrderState.OPEN), (order.exchange_order_id, order.current_state))
+        self.assertEqual(2, len(self.sent_orders()))
+
+    async def test_a_client_order_id_is_a_uuid_with_hyphens(self):
+        order_ids = {self.connector._new_client_order_id() for _ in range(20)}
+        self.assertEqual(20, len(order_ids))
+        for order_id in order_ids:
+            self.assertEqual((order_id, 4), (str(uuid.UUID(order_id)), uuid.UUID(order_id).version))
+        self.assertIn((await self.new_order()).client_order_id, self.stand_in.orders)  # which takes no other form
+
+    async def test_a_small_and_a_large_amount_are_sent_in_plain_notation(self):
+        self.dialect.pair_changes["BTC-USD"] = {
+            "asset_increment": "0.00000001", "quote_increment": "0.0000001", "max_order_size": "1000000",
+            "min_order_amount": "0"}
+        await self.connector._update_trading_rules()
+        rounded = self.connector.quantize_order_amount("BTC-USD", Decimal("0.00000012"))
+        self.assertEqual("1.2E-7", str(rounded))  # so it takes more than str() to send it
+        for amount, price, amount_text, price_text in (
+            ("0.00000012", "0.0000015", "0.00000012", "0.0000015"),
+            ("5E+3", "0.0000015", "5000.00000000", "0.0000015"),
+            ("0.5", "1E+2", "0.50000000", "100.0000000"),
+        ):
+            with self.subTest(amount=amount, price=price):
+                order = await self.new_order(amount=amount, price=price)
+                self.assertEqual(OrderState.OPEN, order.current_state)
+                config = self.sent_orders()[-1]["limit_order_config"]
+                self.assertEqual((amount_text, price_text), (config["asset_quantity"], config["limit_price"]))
+
+    async def test_without_a_known_account_nothing_is_sent(self):
+        order = await self.new_order()
+        self.connector._account_number = None
+        with self.assertRaises(OrderNotSentError):
+            await self.connector._send_order(order)
+        self.assertEqual(1, len(self.sent_orders()))
+
+    async def test_the_stand_in_can_take_and_write_amounts_as_texts_and_as_numbers(self):
+        async def status_for(quantity, price) -> int:
+            order = self.order(limit_order_config={"asset_quantity": quantity, "limit_price": price})
+            return (await self.say(self.orders_path(), data=order, method=RESTMethod.POST))[0]
+
+        forms = (("0.5", "100.25"), (0.5, 100.25), ("0.5", 100.25), (1, 100))
+        self.assertEqual([201, 400, 400, 400], [await status_for(*form) for form in forms])
+        self.dialect.takes_numbers = True
+        self.assertEqual([201] * 4, [await status_for(*form) for form in forms])
+        for wrong in ("1E-3", "5e-1", True, None, 0, -0.5, 0.000001):
+            with self.subTest(wrong):
+                self.assertEqual(400, await status_for(wrong, "100.25"))
+        for writes_texts, form in ((False, float), (True, str)):
+            self.dialect.writes_texts = writes_texts
+            self.assertEqual({form}, {
+                type(row[name]) for row in await self.shown() for name in ("filled_asset_quantity", "fee_charged")})
+
+
+class TestStates(RobinhoodOrdersTestCase):
+    async def test_each_word_for_a_state(self):
+        for word, filled, state, events in (
+            ("pending", None, OrderState.OPEN, []),
+            ("open", None, OrderState.OPEN, []),
+            ("open", "0.04", OrderState.PARTIALLY_FILLED, [self.FILL]),
+            ("partially_filled", "0.04", OrderState.PARTIALLY_FILLED, [self.FILL]),
+            ("filled", "0.1", OrderState.FILLED, [self.FILL, self.COMPLETED]),
+            ("canceled", None, OrderState.CANCELED, [self.CANCELLED]),
+            ("canceled", "0.04", OrderState.CANCELED, [self.FILL, self.CANCELLED]),
+            ("failed", None, OrderState.FAILED, [self.FAILURE]),
+            ("failed", "0.04", OrderState.CANCELED, [self.FILL, self.CANCELLED]),  # what has filled stays filled
+        ):
+            with self.subTest(word=word, filled=filled):
+                order = await self.new_order(amount="0.1")
+                self.events.clear()
+                if filled is not None:
+                    self.fill(order, filled, "100", fee="0.04")
+                self.stand_in.orders[order.client_order_id].state = word
+                self.assertTrue(await self.read())
+                self.assertEqual((state, events), (order.current_state, self.event_names))
+
+    async def test_any_other_word_changes_nothing_and_is_logged(self):
+        order = await self.new_order()
+        self.fill(order, "0.5", "100", fee="0.4")
+        before = order.to_json()
+        for word in ("expired", "cancelled", "FILLED", "", None, 5, ["filled"], {}):
+            with self.subTest(word):
+                self.show_next(self.row(order, state=word))
+                with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                    self.assertFalse(await self.read())
+                (line,) = [record.getMessage() for record in logs.records]
+                self.assertIn(order.client_order_id, line)
+                self.assertIn("a word for the state of the order that is not in the list", line)
+                self.assertEqual((before, [self.CREATED]), (order.to_json(), self.event_names))
+        self.assertTrue(await self.read())
+        self.assertEqual((Decimal("0.5"), OrderState.PARTIALLY_FILLED), (order.executed_amount_base, order.current_state))
+
+    async def test_a_pass_reads_one_list_from_the_start_of_the_last_good_pass(self):
+        for _ in range(3):
+            await self.new_order(amount="0.1")
+        started, clock = int(self.now), SimpleNamespace(now=0.0)
+        self.patch(self.connector, "_time", side_effect=lambda: clock.now)
+        for moment, is_good, expected in (
+            (5, True, -60),  # there was no pass yet, so this is the time of the oldest order
+            (15, False, 5 - 60), (25, True, 5 - 60), (35, True, 25 - 60),
+        ):
+            with self.subTest(moment):
+                clock.now, asked = started + moment + 0.5, len(self.lists())
+                if not is_good:
+                    self.stand_in.refuse_next(self.LIST, 500, "server_error")
+                self.assertEqual(is_good, await self.read())
+                changes, *others = self.lists()[asked:]
+                self.assertEqual(
+                    {"account_number": self.dialect.account, "updated_at_start": iso(started + expected)}, changes)
+                # The list shows all three orders. If it fails, one of them is asked for alone.
+                self.assertEqual(0 if is_good else 1, len(others))
+
+    async def test_a_list_of_changes_is_read_to_its_last_page(self):
+        orders = [await self.new_order(amount="0.1") for _ in range(5)]
+        for order in orders:
+            self.fill(order, "0.1", "100", fee="0.09")
+        self.dialect.PAGE_SIZE = 2
+        for page in range(3):
+            for _ in range(page):
+                self.stand_in.change_next_answer(self.LIST)  # a good page
+            self.stand_in.refuse_next(self.LIST, 500, "server_error")
+            with self.assertRaises(PolledRefusalError):
+                await self.connector._request_changed_snapshots(self.now)
+            self.assertEqual([], self.stand_in._faults)
+        asked = len(self.lists())
+        self.assertTrue(await self.read())
+        queries = self.lists()[asked:]
+        self.assertEqual([None, "2", "4"], [query.pop("cursor", None) for query in queries])
+        self.assertEqual([queries[0]] * 3, queries)
+        self.assertEqual([OrderState.FILLED] * 5, [order.current_state for order in orders])
+        self.assertEqual(5, self.event_names.count(self.FILL))
+
+
+class TestLookup(RobinhoodOrdersTestCase):
+    async def look_up(self, order):
+        """The report about this order alone, and the query of each request for it."""
+        asked = len(self.lists())
+        snapshot = await self.connector._request_order_snapshot(order)
+        return snapshot, self.lists()[asked:]
+
+    async def test_an_order_that_was_sent_two_days_ago_is_found_with_one_window(self):
+        two_days = 2 * 24 * 60 * 60
+        self.connector._set_current_timestamp(self.now - two_days)
+        order = await self.order_of_unknown_outcome()
+        self.connector._set_current_timestamp(self.now)
+        on_exchange = self.stand_in.orders[order.client_order_id]
+        on_exchange.created_at -= two_days
+        on_exchange.updated_at -= two_days
+        self.dialect.PAGE_SIZE = 2
+        for _ in range(3):
+            await self.place()  # today
+        snapshot, queries = await self.look_up(order)
+        self.assertEqual(
+            (order.client_order_id, on_exchange.exchange_order_id), (snapshot.client_order_id, snapshot.exchange_order_id))
+        sent_at = int(self.now) - two_days
+        self.assertEqual([{
+            "account_number": self.dialect.account, "symbol": "BTC-USD", "created_at_start": iso(sent_at - 300),
+            "created_at_end": iso(sent_at + 300)}], queries)
+
+    async def test_a_window_is_read_to_its_last_page(self):
+        order = await self.order_of_unknown_outcome()
+        for _ in range(4):
+            await self.place()
+        self.dialect.PAGE_SIZE = 2
+        snapshot, queries = await self.look_up(order)  # the oldest one comes last
+        self.assertEqual(self.id_on_exchange(order), snapshot.exchange_order_id)
+        self.assertEqual([None, "2", "4"], [query.pop("cursor", None) for query in queries])
+        self.assertEqual([queries[0]] * 3, queries)
+        self.stand_in.hide_order(order.client_order_id)
+        snapshot, queries = await self.look_up(order)
+        self.assertEqual((None, 2), (snapshot, len(queries)))
+
+    async def test_a_window_with_a_page_that_fails_says_nothing_about_the_order(self):
+        order = await self.order_of_unknown_outcome()
+        self.stand_in.hide_order(order.client_order_id)
+        for _ in range(5):
+            await self.place()
+        self.dialect.PAGE_SIZE = 2
+        for page in range(3):
+            for name, fault in (
+                ("refused", lambda: self.stand_in.refuse_next(self.LIST, 500, "server_error")),
+                ("cut", lambda: self.stand_in.cut_next_answer(self.LIST)),
+                ("does not say where it goes on", lambda: self.stand_in.change_next_answer(self.LIST, next="")),
+            ):
+                with self.subTest(page=page, fault=name):
+                    for _ in range(page):
+                        self.stand_in.change_next_answer(self.LIST)  # a good page
+                    fault()
+                    with self.assertRaises((PolledRefusalError, PolledAnswerIncompleteError)):
+                        await self.look_up(order)
+                    self.assertEqual([], self.stand_in._faults)
+        # The same in a pass: the list of changes, the first page of the window, and the second one, which fails.
+        self.stand_in.truncate_next_list(self.LIST)
+        self.stand_in.change_next_answer(self.LIST)
+        self.stand_in.refuse_next(self.LIST, 500, "server_error")
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            self.assertFalse(await self.read())
+        self.assertNotIn("does not show order", "\n".join(logs.output))
+        self.assertEqual((self.UNKNOWN, OrderState.OPEN), (order.exchange_order_id, order.current_state))
+
+    async def test_an_order_that_is_shown_twice_with_two_contents_is_not_used(self):
+        order = await self.new_order()
+        row = self.row(order)
+        self.show_next(row, row)
+        self.assertEqual(order.client_order_id, (await self.look_up(order))[0].client_order_id)
+        self.show_next(row, {**row, "state": "canceled"})
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.look_up(order)
+
+    async def test_a_row_of_another_account_spoils_the_list(self):
+        order = await self.new_order()
+        for wrong in (SECOND_ACCOUNT, None, ""):
+            with self.subTest(wrong):
+                self.show_next(self.row(order, account_number=wrong, state="canceled"))
+                with self.assertRaises(PolledAnswerIncompleteError) as caught:
+                    await self.connector._request_changed_snapshots(self.now)
+                for account_number in (self.dialect.account, SECOND_ACCOUNT):
+                    self.assertNotIn(account_number, str(caught.exception))
+                self.assertEqual(OrderState.OPEN, order.current_state)
+
+    async def test_orders_of_somebody_else_spoil_nothing(self):
+        """The owner can place some in the app. Whatever their rows have in them, that of the bot is used."""
+        order = await self.new_order()
+        self.fill(order, "0.5", "100", fee="0.4")
+        rows = [
+            self.row(order, **{"id": f"E-{number}", "client_order_id": str(uuid.uuid4()), **changes})
+            for number, changes in enumerate((
+                {}, {"client_order_id": None}, {"client_order_id": ["FAKE"]}, {"state": ["open"], "side": {}, "symbol": None},
+                {"executions": "FAKE", "average_price": {}}, {"executions": [None, {}, 5, {"effective_price": "FAKE"}]},
+                {"filled_asset_quantity": None, "fee_charged": "FAKE"}, {"updated_at": 5},
+                {"executions": [{"effective_price": "1E+999999999", "quantity": "1E+999999999"}]},
+                {"average_price": "1E+999999999", "filled_asset_quantity": "1E+999999999", "fee_charged": "1E+999999999"}))]
+        self.show_next(*rows, self.row(order))
+        self.assertTrue(await self.read())
+        self.assertEqual(
+            (Decimal("0.5"), OrderState.PARTIALLY_FILLED), (order.executed_amount_base, order.current_state))
+        self.assertEqual([self.CREATED, self.FILL], self.event_names)
+
+    async def test_the_first_pass_waits_for_the_balances_to_know_the_account(self):
+        await self.new_order()
+        await self.connector._update_balances()  # this ends the hold, which would be a reason to ask once more
+        self.patch(RobinhoodExchange, "BALANCE_POLL_INTERVAL", self.balance_interval)
+        for is_good in (False, True):
+            with self.subTest(is_good=is_good):
+                self.restore()
+                asked = len(self.stand_in.requests)
+                if not is_good:
+                    self.stand_in.refuse_next(CONSTANTS.ACCOUNTS_PATH_URL, 500, "server_error")
+                await self.connector._status_polling_loop_fetch_updates()
+                paths = [CONSTANTS.ACCOUNTS_PATH_URL, CONSTANTS.HOLDINGS_PATH_URL, CONSTANTS.ORDERS_PATH_URL]
+                self.assertEqual(
+                    paths if is_good else paths[:1], [request.path for request in self.stand_in.requests[asked:]])
+                self.assertEqual(is_good, not self.connector.is_balance_settling)
+                self.assertEqual(1, len(self.connector.in_flight_orders))
+
+    async def test_a_restored_order_counts_in_the_usd_total_once_a_list_has_shown_it(self):
+        """Only that proves that it belongs to the account of this key."""
+        await self.new_order(amount="2", price="100")
+        self.stand_in.hide_order((await self.new_order(amount="1", price="100")).client_order_id)
+        self.restore()
+        await self.prepare()
+        self.assertEqual(Decimal("900.5"), self.connector.get_balance("USD"))
+        self.assertTrue(await self.read())
+        await self.connector._update_balances()
+        self.assertEqual(Decimal("900.5") + Decimal("201.9"), self.connector.get_balance("USD"))
+
+
+class TestFills(RobinhoodOrdersTestCase):
+    async def order_with_two_fills(self, amount: str = "1"):
+        """0.3 BTC for 30.2 USD. The average price is 100.666..., so it is rounded, and its product is not that value."""
+        order = await self.new_order(amount=amount)
+        self.fill(order, "0.1", "100", fee="0.1")
+        self.fill(order, "0.2", "101", fee="0.2")
+        return order
+
+    async def test_two_identical_executions_are_both_counted(self):
+        order = await self.new_order()
+        for amount, price in (("0.2", "100"), ("0.2", "100"), ("0.1", "95")):
+            self.fill(order, amount, price, fee="0.1")
+        row = self.row(order, average_price=None)  # so that only the executions say the value
+        self.assertEqual(row["executions"][0], row["executions"][1])
+        self.show_next(row)
+        self.assertTrue(await self.read())
+        (fill,) = self.fills_of(order)
+        self.assertEqual(
+            (Decimal("0.5"), Decimal("49.5"), Decimal("99")),
+            (fill.fill_base_amount, fill.fill_quote_amount, fill.fill_price))
+
+    async def test_the_value_comes_from_the_executions_and_not_from_the_rounded_average(self):
+        order = await self.order_with_two_fills()
+        average = Decimal(str(self.row(order)["average_price"]))
+        self.assertNotEqual(Decimal("30.2"), average * Decimal("0.3"))
+        self.assertTrue(await self.read())
+        (fill,) = self.fills_of(order)
+        self.assertEqual((Decimal("0.3"), Decimal("30.2")), (fill.fill_base_amount, fill.fill_quote_amount))
+        self.fill(order, "0.4", "98", fee="0.3")
+        self.assertTrue(await self.read())
+        fill = self.fills_of(order)[1]
+        self.assertEqual((Decimal("0.4"), Decimal("98")), (fill.fill_base_amount, fill.fill_price))
+        self.assertEqual(
+            [f"{order.client_order_id}-{total}" for total in ("0.3", "0.7")], list(order.order_fills))
+
+    async def test_without_all_executions_the_average_price_says_the_value(self):
+        average = Decimal("100.66666666666667")
+        for executions in (None, "FAKE", [], [{}], "only the first", "no such field"):
+            with self.subTest(executions):
+                order = await self.order_with_two_fills(amount="0.3")
+                row = self.row(order)
+                self.assertEqual(average, Decimal(str(row["average_price"])))
+                if executions == "no such field":
+                    del row["executions"]
+                else:
+                    row["executions"] = row["executions"][:1] if executions == "only the first" else executions
+                self.show_next(row)
+                self.assertTrue(await self.read())
+                (fill,) = self.fills_of(order)
+                self.assertEqual((average * Decimal("0.3"), average), (fill.fill_quote_amount, fill.fill_price))
+                self.assertEqual(OrderState.FILLED, order.current_state)
+
+    async def test_a_fill_without_any_price_is_not_booked_and_the_order_does_not_end_without_it(self):
+        order = await self.order_with_two_fills(amount="0.3")
+        self.show_next(self.row(order, executions=[], average_price=None))
+        self.assertFalse(await self.read())
+        self.assertEqual(({}, OrderState.OPEN), (order.order_fills, order.current_state))
+        self.assertTrue(await self.read())
+        self.assertEqual((1, OrderState.FILLED), (len(order.order_fills), order.current_state))
+
+    async def test_an_end_whose_executions_have_more_than_the_filled_amount_is_not_used(self):
+        """The filled amount is an old one then. The order would end without its fill."""
+        order = await self.new_order()
+        self.fill(order, "0.2", "100", fee="0.1")
+        self.stand_in.end_order(order.client_order_id, "canceled")
+        self.show_next(self.row(order, filled_asset_quantity=0.0, average_price=None, fee_charged=0.0))
+        self.assertFalse(await self.read())
+        self.assertEqual((OrderState.OPEN, [self.CREATED]), (order.current_state, self.event_names))
+        self.assertTrue(await self.read())
+        self.assertEqual([self.CREATED, self.FILL, self.CANCELLED], self.event_names)
+
+    async def test_an_order_ends_also_if_its_executions_were_missing_once(self):
+        """The two values differ in the last digits then. Nothing new has filled, so the booked one stays."""
+        for is_missing_first, value in ((True, "30.200000000000001"), (False, "30.2")):
+            with self.subTest(is_missing_first=is_missing_first):
+                order = await self.order_with_two_fills()
+                for is_missing, state in ((is_missing_first, "partially_filled"), (not is_missing_first, "canceled")):
+                    self.show_next(self.row(order, state=state, **({"executions": []} if is_missing else {})))
+                    self.assertTrue(await self.read())
+                self.assertEqual(OrderState.CANCELED, order.current_state)
+                self.assertEqual([Decimal(value)], [fill.fill_quote_amount for fill in self.fills_of(order)])
+
+    async def test_an_end_with_really_another_value_for_the_same_filled_amount_is_not_used(self):
+        order = await self.new_order()
+        self.fill(order, "0.5", "100", fee="0.4")
+        self.assertTrue(await self.read())
+        for price in ("100.01", "99.99"):
+            with self.subTest(price):
+                self.show_next(self.row(
+                    order, state="canceled", executions=[{"effective_price": price, "quantity": "0.5", "timestamp": iso(0)}]))
+                self.assertFalse(await self.read())
+                self.assertEqual((1, OrderState.PARTIALLY_FILLED), (len(order.order_fills), order.current_state))
+
+    async def test_the_fees_of_two_fills_add_up_to_the_fee_that_was_charged(self):
+        order = await self.new_order()
+        for amount, price, fee in (("0.25", "100", "0.12"), ("0.75", "96", "0.34")):
+            self.fill(order, amount, price, fee=fee)
+            self.assertTrue(await self.read())
+        self.assertEqual(0.46, self.row(order)["fee_charged"])
+        self.assertEqual(
+            [[TokenAmount("USD", Decimal("0.12"))], [TokenAmount("USD", Decimal("0.34"))]],
+            [fill.fee.flat_fees for fill in self.fills_of(order)])
+        with self.sql.get_new_session() as session:
+            rows = session.query(TradeFill).filter(TradeFill.order_id == order.client_order_id).all()
+            self.assertEqual([REPORTED] * 2, [row.source_channel for row in rows])
+
+    async def test_a_fee_that_is_not_named_is_an_estimate_and_is_called_one(self):
+        for fee in ("no such field", None, "FAKE", True):
+            with self.subTest(fee):
+                order = await self.new_order()
+                self.fill(order, "0.5", "100")
+                row = self.row(order)
+                self.assertNotIn("fee_charged", row)
+                self.show_next(row if fee == "no such field" else {**row, "fee_charged": fee})
+                with self.assertLogs(self.connector.logger(), level="INFO") as logs:
+                    self.assertTrue(await self.read())
+                self.assertIn("booked with an estimate", "\n".join(logs.output))
+                (fill,) = self.fills_of(order)
+                self.assertEqual([TokenAmount("USD", Decimal("0.475"))], fill.fee.flat_fees)  # 0.95 percent of 50 USD
+                self.assertEqual(ESTIMATED, fill.source_channel)
+                # The next fill has a named total, and makes up for what the estimate lacked.
+                self.fill(order, "0.5", "100")
+                self.show_next(self.row(order, fee_charged=1.0))
+                self.assertTrue(await self.read())
+                fill = self.fills_of(order)[1]
+                self.assertEqual(([TokenAmount("USD", Decimal("0.525"))], REPORTED), (fill.fee.flat_fees, fill.source_channel))
+                await self.connector._update_balances()  # this ends the hold
+
+    async def test_a_number_with_more_digits_than_the_base_class_takes_is_rounded(self):
+        """Robinhood keeps numbers as doubles, and a small one can have 20 decimal places. The report counts all the same."""
+        noisy_fee = math.nextafter(0.00046327160495, 1)
+        self.assertGreater(-Decimal(repr(noisy_fee)).as_tuple().exponent, 18)
+        for price, amount, changes in (
+            ("97123.456789012345678", "0.12345678", {}),  # the product has 23 decimal places
+            ("0.000012345678901234568", "0.5", {"executions": []}),  # and this average price has 21
+        ):
+            with self.subTest(price):
+                order = await self.new_order()
+                self.fill(order, amount, price, fee="0.1")
+                self.show_next(self.row(order, state="canceled", fee_charged=noisy_fee, **changes))
+                self.assertTrue(await self.read())
+                (fill,) = self.fills_of(order)
+                with localcontext(prec=60):
+                    self.assertLess(abs(fill.fill_quote_amount - Decimal(price) * Decimal(amount)), Decimal("1E-17"))
+                self.assertEqual([TokenAmount("USD", round(Decimal(repr(noisy_fee)), 18))], fill.fee.flat_fees)
+                self.assertEqual(OrderState.CANCELED, order.current_state)
+
+    async def test_an_amount_keeps_each_digit_as_a_text_and_as_a_number(self):
+        """The stand-in writes floats, so the long number is put into the text that it sends."""
+        exact = "0.123456789012345678"
+        self.assertNotEqual(exact, repr(float(exact)))
+        self.patch(polled_stand_in, "json", SimpleNamespace(
+            dumps=lambda answer: json.dumps(answer).replace('"FAKE-EXACT"', exact), loads=json.loads))
+        for writes_texts, changes in (
+            (True, {}), (False, {"filled_asset_quantity": "FAKE-EXACT", "fee_charged": "FAKE-EXACT"}),
+        ):
+            with self.subTest(writes_texts=writes_texts):
+                self.dialect.writes_texts = writes_texts
+                order = await self.new_order()
+                self.fill(order, exact, "100", fee=exact)
+                self.show_next(self.row(order, state="canceled", **changes))
+                self.assertTrue(await self.read())
+                (fill,) = self.fills_of(order)
+                self.assertEqual(
+                    (Decimal(exact), Decimal(exact) * 100, [TokenAmount("USD", Decimal(exact))]),
+                    (fill.fill_base_amount, fill.fill_quote_amount, fill.fee.flat_fees))
+
+    async def test_a_filled_amount_that_was_a_double_still_fits_its_executions(self):
+        order = await self.new_order()
+        self.fill(order, "0.123456789012345678", "100", fee="0.1")
+        self.show_next(self.row(order, average_price=None))
+        self.assertTrue(await self.read())
+        (fill,) = self.fills_of(order)
+        self.assertEqual(
+            (Decimal("0.12345678901234568"), Decimal("12.3456789012345678")), (fill.fill_base_amount, fill.fill_quote_amount))
+
+    async def test_a_fill_has_the_time_of_its_report_if_that_can_be_read(self):
+        moment = datetime(2026, 1, 2, 3, 4, 5, 500000, tzinfo=timezone.utc).timestamp()
+        for updated_at, expected in (
+            ("2026-01-02T03:04:05.5Z", moment), ("2026-01-02T04:04:05.500000+01:00", moment),
+            ("2026-01-02T03:04:05", None), ("yesterday", None), (None, None), (5, None),
+        ):
+            with self.subTest(updated_at):
+                order = await self.new_order(amount="0.1")
+                self.fill(order, "0.1", "100", fee="0.09")
+                self.show_next(self.row(order, updated_at=updated_at))
+                self.assertTrue(await self.read())
+                (fill,) = self.fills_of(order)
+                if expected is None:
+                    self.assertAlmostEqual(time.time(), fill.fill_timestamp, delta=60)
+                else:
+                    self.assertEqual(expected, fill.fill_timestamp)
+
+    async def test_a_sell_order_too(self):
+        order = await self.new_order(TradeType.SELL, amount="1", price="100")
+        self.fill(order, "1", "101", fee="0.96")
+        self.assertTrue(await self.read())
+        (fill,) = self.fills_of(order)
+        self.assertEqual((Decimal(101), [TokenAmount("USD", Decimal("0.96"))]), (fill.fill_price, fill.fee.flat_fees))
+        self.assertEqual(["SellOrderCreatedEvent", self.FILL, "SellOrderCompletedEvent"], self.event_names)

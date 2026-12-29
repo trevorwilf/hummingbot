@@ -1,6 +1,9 @@
 import asyncio
 import math
-from decimal import Decimal, InvalidOperation
+import uuid
+from dataclasses import replace
+from datetime import datetime, timezone
+from decimal import Context, Decimal, InvalidOperation, localcontext
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode
 
@@ -16,11 +19,12 @@ from hummingbot.connector.exchange.robinhood.robinhood_auth import RobinhoodAuth
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utilities.polled_exchange import polled_constants as POLLED_CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
+    OrderNotSentError,
     PolledAnswerIncompleteError,
     PolledAuthError,
     PolledRefusalError,
 )
-from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase
+from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase, PolledOrderSnapshot
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledBook
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, TradeType
@@ -34,6 +38,10 @@ from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessor
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 KEY_REFUSED_STATUSES = (401, 403)  # the key or the signature
+
+# For products and sums of the numbers of an answer. Decimal counts with 28 digits otherwise, and rounds what has more. Nothing
+# raises in here: what cannot be worked out is no finite number, and the base class uses no report with one.
+_EXACT = Context(prec=60, traps=[])
 
 
 class RefusedReads(RESTPostProcessorBase):
@@ -56,14 +64,17 @@ class RobinhoodExchange(PolledExchangeBase):
     The crypto account of Robinhood, over version 2 of its Crypto Trading API. Built from the documentation, nothing was tried
     with an account.
 
-    It has the account, the trading rules, the balances and the prices. Orders are not built yet: the base class refuses each.
+    It has the account, the trading rules, the balances, the prices, and limit orders with their states and fills. It cannot
+    cancel an order yet.
     """
 
     ORDER_BOOK_IS_BEST_PRICES_ONLY = True
     MARKET_DATA_NEEDS_KEYS = True
-    # Robinhood has lists of orders only, and no answer that says "not found". So no order ends because it is not shown.
+    # Robinhood has no question for one order by its client order id, only lists. So it cannot say "not found", and no order ends
+    # because it is not shown.
     ONLY_NOT_FOUND_LOSES_AN_ORDER = True
     RECOGNIZES_NOT_FOUND_ORDERS = False
+    ORDER_POLL_INTERVAL = 10.0
 
     web_utils = web_utils
 
@@ -194,9 +205,8 @@ class RobinhoodExchange(PolledExchangeBase):
     def restore_tracking_states(self, saved_states: Dict[str, Any]):
         """
         The number of the account is not saved, so nothing tells whose orders these are: the key can be one of another account
-        by now. They are tracked as always, but the USD total leaves them out. Only a list of orders of this account that shows
-        such an order can prove that it belongs here. The part that reads orders has to take it out of
-        _orders_of_unknown_account then. As long as there is no such part the total stays too low, and never gets too high.
+        by now. They are tracked as always, but the USD total leaves them out until a list of orders of this account shows them:
+        see _request_orders. Until then the total is too low, and never too high.
         """
         known = set(self.in_flight_orders)
         super().restore_tracking_states(saved_states)
@@ -414,7 +424,7 @@ class RobinhoodExchange(PolledExchangeBase):
 
         All orders that were started in here belong to the account of the first good answer. So another account is refused for as
         long as this connector exists, also after a stop: its money would be added up with the orders of the first one. Orders
-        from before the start of the bot do not count: see restore_tracking_states.
+        from before the start of the bot count as soon as a list of this account has shown them: see restore_tracking_states.
         """
         open_buys = [
             order for order_id, order in self.in_flight_orders.items()
@@ -479,7 +489,157 @@ class RobinhoodExchange(PolledExchangeBase):
             fee_schema=CONSTANTS.DEFAULT_FEES, trade_type=order_side,
             percent=CONSTANTS.DEFAULT_FEES.taker_percent_fee_decimal)
 
-    # === Orders: not built yet ===
+    # === Placing ===
+
+    def _new_client_order_id(self) -> str:
+        return str(uuid.uuid4())
+
+    async def _send_order(self, order: InFlightOrder) -> str:
+        """
+        The definition calls the two amounts numbers, the sample program sends texts. So they leave as texts, each digit written
+        out. If that is wrong, Robinhood refuses the order with HTTP 400 and has not placed it.
+        """
+        if self._account_number is None:
+            raise OrderNotSentError("The account of this key at Robinhood is not known yet.")
+        query = urlencode({"account_number": self._account_number})
+        answer = await self._api_post(
+            path_url=f"{CONSTANTS.ORDERS_PATH_URL}?{query}", limit_id=CONSTANTS.PLACE_POOL, is_auth_required=True,
+            data={
+                "client_order_id": order.client_order_id,
+                "side": order.trade_type.name.lower(),
+                "type": "limit",
+                "symbol": order.trading_pair,
+                "limit_order_config": {
+                    "asset_quantity": f"{order.amount:f}",
+                    "limit_price": f"{order.price:f}",
+                    "time_in_force": "gtc",
+                },
+            })
+        if not isinstance(answer, dict) or answer.get("client_order_id") != order.client_order_id:
+            raise PolledAnswerIncompleteError("The answer to the placing is not about this order.")
+        return answer.get("id")
+
+    def _is_place_refusal(self, error: Exception) -> bool:
+        """
+        Only with one of the listed statuses and the documented form of an error, which gives it a code: see ErrorAnswers. An error
+        about the client order id is none, because an order with this id can exist already.
+        """
+        return (
+            isinstance(error, PolledRefusalError) and not isinstance(error, web_utils.RobinhoodClientOrderIdError)
+            and error.status in CONSTANTS.PLACE_REFUSAL_STATUSES and error.code != "")
+
+    # === Status and fills ===
+
+    async def _request_order_snapshot(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
+        """
+        Reads the list from around the time at which the order was sent, however long ago that is, and looks for its client order
+        id. None only if all pages could be read and none has it. That does not prove that there is no such order.
+        """
+        sent_at, window = order.creation_timestamp, CONSTANTS.ROBINHOOD_LOOKUP_WINDOW
+        listed = await self._request_orders(
+            symbol=order.trading_pair, created_at_start=self._time_text(sent_at - window),
+            created_at_end=self._time_text(sent_at + window))
+        shown = [snapshot for snapshot in listed if snapshot.client_order_id == order.client_order_id]
+        if not all(snapshot.says_the_same_as(shown[0]) for snapshot in shown):
+            raise PolledAnswerIncompleteError("A list of Robinhood shows the order twice, and says two different things about it.")
+        return shown[0] if shown else None
+
+    async def _request_changed_snapshots(self, since: float) -> List[PolledOrderSnapshot]:
+        """In whatever state they are, so an order that has ended is in the list too."""
+        return await self._request_orders(updated_at_start=self._time_text(since - CONSTANTS.ROBINHOOD_UPDATE_OVERLAP))
+
+    async def _request_orders(self, **parameters: str) -> List[PolledOrderSnapshot]:
+        """
+        All pages of the list of orders. The balances tell which account it is. The first status pass asks for them at the same
+        time, so here it mostly waits for that answer only, and sends no request of its own.
+
+        An order from before the start of the bot that is in this list belongs to this account: see restore_tracking_states.
+        """
+        if self._account_number is None:
+            await self._update_balances()
+        account_number = self._account_number
+        rows = await self._request_all_rows(CONSTANTS.ORDERS_PATH_URL, account_number=account_number, **parameters)
+        if any(row.get("account_number") != account_number for row in rows):
+            raise PolledAnswerIncompleteError("An order at Robinhood is not one of this account.")
+        snapshots = [self._snapshot_of(row) for row in rows]
+        self._orders_of_unknown_account.difference_update(snapshot.client_order_id for snapshot in snapshots)
+        return snapshots
+
+    def _snapshot_of(self, row: Dict[str, Any]) -> PolledOrderSnapshot:
+        """
+        Never raises, whatever a field has in it: the row can be one of somebody else, and must not spoil the others.
+
+        The value of the fills can come from two places, see _value_of_fills, and the average price is rounded. The base class
+        does not use a report with another value for the same filled amount. So if the value is the booked one but for such a
+        difference, it is given as it was booked. Otherwise an order could never end after its executions were missing once.
+        """
+        filled = self._decimal(row.get("filled_asset_quantity"))
+        average_price = self._rounded(self._price(row.get("average_price")))
+        value = self._value_of_fills(row.get("executions"), filled, average_price)
+        snapshot = PolledOrderSnapshot(
+            client_order_id=row.get("client_order_id"), exchange_order_id=row.get("id"), trading_pair=row.get("symbol"),
+            is_buy={"buy": True, "sell": False}.get(str(row.get("side"))),
+            state=CONSTANTS.ORDER_STATE.get(str(row.get("state"))),
+            cumulative_base=filled, cumulative_quote=value, average_price=average_price,
+            cumulative_fee=self._rounded(self._decimal(row.get("fee_charged"))), fee_token="USD",
+            update_time=self._seconds(row.get("updated_at")))
+        order = self._order_tracker.fetch_order(snapshot.client_order_id)
+        if value is None or order is None or order.executed_amount_base != filled:
+            return snapshot
+        booked_value = order.executed_amount_quote
+        return replace(snapshot, cumulative_quote=booked_value) if math.isclose(value, booked_value, rel_tol=1E-6) else snapshot
+
+    def _value_of_fills(self, executions: Any, filled: Decimal, average_price: Decimal) -> Optional[Decimal]:
+        """
+        What all fills are worth without the fee: the sum over the executions, each as often as it is in the list. If they do not
+        reach the filled amount, some are missing. Then it is the average price times the filled amount, and None without that.
+
+        If they have more than the filled amount, that one is too old, and the order could end without its last fill. So the
+        value is a NaN then, and the report is not used.
+
+        The filled amount is documented as a double, and the executions are texts. So the two are compared as doubles.
+        """
+        listed, value = Decimal(0), Decimal(0)
+        with localcontext(_EXACT):
+            for execution in executions if isinstance(executions, list) else ():
+                if isinstance(execution, dict):
+                    price, quantity = (self._decimal(execution.get(name)) for name in ("effective_price", "quantity"))
+                    if price > 0 and quantity > 0:
+                        listed, value = listed + quantity, value + price * quantity
+            if float(listed) > float(filled):
+                return s_decimal_NaN
+            if float(listed) != float(filled):
+                if average_price.is_nan():
+                    return None
+                value = average_price * filled
+            return self._rounded(value)
+
+    @staticmethod
+    def _rounded(number: Decimal) -> Decimal:
+        """
+        With 18 decimal places and 27 digits at most, because the base class uses no report with a number that has more. A product
+        has that easily, and so has a double close to zero. What is no finite number, or is too large, stays that.
+        """
+        if not number.is_finite():
+            return number
+        places = min(18, 27 - max(1, number.adjusted() + 1))
+        return number if -number.as_tuple().exponent <= places else number.quantize(Decimal(1).scaleb(-places), context=_EXACT)
+
+    @staticmethod
+    def _time_text(moment: float) -> str:
+        """As in the sample program, in whole seconds."""
+        return datetime.fromtimestamp(max(moment, 0), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    @staticmethod
+    def _seconds(time_text: Any) -> Optional[float]:
+        """None if it is no time with its zone. The base class takes the time of this computer then."""
+        try:
+            moment = datetime.fromisoformat(time_text)
+        except (TypeError, ValueError):
+            return None
+        return None if moment.tzinfo is None else moment.timestamp()
+
+    # === Cancelling: not built yet ===
 
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
         raise NotImplementedError

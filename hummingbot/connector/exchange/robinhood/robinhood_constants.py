@@ -21,7 +21,11 @@ BEST_BID_ASK_PATH_URL = "/api/v2/crypto/marketdata/best_bid_ask/"
 ORDERS_PATH_URL = "/api/v2/crypto/trading/orders/"  # GET lists orders, POST places one
 CANCEL_ORDER_PATH_URL = "/api/v2/crypto/trading/orders/{id}/cancel/"  # with the exchange order id
 
-# Seconds before and after the sending of an order in which the list is searched for it, if its placing had no clear outcome.
+# With one of these and the documented form of an error Robinhood says that it has not taken an order. No other error proves
+# that, also not 429: nobody knows then whether the order exists.
+PLACE_REFUSAL_STATUSES = (400, 401, 403, 404, 422)
+
+# Seconds before and after the sending of an order in which the list is searched for it, if it is asked for alone.
 ROBINHOOD_LOOKUP_WINDOW = 300
 # Seconds that are read again at every poll for changed orders, for clocks that differ and changes that are listed late.
 ROBINHOOD_UPDATE_OVERLAP = 60
