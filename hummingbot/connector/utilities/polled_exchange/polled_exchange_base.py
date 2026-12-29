@@ -713,12 +713,7 @@ class PolledExchangeBase(ExchangePyBase):
             self._balance_task = None
         self._orderbook_ds.stop_and_empty_books()
 
-    @property
-    def _has_tracker_started(self) -> bool:
-        """True from each start of the order book tracker to its stop. Paper trading starts the tracker only."""
-        return self.order_book_tracker._init_order_books_task is not None
-
-    async def add_trading_pair(self, trading_pair: str) -> bool:
+    def add_trading_pair(self, trading_pair: str) -> Awaitable[bool]:
         """
         False too if the network stops before the pair has its book. If its task had begun by then, stop_network puts the
         pair into the list, and the next start makes its book.
@@ -729,50 +724,43 @@ class PolledExchangeBase(ExchangePyBase):
         the task also goes on if one of those who wait for it is cancelled, or all of them. It ends by itself, as soon as
         the request for the price is over, and takes its entry with it. A stop of the tracker takes the entry away before:
         who asks after the next start gets a task of that start.
+
+        A removal of the pair makes each addition void that was asked for before it: False for all who still wait for one,
+        also if the pair was there for a moment, or a later addition has brought it back by now. The count of the removals is
+        read right here and not in the coroutine: a task can be made of it that a removal comes before. See
+        PolledOrderBookTracker.remove_trading_pair.
         """
-        stops = self.order_book_tracker.stops
-        while trading_pair not in self.order_books and not self.order_book_tracker.ready:
+        return self._add_unless_removed(trading_pair, self.order_book_tracker.removals[trading_pair])
+
+    async def _add_unless_removed(self, trading_pair: str, removals: int) -> bool:
+        """See add_trading_pair. removals is how often the pair had been removed when it was asked for."""
+        tracker = self.order_book_tracker
+        stops = tracker.stops
+        while trading_pair not in self.order_books and not tracker.ready:
             await self._sleep(0.1)
+            if tracker.removals[trading_pair] != removals:
+                return False
             if trading_pair in self.order_books:
                 return True  # another one who waited was faster, or the start has made the book
-            if self.order_book_tracker.stops != stops:  # the next start can be at work already
+            if tracker.stops != stops:  # the next start can be at work already
                 return False
+        if tracker.removals[trading_pair] != removals:
+            return False  # the removal came before the first step of this
         adding = self._pairs_being_added.get(trading_pair)
-        if adding is None or adding.done():  # the entry goes a moment after the end, and the pair can be removed before
+        if adding is None or adding.done():  # the entry goes a moment after the end
             # Not by the method of the base class: that would call the tracker in the first step of the task, and a stop can
             # come before.
-            adding = asyncio.ensure_future(self.order_book_tracker.add_trading_pair(trading_pair))
+            adding = asyncio.ensure_future(tracker.add_trading_pair(trading_pair))
             self._pairs_being_added[trading_pair] = adding
             adding.add_done_callback(lambda done: self._forget_addition(trading_pair, done))
         await asyncio.wait({adding})
-        return not adding.cancelled() and adding.result()
+        # The task can have ended before the removal, and then no cancel changes its result.
+        return tracker.removals[trading_pair] == removals and not adding.cancelled() and adding.result()
 
     def _forget_addition(self, trading_pair: str, adding: asyncio.Task):
         """If the pair is being added once more already, that is the entry of the newer task."""
         if self._pairs_being_added.get(trading_pair) is adding:
             del self._pairs_being_added[trading_pair]
-
-    async def remove_trading_pair(self, trading_pair: str) -> bool:
-        """
-        Nothing looks at the age of its price any more. So the book is emptied for those who still hold it.
-
-        While the tracker makes the first books it goes through the list of the pairs, and would skip another pair if this
-        one left the list. So it has to be done with them first, or be stopped. From then on nothing is awaited here, as a
-        start in between would go through the list again. That is why the task of the pair, for whose end the tracker would
-        wait, is taken from it.
-        """
-        while self._has_tracker_started and not self.order_book_tracker.ready:
-            await self._sleep(0.1)
-        order_book = self.order_books.get(trading_pair)
-        tracking = self.order_book_tracker._tracking_tasks.pop(trading_pair, None)
-        if tracking is not None:
-            tracking.cancel()
-        is_removed = await super().remove_trading_pair(trading_pair)
-        if is_removed:
-            self._removed_at[trading_pair] = self._quote_requests
-            self._last_quotes.pop(trading_pair, None)
-            self._orderbook_ds.empty_book(trading_pair, order_book)
-        return is_removed
 
     async def _update_trading_rules(self):
         try:
@@ -2262,6 +2250,11 @@ class PolledExchangeBase(ExchangePyBase):
         """
         is_removed = trading_pair in self._removed_at and trading_pair not in self.trading_pairs
         return None if is_removed else self._last_quotes.get(trading_pair)
+
+    def _drop_quotes(self, trading_pair: str):
+        """The order book tracker has removed the pair. See _update_quotes for the requests that are still under way."""
+        self._removed_at[trading_pair] = self._quote_requests
+        self._last_quotes.pop(trading_pair, None)
 
     async def _update_quotes(self, trading_pairs: List[str]):
         """
