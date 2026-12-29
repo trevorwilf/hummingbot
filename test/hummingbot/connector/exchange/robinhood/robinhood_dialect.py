@@ -26,14 +26,18 @@ A test can change the rows of the accounts and of the pairs. Orders and prices f
 
 import asyncio
 import base64
+import importlib.util
 import json
 import math
 import re
 import secrets
+import sys
 import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
+from importlib.abc import Loader
+from importlib.machinery import ModuleSpec
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import (
     PolledStandIn,
     StandInOrder,
@@ -51,6 +55,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
+from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
 from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_web_utils as web_utils
 from hummingbot.connector.exchange.robinhood.robinhood_auth import RobinhoodAuth
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
@@ -520,10 +525,18 @@ class RobinhoodExchangeTestCase(RobinhoodTestCase):
         await self.until(lambda: self.connector.ready)
 
 
+class _Utils(Loader):
+    """Makes a robinhood_utils with nothing but the DEFAULT_FEES of the connector. See enter_into_the_settings."""
+
+    def exec_module(self, module):
+        module.DEFAULT_FEES = CONSTANTS.DEFAULT_FEES
+
+
 class RobinhoodOrdersTestCase(RobinhoodExchangeTestCase):
     """
     The connector has its rules, prices and balances, and the real recorder saves its orders in a database in memory. The loops
     of the connector do not run: a test says itself when it asks for something. self.events has every event about an order.
+    The settings know the exchange here, as they will from the last phase of the connector on.
 
     The clock of the bot is right here, because the exchange is asked for orders by the time at which they were sent. A list has
     all its rows on one page, unless a test wants more pages.
@@ -546,9 +559,26 @@ class RobinhoodOrdersTestCase(RobinhoodExchangeTestCase):
         self.addCleanup(engine.dispose)
         self.sql = SimpleNamespace(get_new_session=lambda: Session(bind=engine))
         self.now = time.time()
+        self.enter_into_the_settings()
         self.connector = self.new_connector()
         self.start_recorder()
         await self.prepare()
+
+    def enter_into_the_settings(self):
+        """
+        The base class estimates a fee only by the DEFAULT_FEES of an exchange that the settings know, and reads them from its
+        robinhood_utils. That file comes with the last phase of the connector. Until then this module stands in for it.
+        """
+        name = "hummingbot.connector.exchange.robinhood.robinhood_utils"
+        sys.modules[name] = importlib.util.module_from_spec(ModuleSpec(name, _Utils()))
+        self.addCleanup(sys.modules.pop, name, None)
+        setting = ConnectorSetting(
+            name="robinhood", type=ConnectorType.Exchange, example_pair="BTC-USD", centralised=True, use_ethereum_wallet=False,
+            trade_fee_schema=CONSTANTS.DEFAULT_FEES, config_keys=None, is_sub_domain=False, parent_name=None,
+            domain_parameter=None, use_eth_gas_lookup=False)
+        patcher = patch.dict(AllConnectorSettings.get_connector_settings(), {"robinhood": setting})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def start_recorder(self):
         self.recorder = MarketsRecorder(
