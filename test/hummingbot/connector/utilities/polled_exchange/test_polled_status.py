@@ -1569,7 +1569,8 @@ class TestTheListOfChangedOrders(StatusTestCase):
 
     async def test_a_row_that_names_no_order_spoils_no_other_one_but_the_next_list_goes_back_as_far(self):
         order, request = await self.place(), self.connector._request_changed_snapshots
-        for number, ids in enumerate(((None, None), ([], {}), (None, UNKNOWN)), start=1):
+        for number, ids in enumerate(
+                ((None, None), ([], {}), (None, UNKNOWN), (" ", None), (UNKNOWN, " ")), start=1):
             with self.subTest(ids=ids):
                 self.stand_in.fill(order.client_order_id, "0.1", "100", fee="0.1")
 

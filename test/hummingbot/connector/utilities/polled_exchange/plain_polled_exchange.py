@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from contextlib import asynccontextmanager, contextmanager
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect, PolledStandIn
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from types import SimpleNamespace
@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
 from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
+from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
@@ -63,7 +64,7 @@ REST_URL = "https://plain-exchange.invalid"
 RATE_LIMITS = [
     RateLimit(limit_id=path, limit=1000, time_interval=1) for path in (
         PlainDialect.PAIRS_PATH, PlainDialect.QUOTES_PATH, PlainDialect.BALANCES_PATH, PlainDialect.PLACE_PATH,
-        PlainDialect.CANCEL_PATH, PlainDialect.ORDER_PATH, PlainDialect.OPEN_ORDERS_PATH, PlainDialect.PAST_ORDERS_PATH,
+        PlainDialect.CANCEL_PATH, PlainDialect.ORDER_PATH, PlainDialect.OPEN_ORDERS_PATH,
         PlainDialect.CHANGED_ORDERS_PATH)]
 
 ORDER_STATE = {
@@ -123,8 +124,9 @@ class PlainAuth(AuthBase):
 
 class PlainPolledExchange(PolledExchangeBase):
     ORDER_BOOK_IS_BEST_PRICES_ONLY = True
+    CAN_CANCEL_BY_CLIENT_ORDER_ID = True
     ONLY_NOT_FOUND_LOSES_AN_ORDER = True
-    RECOGNIZES_NOT_FOUND_ORDERS = False
+    RECOGNIZES_NOT_FOUND_ORDERS = True
 
     web_utils = SimpleNamespace(public_rest_url=rest_url, private_rest_url=rest_url)
 
@@ -173,21 +175,18 @@ class PlainPolledExchange(PolledExchangeBase):
         return self._trading_pairs
 
     @property
-    def is_cancel_request_in_exchange_synchronous(self) -> bool:
-        return True
-
-    @property
     def is_trading_required(self) -> bool:
         return self._trading_required
 
     def supported_order_types(self) -> List[OrderType]:
         return [OrderType.LIMIT]
 
-    def _is_order_not_found_during_status_update_error(self, status_update_exception: Exception) -> bool:
-        return False
+    @staticmethod
+    def _is_not_found(error: Exception) -> bool:
+        return isinstance(error, PolledRefusalError) and (error.status, error.code) == PlainDialect.NOT_FOUND
 
-    def _is_order_not_found_during_cancelation_error(self, cancelation_exception: Exception) -> bool:
-        return False
+    def _is_order_not_found_during_status_update_error(self, status_update_exception: Exception) -> bool:
+        return self._is_not_found(status_update_exception)
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
         return WebAssistantsFactory(throttler=self._throttler, auth=self._auth)
@@ -245,29 +244,42 @@ class PlainPolledExchange(PolledExchangeBase):
             row = await self._ask_for_account(
                 PlainDialect.ORDER_PATH, params={"client_order_id": order.client_order_id})
         except PolledRefusalError as error:
-            if (error.status, error.code) == PlainDialect.NOT_FOUND:
+            if self._is_not_found(error):
                 return None
             raise
+        if "client_order_id" not in row and "order_id" not in row:
+            raise PolledAnswerIncompleteError("The answer is no report about an order.")
         return self._snapshot_of(row)
 
     @staticmethod
     def _snapshot_of(row: Dict[str, Any]) -> PolledOrderSnapshot:
+        """
+        Whatever is missing or cannot be read spoils only its own field. An error would hide that the exchange has shown the
+        order that the row names.
+        """
+        def word(name, words):
+            value = row.get(name)
+            return words.get(value) if isinstance(value, str) else None  # no list can be looked up
+
         def number(name):
             """
             This exchange writes each number as a text. Decimal would take the true of JSON for 1, and an order would be
             filled by that. So what is no text is no number. It becomes a NaN, which spoils this report and no other one.
             """
-            value = row[name]
+            value = row.get(name)
             if value is None:
                 return None
-            return Decimal(value) if isinstance(value, str) else Decimal("NaN")
+            try:
+                return Decimal(value) if isinstance(value, str) else Decimal("NaN")
+            except InvalidOperation:
+                return Decimal("NaN")
 
         return PolledOrderSnapshot(
-            client_order_id=row["client_order_id"], exchange_order_id=row["order_id"], trading_pair=row["pair"],
-            is_buy={"buy": True, "sell": False}.get(row["side"]), state=ORDER_STATE.get(row["state"]),
-            cumulative_base=number("filled_amount"), cumulative_quote=number("filled_value"),
-            average_price=number("average_price"), cumulative_fee=number("fee"), fee_token=row["fee_token"],
-            update_time=row["updated_at"])
+            client_order_id=row.get("client_order_id"), exchange_order_id=row.get("order_id"),
+            trading_pair=row.get("pair"), is_buy=word("side", {"buy": True, "sell": False}),
+            state=word("state", ORDER_STATE), cumulative_base=number("filled_amount"),
+            cumulative_quote=number("filled_value"), average_price=number("average_price"), cumulative_fee=number("fee"),
+            fee_token=row.get("fee_token"), update_time=row.get("updated_at"))
 
     async def _send_order(self, order: InFlightOrder) -> str:
         answer = await self._api_post(path_url=PlainDialect.PLACE_PATH, is_auth_required=True, data={
@@ -294,10 +306,30 @@ class PlainPolledExchange(PolledExchangeBase):
             return PolledRefusalError(safe_error.status, code, safe_error.message)
         return safe_error
 
-    # The base class of this phase does not say yet how an order is cancelled.
+    async def _send_cancel(self, order: InFlightOrder) -> bool:
+        try:
+            answer = await self._api_post(
+                path_url=PlainDialect.CANCEL_PATH, is_auth_required=True, data={"client_order_id": order.client_order_id})
+        except PolledRefusalError as error:
+            if self._is_not_found(error):  # this exchange says so of an order that has ended too
+                return False
+            raise
+        if answer.get("client_order_id") != order.client_order_id:
+            raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
+        return True
 
-    async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
-        raise NotImplementedError
+
+class PlainExchangeThatCannotSayNotFound(PlainPolledExchange):
+    """
+    For it an order that is not shown is only not shown, as in an exchange that has nothing but lists. It also needs the
+    exchange order id for a cancel.
+    """
+
+    CAN_CANCEL_BY_CLIENT_ORDER_ID = False
+    RECOGNIZES_NOT_FOUND_ORDERS = False
+
+    def _is_order_not_found_during_status_update_error(self, status_update_exception: Exception) -> bool:
+        return False
 
 
 class PlainExchangeThatReadsNoOrders(PlainPolledExchange):
@@ -307,7 +339,13 @@ class PlainExchangeThatReadsNoOrders(PlainPolledExchange):
 
     One of unknown outcome is never shown, and stays so. For any other one the pass depends on the two methods below, which
     fail unless a test patches them. That way a test decides whether a pass can read its order.
+
+    They are older than the cancelling too, and one of them brings its own _place_cancel, whose answer it believes. The
+    cancel_all of the connector believes only a pass. So this class keeps the one of Hummingbot. That of the connector is
+    tested in test_polled_cancelling.py, also next to a damaged order.
     """
+
+    cancel_all = ExchangePyBase.cancel_all
 
     async def _request_order_snapshot(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
         if order.exchange_order_id not in (None, CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID):
