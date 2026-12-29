@@ -76,9 +76,14 @@ WEBULL_REFUSED_CREDENTIALS_MESSAGE = (
     " which one it is. The token: webull_access_token is missing, not confirmed in the app or no longer valid. The"
     " signature: webull_app_key or webull_app_secret is wrong, or the clock of this computer is.")
 
-# The codes of an HTTP 417 that prove that an order was not placed. Empty until the phase that places orders fills it from the
-# documentation: with any other code the order stays tracked and is looked up.
-WEBULL_PLACE_REFUSAL_CODES = frozenset()
+# The codes of an HTTP 417 that prove that an order was not placed: only those that docs/webull gives for a request to place one.
+# With any other code nobody knows, so the order stays tracked and is looked up. That goes for a lack of buying power too:
+# question 12 of trade-api_faq.md has a code for it, but not whether it comes with the request or as a later end of the order.
+WEBULL_PLACE_REFUSAL_CODES = frozenset({
+    "OPENAPI_NO_NIGHT_TRADING_TIME",  # reference_common-order-place.md, the example of the answer 417
+    "TRADING_SESSION_MUST_BE_CORE",  # trade-api_faq.md, question 7
+})
+WEBULL_MAX_DECIMAL_PLACES = 8  # of a price and of an amount in an order
 
 # HTTP 417 with this code and exactly this text says that the exchange does not have the order. The code alone does not.
 WEBULL_NOT_FOUND_CODE = "OPENAPI_PARAM_ERR"

@@ -1,0 +1,350 @@
+"""What the connector for Webull makes of an order if nobody can say whether Webull has it. It talks to the stand-in exchange."""
+
+import asyncio
+import math
+from test.hummingbot.connector.exchange.webull.test_webull_orders import (
+    CANCELLED,
+    COMPLETED,
+    CREATED,
+    FAILURE,
+    FILL,
+    PLACE,
+    WebullOrdersTestCase,
+)
+from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import ORDER
+from test.hummingbot.connector.exchange.webull.webull_dialect import WebullDialect
+from unittest.mock import patch
+
+from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
+from hummingbot.connector.utilities.polled_exchange import polled_constants
+from hummingbot.connector.utilities.polled_exchange.polled_errors import (
+    PolledAnswerIncompleteError,
+    PolledAuthError,
+    PolledRefusalError,
+)
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+
+UNKNOWN = polled_constants.UNKNOWN_EXCHANGE_ORDER_ID
+LISTED = ("OPENAPI_NO_NIGHT_TRADING_TIME", "TRADING_SESSION_MUST_BE_CORE")
+
+
+class UnknownOutcomeTestCase(WebullOrdersTestCase):
+    def assert_unknown(self, order: InFlightOrder, is_on_exchange: bool = True):
+        """It is open, tracked and held, and was sent once."""
+        order_id = order.client_order_id
+        self.assertEqual((OrderState.OPEN, UNKNOWN), (order.current_state, order.exchange_order_id))
+        self.assertIs(order, self.connector.in_flight_orders.get(order_id))
+        self.assertIn(order_id, self.connector._holds)
+        self.assertEqual([CREATED], self.names_of(order_id))
+        self.assertEqual(1, len(self.sent_orders(order_id)))
+        self.assertEqual(is_on_exchange, order_id in self.stand_in.orders)
+
+    def assert_known(self, order: InFlightOrder):
+        """It has the id that Webull has given it, and was not sent once more for that."""
+        on_exchange = self.stand_in.orders[order.client_order_id]
+        self.assertEqual((OrderState.OPEN, on_exchange.exchange_order_id), (order.current_state, order.exchange_order_id))
+        self.assertEqual(1, len(self.sent_orders(order.client_order_id)))
+
+    async def place_with_unknown_outcome(self, amount: str = "0.1") -> InFlightOrder:
+        """Webull has the order, but the connector does not know that."""
+        self.stand_in.refuse_next(PLACE, 503, "BUSY", is_carried_out=True)
+        order = await self.place(amount=amount)
+        self.assert_unknown(order)
+        return order
+
+
+class TestWhatIsARefusal(UnknownOutcomeTestCase):
+    async def test_a_documented_refusal_fails_the_order(self):
+        self.assertEqual(set(LISTED), CONSTANTS.WEBULL_PLACE_REFUSAL_CODES)
+        for status, code in (*((417, code) for code in LISTED), (429, "TOO_MANY_REQUESTS"), (429, "")):
+            with self.subTest(status=status, code=code):
+                self.stand_in.refuse_next(PLACE, status, code)
+                order = await self.place()
+                order_id = order.client_order_id
+                self.assertEqual((OrderState.FAILED, [FAILURE]), (order.current_state, self.names_of(order_id)))
+                error_type, text = self.failure_of(order_id)
+                self.assertEqual("PolledRefusalError", error_type)
+                self.assertIn(f"HTTP {status}, code {code or 'not known'}", text)
+                self.assertNotIn(order_id, self.connector.in_flight_orders)
+                self.assertEqual(1, len(self.sent_orders(order_id)))
+        self.assertTrue(await self.read())
+        self.assertEqual(0, self.number_of_requests(ORDER))  # there is nothing to look up
+
+    async def test_any_other_error_is_unknown_and_the_lookup_says_what_is_true(self):
+        """A 417 with a code that is not listed among them, a listed code with another status, and every 5xx."""
+        answers = [(417, code) for code in (
+            "OPENAPI_DAY_BUYING_POWER_INSUFFICIENT", "OPENAPI_PARAM_ERR", "INVALID_PARAMETER", "SOMETHING_NEW", "", "a text")]
+        answers += [(400, "BAD_REQUEST"), (403, "ACCOUNT_ACCESS_DENIED"), (404, "NOT_FOUND"), (409, "CONFLICT")]
+        answers += [(status, LISTED[0]) for status in (400, 403, 500, 502, 503, 504)]
+        orders = []
+        for status, code in answers:
+            for is_carried_out in (False, True):
+                with self.subTest(status=status, code=code, is_carried_out=is_carried_out):
+                    self.stand_in.refuse_next(PLACE, status, code, is_carried_out=is_carried_out)
+                    orders.append(await self.place(amount="0.1"))
+                    self.assert_unknown(orders[-1], is_on_exchange=is_carried_out)
+        self.assertTrue(await self.read())
+        for order in orders:
+            if order.client_order_id in self.stand_in.orders:
+                self.assert_known(order)
+            else:
+                self.assert_unknown(order, is_on_exchange=False)
+        self.assertEqual(len(answers), len(self.stand_in.orders))
+
+    async def test_a_refusal_that_was_cut_is_unknown_even_if_its_code_is_still_there(self):
+        for code in LISTED:
+            with self.subTest(code=code):
+                self.stand_in.refuse_next(PLACE, 417, code, is_carried_out=True, is_cut=True)
+                self.assert_unknown(await self.place(amount="0.1"))
+
+    async def test_only_an_answer_of_webull_can_be_a_refusal(self):
+        is_refusal = self.connector._is_place_refusal
+        self.assertTrue(is_refusal(PolledRefusalError(417, LISTED[0], "made up")))
+        self.assertTrue(is_refusal(PolledRefusalError(429, "", "made up")))
+        for error in (
+            PolledAuthError("made up"), PolledAnswerIncompleteError("made up"), asyncio.TimeoutError(), ConnectionError(),
+            PolledRefusalError(401, LISTED[0], "made up"), PolledRefusalError(417, "", "made up"),
+            PolledRefusalError(417, LISTED[0].lower(), "made up"),
+        ):
+            with self.subTest(error=repr(error)):
+                self.assertFalse(is_refusal(error))
+
+    async def test_an_order_that_never_left_fails(self):
+        self.stand_in.stop()
+        try:
+            order = await self.place()
+        finally:
+            self.stand_in.start()
+        self.assertEqual(OrderState.FAILED, order.current_state)
+        self.assertEqual("NoConnectionError", self.failure_of(order.client_order_id)[0])
+        self.assertEqual(0, self.number_of_requests(PLACE))
+        self.assert_known(await self.place())
+
+
+class TestTheAnswerToThePlacing(UnknownOutcomeTestCase):
+    async def test_a_lost_answer_is_resolved_by_the_lookup_by_client_order_id(self):
+        self.patch(polled_constants, "PLACE_ORDER_TIMEOUT", 1.0)
+        for fault in ({}, {"is_closed": True}, {"has_headers": True}, {"has_headers": True, "is_closed": True}):
+            with self.subTest(**fault):
+                self.stand_in.lose_next_answer(PLACE, **fault)
+                order = await self.place(amount="0.1")
+                self.assert_unknown(order)
+                self.assertTrue(await self.read())
+                self.assert_known(order)
+                asked_for = [request.parameters["client_order_id"] for request in self.stand_in.requests_for(ORDER)]
+                self.assertIn(order.client_order_id, asked_for)
+                self.assertNotIn(UNKNOWN, asked_for)
+
+    async def test_what_has_become_of_the_order_before_the_lookup_is_reported_in_full(self):
+        for filled, end, state, names in (
+            ("0.1", None, OrderState.FILLED, [CREATED, FILL, COMPLETED]),
+            ("0.04", WebullDialect.CANCELED, OrderState.CANCELED, [CREATED, FILL, CANCELLED]),
+            (None, WebullDialect.CANCELED, OrderState.CANCELED, [CREATED, CANCELLED]),
+            (None, WebullDialect.FAILED, OrderState.FAILED, [CREATED, FAILURE]),
+        ):
+            with self.subTest(filled=filled, end=end):
+                order = await self.place_with_unknown_outcome()
+                order_id = order.client_order_id
+                if filled is not None:
+                    self.stand_in.fill(order_id, filled, "100", fee="0.1")
+                if end is not None:
+                    self.stand_in.end_order(order_id, end)
+                self.assertTrue(await self.read())
+                self.assertEqual((state, names), (order.current_state, self.names_of(order_id)))
+                self.assertNotIn(order_id, self.connector.in_flight_orders)
+                self.assertEqual(1, len(self.sent_orders(order_id)))
+
+    async def test_a_good_status_without_a_usable_id_is_unknown(self):
+        for changes in (
+            {"order_id": None}, {"order_id": ""}, {"order_id": 7}, {"order_id": UNKNOWN}, {"client_order_id": "another"},
+            {"client_order_id": None}, None,
+        ):
+            with self.subTest(changes=changes):
+                if changes is None:
+                    self.stand_in.cut_next_answer(PLACE)
+                else:
+                    self.stand_in.change_next_answer(PLACE, **changes)
+                order = await self.place(amount="0.1")
+                self.assert_unknown(order)
+                self.assertTrue(await self.read())
+                self.assert_known(order)
+
+    async def test_the_answer_need_not_repeat_the_client_order_id(self):
+        """The documentation does not call any of its fields required."""
+        with patch.object(WebullDialect, "_order_row", staticmethod(lambda order: {"order_id": order.exchange_order_id})):
+            self.assert_known(await self.place())
+
+    async def test_the_answer_counts_also_after_a_stop(self):
+        """The result of a read is dropped then. But this order is there."""
+        post, has_come, may_go_on = self.connector._api_post, asyncio.Event(), asyncio.Event()
+
+        async def post_and_wait(**kwargs):
+            answer = await post(**kwargs)
+            has_come.set()
+            await may_go_on.wait()
+            return answer
+
+        self.patch(self.connector, "_api_post", post_and_wait)
+        order_id = self.start_order()
+        await asyncio.wait_for(has_come.wait(), timeout=20)
+        await self.connector.stop_network()
+        may_go_on.set()
+        self.assert_known(await self.outcome_of(order_id))
+
+    async def test_refused_credentials_leave_the_order_unknown_and_stop_new_orders(self):
+        for is_carried_out in (False, True):
+            with self.subTest(is_carried_out=is_carried_out):
+                self.stand_in.refuse_next(PLACE, 401, "INVALID_TOKEN", is_carried_out=is_carried_out)
+                order = await self.place(amount="0.1")
+                self.assert_unknown(order, is_on_exchange=is_carried_out)
+                self.assertFalse(self.connector.status_dict["account_balance"])
+                self.assertIn("refuses the key or the signature", await self.refused_locally(amount="0.1"))
+                await self.connector._update_balances()
+                self.assertTrue(self.connector.status_dict["account_balance"])
+                self.assert_known(await self.place(amount="0.1"))
+                self.assert_unknown(order, is_on_exchange=is_carried_out)
+
+
+class TestTheLookup(UnknownOutcomeTestCase):
+    async def test_an_order_that_webull_does_not_show_stays_open_and_held(self):
+        """Also after a restart. Nothing sends it again."""
+        self.stand_in.drop_next_request(PLACE, is_closed=True)
+        order = await self.place()
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            for _ in range(5):
+                self.assertTrue(await self.read())
+                await self.connector._update_balances()
+                self.assert_unknown(order, is_on_exchange=False)
+        self.assertEqual(1, sum("does not show order" in line for line in logs.output))
+        await self.start_anew()
+        restored = self.connector.in_flight_orders[order.client_order_id]
+        self.assertTrue(await self.read())
+        self.assertEqual((OrderState.OPEN, UNKNOWN), (restored.current_state, restored.exchange_order_id))
+        self.assertIn(order.client_order_id, self.connector._holds)
+        self.assertEqual(1, self.number_of_requests(PLACE))
+
+    async def test_an_order_that_webull_shows_only_later_gets_its_id_then(self):
+        order = await self.place_with_unknown_outcome()
+        self.stand_in.hide_order(order.client_order_id)
+        self.assertTrue(await self.read())
+        self.assert_unknown(order)
+        self.stand_in.hide_order(order.client_order_id, seconds=0)
+        self.assertTrue(await self.read())
+        self.assert_known(order)
+
+    async def test_an_open_order_that_webull_no_longer_shows_keeps_its_state(self):
+        order = await self.place()
+        self.stand_in.fill(order.client_order_id, "0.4", "100", fee="0.1")
+        self.assertTrue(await self.read())
+        before = self.what_is_known(order)
+        self.stand_in.hide_order(order.client_order_id)
+        for _ in range(5):
+            self.assertTrue(await self.read())
+        self.assertEqual(before, self.what_is_known(order))
+        self.assertEqual(OrderState.PARTIALLY_FILLED, order.current_state)
+
+    async def test_an_unknown_order_is_resolved_after_a_restart(self):
+        order_id = (await self.place_with_unknown_outcome()).client_order_id
+        self.stand_in.fill(order_id, "0.04", "100", fee="0.1")
+        await self.start_anew()
+        order = self.connector.in_flight_orders[order_id]
+        self.assertEqual(UNKNOWN, order.exchange_order_id)
+        self.assertTrue(await self.read())
+        self.assertEqual(
+            (OrderState.PARTIALLY_FILLED, self.stand_in.orders[order_id].exchange_order_id),
+            (order.current_state, order.exchange_order_id))
+        self.assertEqual(([FILL], 1), (self.names_of(order_id), self.number_of_requests(PLACE)))
+
+    async def test_only_the_documented_answer_says_that_there_is_no_such_order(self):
+        is_not_found = self.connector._is_order_not_found_during_status_update_error
+        code, message = CONSTANTS.WEBULL_NOT_FOUND_CODE, CONSTANTS.WEBULL_NOT_FOUND_MESSAGE
+        self.assertTrue(is_not_found(PolledRefusalError(417, code, message)))
+        for error in (
+            PolledRefusalError(404, code, message), PolledRefusalError(500, code, message),
+            PolledRefusalError(417, "INVALID_PARAMETER", message), PolledRefusalError(417, code, "Order not present"),
+            PolledRefusalError(417, code, "The exchange answered with an error."), PolledAuthError(message),
+            PolledAnswerIncompleteError(message), ConnectionError(message), asyncio.TimeoutError(),
+        ):
+            with self.subTest(error=repr(error)):
+                self.assertFalse(is_not_found(error))
+
+    async def test_every_other_error_of_a_lookup_is_raised_and_changes_nothing(self):
+        order = await self.place_with_unknown_outcome()
+        before = self.what_is_known(order)
+        for status, code in (
+            (417, CONSTANTS.WEBULL_NOT_FOUND_CODE), (417, "INVALID_PARAMETER"), (400, "BAD_REQUEST"),
+            (403, "ACCOUNT_ACCESS_DENIED"), (404, "NOT_FOUND"), (500, "SYSTEM_ERROR"), (503, "BUSY"),
+        ):
+            with self.subTest(status=status, code=code):
+                self.stand_in.refuse_next(ORDER, status, code)
+                with self.assertRaises(PolledRefusalError) as caught:
+                    await self.connector._request_order_snapshot(order)
+                self.assertEqual((status, code), (caught.exception.status, caught.exception.code))
+                self.stand_in.refuse_next(ORDER, status, code)
+                self.assertFalse(await self.read())
+                self.assertEqual(before, self.what_is_known(order))
+        self.stand_in.hide_order(order.client_order_id)
+        self.assertIsNone(await self.connector._request_order_snapshot(order))
+        self.assertEqual(before, self.what_is_known(order))
+
+    async def test_refused_credentials_during_a_read_change_no_order(self):
+        """One is partly filled, one is unknown and one is open. No new order is accepted until the balances can be read."""
+        partly_filled = await self.place(amount="0.5")
+        self.stand_in.fill(partly_filled.client_order_id, "0.1", "100", fee="0.1")
+        self.assertTrue(await self.read())
+        unknown = await self.place_with_unknown_outcome()
+        orders = [partly_filled, unknown, await self.place(amount="0.1")]
+        before, asked = [self.what_is_known(order) for order in orders], self.number_of_requests(ORDER)
+        for _ in orders:
+            self.stand_in.refuse_next(ORDER, 401, "INVALID_TOKEN")
+        self.assertFalse(await self.read())
+        self.assertEqual(asked + 3, self.number_of_requests(ORDER))
+        self.assertEqual(before, [self.what_is_known(order) for order in orders])
+        self.assertFalse(self.connector.status_dict["account_balance"])
+        self.assertIn("refuses the key or the signature", await self.refused_locally(amount="0.1"))
+        await self.connector._update_balances()
+        self.assertTrue(await self.read())
+        self.assert_known(unknown)
+        self.assert_known(await self.place(amount="0.1"))
+
+    async def test_too_many_requests_during_a_read_change_no_order_and_end_the_pass(self):
+        orders = [await self.place(amount="0.1") for _ in range(3)]
+        before = [self.what_is_known(order) for order in orders]
+        self.stand_in.refuse_next(ORDER, 429, "TOO_MANY_REQUESTS")
+        for _ in range(2):  # the second pass comes too early to ask at all
+            self.assertFalse(await self.read())
+            self.assertEqual(1, self.number_of_requests(ORDER))
+            self.assertEqual(before, [self.what_is_known(order) for order in orders])
+        self.connector._no_orders_until = -math.inf  # as if the time to wait were over
+        self.assertTrue(await self.read())
+        self.assertEqual(4, self.number_of_requests(ORDER))
+
+
+class TestTheLog(UnknownOutcomeTestCase):
+    async def test_no_log_line_and_no_event_has_a_secret_a_query_or_the_text_of_an_answer(self):
+        """The errors of the stand-in have the key and the account in their text."""
+        with self.assertLogs(level=1) as logs:
+            for status, code in (
+                (417, LISTED[0]), (417, "SOMETHING_NEW"), (401, "INVALID_TOKEN"), (429, "TOO_MANY_REQUESTS"), (503, "BUSY"),
+            ):
+                self.stand_in.refuse_next(PLACE, status, code, is_carried_out=status == 503)
+                await self.place(amount="0.1")
+                await self.connector._update_balances()  # after the 401 they make the credentials good again
+            self.stand_in.cut_next_answer(PLACE)
+            filled = await self.place(amount="0.1")
+            self.stand_in.fill(filled.client_order_id, "0.05", "100", fee="0.1")
+            for status, code in ((403, "ACCOUNT_ACCESS_DENIED"), (500, "SYSTEM_ERROR"), (401, "INVALID_TOKEN")):
+                self.stand_in.refuse_next(ORDER, status, code)
+                await self.read()
+            await self.read()
+        self.assertEqual([CREATED, FILL], self.names_of(filled.client_order_id))
+        text = "\n".join((*logs.output, *(str(event) for event in self.events)))
+        for expected in (
+            f"HTTP 417, code {LISTED[0]}", "HTTP 417, code SOMETHING_NEW", "HTTP 401", "HTTP 503, code BUSY",
+            "HTTP 403, code ACCOUNT_ACCESS_DENIED", "HTTP 500, code SYSTEM_ERROR", "does not show order",
+        ):
+            self.assertIn(expected, text)
+        secrets = self.stand_in.secrets()
+        self.assertIn(self.dialect.account_id, secrets)
+        for secret in (*secrets, "?account_id="):
+            self.assertNotIn(secret, text)
