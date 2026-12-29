@@ -619,8 +619,9 @@ class TestKnownOrders(StatusTestCase):
         before = order.to_json(), self.saved_orders(), list(self.events)
         for text, base, value in (
                 ("is lower than the 0.2", "0.1", "10"), ("the filled amount is the same", "0.2", "30"),
+                ("the value of the fills has not risen", "0.3", "19"), ("the value of the fills has not risen", "0.3", "20"),
                 ("but now the exchange says 0.3", "0.3", "30")):
-            with self.subTest(text), self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            with self.subTest(text, value=value), self.assertLogs(self.connector.logger(), level="WARNING") as logs:
                 self.assertTrue(self.connector._use_reports([
                     (None, replace(right, cumulative_base=Decimal(base), cumulative_quote=Decimal(value)))]))
                 [line] = [record.getMessage() for record in logs.records]
@@ -655,6 +656,25 @@ class TestKnownOrders(StatusTestCase):
                 self.assertEqual(1, self.reads_of(order_id))
                 self.assertEqual((set(), {}, {}), (
                     self.connector._dropped_ends, self.connector._missing_warned_at, self.connector._turns))
+
+    async def test_an_answer_with_a_second_id_after_the_order_has_left_the_tracker_promises_no_other_lookup(self):
+        """The line still names the contradiction. But only an open order is asked for again, and this one is not."""
+        order = await self.place(amount="0.1")
+        order_id, first_id = order.client_order_id, order.exchange_order_id
+        with self.another_id_for(order, "E-other"):
+            request = self.connector._request_order_snapshot
+
+            async def request_while_it_leaves(asked_for):
+                self.connector.stop_tracking_order(order_id)
+                return await request(asked_for)
+
+            with patch.object(self.connector, "_request_order_snapshot", request_while_it_leaves):
+                line = await self.read_a_contradiction()
+        self.assert_names(line, (order_id, first_id), (order_id, "E-other"))
+        self.assertIn("None of them is used. Those of these orders that are still open are asked for again.", line)
+        self.assertTrue(await self.read())
+        self.assertEqual((1, {}, {}), (
+            self.reads_of(order_id), self.connector._turns, self.connector._missing_warned_at))
 
     async def test_an_end_that_the_tracker_hears_of_is_dropped_and_the_next_pass_ends_the_order_with_its_fills(self):
         for heard, end, state in (
@@ -1559,6 +1579,7 @@ class TestTheListOfChangedOrders(StatusTestCase):
         for text, changes in (
                 ("another pair", {"trading_pair": self.OTHER_PAIR}), ("another side", {"is_buy": False}),
                 ("a word for the state", {"state": None}),
+                ("calls the order filled, but says that less", {"state": OrderState.FILLED}),
                 ("is lower than the 0 ", {"cumulative_base": Decimal("-0.1")}),
                 ("is higher than the amount", {"cumulative_base": Decimal("0.6"), "cumulative_quote": Decimal(60)})):
             with self.subTest(text):

@@ -35,7 +35,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_sourc
 )
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
-from hummingbot.core.data_type.trade_fee import TokenAmount
+from hummingbot.core.data_type.trade_fee import DeductedFromReturnsTradeFee, TokenAmount
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest, RESTResponse
@@ -282,48 +282,50 @@ class PolledOrderSnapshot:
             _comparable(getattr(self, part.name)) == _comparable(getattr(other, part.name)) for part in fields(self))
 
 
-def _fee_in(token: Optional[str], trading_pair: str, fee: Decimal, amount: Decimal, value: Optional[Decimal]) -> Decimal:
-    """
-    What a fee in the quote token is in this one, at the price by which this amount has this value. None stands for the quote
-    token. Zero if nobody can say it: there is no price here for a token that is not one of the pair.
-    """
-    base, quote = trading_pair.split("-")
-    if token == base and _is_positive(value):
-        return _EXACT.divide(_EXACT.multiply(fee, amount), value)
-    return fee if token in (None, quote) else Decimal(0)
-
-
 class _BookedReport(NamedTuple):
     """
     What the exchange had said about an order when its last fill was booked: the running totals of that report. The next
     fill is the difference between a new report and this one, and nothing else. An order without a fill has zero for all.
 
-    The fee is the sum of what was booked as one so far, with the estimates. It is in the token that the exchange has named
-    last with a fill. As long as it has named none, that is None, and the sum is in the quote token. If the exchange goes
-    over to another token, the sum begins anew with the total that it names then. The value is None if that report did not
-    say it. All of it is saved as texts, which Decimal reads and writes without a change.
+    The fees are the sum of what was booked as one so far, with the estimates. It is in the token that the exchange has
+    named last with a fill. As long as it has named none, that is None, and the sum is there in each token of the estimates
+    and of the pair, because nobody knows which one will be named. If the exchange goes over to another token, the sum
+    begins anew with the total that it names then. The value is None if that report did not say it. Each number is saved as
+    a text, which Decimal reads and writes without a change.
     """
     base: Decimal = Decimal(0)
     quote: Optional[Decimal] = Decimal(0)
-    fee: Decimal = Decimal(0)
+    fees: Dict[str, Decimal] = {}
     fee_token: Optional[str] = None
 
     @classmethod
-    def from_texts(cls, texts: List[Optional[str]]) -> "_BookedReport":
-        base, quote, fee, fee_token = texts
-        return cls(Decimal(base), None if quote is None else Decimal(quote), Decimal(fee), fee_token)
+    def from_texts(cls, texts: List[Any]) -> "_BookedReport":
+        base, quote, fees, fee_token = texts
+        fees = {token: Decimal(fee) for token, fee in fees.items()}
+        return cls(Decimal(base), None if quote is None else Decimal(quote), fees, fee_token)
 
-    def to_texts(self) -> List[Optional[str]]:
-        return [None if part is None else str(part) for part in self]
+    def to_texts(self) -> List[Any]:
+        fees = {token: str(fee) for token, fee in self.fees.items()}
+        return [str(self.base), None if self.quote is None else str(self.quote), fees, self.fee_token]
 
     def followed_by(self, snapshot: PolledOrderSnapshot, fill: TradeUpdate) -> "_BookedReport":
-        """Once this fill is booked, which is the difference between the two."""
-        fee, fee_token = snapshot.cumulative_fee, snapshot.fee_token
-        if not snapshot.names_fee:
-            amount, value, fee_token = fill.fill_base_amount, fill.fill_quote_amount, self.fee_token
-            estimate = _fee_in(fee_token, snapshot.trading_pair, _EXACT.multiply(fill.fee.percent, value), amount, value)
-            fee = _EXACT.add(self.fee, estimate)
-        return _BookedReport(snapshot.cumulative_base, snapshot.cumulative_quote, fee, fee_token)
+        """
+        Once this fill is booked, which is the difference between the two. An estimate in one token of the pair is worth
+        something in the other one too, at the price of its own fill. In any other token it counts only as that one.
+        """
+        if snapshot.names_fee:
+            fees, fee_token = {snapshot.fee_token: snapshot.cumulative_fee}, snapshot.fee_token
+        else:
+            fees, fee_token = dict(self.fees), self.fee_token
+            worth = dict(zip(snapshot.trading_pair.split("-"), (fill.fill_base_amount, fill.fill_quote_amount)))
+            for token, fee in fill.fee.flat_fees:
+                fees[token] = _EXACT.add(fees.get(token, 0), fee)
+                for other in worth.keys() - {token} if token in worth else ():
+                    fee_there = _EXACT.divide(_EXACT.multiply(fee, worth[other]), worth[token])
+                    fees[other] = _EXACT.add(fees.get(other, 0), fee_there)
+            if fee_token is not None:
+                fees = {fee_token: fees[fee_token]}
+        return _BookedReport(snapshot.cumulative_base, snapshot.cumulative_quote, fees, fee_token)
 
     def fee_until(self, snapshot: PolledOrderSnapshot) -> Optional[TokenAmount]:
         """
@@ -332,10 +334,7 @@ class _BookedReport(NamedTuple):
         """
         if not snapshot.names_fee or self.fee_token not in (None, snapshot.fee_token):
             return None
-        booked = self.fee
-        if self.fee_token is None:  # there are only estimates, if anything
-            amount, value = (Decimal(1), snapshot.average_price) if self.quote is None else (self.base, self.quote)
-            booked = _fee_in(snapshot.fee_token, snapshot.trading_pair, booked, amount, value)
+        booked = self.fees.get(snapshot.fee_token, 0)
         return TokenAmount(snapshot.fee_token, _EXACT.subtract(snapshot.cumulative_fee, booked))
 
 
@@ -1469,14 +1468,17 @@ class PolledExchangeBase(ExchangePyBase):
         Nor if the exchange was asked for this order and has answered about another one, whose id stays its own.
 
         A refused order has no exchange order id. The first report that says it is remembered: a later one can say it alone.
-        But only if the report fits the order, as one about an open order has to. The id can be that of an open order whose
-        id is not known yet, and nothing of that one would be booked any more.
+        But only if the report fits the order, as one about an open order has to, and calls it filled only with all of its
+        amount. The id can be that of an open order whose id is not known yet, and nothing of that one would be booked any
+        more.
         """
         ended = self._ended_orders.get(order_id)
         if ended is None or snapshot.client_order_id != order_id:
             return
         try:
             self._check_snapshot(ended, snapshot, ended.report)
+            if snapshot.state is OrderState.FILLED and snapshot.cumulative_base != ended.amount:
+                raise PolledAnswerIncompleteError("It calls the order filled, but says that less than its amount is.")
             if _is_exchange_order_id(snapshot.exchange_order_id):
                 self._enter_exchange_order_id(order_id, snapshot.exchange_order_id)
         except PolledAnswerIncompleteError as error:
@@ -1532,8 +1534,8 @@ class PolledExchangeBase(ExchangePyBase):
                 f"{client_order_id!r} with the exchange order id {exchange_order_id!r}"
                 for client_order_id, exchange_order_id in wrong))
             self.logger().error(
-                f"Reports about orders contradict each other, or what is known already: {names}. None of them is used, and "
-                f"these orders are asked for again.")
+                f"Reports about orders contradict each other, or what is known already: {names}. None of them is used. Those "
+                f"of these orders that are still open are asked for again.")
         if is_one_without_ids:
             self._note_failed_read("A row in the list of the changed orders", PolledAnswerIncompleteError(
                 "It does not say which order it is about."))
@@ -1703,6 +1705,8 @@ class PolledExchangeBase(ExchangePyBase):
                 f"digits, so it could not be compared exactly. The order stays as it is.")
         elif cumulative == booked and None not in (value, booked_value) and value != booked_value:
             problem = f"The value of the fills is {value} and was {booked_value}, but the filled amount is the same."
+        elif cumulative > booked and None not in (value, booked_value) and value <= booked_value:
+            problem = "The price of a new fill cannot be worked out from the answer: the value of the fills has not risen."
         elif cumulative == 0 and _is_positive(snapshot.average_price):
             problem = "The fills have an average price, but nothing has filled."
         if problem is not None:
@@ -1753,9 +1757,11 @@ class PolledExchangeBase(ExchangePyBase):
         from the running total, so the same report gives the same id again, also after a restart.
 
         Its price is the average of all fills if one of the two reports does not say their value. Its fee is the total that
-        the exchange names less all that is booked, as an amount of a token. If that cannot be told it is an estimate, as a
-        percentage: that of a taker, as in the hold. A trade is never changed once it is booked. So the estimate stays in its
-        trade, and the next fill with a named total has what is missing, or gives back what was too much.
+        the exchange names less all that is booked, as an amount of a token. If that cannot be told it is an estimate: the
+        percentage of a taker, as in the hold, and what get_fee adds to that. It is booked in amounts too: others convert a
+        percentage by the rate of the moment in which they ask, but an amount by the price of its fill. A trade is never
+        changed once it is booked. So the estimate stays in its trade, and the next fill with a named total has what is
+        missing, or gives back what was too much.
 
         Raises if its price cannot be worked out, or if the recorder has no room for its price or its amount: it would be
         missing in the database for ever. The order goes on, and a later report can have another price for all of them.
@@ -1777,14 +1783,17 @@ class PolledExchangeBase(ExchangePyBase):
         fee = self.get_fee(
             order.base_asset, order.quote_asset, order.order_type, order.trade_type, amount, price, is_maker=False)
         risen_by = kept.fee_until(snapshot)
-        if risen_by is not None:
-            fee = type(fee)(flat_fees=[risen_by])
+        charges = [risen_by]
+        if risen_by is None:
+            is_part_of_base = isinstance(fee, DeductedFromReturnsTradeFee) and order.trade_type is TradeType.BUY
+            token, whole = (order.base_asset, amount) if is_part_of_base else (order.quote_asset, value)
+            charges = [TokenAmount(token, _EXACT.multiply(fee.percent, whole)), *fee.flat_fees]
         return TradeUpdate(
             trade_id=self._trade_id(order.client_order_id, snapshot.cumulative_base),
             client_order_id=order.client_order_id, exchange_order_id=snapshot.exchange_order_id,
             trading_pair=order.trading_pair,
             fill_timestamp=snapshot.update_time if _is_time(snapshot.update_time) else self._time(),
-            fill_price=price, fill_base_amount=amount, fill_quote_amount=value, fee=fee,
+            fill_price=price, fill_base_amount=amount, fill_quote_amount=value, fee=type(fee)(flat_fees=charges),
             received_timestamp_ms=int(self._time() * 1e3),
             source_channel=self._FILL_SOURCE_WITH_ESTIMATED_FEE if risen_by is None else self._FILL_SOURCE)
 
