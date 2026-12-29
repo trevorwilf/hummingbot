@@ -255,37 +255,23 @@ class PlainPolledExchange(PolledExchangeBase):
 
         Each page begins at a number of rows. If an order ends between two pages, it leaves the list of the open orders, and
         the first row of the next page moves up to where nobody looks any more. The total tells that, unless a new order has
-        come in for it. But the one that has ended is in the list of the past orders then, which is read later. So an order
-        that comes twice shows it too.
-
-        A row without a client order id can be about this order, as long as nobody knows the exchange order id of this one.
+        come in for it. But the one that has ended is in the list of the past orders then, which is read later, and
+        _report_in_rows sees that it was open before.
         """
-        no_id = (None, "", CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID)
-        is_id_known = order.exchange_order_id not in no_id
-        seen = set()
+        rows = []
         for path_url in (PlainDialect.OPEN_ORDERS_PATH, PlainDialect.PAST_ORDERS_PATH):
-            rows, totals, start = [], set(), 0
+            count, totals, start = 0, set(), 0
             while start is not None:
                 answer = await self._ask_for_account(path_url, params={"pair": order.trading_pair, "start": str(start)})
-                rows += answer["orders"]
+                for row in answer["orders"]:
+                    rows.append(self._snapshot_of(row))
+                    self._note_shown(rows[-1])
+                count += len(answer["orders"])
                 totals.add(answer["total"])
                 start = answer["next"]
-            if totals != {len(rows)}:
+            if totals != {count}:
                 raise PolledAnswerIncompleteError("The list lacks some of the orders, or has changed between two pages.")
-            for row in rows:
-                if (row["client_order_id"] == order.client_order_id
-                        or (is_id_known and row["order_id"] == order.exchange_order_id)):
-                    return self._snapshot_of(row)
-                client_order_id, exchange_order_id = (
-                    value if isinstance(value, str) and value.strip() not in no_id else None
-                    for value in (row["client_order_id"], row["order_id"]))
-                if client_order_id is None and (exchange_order_id is None or not is_id_known):
-                    raise PolledAnswerIncompleteError("A row of the list does not say which order it is about.")
-                ids = {client_order_id, exchange_order_id} - {None}
-                if ids & seen:
-                    raise PolledAnswerIncompleteError("An order came twice, so the list has changed while it was read.")
-                seen |= ids
-        return None
+        return self._report_in_rows(order, rows)
 
     @staticmethod
     def _snapshot_of(row: Dict[str, Any]) -> PolledOrderSnapshot:

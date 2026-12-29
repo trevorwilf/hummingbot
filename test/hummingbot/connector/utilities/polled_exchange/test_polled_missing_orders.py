@@ -8,6 +8,7 @@ from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange i
     PlainExchangeThatCannotSayNotFound,
     ReadingTestCase,
     trade_id_of,
+    with_fingerprint,
 )
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
 from types import SimpleNamespace
@@ -289,14 +290,7 @@ class TestWhatStartsTheCountOver(MissingOrdersTestCase):
                     ("half an answer", self.stand_in.cut_next_answer),
                     ("an error of the server", lambda each: self.stand_in.refuse_next(each, 500, "INTERNAL")),
                     ("too many requests", lambda each: self.stand_in.refuse_next(each, 429, "TOO_MANY")),
-                    ("the key is refused", lambda each: self.stand_in.refuse_next(each, *PlainDialect.BAD_SIGNATURE)),
-                    ("a row without ids", lambda each: self.stand_in.change_next_answer(
-                        each, orders=[{"client_order_id": None, "order_id": None}])),
-                    ("a row with ids that are none", lambda each: self.stand_in.change_next_answer(
-                        each, orders=[{"client_order_id": 7, "order_id": UNKNOWN}])),
-                    # The exchange order id of the missing order is not known, so this row can be about that order.
-                    ("a row with an exchange order id alone", lambda each: self.stand_in.change_next_answer(
-                        each, orders=[{"client_order_id": None, "order_id": "E-of-any-order"}]))):
+                    ("the key is refused", lambda each: self.stand_in.refuse_next(each, *PlainDialect.BAD_SIGNATURE))):
                 with self.subTest(name, path=path):
                     order = await self.place_without_arriving()
                     self.assertEqual(2, await self.passes_at(order, 300, 450))
@@ -310,6 +304,101 @@ class TestWhatStartsTheCountOver(MissingOrdersTestCase):
                     self.assert_open(order)
                     await self.assert_count_has_started_over(order)
                     await self.connector._update_balances()
+
+    async def test_a_row_of_a_list_that_does_not_say_which_order_it_is_about(self):
+        """
+        It can be the missing one. If the exchange order id of that one is not known, so can every row be that has no client
+        order id. Apart from its ids each row is a good one, and there are as many rows as the list says.
+        """
+        shown = await self.place_others()
+        row = self.stand_in.dialect._order_row(self.stand_in.orders[shown.client_order_id])
+        known, unknown = self.place_hidden, self.place_without_arriving
+        for place, client_order_id, exchange_order_id in (
+                (known, None, None), (known, 7, UNKNOWN), (known, " ", "\t"), (known, None, "\0"), (known, "\0", " E-1 "),
+                (unknown, None, None), (unknown, None, "E-of-any-order"), (unknown, "\0", "E-of-any-order")):
+            for path in (OPEN_PATH, PAST_PATH):
+                with self.subTest(place=place.__name__, ids=(client_order_id, exchange_order_id), path=path):
+                    order = await place()
+                    self.assertEqual(2, await self.passes_at(order, 300, 450))
+                    self.stand_in.change_next_answer(
+                        path, orders=[{**row, "client_order_id": client_order_id, "order_id": exchange_order_id}])
+                    self.clock = self.sent_at + 600
+                    with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                        self.assertFalse(await self.read())
+                    self.assertIn(
+                        f"Order {order.client_order_id} could not be read (A row of the lists does not say which order",
+                        "\n".join(logs.output))
+                    self.assert_open(order)
+                    await self.assert_count_has_started_over(order)
+
+    async def test_rows_of_the_lists_that_contradict_each_other_about_the_order(self):
+        """
+        Nobody knows which of them is right. So none is used, whatever their order is. If one of them says that something has
+        filled, the order does not end any more until the exchange shows it again.
+        """
+        await self.place_others()
+        canceled = {"state": PlainDialect.CANCELED}
+        filled = {"state": PlainDialect.FILLED, "filled_amount": "0.1", "filled_value": "10", "average_price": "100",
+                  "fee": "0.01", "fee_token": "USD"}
+        for name, lists in (
+                ("canceled, then filled", {PAST_PATH: [canceled, filled]}),
+                ("filled, then canceled", {PAST_PATH: [filled, canceled]}),
+                ("one without its client order id", {PAST_PATH: [canceled, {**filled, "client_order_id": None}]}),
+                ("open in one list, canceled in the other", {OPEN_PATH: [{}], PAST_PATH: [canceled]})):
+            with self.subTest(name):
+                order = await self.place_hidden()
+                order_id = order.client_order_id
+                self.assertEqual(2, await self.passes_at(order, 300, 450))
+                row = self.stand_in.dialect._order_row(self.stand_in.orders[order_id])
+                for path, rows in lists.items():
+                    self.stand_in.change_next_answer(
+                        path, orders=[{**row, **changes} for changes in rows], total=len(rows), next=None)
+                self.clock = self.sent_at + 600
+                with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                    self.assertFalse(await self.read())
+                self.assertIn(
+                    f"Order {order_id} could not be read (Two rows of the lists have an id in common", "\n".join(logs.output))
+                self.assert_open(order)
+                self.assertEqual({}, order.order_fills)
+                if OPEN_PATH in lists:
+                    await self.assert_count_has_started_over(order)
+                    continue
+                self.assertEqual(0, await self.passes_at(order, *range(610, 1811, 150)))
+                self.stand_in.fill(order_id, "0.1", "100", fee="0.01")
+                self.stand_in.hide_order(order_id, seconds=0)
+                self.assertTrue(await self.read())
+                self.assertEqual(
+                    (OrderState.FILLED, [trade_id_of(order_id, Decimal("0.1"))]),
+                    (order.current_state, list(order.order_fills)))
+
+    async def test_a_row_of_another_order_with_the_same_exchange_order_id(self):
+        """One of the two rows is wrong. If it is the one of our order, that one would get the fills of the other order."""
+        await self.place_others()
+        order = await self.place_with_unknown_outcome(amount="0.1")
+        order_id, self.sent_at = order.client_order_id, self.clock
+        self.stand_in.hide_order(order_id)
+        self.assertEqual(2, await self.passes_at(order, 300, 450))
+        row = self.stand_in.dialect._order_row(self.stand_in.orders[order_id])
+        self.stand_in.change_next_answer(
+            OPEN_PATH, orders=[row, {**row, "client_order_id": "of-somebody-else"}], total=2, next=None)
+        self.clock = self.sent_at + 600
+        with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+            self.assertFalse(await self.read())
+        self.assertIn("Two rows of the lists have an id in common", "\n".join(logs.output))
+        self.assertEqual(UNKNOWN, order.exchange_order_id)
+        self.assert_open(order)
+        await self.assert_count_has_started_over(order)
+
+    async def test_an_order_that_is_in_both_lists_in_the_same_words_is_found(self):
+        await self.place_others()
+        order = await self.place_hidden()
+        self.assertEqual(2, await self.passes_at(order, 300, 450))
+        row = self.stand_in.dialect._order_row(self.stand_in.orders[order.client_order_id])
+        for path in (OPEN_PATH, PAST_PATH):
+            self.stand_in.change_next_answer(path, orders=[{**row, "state": PlainDialect.CANCELED}], total=1, next=None)
+        self.clock = self.sent_at + 600
+        self.assertTrue(await self.read())
+        self.assertEqual((OrderState.CANCELED, []), (order.current_state, self.failed.event_log))
 
     async def test_a_list_that_shows_the_order_and_what_it_says_is_used(self):
         """The direct question still says that there is no such order."""
@@ -409,31 +498,106 @@ class TestWhatStartsTheCountOver(MissingOrdersTestCase):
         await self.assert_that_nothing_counts_if_the_list_changes(end_and_place)
 
     async def test_a_pass_that_is_broken_off_after_it_has_read_the_order(self):
-        """Nothing that it has read is used. But the exchange has shown the order, so the misses before that do not count."""
+        """
+        Nothing that it has read is used. But the exchange has shown the order, so the misses before that do not count. And
+        if it has shown a fill, the order never ends by that, although the fill is not booked yet.
+        """
         await self.place_others()
-        order = await self.place_hidden()
-        last = await self.place(amount="0.1")
-        self.assertEqual(2, await self.passes_at(order, 300, 450))
-        self.clock = self.sent_at + 460
-        self.stand_in.hide_order(order.client_order_id, seconds=0)
-        request, reads, waiting = self.connector._request_order_snapshot, self.reads_of(order.client_order_id), []
+        for filled in (None, "0.05"):
+            with self.subTest(filled=filled):
+                order = await self.place_hidden()
+                order_id = order.client_order_id
+                last = await self.place(amount="0.1")
+                self.assertEqual(2, await self.passes_at(order, 300, 450))
+                self.clock = self.sent_at + 460
+                if filled is not None:
+                    self.stand_in.fill(order_id, filled, "100", fee="0.01")
+                self.stand_in.hide_order(order_id, seconds=0)
+                request, reads, waiting = self.connector._request_order_snapshot, self.reads_of(order_id), []
 
-        async def never_answer_about_the_last_one(asked_for):
-            if asked_for is last:
-                waiting.append(asked_for)
-                await asyncio.Event().wait()
-            return await request(asked_for)
+                async def never_answer_about_the_last_one(asked_for):
+                    if asked_for is last:
+                        waiting.append(asked_for)
+                        await asyncio.Event().wait()
+                    return await request(asked_for)
 
-        with patch.object(self.connector, "_request_order_snapshot", never_answer_about_the_last_one):
-            passing = asyncio.ensure_future(self.connector._update_order_status())
-            await self.until(lambda: waiting)
-            passing.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await passing
-        self.assertEqual(reads + 1, self.reads_of(order.client_order_id))
-        self.stand_in.hide_order(order.client_order_id)
-        self.assert_open(order)
-        await self.assert_count_has_started_over(order)
+                with patch.object(self.connector, "_request_order_snapshot", never_answer_about_the_last_one):
+                    passing = asyncio.ensure_future(self.connector._update_order_status())
+                    await self.until(lambda: waiting)
+                    passing.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await passing
+                self.assertEqual(reads + 1, self.reads_of(order_id))
+                self.stand_in.hide_order(order_id)
+                self.assert_open(order)
+                if filled is None:
+                    await self.assert_count_has_started_over(order)
+                else:
+                    await self.assert_that_the_fill_keeps_it_until_it_is_booked(order)
+
+    async def assert_that_the_fill_keeps_it_until_it_is_booked(self, order):
+        """The exchange has shown a fill of 0.05 that is not booked, and hides the order. After an hour it shows it again."""
+        order_id, start = order.client_order_id, math.ceil(self.clock - self.sent_at) + 10
+        self.assertEqual(0, await self.passes_at(order, *range(start, start + 3601, 150)))
+        self.assertEqual(({}, Decimal(0)), (order.order_fills, order.executed_amount_base))
+        self.assertNotIn(order_id, [failure.order_id for failure in self.failed.event_log])
+        self.stand_in.hide_order(order_id, seconds=0)
+        self.assertTrue(await self.read())
+        self.assertEqual(
+            (OrderState.PARTIALLY_FILLED, [trade_id_of(order_id, Decimal("0.05"))]),
+            (order.current_state, list(order.order_fills)))
+
+    async def place_two_missing(self):
+        """Each of them has two misses, and its next check is at 600 seconds. The first one is asked for first."""
+        await self.place_others()
+        first, second = await self.place_hidden(), await self.place_without_arriving()
+        self.assertEqual(4, await self.passes_at(first, 300, 450))
+        self.assert_open(second)
+        return first, second
+
+    async def test_a_list_in_which_another_order_is_looked_for(self):
+        """The first order has its third miss already in this pass. Then the list for the second one shows it."""
+        first, second = await self.place_two_missing()
+        looked = self.times_looked_in_lists()
+        with self.before_asking_for(second, lambda: self.stand_in.hide_order(first.client_order_id, seconds=0)):
+            await self.assert_ends_at(second, 600)
+        self.assertEqual(looked + 2, self.times_looked_in_lists())
+        self.assert_open(first)
+        self.stand_in.hide_order(first.client_order_id)
+        await self.assert_count_has_started_over(first)
+
+    async def test_such_a_list_that_cannot_be_read(self):
+        """It could have shown the first order. Nobody knows, so that one does not end in this pass either."""
+        first, second = await self.place_two_missing()
+        with self.before_asking_for(second, lambda: self.stand_in.refuse_next(OPEN_PATH, 500, "INTERNAL")):
+            self.clock = self.sent_at + 600
+            self.assertFalse(await self.read())
+        self.assert_open(first)
+        self.assert_open(second)
+        self.assertEqual(4, await self.passes_at(first, 610, 760, 909.5))
+        self.assert_open(second)
+
+    async def test_a_fill_that_only_such_a_list_has_shown(self):
+        """Also if the list cannot be read to its end after that."""
+        for is_read_to_its_end in (True, False):
+            with self.subTest(is_read_to_its_end=is_read_to_its_end):
+                first, second = await self.place_two_missing()
+
+                def show_a_fill():
+                    self.stand_in.fill(first.client_order_id, "0.05", "100", fee="0.01")
+                    self.stand_in.hide_order(first.client_order_id, seconds=0)
+                    if not is_read_to_its_end:
+                        self.stand_in.refuse_next(PAST_PATH, 500, "INTERNAL")
+
+                self.clock = self.sent_at + 600
+                with self.before_asking_for(second, show_a_fill):
+                    self.assertEqual(is_read_to_its_end, await self.read())
+                self.stand_in.hide_order(first.client_order_id)
+                if is_read_to_its_end:
+                    await self.until(lambda: not second.is_open, seconds=5)
+                else:
+                    await self.assert_count_has_started_over(second)
+                await self.assert_that_the_fill_keeps_it_until_it_is_booked(first)
 
     async def test_a_row_of_the_list_of_changed_orders_that_cannot_be_used(self):
         """It does not say what has become of the order, but it says that there is one."""
@@ -442,8 +606,10 @@ class TestWhatStartsTheCountOver(MissingOrdersTestCase):
         self.assertEqual(2, await self.passes_at(order, 300, 450))
         row = self.stand_in.dialect._order_row(self.stand_in.orders[order.client_order_id])
         snapshot = self.connector._snapshot_of({**row, "client_order_id": None, "state": "a new word"})
-        self.assertFalse(self.connector._use_reports([(None, snapshot)]))
         self.clock = self.sent_at + 590
+        with patch.object(self.connector, "_request_changed_snapshots", AsyncMock(return_value=[snapshot])):
+            self.assertFalse(await self.read())
+        self.assert_open(order)
         await self.assert_count_has_started_over(order)
 
     async def test_a_restart(self):
@@ -523,6 +689,23 @@ class TestWhatIsNoMiss(MissingOrdersTestCase):
         self.assertTrue(await self.read())
         self.assertEqual((OrderState.PARTIALLY_FILLED, 1), (order.current_state, len(order.order_fills)))
 
+    async def test_neither_does_one_whose_fill_only_the_booked_report_still_knows(self):
+        """It comes back without its trades and without its totals, as in test_polled_fills.py."""
+        await self.place_others()
+        order_id = (await self.place(amount="0.1")).client_order_id
+        self.stand_in.fill(order_id, "0.05", "100", fee="0.01")
+        self.assertTrue(await self.read())
+        self.stand_in.hide_order(order_id)
+        saved = self.saved_orders()
+        await self.restart_with({**saved, order_id: with_fingerprint({
+            **saved[order_id], "executed_amount_base": "0", "executed_amount_quote": "0", "order_fills": {}})})
+        self.assertEqual({}, self.connector._damaged_orders)
+        order, self.sent_at = self.connector.in_flight_orders[order_id], self.clock
+        self.assertEqual(({}, Decimal(0)), (order.order_fills, order.executed_amount_base))
+        self.assertEqual(0, await self.passes_at(order, *range(150, 3601, 150)))
+        self.assertTrue(self.connector._has_found_an_order)  # so only the fill is in the way
+        self.assertEqual([], self.failed.event_log)
+
     async def test_a_question_about_this_order_alone(self):
         """Only a pass counts. Somebody who asks often must not end an order sooner."""
         await self.place_others()
@@ -572,7 +755,7 @@ class TestWhatIsNoMiss(MissingOrdersTestCase):
         self.assertEqual([], self.failed.event_log)
 
     async def test_each_page_of_both_lists_is_read(self):
-        """A page has two rows. The order is on the second one of the open orders."""
+        """A page has two rows. The order is on the second one of the open orders, and the past ones are read all the same."""
         await self.place_others()
         for _ in range(2):
             await self.place(amount="0.1")
@@ -589,7 +772,7 @@ class TestWhatIsNoMiss(MissingOrdersTestCase):
         refuse = self.stand_in.refuse_next
         with self.before_asking_for(order, lambda: refuse(ORDER_PATH, *PlainDialect.NOT_FOUND)):
             await self.passes_at(order, 450)
-        self.assertEqual((["0", "2"] * 2, ["0"]), (pages(OPEN_PATH), pages(PAST_PATH)))
+        self.assertEqual((["0", "2"] * 2, ["0"] * 2), (pages(OPEN_PATH), pages(PAST_PATH)))
         self.assertEqual(self.stand_in.orders[order_id].exchange_order_id, order.exchange_order_id)
 
 
