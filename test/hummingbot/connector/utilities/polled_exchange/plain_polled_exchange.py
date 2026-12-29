@@ -316,6 +316,7 @@ class PlainPolledExchange(PolledExchangeBase):
             raise
         if answer.get("client_order_id") != order.client_order_id:
             raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
+        self._note_shown(self._snapshot_of(answer), order.client_order_id)  # it says so only of an order that it has
         return True
 
     async def _request_open_orders(self, trading_pair: str) -> List[Tuple[List[PolledOrderSnapshot], Optional[int]]]:
@@ -392,6 +393,39 @@ class PlainExchangeThatReadsNoOrders(PlainPolledExchange):
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         raise NotImplementedError
+
+
+class HeldCancels:
+    """
+    For a test case with a connector and a stand-in, those of the exchanges too. The answer to a cancel can still show the
+    order. So a test holds it back, and looks at what becomes of the order until then.
+    """
+
+    CANCEL_PATH = PlainDialect.CANCEL_PATH
+
+    def hold_back_the_answers_to_cancels(self) -> List[asyncio.Event]:
+        """The exchange gets each cancel at once. Its answer, whatever it is, arrives when the event with its number is set."""
+        api_request, events = self.connector._api_request, []
+
+        async def api_request_and_wait(path_url: str, **kwargs):
+            if not self.CANCEL_PATH.endswith(path_url):  # a connector need not have the whole path there
+                return await api_request(path_url, **kwargs)
+            may_arrive = asyncio.Event()
+            events.append(may_arrive)
+            try:
+                return await api_request(path_url, **kwargs)
+            finally:
+                await may_arrive.wait()
+
+        self.patch(self.connector, "_api_request", api_request_and_wait)
+        return events
+
+    async def begin_to_cancel(self, order: InFlightOrder) -> asyncio.Future:
+        """The whole way that a cancel of a strategy takes. The exchange has the request when this returns."""
+        before = len(self.stand_in.requests_for(self.CANCEL_PATH))
+        cancelling = asyncio.ensure_future(self.connector._execute_cancel(order.trading_pair, order.client_order_id))
+        await self.until(lambda: len(self.stand_in.requests_for(self.CANCEL_PATH)) > before)
+        return cancelling
 
 
 class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):

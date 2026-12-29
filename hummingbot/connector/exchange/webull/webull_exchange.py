@@ -690,6 +690,11 @@ class WebullExchange(PolledExchangeBase):
         A good answer is only the first check of Webull (docs/webull/trade-api_faq.md, question 10). The order is open with
         the id in it, and a later read says what has become of it. Here an answer counts after a stop too: the order is there.
 
+        So a good answer with the client order id of this order shows that Webull has it, as the answer to a read does. That
+        is noted first, because it is so also if its exchange order id cannot be used and the outcome is unknown: as long as
+        this process runs, such an order never ends as a missing one. An answer without that id, or with another one, notes
+        nothing.
+
         Nothing else is asked for in here, so the account has to be known already. And whether a sell leaves enough of its coin
         is settled before: the reserve is held like an open sell, see _holds_of_today. The base class compares the order with
         all holds before it saves it, and once more right before the request leaves.
@@ -719,6 +724,8 @@ class WebullExchange(PolledExchangeBase):
             _STOPS_AT_PLACING.reset(context)
         if not isinstance(answer, dict) or answer.get("client_order_id", order.client_order_id) != order.client_order_id:
             raise PolledAnswerIncompleteError("The answer to the placing is not about this order.")
+        if "client_order_id" in answer:  # any other one than the right one has raised
+            self._note_shown(self._snapshot_of(order.trading_pair, answer), order.client_order_id)
         return self._usable_id(answer.get("order_id"))  # without one the base class takes the outcome for unknown
 
     def _is_place_refusal(self, error: Exception) -> bool:

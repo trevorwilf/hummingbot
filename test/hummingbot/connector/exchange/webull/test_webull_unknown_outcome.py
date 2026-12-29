@@ -484,6 +484,16 @@ class MissingOrderTestCase(UnknownOutcomeTestCase):
         self.assert_unknown(order, is_on_exchange=False)
         return order
 
+    def misses_of(self, order_id: str) -> int:
+        return len(self.connector._misses.get(order_id, []))
+
+    async def find_an_order(self):
+        """The question has found one from then on. It has ended, so the next question is about another order."""
+        found = await self.place(amount="0.1")
+        self.stand_in.end_order(found.client_order_id, self.dialect.CANCELED)
+        self.assertTrue(await self.read())
+        self.assertEqual((OrderState.CANCELED, True), (found.current_state, self.connector._has_found_an_order))
+
     async def assert_failed_as_missing(self, order: InFlightOrder):
         """The tracker reports the end a moment after the pass."""
         order_id = order.client_order_id
@@ -559,6 +569,54 @@ class TestAnOrderThatWebullDoesNotHave(MissingOrderTestCase):
             for changes, order in orders:
                 with self.subTest(seconds=seconds, changes=changes):
                     self.assert_unknown(order)
+        self.assert_known(other)
+
+    async def test_a_good_answer_to_a_placing_with_the_client_order_id_shows_the_order_also_if_its_other_id_is_not_usable(self):
+        """
+        Webull has each of the first orders, but no read shows it for an hour. If it ended as a missing one, the fill that comes
+        later would be lost. The answers after them are good too, but have another client order id or none. They show nothing
+        about the order that was placed, so one that never arrived ends by the same reads.
+        """
+        other = await self.place(amount="0.1")
+        named, never_arrived = [], []
+        for order_id in (None, "", 7, UNKNOWN, " MADE-UP-1", self.dialect.app_key, other.exchange_order_id):
+            self.stand_in.change_next_answer(PLACE, order_id=order_id)
+            named.append(await self.place(amount="0.1"))
+        with patch.object(
+                WebullDialect, "_order_row", staticmethod(lambda order: {"client_order_id": order.client_order_id})):
+            named.append(await self.place(amount="0.1"))
+        for answer in (
+            {}, [], {"client_order_id": None}, {"client_order_id": "another"}, {"order_id": other.exchange_order_id},
+            {"client_order_id": "another", "order_id": "MADE-UP-2"},
+        ):
+            with patch.object(self.dialect, "_place", lambda *_: (200, answer)):  # nothing is carried out
+                never_arrived.append(await self.place(amount="0.1"))
+        sent_at, named_ids = self.clock, [order.client_order_id for order in named]
+        self.assertEqual({other.client_order_id, *named_ids}, self.connector._shown_orders)
+        for order_id in named_ids:
+            self.stand_in.hide_order(order_id)
+
+        await self.passes_at(sent_at, 10, 300, 450, 599.5)
+        self.assertEqual(
+            [0] * len(named) + [2] * len(never_arrived),
+            [self.misses_of(order.client_order_id) for order in (*named, *never_arrived)])
+        for order in never_arrived:
+            self.assert_unknown(order, is_on_exchange=False)
+        await self.passes_at(sent_at, 600)
+        for order in never_arrived:
+            await self.assert_failed_as_missing(order)
+        await self.passes_at(sent_at, *range(750, 3601, 150))
+        for order in named:
+            self.assert_unknown(order)
+            self.stand_in.fill(order.client_order_id, "0.04", "100", fee="0.1")
+            self.stand_in.hide_order(order.client_order_id, seconds=0)
+        self.assertTrue(await self.read())
+        for order in named:
+            order_id = order.client_order_id
+            self.assertEqual(
+                (OrderState.PARTIALLY_FILLED, self.stand_in.orders[order_id].exchange_order_id, [CREATED, FILL]),
+                (order.current_state, order.exchange_order_id, self.names_of(order_id)))
+            self.assertEqual([(Decimal("0.04"), Decimal(100))], self.fills_of(order))
         self.assert_known(other)
 
     async def test_a_good_status_without_any_order_starts_the_count_over_and_shows_nothing(self):

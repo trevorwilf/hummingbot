@@ -85,7 +85,6 @@ class CryptoComExchange(PolledExchangeBase):
         # shared base an order is shown by any report: see its _shown_orders.
         self._sent_symbols: Dict[str, str] = {}
         self._looked_up_orders: Set[str] = set()
-        self._cancels_under_way: Counter = Counter()  # by client order id: how many of them right now, see _was_shown
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     @property
@@ -604,25 +603,6 @@ class CryptoComExchange(PolledExchangeBase):
         if fill is not None and order.order_type is OrderType.LIMIT_MAKER:
             fill = fill._replace(is_taker=False)
         return fill
-
-    async def _ask_to_cancel(self, order: InFlightOrder) -> bool:
-        """Every cancel comes through here. The same order can have more than one under way, so they are counted."""
-        order_id = order.client_order_id
-        self._cancels_under_way[order_id] += 1
-        try:
-            return await super()._ask_to_cancel(order)
-        finally:
-            self._cancels_under_way -= Counter([order_id])  # this also takes out what has come down to zero
-
-    def _was_shown(self, order: InFlightOrder) -> bool:
-        """
-        Also True as long as a cancel of the order is under way. The shared base asks this before it counts an answer of not
-        found, and once more before it ends the order by the rule for missing orders. The answer to the cancel can still show
-        the order, see _send_cancel, and after such an end that would be too late.
-
-        What was counted before stays. If the cancel does not show the order, the next status pass goes on from there.
-        """
-        return order.client_order_id in self._cancels_under_way or super()._was_shown(order)
 
     async def _send_cancel(self, order: InFlightOrder) -> bool:
         """

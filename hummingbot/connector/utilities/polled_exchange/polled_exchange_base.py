@@ -536,6 +536,7 @@ class PolledExchangeBase(ExchangePyBase):
         self._misses: Dict[str, List[float]] = {}
         # And whether a question about one order has given a report about it, usable or not. Never saved, see _was_shown.
         self._shown_orders: Set[str] = set()
+        self._cancels_under_way: Counter = Counter()  # by client order id: how many of them right now, see _was_shown
         # Whether a direct question has given a report about its order that could be used, since the start.
         self._has_found_an_order = False
         self._accepted_cancellations: Set[str] = set()  # also until the order ends, see accepted_cancellations
@@ -658,6 +659,8 @@ class PolledExchangeBase(ExchangePyBase):
         Asks the exchange once to cancel this order. True if it has accepted that, False if its answer says that there is
         nothing to cancel: the order has ended, or the exchange does not have it. Both are only a reason to ask for the order
         at once. Everything else raises. Then nobody knows what has become of the cancel, and the next pass asks.
+
+        If the answer shows that the exchange has the order, the class hands it to _note_shown in here, before it raises.
 
         An order whose exchange order id is not known comes here only if CAN_CANCEL_BY_CLIENT_ORDER_ID is True.
         """
@@ -1172,12 +1175,14 @@ class PolledExchangeBase(ExchangePyBase):
         order can have ended, so it is asked for at once. False if nothing was sent, or if nobody knows what has become of
         the cancel.
 
-        No error gets out. Nothing in here ends the order or changes anything about it.
+        No error gets out. Nothing in here ends the order or changes anything about it. Every cancel comes through here. The
+        same order can have more than one under way, so they are counted, see _was_shown.
         """
         order_id = order.client_order_id
         if order.exchange_order_id in _NO_EXCHANGE_ORDER_ID and not self.CAN_CANCEL_BY_CLIENT_ORDER_ID:
             self.logger().info(f"No cancel is sent for order {order_id}, because its exchange order id is not known yet.")
             return False
+        self._cancels_under_way[order_id] += 1
         try:
             is_accepted = await self._answer_within(CONSTANTS.CANCEL_REQUEST_TIMEOUT, self._send_cancel(order))
         except Exception as error:
@@ -1185,6 +1190,8 @@ class PolledExchangeBase(ExchangePyBase):
                 f"Nobody can say whether the cancel of order {order_id} has worked ({_safe_text(error)}). The order stays as "
                 f"it is until a status pass shows its end.")
             return False
+        finally:
+            self._cancels_under_way -= Counter([order_id])  # this also takes out what has come down to zero
         if is_accepted and order_id in self._order_tracker.active_orders:  # it can have ended meanwhile
             self._accepted_cancellations.add(order_id)
         return True
@@ -1876,13 +1883,18 @@ class PolledExchangeBase(ExchangePyBase):
         the answer to the question about one order, usable or not, see _note_shown. The last one is not saved: what was
         neither booked nor entered before a restart does not count after it. The row of a list alone is no sign, neither of
         the list of the changed orders nor of that of all open ones.
+
+        Also True as long as a cancel of the order is under way: its answer can still show the order, see _send_cancel, and
+        after an end by the rule for missing orders that would be too late. This is asked before an answer of not found
+        counts, and once more right before such an end. What was counted before stays. If the cancel does not show the order,
+        the next status pass goes on from there.
         """
         order_id = order.client_order_id
         kept = self._booked_reports.get(order_id, _BookedReport())
         return (order.exchange_order_id not in _NO_EXCHANGE_ORDER_ID
                 or order.executed_amount_base > 0 or len(order.order_fills) > 0
                 or any((kept.base, kept.quote, *kept.fees.values()))
-                or order_id in self._shown_orders)
+                or order_id in self._shown_orders or order_id in self._cancels_under_way)
 
     def _count_miss(self, order: InFlightOrder, asked_at: float):
         """

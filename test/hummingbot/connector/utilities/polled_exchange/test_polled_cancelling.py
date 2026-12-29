@@ -39,6 +39,8 @@ class CancellingTestCase(ReadingTestCase):
     async def asyncTearDown(self):
         self.process_not_found.assert_not_awaited()
         self.assertEqual({}, self.connector._order_tracker.lost_orders)
+        # However a cancel ends, it is over then. An order with one under way never ends by the rule for missing orders.
+        self.assertEqual({}, dict(self.connector._cancels_under_way))
         await super().asyncTearDown()
 
     async def cancel(self, order):

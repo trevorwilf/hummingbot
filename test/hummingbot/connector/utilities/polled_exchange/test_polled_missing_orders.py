@@ -6,6 +6,7 @@ import time
 from dataclasses import replace
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import (
+    HeldCancels,
     PlainExchangeThatCannotSayNotFound,
     ReadingTestCase,
     trade_id_of,
@@ -21,7 +22,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import 
 from hummingbot.core.data_type.in_flight_order import OrderState
 
 UNKNOWN = CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID
-ORDER_PATH, PLACE_PATH = PlainDialect.ORDER_PATH, PlainDialect.PLACE_PATH
+ORDER_PATH, PLACE_PATH, CANCEL_PATH = PlainDialect.ORDER_PATH, PlainDialect.PLACE_PATH, PlainDialect.CANCEL_PATH
 
 
 class MissingOrdersTestCase(ReadingTestCase):
@@ -635,6 +636,132 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
                 self.assertTrue(await self.read())
                 fills = [] if filled is None else [trade_id_of(order_id, Decimal(filled))]
                 self.assertEqual((state, fills), (order.current_state, list(order.order_fills)))
+
+
+class TestACancelThatIsUnderWay(HeldCancels, MissingOrdersTestCase):
+    """
+    Its answer can still show the order. So until it is over no answer of not found counts for this order, and the order does
+    not end by the ones that have counted before.
+    """
+
+    def cancels_under_way(self):
+        return dict(self.connector._cancels_under_way)
+
+    async def place_hidden_with_a_fill(self):
+        order = await self.place_hidden()
+        self.stand_in.fill(order.client_order_id, "0.05", "100", fee="0.01")
+        return order
+
+    async def assert_goes_on_to_its_real_end(self, order):
+        """The answer to a cancel has shown it. If it had ended as a missing order, its fill would be lost."""
+        order_id = order.client_order_id
+        self.assertEqual(({}, {}), (self.cancels_under_way(), self.connector._misses))
+        await self.assert_never_ends(order)
+        self.stand_in.hide_order(order_id, seconds=0)
+        self.assertTrue(await self.read())
+        self.assertEqual(
+            (OrderState.CANCELED, [trade_id_of(order_id, Decimal("0.05"))]), (order.current_state, list(order.order_fills)))
+
+    async def test_the_third_answer_does_not_count_while_a_cancel_waits(self):
+        await self.place_others()
+        order = await self.place_hidden_with_a_fill()
+        await self.passes_at(order, 300, 450)
+        answers = self.hold_back_the_answers_to_cancels()
+        cancelling = await self.begin_to_cancel(order)
+        await self.passes_at(order, 600, 750)
+        self.assertEqual((False, 2), (cancelling.done(), len(self.connector._misses[order.client_order_id])))
+        answers[0].set()
+        self.assertIsNone(await cancelling)
+        await self.assert_goes_on_to_its_real_end(order)
+
+    async def test_nor_does_the_order_end_by_a_third_answer_that_came_before_the_cancel_began(self):
+        """The answer has counted, and the pass still asks for another order when the cancel begins."""
+        await self.place_others()
+        order = await self.place_hidden_with_a_fill()
+        order_id, last = order.client_order_id, await self.place(amount="0.1")
+        await self.passes_at(order, 300, 450)
+        answers, cancels = self.hold_back_the_answers_to_cancels(), []
+
+        def begin_to_cancel():
+            self.assertEqual(3, len(self.connector._misses[order_id]))
+            cancels.append(asyncio.ensure_future(self.connector._execute_cancel(self.PAIR, order_id)))
+
+        self.clock = self.sent_at + 600
+        with self.before_asking_for(last, begin_to_cancel):
+            self.assertTrue(await self.read())
+        self.assert_open(order)
+        await self.until(lambda: self.stand_in.orders[order_id].state == PlainDialect.CANCELED)
+        answers[0].set()
+        self.assertIsNone(await cancels[0])
+        await self.assert_goes_on_to_its_real_end(order)
+
+    async def test_the_end_of_one_cancel_is_not_the_end_of_another_one_for_the_same_order(self):
+        """The first one has worked, but its answer comes late. The second one is over before that, and shows nothing."""
+        await self.place_others()
+        answers = self.hold_back_the_answers_to_cancels()
+        for name, set_up in (
+                ("nothing is left to cancel", lambda: None),
+                ("an error", lambda: self.stand_in.refuse_next(CANCEL_PATH, 500, "INTERNAL"))):
+            with self.subTest(name):
+                order = await self.place_hidden_with_a_fill()
+                order_id = order.client_order_id
+                await self.passes_at(order, 300, 450)
+                first = await self.begin_to_cancel(order)
+                set_up()
+                second = await self.begin_to_cancel(order)
+                self.assertEqual({order_id: 2}, self.cancels_under_way())
+                self.clock = self.sent_at + 600
+                answers[-1].set()
+                self.assertIsNone(await second)
+                self.assertEqual({order_id: 1}, self.cancels_under_way())
+                await self.passes_at(order, 610)
+                self.assertEqual((False, 2), (first.done(), len(self.connector._misses[order_id])))
+                answers[-2].set()
+                self.assertIsNone(await first)
+                await self.assert_goes_on_to_its_real_end(order)
+
+    async def test_a_cancel_that_fails_or_does_not_show_the_order_only_puts_off_its_end(self):
+        """What had counted stays, and the next answer counts again. Otherwise an order that never arrived could stay for ever."""
+        await self.place_others()
+        answers, refuse = self.hold_back_the_answers_to_cancels(), self.stand_in.refuse_next
+        for name, set_up in (
+                ("nothing to cancel", lambda: None),
+                ("an error", lambda: refuse(CANCEL_PATH, 500, "INTERNAL")),
+                ("no answer", lambda: self.stand_in.drop_next_request(CANCEL_PATH, is_closed=True)),
+                ("a good status, but no answer to a cancel", lambda: refuse(CANCEL_PATH, 200, "OK"))):
+            with self.subTest(name):
+                order = await self.place_without_arriving()
+                await self.passes_at(order, 300, 450)
+                set_up()
+                cancelling = await self.begin_to_cancel(order)
+                await self.passes_at(order, 600)
+                self.assertEqual(2, len(self.connector._misses[order.client_order_id]))
+                answers[-1].set()
+                self.assertIsNone(await cancelling)
+                self.assertEqual({}, self.cancels_under_way())
+                self.assert_open(order)
+                await self.assert_ends_at(order, 610)
+
+    async def test_a_cancel_that_is_given_up_is_over_too(self):
+        """After its time limit, or because its own task is cancelled. Otherwise the order could never end any more."""
+        await self.place_others()
+        for time_limit in (0.5, 15.0):
+            with self.subTest(time_limit=time_limit):
+                order = await self.place_without_arriving()
+                await self.passes_at(order, 300, 450)
+                self.stand_in.drop_next_request(CANCEL_PATH)
+                with patch.object(CONSTANTS, "CANCEL_REQUEST_TIMEOUT", time_limit):
+                    cancelling = await self.begin_to_cancel(order)
+                    if time_limit < 1:
+                        self.assertIsNone(await cancelling)
+                    else:
+                        self.assertEqual({order.client_order_id: 1}, self.cancels_under_way())
+                        cancelling.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await cancelling
+                self.assertEqual({}, self.cancels_under_way())
+                self.assert_open(order)
+                await self.assert_ends_at(order, 600)
 
 
 class TestWhatIsNoMiss(MissingOrdersTestCase):

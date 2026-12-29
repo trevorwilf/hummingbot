@@ -10,6 +10,7 @@ import math
 import time
 from decimal import Decimal
 from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComDialect, CryptoComOrdersTestCase
+from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import HeldCancels
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List
 from unittest.mock import patch
@@ -235,35 +236,13 @@ class TestWhatIsNoMiss(MissingOrdersTestCase):
                     await self.connector._request_order_snapshot(order)
 
 
-class TestACancelThatIsUnderWay(MissingOrdersTestCase):
+class TestACancelThatIsUnderWay(HeldCancels, MissingOrdersTestCase):
     """
     Its answer can still show the order. So until it is over no answer of not found counts for this order, and the order does not
     end by the ones that have counted before.
     """
 
-    def hold_back_the_answers_to_cancels(self) -> List[asyncio.Event]:
-        """The exchange gets each cancel at once. Its answer, whatever it is, arrives when the event with its number is set."""
-        api_request, events = self.connector._api_request, []
-
-        async def api_request_and_wait(path_url: str, **kwargs):
-            if path_url != CONSTANTS.CANCEL_ORDER_METHOD:
-                return await api_request(path_url, **kwargs)
-            may_arrive = asyncio.Event()
-            events.append(may_arrive)
-            try:
-                return await api_request(path_url, **kwargs)
-            finally:
-                await may_arrive.wait()
-
-        self.patch(self.connector, "_api_request", api_request_and_wait)
-        return events
-
-    async def begin_to_cancel(self, order: InFlightOrder) -> asyncio.Future:
-        """The exchange has the request when this returns."""
-        before = len(self.stand_in.requests_for(CANCEL_PATH))
-        cancelling = asyncio.ensure_future(self.cancel(order))
-        await self.until(lambda: len(self.stand_in.requests_for(CANCEL_PATH)) > before)
-        return cancelling
+    CANCEL_PATH = CryptoComDialect.CANCEL_PATH
 
     async def place_hidden_with_a_fill(self) -> InFlightOrder:
         order = await self.place_hidden()

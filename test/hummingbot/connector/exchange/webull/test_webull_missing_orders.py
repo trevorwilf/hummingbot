@@ -3,7 +3,8 @@ separate: no list decides whether an order is missing. It talks to the stand-in 
 
 import asyncio
 import time
-from test.hummingbot.connector.exchange.webull.test_webull_orders import FAILURE, PLACE
+from decimal import Decimal
+from test.hummingbot.connector.exchange.webull.test_webull_orders import CANCELLED, CREATED, FAILURE, FILL, PLACE
 from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import ORDER
 from test.hummingbot.connector.exchange.webull.test_webull_unknown_outcome import (
     UNKNOWN,
@@ -11,6 +12,7 @@ from test.hummingbot.connector.exchange.webull.test_webull_unknown_outcome impor
     UnknownOutcomeTestCase,
 )
 from test.hummingbot.connector.exchange.webull.webull_dialect import WebullDialect
+from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import HeldCancels
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import StandInOrder
 from typing import Any, Callable, Dict, List, Optional
 from unittest.mock import patch
@@ -25,16 +27,6 @@ LISTS = OPEN_ORDERS, WebullDialect.PAST_ORDERS_PATH
 
 class TestTheEndOfAMissingOrder(MissingOrderTestCase):
     """See MissingOrderTestCase for the clock. The first miss counts 300 seconds after the sending, each next one 150 later."""
-
-    def misses_of(self, order_id: str) -> int:
-        return len(self.connector._misses.get(order_id, []))
-
-    async def find_an_order(self):
-        """The question has found one from then on. It has ended, so the next question is about another order."""
-        found = await self.place(amount="0.1")
-        self.stand_in.end_order(found.client_order_id, self.dialect.CANCELED)
-        self.assertTrue(await self.read())
-        self.assertEqual((OrderState.CANCELED, True), (found.current_state, self.connector._has_found_an_order))
 
     async def test_an_order_whose_request_was_dropped_fails_only_after_three_answers_over_both_waits(self):
         """Nothing sends it again, before its end or after it. No list is read for it."""
@@ -246,6 +238,129 @@ class TestTheEndOfAMissingOrder(MissingOrderTestCase):
         self.stand_in.hide_order(order_id)
         await self.passes_at(sent_at, *seconds)
         self.stand_in.hide_order(order_id, seconds=0)
+
+
+class TestACancelThatIsUnderWay(HeldCancels, MissingOrderTestCase):
+    """
+    Its answer can still show the order. So until it is over no answer of not found counts for this order, and the order does
+    not end by the ones that have counted before.
+    """
+
+    CANCEL_PATH = CANCEL
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        await self.find_an_order()
+
+    async def place_hidden_with_a_fill(self) -> InFlightOrder:
+        """Webull has it, but the connector does not know that, and no read shows it."""
+        order = await self.place_with_unknown_outcome()
+        self.stand_in.hide_order(order.client_order_id)
+        self.stand_in.fill(order.client_order_id, "0.04", "100", fee="0.1")
+        return order
+
+    async def assert_goes_on_to_its_real_end(self, order: InFlightOrder, sent_at: float):
+        """Whatever the reads say for an hour. If it had ended as a missing order, its fill would be lost."""
+        order_id = order.client_order_id
+        self.assertEqual(({}, 0), (dict(self.connector._cancels_under_way), self.misses_of(order_id)))
+        await self.passes_at(sent_at, *range(750, 3601, 150))
+        self.assert_unknown(order)
+        self.stand_in.hide_order(order_id, seconds=0)
+        self.assertTrue(await self.read())
+        self.assertEqual(
+            (OrderState.CANCELED, [CREATED, FILL, CANCELLED]), (order.current_state, self.names_of(order_id)))
+        self.assertEqual([(Decimal("0.04"), Decimal(100))], self.fills_of(order))
+
+    async def test_the_cancel_of_one_order_does_not_put_off_the_end_of_another_one(self):
+        order, never_arrived = await self.place_hidden_with_a_fill(), await self.place_without_arriving()
+        order_id, sent_at = order.client_order_id, self.clock
+        await self.passes_at(sent_at, 300)
+        answers = self.hold_back_the_answers_to_cancels()
+        cancelling = await self.begin_to_cancel(order)
+        await self.passes_at(sent_at, 450)
+        self.assertEqual([1, 2], [self.misses_of(each.client_order_id) for each in (order, never_arrived)])
+        await self.passes_at(sent_at, 600)
+        await self.assert_failed_as_missing(never_arrived)
+        self.assertEqual((False, 1), (cancelling.done(), self.misses_of(order_id)))
+        self.assert_unknown(order)
+        answers[0].set()
+        self.assertIsNone(await cancelling)
+        await self.assert_goes_on_to_its_real_end(order, sent_at)
+
+    async def test_the_third_answer_does_not_count_while_a_cancel_is_under_way(self):
+        order, sent_at = await self.place_hidden_with_a_fill(), self.clock
+        order_id = order.client_order_id
+        await self.passes_at(sent_at, 300, 450)
+        answers = self.hold_back_the_answers_to_cancels()
+        cancelling = await self.begin_to_cancel(order)
+        await self.passes_at(sent_at, 600, 740)
+        self.assertEqual((False, 2), (cancelling.done(), self.misses_of(order_id)))
+        self.assert_unknown(order)
+        answers[0].set()
+        self.assertIsNone(await cancelling)
+        self.assertEqual(self.dialect.CANCELED, self.stand_in.orders[order_id].state)
+        await self.assert_goes_on_to_its_real_end(order, sent_at)
+
+    async def test_an_order_does_not_end_by_a_third_answer_that_came_before_its_cancel_began(self):
+        """The answer has counted, and the pass still asks for another order when the cancel begins."""
+        order, other, sent_at = await self.place_hidden_with_a_fill(), await self.place(amount="0.1"), self.clock
+        await self.passes_at(sent_at, 300, 450)
+        answers, cancels = self.hold_back_the_answers_to_cancels(), []
+        request = self.connector._request_order_snapshot
+
+        async def ask(asked_for: InFlightOrder):
+            if asked_for is other:
+                self.assertEqual(3, self.misses_of(order.client_order_id))
+                cancels.append(await self.begin_to_cancel(order))
+            return await request(asked_for)
+
+        self.clock = sent_at + 600
+        with patch.object(self.connector, "_request_order_snapshot", ask):
+            self.assertTrue(await self.read())
+        self.assertEqual(set(), self.connector._refused_orders)  # the tracker would report an end a moment later
+        self.assert_unknown(order)
+        answers[0].set()
+        self.assertIsNone(await cancels[0])
+        await self.assert_goes_on_to_its_real_end(order, sent_at)
+
+    async def test_the_end_of_one_cancel_is_not_the_end_of_another_one_for_the_same_order(self):
+        """The first one gets the exchange order id, but late. The second one hears before that that the order has ended."""
+        order, sent_at = await self.place_hidden_with_a_fill(), self.clock
+        await self.passes_at(sent_at, 300, 450)
+        answers = self.hold_back_the_answers_to_cancels()
+        first, second = [await self.begin_to_cancel(order) for _ in range(2)]
+        answers[1].set()
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            self.assertIsNone(await second)
+        self.assertIn("HTTP 417, code MADE_UP_ORDER_HAS_ENDED", "\n".join(logs.output))
+        await self.passes_at(sent_at, 600, 610)
+        self.assertEqual((False, 2), (first.done(), self.misses_of(order.client_order_id)))
+        self.assert_unknown(order)
+        answers[0].set()
+        self.assertIsNone(await first)
+        await self.assert_goes_on_to_its_real_end(order, sent_at)
+
+    async def test_a_cancel_that_does_not_show_the_order_only_puts_off_its_end(self):
+        """
+        Webull says that there is no such order, or gives an error. What had counted stays, and the next answer counts again.
+        Otherwise an order that never arrived could stay for ever.
+        """
+        answers = self.hold_back_the_answers_to_cancels()
+        for name, set_up in (
+            ("no such order", lambda: None), ("an error", lambda: self.stand_in.refuse_next(CANCEL, 503, "BUSY")),
+        ):
+            with self.subTest(name):
+                order, sent_at = await self.place_without_arriving(), self.clock
+                await self.passes_at(sent_at, 300, 450)
+                set_up()
+                cancelling = await self.begin_to_cancel(order)
+                await self.passes_at(sent_at, 600)
+                self.assertEqual(2, self.misses_of(order.client_order_id))
+                answers[-1].set()
+                self.assertIsNone(await cancelling)
+                self.assert_unknown(order, is_on_exchange=False)
+                await self.passes_at(sent_at, 610)
+                await self.assert_failed_as_missing(order)
 
 
 class OpenOrdersTestCase(UnknownOutcomeTestCase):
@@ -478,5 +593,7 @@ class TestTheOpenOrders(OpenOrdersTestCase):
         before = [self.what_is_known(order) for order in (known, unknown)]
         self.assertEqual([known.client_order_id, unknown.client_order_id], await self.ask())
         self.assertEqual(before, [self.what_is_known(order) for order in (known, unknown)])
-        self.assertEqual((set(), False), (self.connector._shown_orders, self.connector._has_found_an_order))
+        # The answer to its placing has shown the first one, and nothing has shown the other one.
+        self.assertEqual(
+            ({known.client_order_id}, False), (self.connector._shown_orders, self.connector._has_found_an_order))
         self.assertEqual(0, self.number_of_requests(ORDER))
