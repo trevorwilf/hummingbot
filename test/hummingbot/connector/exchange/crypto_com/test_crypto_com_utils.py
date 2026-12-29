@@ -14,7 +14,7 @@ from pydantic import SecretStr, ValidationError
 from hummingbot.client.config.config_helpers import ClientConfigAdapter, api_keys_from_connector_config_map
 from hummingbot.client.config.fee_overrides_config_map import fee_overrides_dict
 from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
-from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
+from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS, crypto_com_utils as utils
 from hummingbot.connector.exchange.crypto_com.crypto_com_exchange import CryptoComExchange
 from hummingbot.connector.exchange.paper_trade import create_paper_trade_market
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAuthError
@@ -51,6 +51,12 @@ class TestSettings(unittest.TestCase):
              setting.is_sub_domain))
         self.assertIn("crypto_com", AllConnectorSettings.get_exchange_names())
         self.assertEqual({"crypto_com": "BTC-USD"}, AllConnectorSettings.get_example_pairs())
+
+    def test_the_file_has_the_names_that_the_settings_would_do_without(self):
+        """Without CENTRALIZED the settings take True, and they take KEYS of any class. So neither would show in the entry."""
+        self.assertIs(True, utils.CENTRALIZED)
+        self.assertIs(utils.CryptoComConfigMap, type(utils.KEYS))
+        self.assertIs(utils.KEYS, new_setting(self).config_keys)
 
     def test_it_exists_only_where_it_is_named(self):
         self.assertEqual({"kraken", "crypto_com"}, names_with(self, only="kraken crypto_com"))
