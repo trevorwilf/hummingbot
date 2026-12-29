@@ -607,7 +607,7 @@ class TestTheOutcome(PlacingTestCase):
         self.stand_in.cut_next_answer(PLACE_PATH)
         self.assert_unknown(await self.place())
         for changes in ({"order_id": None}, {"order_id": ""}, {"order_id": " "}, {"order_id": UNKNOWN}, {"order_id": 7},
-                        {"client_order_id": "another"}):
+                        {"order_id": " E-1"}, {"order_id": "E-1 "}, {"client_order_id": "another"}):
             with self.subTest(**changes):
                 self.stand_in.change_next_answer(PLACE_PATH, **changes)
                 self.assert_unknown(await self.place(amount="0.1"))

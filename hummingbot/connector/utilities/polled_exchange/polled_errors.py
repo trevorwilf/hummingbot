@@ -1,5 +1,6 @@
 """The errors of the exchanges that are only asked. Their texts go into logs and events, so whoever raises one of them never
 puts a URL query, a header or the body of an answer into it."""
+from typing import Any
 
 
 class OrderNotSentError(Exception):
@@ -35,3 +36,15 @@ class PolledRefusalError(Exception):
 
 class PolledOrderMissingError(Exception):
     """The exchange does not have the order, by the written rule for missing orders."""
+
+
+def raise_if_best_prices_only(connector: Any):
+    """
+    For each question about the depth of an order book, before anybody reads the book. In a book that has the best prices only
+    the amounts are placeholders, and an answer that is worked out from them would look like a real one.
+
+    Every connector can be asked. One that says nothing about its order books has their depth.
+    """
+    if getattr(connector, "ORDER_BOOK_IS_BEST_PRICES_ONLY", False) is True:
+        raise PolledDepthNotAvailableError(
+            f"The order books of {connector.name} have the best bid and the best ask only, so they say nothing about volumes.")
