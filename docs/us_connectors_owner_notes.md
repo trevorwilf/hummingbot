@@ -1,0 +1,235 @@
+# Robinhood, Webull and Crypto.com: notes for the owner
+
+Nobody has used these three with a real account yet. These notes say what the bot does by its program, and what the exchanges
+say in their documentation.
+
+For each situation there are three things: how it shows, what it means, and what to do. A `…` in a line of the log stands for
+an order id or for another text that is different each time. The pairs and numbers in these lines are examples. Crypto.com always
+means the Exchange of Crypto.com here, and "the app" is the place where you see your orders on that exchange.
+
+| Situation | Section |
+|---|---|
+| The exchange does not show an order | 1 |
+| The bot says that a saved order is damaged | 2 |
+| A fill comes after the end of an order | 3 |
+| Switching an exchange on or off | 4 |
+| Keys, and a key that is refused | 5 |
+| More than one bot | 6 |
+| No price, and questions about depth | 7 |
+| Paper trading | 8 |
+| Fees, and what to set in the ladder | 9 |
+| The rate source in `conf_client.yml` | 10 |
+
+## 1. The exchange does not show an order
+
+**How it shows.** The log has this line, and again every five minutes:
+
+`The exchange does not show order … (UNKNOWN) of BTC-USD. That does not prove that it has ended. So it stays OPEN, and what it holds stays held.`
+
+Mostly there is this line before it: `Nobody can say whether the exchange has order … (…). It is kept, and not sent again.`
+
+**What it means.** The bot has sent an order and got no clear answer. The order can be on the exchange, or it never arrived.
+The bot does not send it a second time. The order stays open in the bot, and its money stays reserved. The bot asks for it again
+and again, until the exchange says what became of it. A ladder leaves the place of this order empty until then.
+
+**What to do on Robinhood.** Robinhood has no answer that says "there is no such order". So the bot never ends such an order by
+itself. If the line keeps coming, do this:
+
+1. Stop the bot.
+2. Read what the stop says. It names each order that is left, with the exchange and the order id:
+   `Order … on robinhood may still be open.` The stop record has the same two things.
+3. Look for this order id in the log. The line from its placing has the rest:
+   `Created LIMIT BUY order … for 0.001 BTC-USD at 60000.` That is the side, the amount, the pair and the price. The time is at
+   the beginning of the line.
+4. Look in the Robinhood app for an order with this pair, side, price, amount and time.
+5. If it is open there, cancel it there. If it has filled, the app is right: the list of trades of the bot does not have it.
+6. Start the bot with a new configuration. Do not use a resume, and do not start the old configuration again. Both bring the
+   saved order back.
+
+If the bot went on from an earlier one, the line from step 3 can be in the log of the earlier bot. If there is no such line at
+all, the bot ended before it had an answer. Then go by the pair and the time.
+
+Give the ladder in the new configuration a new id too. It then starts new books. With the old id it would go on with the profit
+and loss of the old one.
+
+**What to do on Webull and Crypto.com.** These two can answer "there is no such order". First wait a quarter of an hour.
+
+An order that the exchange has never shown then ends by itself as failed, about ten minutes after it was sent, once the exchange has said clearly three times that it does not have it and the bot has seen at least one other order there since its start, and the log says `Order … of BTC-USD has failed. The exchange does not know the order. It has said so 3 times in a row, over 310 seconds, and has never shown the order.`
+
+If the order is still open after that quarter of an hour, do the six steps from above in the app of that exchange.
+
+**On all three:** an order that the exchange has shown once never ends only because it is not shown any more. If that line
+keeps coming for such an order, do the six steps too.
+
+## 2. The bot says that a saved order is damaged
+
+**How it shows.** At the start, and again with every order that is refused, the log has an error with this text:
+
+`No new order is sent, for any pair, because of what is damaged in the saved state: order … of BTC-USD. It is kept as it was saved, is not looked after, and can be on the exchange. This ends only with a start under a configuration that does not bring it along.`
+
+The status display of a running strategy does not show it. Only the log does.
+
+**What it means.** The database of the bot is damaged at this order. The bot changes nothing about the order and does not ask
+the exchange for it. It sends no new order on this exchange. It still looks after the other orders that it had.
+
+**What to do.** The six steps from section 1. The order id and the pair are in the error line.
+
+## 3. A fill comes after the end of an order
+
+**How it shows.** One error line in the log:
+
+`Order … has ended with a filled amount of 0.5, but now the exchange says 0.7. The difference is in no trade and is not booked any more.`
+
+**What it means.** The exchange first called the order ended, and named more filled amount later. The list of trades lacks the
+difference. The balance is right, because it comes from the exchange.
+
+**What to do.** Compare the order with the app of the exchange. The app is right. The line comes once for each order.
+
+## 4. Switching an exchange on or off
+
+All three are switched off until you allow them at the gate of the stack without a VPN. NonKYC and MEXC can never be allowed
+there. The stack with the VPN never uses these three.
+
+**How it shows.** This command on the NAS says for each exchange `ALLOWED since …` or `not allowed`:
+
+`sudo python3 -I -B /mnt/sharedrive/.hummingbot-us/us_gate.py list`
+
+**What it means.** The gate is the only way out of that stack. A bot cannot reach an exchange that is not allowed. It cannot
+place, cancel or look up anything there.
+
+**What to do to switch one on.** The same command with `allow robinhood`, `allow webull` or `allow crypto_com` in place of
+`list`.
+
+**What to do to switch one off.** The open orders have to go first. The gate ends the connections at once, and after that the bot
+can cancel nothing any more. Orders that are still open then stay on the exchange and can fill.
+
+1. Stop every bot that uses this exchange. A stop cancels its open orders.
+2. Read what the stop says. No order may be left.
+3. Look in the app whether an order is still open. If so, cancel it there.
+4. Only then use the same command with `remove` and the name.
+
+If you have switched it off too early, cancel the open orders in the app.
+
+## 5. Keys, and a key that is refused
+
+You enter the keys yourself, in the dashboard of the stack without a VPN. Never write them anywhere else: not into a chat, a
+file, a configuration or a document. Nobody and no program needs them from you in another way.
+
+**How it shows that a key is refused.** The log says `Failed to update balances.` and, for each order that a strategy wants to
+place, `The exchange refuses the key or the signature, so no new order is accepted.`
+
+**What it means.** The exchange does not take the key, or not any more. The bot places nothing new until it can read the balances
+again. This says nothing about your open orders. They stay as they are.
+
+**What to do.** Look on the page of the exchange whether the key is still valid and may trade. If it is and the balances can be
+read again, the bot goes on by itself. If you need a new key, enter it in the dashboard. A bot that is running keeps the old one,
+so it has to be started anew. While the key is refused the bot cannot cancel either. Use the app if an order has to go.
+
+## 6. One bot for each account or key
+
+Use one bot for each account at Robinhood and Crypto.com, and one for each app key at Webull. That bot can trade several pairs.
+
+**How it shows if there are two.** The log speaks of too many requests, and orders and balances are read late or not at all.
+
+**What it means.** Each exchange allows only so many requests in a minute. Each bot counts only its own. Two bots together go over
+the limit, and then a cancel can be refused too.
+
+**What to do.** Stop one of the two. The API may stay on: it only reads the balances every five minutes, and there is room for
+that.
+
+## 7. No price, and questions about depth
+
+**A price older than 15 seconds counts as no price.**
+
+- How it shows: `BTC-USD has no price: the exchange no longer lists a trading rule for it, or gave no good price in the last 15.0 seconds.`
+- What it means: the bot places nothing new for this pair. Orders that are open stay on the exchange.
+- What to do: mostly nothing. `BTC-USD has a price again.` says that it is over. If it does not come, look whether the exchange
+  is allowed at the gate (section 4) and whether its app works.
+
+**Robinhood and Webull give the best prices only.**
+
+- How it shows: an order book has one buy price and one sell price, each with the amount 1. A strategy that asks for more gets the
+  answer `The order books of … have the best bid and the best ask only, so they say nothing about volumes.`
+- What it means: the 1 only fills the place. It is no size on offer. The two exchanges do not say how much is on offer, so every
+  question about depth is refused.
+- What to do: use no strategy there that needs depth. The range ladder needs none. It reads only the best buy price, the best
+  sell price and the middle of the two. Crypto.com has depth, as a picture that is taken every two seconds.
+
+## 8. Paper trading
+
+Paper trading works with Crypto.com only.
+
+**How it shows.** If you try it with one of the other two, the log says
+`The exchange robinhood gives prices only to a signed request, so paper trading on it is not possible.`
+
+**What it means.** Paper trading has no key, and Robinhood and Webull give no price without one.
+
+**What to do.** Use Crypto.com for paper trading. It has to be allowed at the gate for that too.
+
+In paper trading a program that keeps holding an order book can read a price older than 15 seconds for a moment. No real order is
+priced that way.
+
+## 9. Fees, and what to set in the ladder
+
+| Exchange | Fee for each side | `fee_rate` in the ladder | A buy and its sell must be further apart than |
+|---|---|---|---|
+| Robinhood | 0.95 % (standard) | 0.0095 | 1.918 % |
+| Robinhood | 0.50 % (reduced) | 0.0095, until your fills show the lower fee | 1.005 % |
+| Webull | 1 %, **an estimate** | 0.01, until your first real fill | 2.02 % |
+| Crypto.com | 0.25 % for an order that rested, 0.50 % for one that was filled at once | 0.005 | 0.501 % if both rested, 0.752 % to 0.754 % if one of them did, 1.005 % if none did |
+
+For Robinhood and Crypto.com these are the fees for less than 10,000 USD of trades in 30 days. At Robinhood the orders of a bot pay
+the standard fee until Robinhood has introduced the reduced one everywhere. The fees of Crypto.com are not confirmed for an account
+in the US.
+
+**What the distance means.** At this distance you earn nothing, and below it you lose. An example for Robinhood: if you buy at 100,
+the sell has to be above 101.92. Leave some room.
+
+**What `fee_rate` does, and what it does not do.** The ladder keeps this part of the money back for the fee of its buys. It also
+books with it if a fill comes without a fee. **It does not change your prices.** The ladder buys and sells at the prices that you
+write into `buy_prices` and `sell_prices`, also at a loss. It does not check the distance. You have to do that.
+
+**If `fee_rate` stays at its default of 0.002.** The ladder keeps back too little. Its last buys can then be refused with
+`The available balance of USD is lower than what the order can cost.`
+
+**The Webull fee is a guess.** Webull publishes no figure. After the first real fill look in the app what it has cost, and correct
+`fee_rate` and your distances.
+
+**When the exchange does not name the fee of a fill.**
+
+- How it shows: `The exchange does not say the fee of fill …. It is booked with an estimate.`
+- What it means: the trade has an estimated fee: 0.95 % at Robinhood, 1 % at Webull, and at Crypto.com 0.25 % for a resting order
+  and 0.50 % for one that is filled at once. If the bot cannot tell which of the two it was, it takes the higher one. The next
+  total that the exchange names for this order puts the sum right. One trade can then show a fee that is too low, or even below
+  zero. The sum counts.
+- What to do: nothing.
+
+**When the fee of the last fill comes too late.** This can happen at Webull.
+
+- How it shows: `Order … has ended as FILLED, and the exchange names 0.02 USD more of fee than was booked in that token with its fills. That amount is in no trade.`
+  If the exchange names the fee even later than that, there is no line at all.
+- What it means: this part of the fee is missing in the list of trades. The balance is right.
+- What to do: compare the fee of the order with the app. The app is right.
+
+## 10. The rate source in `conf_client.yml`
+
+The rate source tells the bot what a coin is worth in USD. A new installation of the stack without a VPN gets the source
+`us_local`. It asks nobody. The rates come from the order books of the bot itself.
+
+**An existing `conf_client.yml` keeps its old rate source.** The installation never writes over this file.
+
+**How it shows.** Values in USD can be missing, and the log of the gate can have lines with `REFUSED name …` for an exchange that
+you have never allowed.
+
+**What it means.** The old source asks one certain exchange. As long as that one is not allowed at the gate, it gets no answer.
+
+**What to do.** Changing it is a step of its own after the installation. It needs your yes, and nobody does it without that. The
+entry in the file is then:
+
+```yaml
+rate_oracle_source:
+  name: us_local
+```
+
+The file is `api/data/bots/credentials/master_account/conf_client.yml` in the folder of the stack. A new bot starts with what is
+in there. A bot that is running does not notice the change.

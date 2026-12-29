@@ -17,7 +17,16 @@ def get_order_book_tracker(connector_name: str, trading_pairs: List[str]) -> Ord
 
 
 def create_paper_trade_market(exchange_name: str, trading_pairs: List[str]):
+    """
+    Paper trading takes the prices of the exchange, but has no keys. So an exchange whose class says that its prices need
+    keys is refused, before anything is built. Most classes say nothing about that. They give their prices to everybody.
+    """
+    connector_class = get_connector_class(exchange_name)
+    if getattr(connector_class, "MARKET_DATA_NEEDS_KEYS", False) is True:
+        raise ValueError(
+            f"The exchange {exchange_name} gives prices only to a signed request, "
+            f"so paper trading on it is not possible.")
     tracker = get_order_book_tracker(connector_name=exchange_name, trading_pairs=trading_pairs)
     return PaperTradeExchange(tracker,
-                              get_connector_class(exchange_name),
+                              connector_class,
                               exchange_name=exchange_name)
