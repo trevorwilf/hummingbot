@@ -138,6 +138,12 @@ pacifica_perpetual_maker_percent_fee:
 pacifica_perpetual_percent_fee_token:
 pacifica_perpetual_taker_fixed_fees:
 pacifica_perpetual_taker_percent_fee:
+robinhood_buy_percent_fee_deducted_from_returns:
+robinhood_maker_fixed_fees:
+robinhood_maker_percent_fee:
+robinhood_percent_fee_token:
+robinhood_taker_fixed_fees:
+robinhood_taker_percent_fee:
 webull_buy_percent_fee_deducted_from_returns:
 webull_maker_fixed_fees:
 webull_maker_percent_fee:

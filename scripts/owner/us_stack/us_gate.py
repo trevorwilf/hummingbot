@@ -46,6 +46,7 @@ EXCHANGES = {
     "crypto_com": ("api.crypto.com",),
     "gemini": ("api.gemini.com", "ws.gemini.com"),
     "kraken": ("api.kraken.com", "ws.kraken.com", "ws-auth.kraken.com"),
+    "robinhood": ("trading.robinhood.com",),
     "webull": ("api.webull.com",),
 }
 # The owner: "never allowed to be used in this stack". This list wins over every other one.
