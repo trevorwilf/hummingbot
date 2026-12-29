@@ -14,6 +14,7 @@ from hummingbot.client.config.config_helpers import (
 from hummingbot.client.settings import AllConnectorSettings
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.gateway.common_types import Chain
+from hummingbot.connector.utilities.polled_exchange.polled_errors import raise_if_best_prices_only
 from hummingbot.core.data_type.common import GroupedSetDict, LazyDict, PriceType, TradeType
 from hummingbot.core.data_type.order_book_query_result import OrderBookQueryResult
 from hummingbot.core.gateway.gateway_http_client import GatewayHttpClient
@@ -717,6 +718,7 @@ class MarketDataProvider:
         :return: OrderBookQueryResult containing the result of the query.
         """
         connector = self.get_connector_with_fallback(connector_name)
+        raise_if_best_prices_only(connector)
         order_book = connector.get_order_book(trading_pair)
         return order_book.get_price_for_volume(is_buy, volume)
 
@@ -744,6 +746,7 @@ class MarketDataProvider:
         :return: OrderBookQueryResult containing the result of the query.
         """
         connector = self.get_connector_with_fallback(connector_name)
+        raise_if_best_prices_only(connector)
         order_book = connector.get_order_book(trading_pair)
         return order_book.get_price_for_quote_volume(is_buy, quote_volume)
 
@@ -759,6 +762,7 @@ class MarketDataProvider:
         :return: OrderBookQueryResult containing the result of the query.
         """
         connector = self.get_connector_with_fallback(connector_name)
+        raise_if_best_prices_only(connector)
         order_book = connector.get_order_book(trading_pair)
         return order_book.get_volume_for_price(is_buy, price)
 
@@ -774,6 +778,7 @@ class MarketDataProvider:
         :return: OrderBookQueryResult containing the result of the query.
         """
         connector = self.get_connector_with_fallback(connector_name)
+        raise_if_best_prices_only(connector)
         order_book = connector.get_order_book(trading_pair)
         return order_book.get_quote_volume_for_price(is_buy, price)
 
@@ -789,6 +794,7 @@ class MarketDataProvider:
         :return: OrderBookQueryResult containing the result of the query.
         """
         connector = self.get_connector_with_fallback(connector_name)
+        raise_if_best_prices_only(connector)
         order_book = connector.get_order_book(trading_pair)
         return order_book.get_vwap_for_volume(is_buy, volume)
 

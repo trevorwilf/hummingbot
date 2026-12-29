@@ -621,6 +621,26 @@ class TestFees(FillsTestCase):
                     with self.assertRaisesRegex(ValueError, refusal):
                         self.new_connector([self.PAIR])
 
+    async def test_without_default_fees_no_connector_is_made_that_trades(self):
+        """The settings take such a file for 0 percent, so nobody else would say it."""
+        for text in ("", "DEFAULT_FEES = None\n"):
+            with self.subTest(text):
+                self.write_utils(text)
+                with self.assertRaisesRegex(ValueError, "plain_polled_utils has no DEFAULT_FEES"):
+                    self.new_connector([self.PAIR])
+                self.set_default_fees()
+                self.assertEqual(Decimal("0.01"), self.new_connector([self.PAIR])._default_fee_percent)
+
+    async def test_without_trading_it_is_made_and_one_line_says_that_they_are_missing(self):
+        for text in ("", "DEFAULT_FEES = None\n"):
+            with self.subTest(text):
+                self.write_utils(text)
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    connector = self.new_connector([self.PAIR], trading_required=False)
+                [line] = [record.getMessage() for record in logs.records]
+                self.assertIn("plain_polled_utils has no DEFAULT_FEES", line)
+                self.assertIsNone(connector._default_fee_percent)  # not known, and not zero
+
     async def test_an_exchange_that_the_settings_do_not_know_yet_can_be_made(self):
         """It is not there before the last phase of its connector, and has no fees that could be refused."""
         with patch.dict(AllConnectorSettings.get_connector_settings()):
