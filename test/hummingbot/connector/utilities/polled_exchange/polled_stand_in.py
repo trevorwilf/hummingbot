@@ -30,7 +30,7 @@ from decimal import Decimal
 from email.message import Message
 from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 from urllib.parse import parse_qsl
 
 
@@ -325,7 +325,6 @@ class PlainDialect:
     CANCEL_PATH = "/orders/cancel"
     ORDER_PATH = "/orders/get"
     OPEN_ORDERS_PATH = "/orders/open"
-    PAST_ORDERS_PATH = "/orders/history"
     CHANGED_ORDERS_PATH = "/orders/changed"
     PUBLIC_PATHS = (PAIRS_PATH, QUOTES_PATH)
 
@@ -348,6 +347,7 @@ class PlainDialect:
         self.account = f"FAKE-ACCOUNT-{secrets.token_hex(4)}"
         self.pairs = ["COIN-USD", "OTHER-USD"]
         self.amount_step = "0.0001"
+        self.only_accepts_cancels_of: Set[str] = set()  # client order ids: the answer is good, but the order stays open
 
     def is_signed(self, request: StandInRequest) -> bool:
         if request.path in self.PUBLIC_PATHS:
@@ -391,16 +391,16 @@ class PlainDialect:
             order = stand_in.find_order(json.loads(request.body)["client_order_id"])
             if order is None or order.is_ended:
                 return self.refusal(*self.NOT_FOUND)
-            stand_in.end_order(order.client_order_id, self.CANCELED)
+            if order.client_order_id not in self.only_accepts_cancels_of:
+                stand_in.end_order(order.client_order_id, self.CANCELED)
             return 200, {"client_order_id": order.client_order_id}
         if route == ("GET", self.ORDER_PATH):
             order = stand_in.find_order(parameters.get("client_order_id", ""))
             if order is None or stand_in.is_hidden(order):
                 return self.refusal(*self.NOT_FOUND)
             return 200, self._order_row(order)
-        if route in (("GET", self.OPEN_ORDERS_PATH), ("GET", self.PAST_ORDERS_PATH)):
-            is_past = request.path == self.PAST_ORDERS_PATH
-            orders = [order for order in stand_in.shown_orders() if order.is_ended == is_past
+        if route == ("GET", self.OPEN_ORDERS_PATH):
+            orders = [order for order in stand_in.shown_orders() if not order.is_ended
                       and parameters.get("pair", order.pair) == order.pair]
             start = int(parameters.get("start", "0"))
             end = start + self.PAGE_SIZE
