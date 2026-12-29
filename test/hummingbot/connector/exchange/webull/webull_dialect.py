@@ -162,6 +162,8 @@ class WebullDialect:
             sent = json.loads(request.body)
         else:
             return self.refusal(*self.NOT_IN_THIS_DIALECT)
+        if not isinstance(sent, dict):
+            return self.refusal(*self.NOT_AS_DOCUMENTED)
         if sent.get("account_id") != self.account_id:
             return self.refusal(*self.NO_ACCESS)
         if request.path == self.PLACE_PATH:
@@ -270,7 +272,8 @@ class WebullDialect:
     def _place(self, stand_in: PolledStandIn, sent: Dict[str, Any]) -> Tuple[int, Any]:
         """One order at a time, and written exactly as documented."""
         orders = sent.get("new_orders")
-        if set(sent) != {"account_id", "new_orders"} or len(orders) != 1 or not self._is_as_documented(orders[0]):
+        is_one = isinstance(orders, list) and len(orders) == 1 and isinstance(orders[0], dict)
+        if set(sent) != {"account_id", "new_orders"} or not is_one or not self._is_as_documented(orders[0]):
             return self.refusal(*self.NOT_AS_DOCUMENTED)
         [order] = orders
         placed = stand_in.place_order(

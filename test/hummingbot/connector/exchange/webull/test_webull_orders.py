@@ -20,6 +20,7 @@ from test.hummingbot.connector.exchange.webull.webull_dialect import WebullDiale
 from test.hummingbot.connector.utilities.polled_exchange import polled_stand_in
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -51,6 +52,15 @@ from hummingbot.core.data_type.trade_fee import TradeFeeSchema
 DEFAULT_FEES = TradeFeeSchema(
     maker_percent_fee_decimal=Decimal("0.01"), taker_percent_fee_decimal=Decimal("0.01"))
 """
+
+
+class Twice(str):
+    """The name of a field that is in the answer already. A dictionary takes both, and both are written with the same name."""
+
+    __hash__ = object.__hash__
+
+    def __eq__(self, other: Any) -> bool:
+        return self is other
 
 
 class WebullOrdersTestCase(WebullConnectorTestCase):
@@ -157,6 +167,24 @@ class WebullOrdersTestCase(WebullConnectorTestCase):
         self.assertEqual("OrderNotSentError", error_type)
         return text
 
+    def hold_back_the_placing(self) -> tuple:
+        """
+        Each request that places an order waits for its budget until the second event. The first event says that one waits. It
+        is like that until the end of the test.
+        """
+        execute_task, is_waiting, may_go_on = self.connector._throttler.execute_task, asyncio.Event(), asyncio.Event()
+
+        @asynccontextmanager
+        async def wait_for_capacity(limit_id):
+            if limit_id == PLACE:
+                is_waiting.set()
+                await may_go_on.wait()
+            async with execute_task(limit_id=limit_id):
+                yield
+
+        self.patch(self.connector._throttler, "execute_task", wait_for_capacity)
+        return is_waiting, may_go_on
+
     def failure_of(self, order_id: str) -> tuple:
         """The type and the text of the one error with which this order has failed."""
         [failure] = [event for event in self.events if event.order_id == order_id and type(event).__name__ == FAILURE]
@@ -244,6 +272,17 @@ class TestTheStandIn(WebullOrdersTestCase):
         self.assertEqual(
             ("BTC-USD", "BUY", Decimal(80000), Decimal("0.003")), (placed.pair, placed.side, placed.price, placed.amount))
         await assert_refused("MADE_UP_DUPLICATE_ID", order)
+
+    async def test_it_answers_also_a_request_that_does_not_have_one_order_in_a_list(self):
+        account_id = self.dialect.account_id
+        bodies = [{"account_id": account_id, "new_orders": orders} for orders in (
+            None, "one", 5, {}, {"0": {}}, [], [None], ["one"], [5], [[]], [{}], [{}, {}])]
+        for body in (*bodies, {"account_id": account_id}, [], ["one"], "one", 5):
+            with self.subTest(body=body):
+                with self.assertRaises(PolledRefusalError) as caught:
+                    await self.connector._api_post(path_url=PLACE, is_auth_required=True, data=body)
+                self.assertEqual((417, "MADE_UP_NOT_AS_DOCUMENTED"), (caught.exception.status, caught.exception.code))
+        self.assertEqual({}, self.stand_in.orders)
 
     async def test_its_answer_about_an_order_has_the_documented_fields(self):
         order = await self.place()
@@ -348,6 +387,44 @@ class TestPlacing(WebullOrdersTestCase):
         await self.read_everything()
         self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
 
+    async def test_an_order_that_waits_for_its_budget_does_not_leave_after_a_stop(self):
+        """Also if the network runs again by then, with the same account, a good price and enough money."""
+        for runs_again in (False, True):
+            with self.subTest(runs_again=runs_again):
+                await self.read_everything()
+                is_waiting, may_go_on = self.hold_back_the_placing()
+                order_id = self.start_order()
+                await asyncio.wait_for(is_waiting.wait(), timeout=20)
+                await self.connector.stop_network()
+                if runs_again:
+                    await self.read_everything()
+                self.assertEqual(runs_again, self.connector._is_account_confirmed)
+                may_go_on.set()
+                self.assertEqual(OrderState.FAILED, (await self.outcome_of(order_id)).current_state)
+                error_type, text = self.failure_of(order_id)
+                self.assertEqual("OrderNotSentError", error_type)
+                self.assertIn("has stopped before the order was sent", text)
+                self.assertNotIn(order_id, self.connector.in_flight_orders)
+        self.assertEqual(0, self.number_of_requests(PLACE))
+        self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
+
+    async def test_no_order_is_sent_on_a_price_whose_quote_time_is_too_long_ago(self):
+        """A buy neither. The quote itself is new enough, so only its quote_time tells. It is looked at right before the end too."""
+        for trade_type in (TradeType.BUY, TradeType.SELL):
+            with self.subTest(trade_type=trade_type):
+                is_waiting, may_go_on = self.hold_back_the_placing()
+                order_id = self.start_order(trade_type)
+                await asyncio.wait_for(is_waiting.wait(), timeout=20)
+                with patch.object(CONSTANTS, "WEBULL_QUOTE_MAX_AGE", -1.0):  # from now on it is too long ago
+                    self.assertFalse(self.connector._last_good_quote(self.PAIR).is_old)
+                    self.assertIn("The quote_time of the last price", await self.refused_locally(trade_type))
+                    may_go_on.set()
+                    self.assertEqual(OrderState.FAILED, (await self.outcome_of(order_id)).current_state)
+                self.assertIn("The quote_time of the last price", self.failure_of(order_id)[1])
+                self.assertEqual(0, len(self.sent_orders(order_id)))
+                self.assertEqual(OrderState.OPEN, (await self.place(trade_type)).current_state)
+        self.assertEqual(2, self.number_of_requests(PLACE))
+
 
 class TestWhatASellLeaves(WebullOrdersTestCase):
     """At the best bid of 100 USD, 2.25 USD of a coin are 0.0225 of it. That much has to be left after every sell."""
@@ -396,19 +473,9 @@ class TestWhatASellLeaves(WebullOrdersTestCase):
     async def test_a_sell_is_refused_if_the_price_falls_while_it_waits_for_its_budget(self):
         """At a bid of 50 USD it would leave 1.125 USD."""
         await self.set_position("1")
-        execute_task, waiting, may_go_on = self.connector._throttler.execute_task, [], asyncio.Event()
-
-        @asynccontextmanager
-        async def wait_for_capacity(limit_id):
-            if limit_id == PLACE:
-                waiting.append(limit_id)
-                await may_go_on.wait()
-            async with execute_task(limit_id=limit_id):
-                yield
-
-        self.patch(self.connector._throttler, "execute_task", wait_for_capacity)
+        is_waiting, may_go_on = self.hold_back_the_placing()
         order_id = self.start_order(TradeType.SELL, "0.9775")
-        await self.until(lambda: waiting)
+        await asyncio.wait_for(is_waiting.wait(), timeout=20)
         self.stand_in.set_quote(self.PAIR, 50, 51)
         await self.update_quotes([self.PAIR])
         may_go_on.set()
@@ -496,6 +563,46 @@ class TestReading(WebullOrdersTestCase):
                 self.assertEqual(before, self.what_is_known(order))
         self.assertTrue(await self.read())
         self.assertEqual([(Decimal("0.4"), Decimal(100))], self.fills_of(order))
+
+    async def test_an_end_does_not_count_if_the_answer_contradicts_the_order(self):
+        """Nothing has filled. So the amounts of the fills cannot show that the answer is about something else."""
+        order = await self.place()
+        before = self.what_is_known(order)
+        for state in (self.dialect.FAILED, self.dialect.CANCELED):
+            row = self.row_of(order, status=state)
+            changes = [{"client_order_id": "another"}, {"client_order_id": None}]
+            changes += [{"combo_type": combo_type} for combo_type in ("MASTER", "normal", "", None, ["NORMAL"])]
+            changes += [{"orders": [{**row, "total_quantity": quantity}]} for quantity in (
+                "2", "0.5", "0", "-1", "some", "NaN", None, True, 1.0)]
+            for change in changes:
+                with self.subTest(state=state, change=change):
+                    self.stand_in.change_next_answer(ORDER, **{"orders": [row], **change})
+                    with self.assertLogs(self.connector.logger(), level="ERROR"):
+                        self.assertFalse(await self.read())
+                    self.assertEqual(before, self.what_is_known(order))
+        self.change_row(order, status=self.dialect.FAILED, total_quantity="1.00")  # the same amount in other words
+        self.assertTrue(await self.read())
+        self.assertEqual((OrderState.FAILED, [CREATED, FAILURE]), (
+            order.current_state, self.names_of(order.client_order_id)))
+
+    async def test_an_answer_with_a_field_that_comes_twice_changes_nothing(self):
+        """The last one of the two would count, and the first of these would end the order."""
+        order = await self.place()
+        before, row = self.what_is_known(order), self.row_of(order)
+        ended = {**row, Twice("status"): self.dialect.FAILED}
+        self.assertEqual(("SUBMITTED", "FAILED"), (ended["status"], json.loads(json.dumps(ended))["status"]))
+        for answer in (
+            {"orders": [ended]}, {"orders": [{**row, Twice("status"): "SUBMITTED"}]},
+            {"orders": [{**row, Twice("order_id"): row["order_id"]}]},
+            {"orders": [{**row, "commission": {"actual_commission": "1", Twice("actual_commission"): "2"}}]},
+        ):
+            with self.subTest(answer=json.dumps(answer)):
+                self.stand_in.change_next_answer(ORDER, **answer)
+                with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                    self.assertFalse(await self.read())
+                self.assertIn("has a field twice", "\n".join(logs.output))
+                self.assertEqual(before, self.what_is_known(order))
+        self.assertTrue(await self.read())
 
     async def test_an_order_is_followed_to_its_end_while_the_network_runs(self):
         self.stand_in.set_quote(self.PAIR, 70, 71)  # what start_until_ready waits for
@@ -667,6 +774,42 @@ class TestFees(WebullOrdersTestCase):
                 self.assertTrue(await self.read())
                 self.assertEqual((Decimal(fee), source), self.fees_of(order)[-1])
         self.assertEqual(Decimal("2.25"), order.cumulative_fee_paid("USD"))
+
+    async def book_fills(self, order: InFlightOrder, *fills: tuple):
+        """Each fill has a value of 100 USD. With it come the total that Webull says, and the fee and its source to expect."""
+        for total, fee, source in fills:
+            with self.subTest(total=total, fee=fee, source=source):
+                self.stand_in.fill(order.client_order_id, "1", "100")
+                self.change_row(order, commission=None if total is None else self.commission(total), fees=[])
+                self.assertTrue(await self.read())
+                self.assertEqual((Decimal(fee), source), self.fees_of(order)[-1])
+
+    async def test_a_total_that_stays_the_same_or_falls_takes_no_estimate_back(self):
+        """Only one that is higher than each one before does. Then the fees of the order are what Webull says again."""
+        order = await self.place(amount="7", price="120")
+        await self.book_fills(
+            order, ("0.5", "0.5", REPORTED), ("0.5", "1", ESTIMATED), ("0.5", "1", ESTIMATED), ("0.4", "1", ESTIMATED),
+            (None, "1", ESTIMATED), ("0.5", "1", ESTIMATED), ("3", "-2.5", REPORTED))
+        self.assertEqual((OrderState.FILLED, Decimal(3)), (order.current_state, order.cumulative_fee_paid("USD")))
+        self.assertEqual({}, self.connector._fee_totals)
+
+    async def test_a_total_that_has_risen_before_the_next_fill_is_not_the_fee_of_that_fill(self):
+        """Webull says the fee of the first fill only later. The second fill comes with the same total."""
+        order = await self.place(amount="4", price="120")
+        await self.book_fills(order, (None, "1", ESTIMATED))
+        self.change_row(order, commission=self.commission("0.4"), fees=[])
+        self.assertTrue(await self.read())
+        self.assertEqual(1, len(order.order_fills))
+        await self.book_fills(order, ("0.4", "1", ESTIMATED), ("1.2", "-0.8", REPORTED))
+        self.assertEqual(Decimal("1.2"), order.cumulative_fee_paid("USD"))
+
+    async def test_the_same_total_takes_no_estimate_back_after_a_restart_either(self):
+        order = await self.place(amount="5", price="120")
+        await self.book_fills(order, ("0.5", "0.5", REPORTED), ("0.5", "1", ESTIMATED))
+        await self.start_anew()
+        order = self.connector.in_flight_orders[order.client_order_id]
+        await self.book_fills(order, ("0.5", "1", ESTIMATED), ("1", "-1.5", REPORTED), ("1.25", "0.25", REPORTED))
+        self.assertEqual((OrderState.FILLED, Decimal("1.25")), (order.current_state, order.cumulative_fee_paid("USD")))
 
     async def test_the_events_of_the_fills_have_the_fees(self):
         """They are what the recorder and the executors get."""

@@ -2,6 +2,8 @@
 
 import asyncio
 import math
+import time
+from decimal import Decimal
 from test.hummingbot.connector.exchange.webull.test_webull_orders import (
     CANCELLED,
     COMPLETED,
@@ -9,14 +11,21 @@ from test.hummingbot.connector.exchange.webull.test_webull_orders import (
     FAILURE,
     FILL,
     PLACE,
+    REPORTED,
+    Twice,
     WebullOrdersTestCase,
 )
-from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import ORDER
+from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import BALANCES, ORDER
 from test.hummingbot.connector.exchange.webull.webull_dialect import WebullDialect
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
-from hummingbot.connector.utilities.polled_exchange import polled_constants
+from hummingbot.connector.utilities.polled_exchange import (
+    polled_constants,
+    polled_exchange_base,
+    polled_order_book_data_source,
+)
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAnswerIncompleteError,
     PolledAuthError,
@@ -174,6 +183,18 @@ class TestTheAnswerToThePlacing(UnknownOutcomeTestCase):
         with patch.object(WebullDialect, "_order_row", staticmethod(lambda order: {"order_id": order.exchange_order_id})):
             self.assert_known(await self.place())
 
+    async def test_a_good_status_with_an_id_that_comes_twice_is_unknown(self):
+        """The last one of the two would count. Here that is even the right one, but nobody can know that."""
+        def with_two_ids(order):
+            return {
+                "client_order_id": order.client_order_id, "order_id": "E-another", Twice("order_id"): order.exchange_order_id}
+
+        with patch.object(WebullDialect, "_order_row", staticmethod(with_two_ids)):
+            order = await self.place()
+        self.assert_unknown(order)
+        self.assertTrue(await self.read())
+        self.assert_known(order)
+
     async def test_the_answer_counts_also_after_a_stop(self):
         """The result of a read is dropped then. But this order is there."""
         post, has_come, may_go_on = self.connector._api_post, asyncio.Event(), asyncio.Event()
@@ -320,7 +341,108 @@ class TestTheLookup(UnknownOutcomeTestCase):
         self.assertEqual(4, self.number_of_requests(ORDER))
 
 
+class TestARestartAndALongOutage(UnknownOutcomeTestCase):
+    async def one_pass(self):
+        """What the loop does at each poll: it asks for the balances and for each order."""
+        await self.connector._status_polling_loop_fetch_updates()
+
+    async def test_an_open_and_an_unknown_order_come_through_a_restart_and_an_hour_without_an_answer(self):
+        """
+        One is partly filled, and nobody knows whether Webull has the other one. After the restart no answer comes for an
+        hour. In that time the first one fills further, and the other one fills in part and is cancelled. Then all answers
+        come at once. At the end there is one more restart.
+        """
+        passed = [0.0]  # seconds that only the connector has seen
+        clock = SimpleNamespace(monotonic=lambda: time.monotonic() + passed[0])
+        for module in (polled_exchange_base, polled_order_book_data_source):
+            self.patch(module, "time", clock)
+
+        open_id = (await self.place(price="120")).client_order_id
+        self.stand_in.fill(open_id, "0.4", "100", fee="0.1")
+        self.assertTrue(await self.read())
+        unknown_id = (await self.place_with_unknown_outcome()).client_order_id
+        await self.start_anew()
+        orders = [self.connector.in_flight_orders[order_id] for order_id in (open_id, unknown_id)]
+        self.assertEqual(
+            [(OrderState.PARTIALLY_FILLED, self.stand_in.orders[open_id].exchange_order_id), (OrderState.OPEN, UNKNOWN)],
+            [(order.current_state, order.exchange_order_id) for order in orders])
+        self.assertEqual({unknown_id}, set(self.connector._holds))
+        await self.one_pass_without_an_answer(orders)
+        self.stand_in.fill(open_id, "0.4", "90", fee="0.1")
+        self.stand_in.fill(unknown_id, "0.04", "100", fee="0.1")
+        self.stand_in.end_order(unknown_id, self.dialect.CANCELED)
+        while passed[0] < 3600:
+            passed[0] += 300
+            await self.one_pass_without_an_answer(orders)
+        self.assertIn("There is no good price", await self.refused_locally(amount="0.1"))  # the last one is an hour old
+
+        for _ in range(3):  # the first one brings everything, and the others nothing more
+            await self.one_pass()
+            self.assertFalse(self.connector.is_balance_settling)
+            self.assertEqual(
+                [(OrderState.PARTIALLY_FILLED, [FILL]), (OrderState.CANCELED, [FILL, CANCELLED])],
+                [(order.current_state, self.names_of(order.client_order_id)) for order in orders])
+            self.assertEqual(
+                [[(Decimal("0.4"), Decimal(100)), (Decimal("0.4"), Decimal(90))], [(Decimal("0.04"), Decimal(100))]],
+                [self.fills_of(order) for order in orders])
+        self.assertEqual(self.stand_in.orders[unknown_id].exchange_order_id, orders[1].exchange_order_id)
+        self.assertEqual({}, self.connector._holds)  # its outcome was known before the second pass
+
+        await self.start_anew()
+        self.assertEqual([open_id], list(self.connector.in_flight_orders))
+        order = self.connector.in_flight_orders[open_id]
+        await self.one_pass()
+        self.assertEqual(([], 2), (self.names_of(open_id), len(order.order_fills)))
+        self.stand_in.fill(open_id, "0.2", "100", fee="0.1")
+        await self.one_pass()
+        self.assertEqual((OrderState.FILLED, [FILL, COMPLETED]), (order.current_state, self.names_of(open_id)))
+        self.assertEqual((Decimal("0.2"), Decimal(100)), self.fills_of(order)[-1])
+        self.assertEqual([(Decimal("0.1"), REPORTED)] * 3, self.fees_of(order))
+        self.assertEqual([open_id, unknown_id], [sent["client_order_id"] for sent in self.sent_orders()])
+
+    async def one_pass_without_an_answer(self, orders):
+        """Each request of the pass reaches the stand-in, and changes nothing here."""
+        before = [self.what_is_known(order) for order in orders]
+        asked = self.number_of_requests(ORDER), self.number_of_requests(BALANCES)
+        self.stand_in.drop_next_request(BALANCES, is_closed=True)
+        for _ in orders:
+            self.stand_in.drop_next_request(ORDER, is_closed=True)
+        await self.one_pass()
+        self.assertEqual((asked[0] + len(orders), asked[1] + 1), (
+            self.number_of_requests(ORDER), self.number_of_requests(BALANCES)))
+        self.assertEqual(before, [self.what_is_known(order) for order in orders])
+        self.assertTrue(self.connector.is_balance_settling)
+
+
 class TestTheLog(UnknownOutcomeTestCase):
+    async def test_an_id_in_a_good_answer_that_has_a_secret_or_is_no_id_is_not_taken_and_not_named(self):
+        """The order stays as it is until an answer has an id that can be used."""
+        account_id, app_key = self.dialect.account_id, self.dialect.app_key
+        ids = [
+            account_id, f"E-{account_id}-1", account_id.lower(), app_key, app_key.upper(), self.dialect.app_secret,
+            f"/orders?account_id={account_id}", "made/up?name=value", "MADE UP TEXT", "MADE-UP-LINE\n", "MADE-UP-" + "9" * 64]
+        with self.assertLogs(level=1) as logs:
+            for text in ids:
+                with self.subTest(text=text):
+                    self.stand_in.change_next_answer(PLACE, order_id=text)
+                    order = await self.place(amount="0.1")
+                    self.assert_unknown(order)
+                    for name in ("order_id", "client_order_id"):
+                        self.change_row(order, **{name: text})
+                        self.assertFalse(await self.read())
+                        self.assert_unknown(order)
+                    self.assertTrue(await self.read())
+                    self.assert_known(order)
+                    self.change_row(order, order_id=text)  # now it would be a second one
+                    self.assertFalse(await self.read())
+                    self.assert_known(order)
+                    self.stand_in.end_order(order.client_order_id, self.dialect.CANCELED)
+                    self.assertTrue(await self.read())
+        text = "\n".join((*logs.output, *(str(event) for event in self.events)))
+        self.assertIn("no order_id that can be used", text)
+        for value in (*ids, *self.stand_in.secrets()):
+            self.assertNotIn(value.strip().lower(), text.lower())
+
     async def test_no_log_line_and_no_event_has_a_secret_a_query_or_the_text_of_an_answer(self):
         """The errors of the stand-in have the key and the account in their text."""
         with self.assertLogs(level=1) as logs:

@@ -1,10 +1,14 @@
 import asyncio
+import json
 import math
+import re
 import time
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
 from decimal import ROUND_CEILING, Context, Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from bidict import bidict
 
@@ -34,11 +38,16 @@ from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTr
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TradeFeeBase
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.web_assistant.auth import AuthBase
+from hummingbot.core.web_assistant.connections.data_types import RESTRequest, RESTResponse
+from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessorBase
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 # Decimal counts with 28 digits otherwise. An amount and a price of Webull can have more than that together.
 _EXACT = Context(prec=60)
 _LAST_DECIMAL_PLACE = Decimal("1E-18")  # the base class uses no report about an order that has more of them
+
+# How often the network had stopped when the order was placed that this task sends. None in every other task.
+_STOPS_AT_PLACING: ContextVar[Optional[int]] = ContextVar("stops_at_placing", default=None)
 
 
 def _rows(rows: Any) -> List[Dict[str, Any]]:
@@ -112,6 +121,22 @@ def _reported_fee(row: Dict[str, Any]) -> Optional[Decimal]:
     return total if total > 0 else None
 
 
+class OrderAnswersWithoutDoubles(RESTPostProcessorBase):
+    """
+    Of two fields with the same name the last one would count, and nobody would see the other one: an answer that calls an
+    order SUBMITTED and FAILED would end it. So a good answer about an order that has one twice is not used at all.
+    """
+
+    async def post_process(self, response: RESTResponse) -> RESTResponse:
+        if urlsplit(response.url).path in (CONSTANTS.PLACE_ORDER_PATH_URL, CONSTANTS.ORDER_PATH_URL):
+            try:
+                json.loads(await response.text(), object_pairs_hook=webull_web_utils._fields_that_come_once)
+            except ValueError:
+                raise PolledAnswerIncompleteError(
+                    "An answer of Webull about an order cannot be read, or has a field twice.") from None
+        return response
+
+
 class WebullTradingRule(TradingRule):
     """The base class has no place for the largest value of an order."""
 
@@ -163,6 +188,7 @@ class WebullExchange(PolledExchangeBase):
         self._balances_turn, self._symbols_turn = asyncio.Lock(), asyncio.Lock()  # see _update_balances
         self._filled_in_balances: Dict[str, Decimal] = {}  # what the last balances know of each sell: see _request_balances
         self._filled_before_request: Dict[str, Decimal] = {}  # the same for the last request, whatever comes of it
+        self._fee_totals: Dict[str, Decimal] = {}  # the highest one that Webull has said of each open order: see _new_fill
         self._logged_problem = ""  # of the network check
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -220,7 +246,9 @@ class WebullExchange(PolledExchangeBase):
         return [OrderType.LIMIT]
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
-        return webull_web_utils.build_api_factory(self._throttler, self._auth, self._refuse_credentials)
+        factory = webull_web_utils.build_api_factory(self._throttler, self._auth, self._refuse_credentials)
+        factory._rest_post_processors.append(OrderAnswersWithoutDoubles())  # after the one that raises for each error
+        return factory
 
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
         return WebullAPIOrderBookDataSource(trading_pairs=self._trading_pairs, connector=self)
@@ -613,17 +641,47 @@ class WebullExchange(PolledExchangeBase):
 
     def _new_fill(self, order: InFlightOrder, snapshot: PolledOrderSnapshot, kept: Any) -> Optional[TradeUpdate]:
         """
-        A fill costs something. So a total of the fees that is the same as before it does not have this fill in it yet, and
-        the fill gets the estimate. The base class says so in the log for an estimate only.
+        This looks at each report about an open order, also at one without a new fill. A fill costs something. So if the
+        total of the fees is not higher than Webull has said before, this fill is not in it yet, and gets the estimate. If
+        it is higher, the fee of the fill is what the total has more than what is booked. That is below zero if an estimate
+        before was too high by more than that: then the fees of the order are what Webull says again.
+
+        The totals are not saved. So the first one after a restart has to be higher than all that is booked, estimates too.
+
+        The base class says so in the log for an estimate only.
         """
-        if snapshot.names_fee and kept.fee_until(snapshot).amount == 0:
+        order_id, total = order.client_order_id, snapshot.cumulative_fee if snapshot.names_fee else s_decimal_0
+        if total <= self._fee_totals.get(order_id, kept.fees.get(CONSTANTS.WEBULL_CURRENCY, s_decimal_0)):
             snapshot = replace(snapshot, cumulative_fee=None)
         fill = super()._new_fill(order, snapshot, kept)
+        self._fee_totals[order_id] = max(total, self._fee_totals.get(order_id, s_decimal_0))
         if fill is not None and fill.source_channel == self._FILL_SOURCE:
             self.logger().info(f"Fill {fill.trade_id} has the fee that Webull reports.")
         return fill
 
+    def _note_end(self, order: InFlightOrder):
+        super()._note_end(order)
+        self._fee_totals.pop(order.client_order_id, None)
+
     # === Orders. Cancelling is a later phase ===
+
+    def _check_price(self, trading_pair: str):
+        """The quote_time can be too long ago before the quote itself is too old. The order book shows no price then either."""
+        super()._check_price(trading_pair)
+        if has_old_quote_time(self._last_good_quote(trading_pair).book):
+            raise OrderNotSentError(
+                f"The quote_time of the last price of {trading_pair} is more than {CONSTANTS.WEBULL_QUOTE_MAX_AGE} seconds "
+                f"away from the time of this computer.")
+
+    def _check_before_sending(self, request: RESTRequest):
+        """
+        An order can have waited for its budget over a stop of the network. It does not leave then, also if the network runs
+        again by now: whoever has stopped it does not expect an order from before.
+        """
+        stops = _STOPS_AT_PLACING.get()
+        if stops is not None and (stops != self._stops or not self._is_account_confirmed):
+            raise OrderNotSentError("The network of the connector has stopped before the order was sent.")
+        super()._check_before_sending(request)
 
     def _price_and_amount_to_send(self, trading_pair: str, order_type: OrderType, price: Decimal,
                                   amount: Decimal) -> Tuple[Decimal, Decimal]:
@@ -637,6 +695,17 @@ class WebullExchange(PolledExchangeBase):
     def _symbol(order: InFlightOrder) -> str:
         """The rules make the pair from it, see _base_token. So it is known here also for a coin without a rule."""
         return f"{order.base_asset}{order.quote_asset}"
+
+    def _order_id(self, answer: Dict[str, Any]) -> str:
+        """
+        The one that Webull has given the order. It goes into events and into the log. So it has to have the form of the
+        documented ones, which are letters and digits, and nothing in it that may not be there. The error does not name it.
+        """
+        order_id = answer.get("order_id")
+        if (not isinstance(order_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", order_id)
+                or self._auth.has_secret(order_id)):
+            raise PolledAnswerIncompleteError("The answer of Webull has no order_id that can be used.")
+        return order_id
 
     async def _send_order(self, order: InFlightOrder) -> str:
         """
@@ -662,14 +731,17 @@ class WebullExchange(PolledExchangeBase):
             "time_in_force": "GTC",
             "entrust_type": "QTY",
         }]}
+        context = _STOPS_AT_PLACING.set(self._stops)  # see _check_before_sending
         try:
             answer = await self._api_post(path_url=CONSTANTS.PLACE_ORDER_PATH_URL, data=data, is_auth_required=True)
         except PolledAuthError:
             self._note_refused_account()  # the base class does that for a read only
             raise
+        finally:
+            _STOPS_AT_PLACING.reset(context)
         if not isinstance(answer, dict) or answer.get("client_order_id", order.client_order_id) != order.client_order_id:
             raise PolledAnswerIncompleteError("The answer to the placing is not about this order.")
-        return answer.get("order_id")
+        return self._order_id(answer)
 
     def _is_place_refusal(self, error: Exception) -> bool:
         """
@@ -692,18 +764,26 @@ class WebullExchange(PolledExchangeBase):
         rows = _rows_in(answer, "orders")
         if len(rows) != 1:
             raise PolledAnswerIncompleteError(f"The answer about one order has {len(rows)} of them.")
+        if (answer.get("client_order_id", order.client_order_id) != order.client_order_id
+                or answer.get("combo_type") != "NORMAL"):
+            raise PolledAnswerIncompleteError("The answer is not about this order, or not about a single one.")
         return self._snapshot_of(order, rows[0])
 
     def _snapshot_of(self, order: InFlightOrder, row: Dict[str, Any]) -> PolledOrderSnapshot:
         """
         Webull says the average price of all fills, and not their value. Without a fill it can be missing. If it is missing
         with one, or if anything else in here does not fit the order, the base class uses nothing of the answer.
+
+        What it has no place for is compared here: without a fill nothing else would show that the amount is another one. So
+        is the client order id, which the base class would name in the log as it came.
         """
+        if row.get("client_order_id") != order.client_order_id or _number(row, "total_quantity") != order.amount:
+            raise PolledAnswerIncompleteError("The answer has another client order id or another amount than the order.")
         filled = _number(row, "filled_quantity")
         price = None if row.get("filled_price") is None else _number(row, "filled_price")
         return PolledOrderSnapshot(
-            client_order_id=row.get("client_order_id"),
-            exchange_order_id=row.get("order_id"),
+            client_order_id=order.client_order_id,
+            exchange_order_id=self._order_id(row),
             trading_pair=order.trading_pair if row.get("symbol") == self._symbol(order) else "",
             is_buy={"BUY": True, "SELL": False}.get(str(row.get("side"))),
             state=CONSTANTS.ORDER_STATE.get(str(row.get("status"))),
