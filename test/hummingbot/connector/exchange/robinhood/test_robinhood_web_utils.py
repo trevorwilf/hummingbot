@@ -17,6 +17,7 @@ from typing import List
 from unittest.mock import AsyncMock
 
 import aiohttp
+from setuptools import find_packages
 
 from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_web_utils as web_utils
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
@@ -71,6 +72,13 @@ class TestConstants(unittest.TestCase):
         for path in (*READS, f"{CONSTANTS.ORDERS_PATH_URL}?symbol=A&symbol=B"):
             self.assertEqual(f"https://trading.robinhood.com{path}", web_utils.public_rest_url(path))
             self.assertEqual(f"https://trading.robinhood.com{path}", web_utils.private_rest_url(path, domain=""))
+
+    def test_the_setup_finds_the_connector(self):
+        """Python finds the modules without __init__.py too. Only the installed package would lack them then."""
+        constants = Path(CONSTANTS.__file__).resolve()
+        self.assertTrue((constants.parent / "__init__.py").is_file())
+        packages = find_packages(where=str(constants.parents[4]), include=["hummingbot", "hummingbot.*"])  # as in setup.py
+        self.assertIn("hummingbot.connector.exchange.robinhood", packages)
 
 
 class TestLimits(RobinhoodTestCase):

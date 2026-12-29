@@ -45,6 +45,7 @@ EXCHANGES = {
     "coinbase_advanced_trade": ("api.coinbase.com", "advanced-trade-ws.coinbase.com", "advanced-trade-ws-user.coinbase.com"),
     "gemini": ("api.gemini.com", "ws.gemini.com"),
     "kraken": ("api.kraken.com", "ws.kraken.com", "ws-auth.kraken.com"),
+    "robinhood": ("trading.robinhood.com",),
 }
 # The owner: "never allowed to be used in this stack". This list wins over every other one.
 NEVER = {"nonkyc": ("nonkyc.io",), "mexc": ("mexc.com", "mexc.co", "mexc.io", "mexc.sg", "mexc.fm")}
