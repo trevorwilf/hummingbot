@@ -36,7 +36,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_sourc
 )
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
-from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase
+from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase, TradeFeeSchema
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.core.utils.estimate_fee import build_trade_fee
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
@@ -339,6 +339,7 @@ class PolledOrderTracker(ClientOrderTracker):
 
     def start_tracking_order(self, order: InFlightOrder):
         self._connector._register_order(order)
+        self._connector._ended_orders.pop(order.client_order_id, None)  # if somebody tracks it once more
         super().start_tracking_order(order)
 
     def stop_tracking_order(self, client_order_id: str):
@@ -380,6 +381,7 @@ class PolledOrderTracker(ClientOrderTracker):
             return
         order = self.fetch_order(order_id, new_id)
         if order is None or order.client_order_id not in self.active_orders:
+            self._connector._refused_orders.discard(order_id)  # it had left before its refusal arrived
             return
         if new_id not in _NO_EXCHANGE_ORDER_ID:
             try:
@@ -481,7 +483,7 @@ class PolledExchangeBase(ExchangePyBase):
         self._turns: Dict[str, None] = {}
         self._missing_warned_at: Dict[str, float] = {}
         self._booked_reports: Dict[str, _BookedReport] = {}
-        self._ended_orders: Dict[str, Decimal] = {}  # by client order id: how much base was booked, see _note_late_report
+        self._ended_orders: Dict[str, Decimal] = {}  # by client order id: how much base was booked, see _is_late
         # The one register of the exchange order ids, in both directions. An order has one id, and no other order gets that
         # id, or both would book the same fills. The entries stay as they are after the end of an order, and no report about
         # it adds one. See _enter_exchange_order_id.
@@ -491,13 +493,20 @@ class PolledExchangeBase(ExchangePyBase):
         self._is_save_due = False  # whether the last try of _commit_tracking_states has failed, see _reconcile_orders
         super().__init__(balance_asset_limit, rate_limits_share_pct)
         # An exchange that is not in the settings has no DEFAULT_FEES yet, and no bot can use it.
-        if self.name in AllConnectorSettings.get_connector_settings():
+        self._default_fee_percent: Optional[Decimal] = None
+        setting = AllConnectorSettings.get_connector_settings().get(self.name)
+        if setting is not None:
+            # Whoever asks for the schema writes what the owner has set in place of a percentage into this very object, for
+            # good. So that of DEFAULT_FEES is noted there before, for each connector that is made later too.
+            default = setting.trade_fee_schema
+            self._default_fee_percent = vars(default).setdefault("default_taker_percent", default.taker_percent_fee_decimal)
             schema = self.trade_fee_schema()
+            percentages = self._default_fee_percent, schema.maker_percent_fee_decimal, schema.taker_percent_fee_decimal
             if (schema.percent_fee_token is not None or schema.buy_percent_fee_deducted_from_returns
-                    or schema.maker_fixed_fees or schema.taker_fixed_fees):
+                    or schema.maker_fixed_fees or schema.taker_fixed_fees or not all(map(_is_number, percentages))):
                 raise ValueError(
                     f"The fees of {self.name} have a fixed charge, a token of their own for the percentage, or a percentage "
-                    f"that is taken from the base. Here a fee can only be estimated as a percentage in the quote token.")
+                    f"that is no number or is taken from the base. Here an estimate is a percentage in the quote token.")
         self._set_order_book_tracker(PolledOrderBookTracker(self._orderbook_ds, self.trading_pairs, self.domain))
         # Here and not in the exchange classes, so that none of them can forget it.
         self._web_assistants_factory._connections_factory = _ConnectionsWithoutRedirects(
@@ -1106,7 +1115,7 @@ class PolledExchangeBase(ExchangePyBase):
         """
         False if the order is damaged. Each order comes back on its own, so one that fails on the way stops no other one. The
         tracker takes it last, so nothing of one that fails is left behind. One that has ended is sound, but does not come
-        back: the recorder saves an order once more in the moment of its end. Only its exchange order id stays its own.
+        back: the recorder saves it once more at its end. Its exchange order id stays its own, and its reports are late.
         """
         sound = self._sound_order(order_id, saved_order)
         if sound is None:
@@ -1115,6 +1124,7 @@ class PolledExchangeBase(ExchangePyBase):
         try:
             if order.current_state in _FINAL_STATES:
                 self._register_order(order)
+                self._ended_orders[order_id] = (report or _BookedReport()).base
                 return True
             if hold is None and order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
                 hold = self._new_hold(order)
@@ -1210,7 +1220,7 @@ class PolledExchangeBase(ExchangePyBase):
                  amount: Decimal,
                  price: Decimal = s_decimal_NaN,
                  is_maker: Optional[bool] = None) -> TradeFeeBase:
-        """The percentage of DEFAULT_FEES and nothing else, see __init__. That of a taker, unless somebody knows better."""
+        """The percentage of the settings and nothing else, see __init__. That of a taker, unless somebody knows better."""
         return build_trade_fee(
             self.name, is_maker is True, base_currency, quote_currency, order_type, order_side, amount, price)
 
@@ -1392,6 +1402,7 @@ class PolledExchangeBase(ExchangePyBase):
         without an exchange order id or with an end that was dropped, and one further order, the one whose turn it is. The
         others do not go first: if a pass gets no further than its first order, the further one would never be asked for.
         """
+        listed = [snapshot for snapshot in listed if not self._is_late(None, snapshot)]
         shown = {snapshot.client_order_id for snapshot in listed}
         shown.update(*(self._owners_of_ids.get(snapshot.exchange_order_id, ()) for snapshot in listed))
         left = {order.client_order_id: order for order in orders if order.client_order_id not in shown}
@@ -1432,14 +1443,17 @@ class PolledExchangeBase(ExchangePyBase):
         list. False if one is left out that is about an open order of this connector, or could be. An order whose placing is
         under way can be in a list, and has to wait for the next one.
         """
-        usable, are_all_used = self._without_contradictions(reports)
+        usable, are_all_used = self._without_contradictions([each for each in reports if not self._is_late(*each)])
+        for asked_for, snapshot in reports:
+            if self._is_late(asked_for, snapshot):
+                self._note_late_report(snapshot)
+                if asked_for in self._order_tracker.active_orders:  # it is no answer about this one, see _check_snapshot
+                    usable.setdefault(asked_for, snapshot)
         for order_id, snapshot in usable.items():
             order = self._order_tracker.active_orders.get(order_id)
-            if order is None:
-                self._note_late_report(snapshot)
-            elif not self._may_be_read(order):
+            if order is not None and not self._may_be_read(order):
                 are_all_used = False
-            else:
+            elif order is not None:
                 try:
                     self._apply_snapshot(order, snapshot)
                 except Exception as error:
@@ -1456,19 +1470,25 @@ class PolledExchangeBase(ExchangePyBase):
         self._missing_warned_at.pop(order_id, None)
         self._refused_orders.discard(order_id)
 
+    def _is_late(self, asked_for: Optional[str], snapshot: PolledOrderSnapshot) -> bool:
+        """
+        Whether this is about an order that the tracker does not follow any more. Such a report is taken out before the others
+        are compared: its exchange order id can be that of an open order, and nothing of that one would be booked any more.
+        Without a client order id it is about the order that has its exchange order id.
+        """
+        order_id = snapshot.client_order_id or asked_for
+        owners = {order_id} if order_id else self._owners_of_ids.get(snapshot.exchange_order_id, set())
+        return bool(owners) and owners <= self._ended_orders.keys()
+
     def _note_late_report(self, snapshot: PolledOrderSnapshot):
         """
-        What has ended has ended: a report of such an order changes nothing, and claims no exchange order id. The id can be
-        that of an open order whose id is not known yet, and nothing of that one would be booked any more.
-
-        If it says that more of the order has filled than was booked, one line names both amounts, and no second one. Nothing
-        else in it is looked at, and only its client order id says which order it is about. In a list that can be one of
-        somebody else, or one from before the last start: no line then.
+        What has ended has ended. If the report says that more of the order has filled than was booked, one line names both
+        amounts, and no second one. Nothing else in it is looked at, and only its own client order id can lead to the line.
         """
         order_id, total = snapshot.client_order_id, snapshot.cumulative_base
         booked = self._ended_orders.get(order_id)
         if booked is not None and _is_number(total) and total > booked:
-            del self._ended_orders[order_id]
+            self._ended_orders[order_id] = Decimal("Infinity")  # no total is above that, and it is still known as ended
             self.logger().error(
                 f"Order {order_id} has ended with a filled amount of {booked}, but now the exchange says {total}. The "
                 f"difference is in no trade and is not booked any more.")
@@ -1773,25 +1793,25 @@ class PolledExchangeBase(ExchangePyBase):
         report gives the same id again, also after a restart.
 
         Its fee is one amount in one token: the total that the exchange names less what is booked in that token. If it names
-        none it is an estimate: the percentage of a taker, as in the hold, of the value of the fill, in the quote token. That
-        is an amount too, because others convert a percentage by the rate of the moment in which they ask. A trade is never
-        changed once it is booked. So the estimate stays in its trade, and the next fill with a named total in the quote token
-        has what is missing, or gives back what was too much.
+        none it is an estimate: what DEFAULT_FEES say for a taker, of the value of the fill, in the quote token. That is an
+        amount too, because others convert a percentage by the rate of the moment in which they ask. It never changes. The next
+        fill with a named total in the quote token has what is missing, or gives back what was too much.
         """
         new = self._what_has_filled(snapshot, kept)
         if new is None:
             return None
         amount, value, price = new
-        fee = self.get_fee(
-            order.base_asset, order.quote_asset, order.order_type, order.trade_type, amount, price, is_maker=False)
         named = kept.fee_until(snapshot)
-        charge = TokenAmount(order.quote_asset, _EXACT.multiply(fee.percent, value)) if named is None else named
+        if named is None and self._default_fee_percent is None:
+            raise PolledAnswerIncompleteError("The fee of a new fill is not known, and no DEFAULT_FEES give an estimate.")
+        charge = named or TokenAmount(order.quote_asset, _EXACT.multiply(self._default_fee_percent, value))
         return TradeUpdate(
             trade_id=self._trade_id(order.client_order_id, snapshot.cumulative_base),
             client_order_id=order.client_order_id, exchange_order_id=snapshot.exchange_order_id,
             trading_pair=order.trading_pair,
             fill_timestamp=snapshot.update_time if _is_time(snapshot.update_time) else self._time(),
-            fill_price=price, fill_base_amount=amount, fill_quote_amount=value, fee=type(fee)(flat_fees=[charge]),
+            fill_price=price, fill_base_amount=amount, fill_quote_amount=value,
+            fee=TradeFeeBase.new_spot_fee(TradeFeeSchema(), order.trade_type, flat_fees=[charge]),
             received_timestamp_ms=int(self._time() * 1e3),
             source_channel=self._FILL_SOURCE_WITH_ESTIMATED_FEE if named is None else self._FILL_SOURCE)
 

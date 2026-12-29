@@ -548,27 +548,95 @@ class TestFees(FillsTestCase):
             [fill.fee.flat_fees for fill in order.order_fills.values()])
         self.assertEqual((OrderState.FILLED, Decimal("0.35")), (order.current_state, order.cumulative_fee_paid("USD")))
 
+    async def test_an_estimate_is_the_percentage_of_the_value_of_the_fill_and_not_of_the_limit_of_the_order(self):
+        """0.25 COIN at 80 USD are 20 USD, and the limit is 100 USD. The estimate stays 0.20 USD after a restart."""
+        for is_restarted in (False, True):
+            with self.subTest(is_restarted=is_restarted):
+                order_id = (await self.place(amount="0.5", price="100")).client_order_id
+                for total, fee, source in ((None, "0.2", ESTIMATED), ("0.5", "0.3", REPORTED)):
+                    order = self.connector.in_flight_orders[order_id]
+                    self.stand_in.fill(order_id, "0.25", "80")
+                    self.stand_in.change_next_answer(ORDER_PATH, fee=total, fee_token="USD")
+                    self.assertTrue(await self.read())
+                    fill = list(order.order_fills.values())[-1]
+                    self.assertEqual(
+                        (Decimal(20), [TokenAmount("USD", Decimal(fee))], source),
+                        (fill.fill_quote_amount, fill.fee.flat_fees, fill.source_channel))
+                    if is_restarted and total is None:
+                        await self.restart()
+                self.assertEqual(
+                    [[TokenAmount("USD", Decimal(fee))] for fee in ("0.2", "0.3")],
+                    [fill.fee.flat_fees for fill in order.order_fills.values()])
+                self.assertEqual((OrderState.FILLED, Decimal("0.5")), (order.current_state, order.cumulative_fee_paid("USD")))
+
+    async def test_a_percentage_that_the_owner_has_set_changes_the_hold_but_no_estimate(self):
+        """
+        The settings write it into the default for good, as soon as somebody asks for the fees. So the second connector of the
+        same process finds it there, and must not take it for the default either.
+        """
+        for percent, hold in (("0", "10"), ("5", "10.5")):
+            with self.subTest(percent=percent):
+                self.set_default_fees()
+                with patch.dict(fee_overrides_config_map, {
+                        "plain_polled_taker_percent_fee": SimpleNamespace(value=Decimal(percent))}):
+                    for _ in range(2):
+                        await self.restart()
+                        order = await self.place(amount="0.1")
+                        self.assertEqual(("USD", Decimal(hold)), self.connector._holds[order.client_order_id])
+                        self.stand_in.fill(order.client_order_id, "0.1", "100")
+                        self.assertTrue(await self.read())
+                        [fill] = order.order_fills.values()
+                        self.assert_estimated(fill, order)
+                        self.assertEqual(OrderState.FILLED, order.current_state)
+
     async def test_no_connector_is_made_if_its_fees_are_more_than_a_percentage_in_the_quote_token(self):
-        """Whether DEFAULT_FEES say so or what the owner has set in their place."""
+        """Whether DEFAULT_FEES say so or what the owner has set in their place. A percentage that is no number is none."""
         charge, refusal = [TokenAmount("USD", Decimal("0.05"))], "The fees of plain_polled have a fixed charge, a token"
         for changes in (
                 {"maker_fixed_fees": charge}, {"taker_fixed_fees": charge}, {"percent_fee_token": "COIN"},
-                {"percent_fee_token": "THIRD"}, {"buy_percent_fee_deducted_from_returns": True}):
+                {"percent_fee_token": "THIRD"}, {"buy_percent_fee_deducted_from_returns": True},
+                {"taker_percent_fee_decimal": Decimal("NaN")}, {"taker_percent_fee_decimal": Decimal("sNaN")},
+                {"taker_percent_fee_decimal": Decimal("Infinity")}, {"maker_percent_fee_decimal": Decimal("NaN")},
+                {"maker_percent_fee_decimal": Decimal("-Infinity")}):
             with self.subTest(**changes):
                 self.set_default_fees(**changes)
                 with self.assertRaisesRegex(ValueError, refusal):
                     self.new_connector([self.PAIR])
-        self.set_default_fees()
-        self.new_connector([self.PAIR])
-        with patch.dict(fee_overrides_config_map, {"plain_polled_percent_fee_token": SimpleNamespace(value="THIRD")}):
-            with self.assertRaisesRegex(ValueError, refusal):
+        for name, value in (
+                ("percent_fee_token", "THIRD"), ("taker_percent_fee", Decimal("NaN")), ("maker_percent_fee", Decimal("NaN"))):
+            with self.subTest(name=name):
+                self.set_default_fees()
                 self.new_connector([self.PAIR])
+                with patch.dict(fee_overrides_config_map, {f"plain_polled_{name}": SimpleNamespace(value=value)}):
+                    with self.assertRaisesRegex(ValueError, refusal):
+                        self.new_connector([self.PAIR])
 
     async def test_an_exchange_that_the_settings_do_not_know_yet_can_be_made(self):
         """It is not there before the last phase of its connector, and has no fees that could be refused."""
         with patch.dict(AllConnectorSettings.get_connector_settings()):
             del AllConnectorSettings.get_connector_settings()["plain_polled"]
             self.assertEqual("plain_polled", self.new_connector([self.PAIR]).name)
+
+    async def test_there_a_fill_with_a_named_fee_is_booked_and_one_without_waits_for_it(self):
+        """Nothing says an estimate there. The fee is never zero because of that, and the order goes on until it is named."""
+        order_id = (await self.place(TradeType.SELL)).client_order_id
+        with patch.dict(AllConnectorSettings.get_connector_settings()):
+            del AllConnectorSettings.get_connector_settings()["plain_polled"]
+            await self.restart()
+            order = self.connector.in_flight_orders[order_id]
+            for number, state in enumerate((OrderState.PARTIALLY_FILLED, OrderState.FILLED), start=1):
+                before = order.current_state
+                self.stand_in.fill(order_id, "0.5", "100", fee="0.1")
+                self.stand_in.change_next_answer(ORDER_PATH, fee=None)
+                with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                    self.assertFalse(await self.read())
+                self.assertIn("The fee of a new fill is not known", "\n".join(logs.output))
+                self.assertEqual((before, number - 1), (order.current_state, len(order.order_fills)))
+                self.assertTrue(await self.read())
+                self.assertEqual((state, number), (order.current_state, len(order.order_fills)))
+            self.assertEqual(
+                [(DeductedFromReturnsTradeFee, [TokenAmount("USD", Decimal("0.1"))], REPORTED)] * 2,
+                [(type(fill.fee), fill.fee.flat_fees, fill.source_channel) for fill in order.order_fills.values()])
 
     async def test_a_total_in_another_token_leaves_the_estimates_as_they_are_and_one_line_says_so(self):
         """
