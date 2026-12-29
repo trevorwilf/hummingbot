@@ -75,7 +75,12 @@ class TestWhatTheConnectorSays(CryptoComExchangeTestCase):
                 self.assertFalse(self.connector._is_order_not_found_during_cancelation_error(error))
 
     async def test_an_order_is_refused_before_anything_is_sent(self):
-        """Also if there is all that the shared base wants to have before it sends one: rule, price, funds and a save."""
+        """
+        Without fees, also if there is all else that the shared base wants to have before it sends one: rule, price, funds and
+        a save. A connector looks for its fees in the settings of the bot, for some of them only when it is made.
+        """
+        del self.settings_of_this_test()[CONSTANTS.EXCHANGE_NAME]
+        self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
         self.patch(self.connector, "_commit_tracking_states", return_value=True)
         self.connector._set_current_timestamp(self.now)
         await self.connector._update_trading_rules()

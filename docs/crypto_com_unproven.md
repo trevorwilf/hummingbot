@@ -46,9 +46,11 @@ something else. No key, account number or balance belongs in this file or in a r
   same question has found another order. The lists and the history are not read for this. The owner can still decide that no
   order ends because it is missing.
 - **What counts as shown.** The order has an exchange order id or a booked fill. These are saved and still count after a restart.
-  Or an answer to a question about this order, to its placing or to its cancel has named it, also one that could not be used. That
-  counts only until the bot stops, as it is saved nowhere. So after a restart an order can end as failed although Crypto.com has
-  shown it before. If an order from before a restart ends as missing, look in the app for what became of it.
+  Or an answer to a question about this order or to its placing has named it, also one that could not be used. An answer to its
+  cancel is such a sign only if it names an exchange order id that can be used: a whole number from 1 to 9223372036854775807. An
+  answer to a cancel with the client order id alone is none. What an answer has shown counts only until the bot stops, as it is
+  saved nowhere. So after a restart an order can end as failed although Crypto.com has shown it before. If an order from before a
+  restart ends as missing, look in the app for what became of it.
 - **No order without fees.** Without `DEFAULT_FEES` in the connector no order is sent, because a fill whose fee the exchange does
   not name could not be booked.
 - **A refused key.** After one of these answers no order is sent until the balances can be read again: HTTP 401 or 403 to any

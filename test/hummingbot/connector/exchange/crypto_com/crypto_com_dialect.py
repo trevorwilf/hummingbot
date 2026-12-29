@@ -25,13 +25,9 @@ can give the result of any method itself, see `results`.
 import asyncio
 import hashlib
 import hmac
-import importlib.util
 import json
-import os
 import re
 import secrets
-import sys
-import tempfile
 import time
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import (
@@ -52,7 +48,7 @@ from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
 from hummingbot.client.config.trade_fee_schema_loader import TradeFeeSchemaLoader
-from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
+from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting
 from hummingbot.connector.exchange.crypto_com import (
     crypto_com_constants as CONSTANTS,
     crypto_com_web_utils as web_utils,
@@ -505,6 +501,14 @@ class CryptoComExchangeTestCase(CryptoComStandInTestCase):
         await self.connector.stop_network()
         await super().asyncTearDown()
 
+    def settings_of_this_test(self) -> Dict[str, ConnectorSetting]:
+        """The real settings of the bot, by exchange. What a test puts in or takes out from here on is undone at its end."""
+        settings = AllConnectorSettings.get_connector_settings()
+        patcher = patch.dict(settings)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return settings
+
     async def until(self, condition: Callable[[], Any], seconds: float = 20):
         end = time.monotonic() + seconds
         while not condition():
@@ -530,20 +534,20 @@ class CryptoComOrdersTestCase(CryptoComExchangeTestCase):
     loops of the connector do not run: a test fills or ends an order at the stand-in, and then asks for a pass with read().
     self.events has each event about an order, in the order in which they came.
 
-    The fees are made up. The first two are the ones that the owner has set in the bot, and the most that an order can cost is
-    worked out with them. The third one stands for DEFAULT_FEES of the connector, with which the shared base estimates a fee that
-    the exchange does not name. All three differ, so that a test sees which one was taken.
+    The first two fees are made up. They are the ones that the owner has set in the bot, and the most that an order can cost is
+    worked out with them. The third one is what DEFAULT_FEES in the real crypto_com_utils.py say for a taker. With it the shared
+    base estimates a fee that the exchange does not name. DEFAULT_FEES have neither of the first two, so that a test sees which
+    one was taken.
     """
 
     CONFIG_FILE = "crypto_com_test.yml"
-    UTILS = "hummingbot.connector.exchange.crypto_com.crypto_com_utils"  # see set_default_fees
-    MAKER_FEE, TAKER_FEE = Decimal("0.0025"), Decimal("0.01")
+    MAKER_FEE, TAKER_FEE = Decimal("0.002"), Decimal("0.01")
     DEFAULT_TAKER_FEE = Decimal("0.005")
 
     async def asyncSetUp(self):
         self.patch(TradeFeeSchemaLoader, "configured_schema_for_exchange", return_value=TradeFeeSchema(
             maker_percent_fee_decimal=self.MAKER_FEE, taker_percent_fee_decimal=self.TAKER_FEE))
-        self.set_default_fees()  # a connector reads both when it is made, and the next line makes one
+        self.settings_of_this_test()  # some tests take this exchange out of them
         await super().asyncSetUp()
         self.patch(MarketsRecorder, "_shared_instance", None)  # another test can have left one
         self.patch(polled_constants, "PRICE_MAX_AGE", 300.0)  # nobody polls for the prices here
@@ -552,32 +556,6 @@ class CryptoComOrdersTestCase(CryptoComExchangeTestCase):
         self.addCleanup(engine.dispose)
         self.sql = SimpleNamespace(get_new_session=lambda: Session(bind=engine))
         await self.prepare()
-
-    def set_default_fees(self):
-        """
-        The settings of the bot know this exchange until the end of the test. Its own file for them comes in a later phase, so
-        one is written here that has DEFAULT_FEES only. The shared base runs that file for each new connector.
-        """
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        path = os.path.join(folder.name, "crypto_com_utils.py")
-        with open(path, "w") as file:
-            file.write(
-                "from decimal import Decimal\n\n"
-                "from hummingbot.core.data_type.trade_fee import TradeFeeSchema\n\n"
-                "DEFAULT_FEES = TradeFeeSchema(\n"
-                f"    maker_percent_fee_decimal=Decimal('0.001'), taker_percent_fee_decimal=Decimal('{self.DEFAULT_TAKER_FEE}'))\n")
-        spec = importlib.util.spec_from_file_location(self.UTILS, path)
-        utils = sys.modules[self.UTILS] = importlib.util.module_from_spec(spec)
-        self.addCleanup(sys.modules.pop, self.UTILS, None)
-        spec.loader.exec_module(utils)
-        setting = ConnectorSetting(
-            name=CONSTANTS.EXCHANGE_NAME, type=ConnectorType.Exchange, example_pair=self.PAIR, centralised=True,
-            use_ethereum_wallet=False, trade_fee_schema=utils.DEFAULT_FEES, config_keys=None, is_sub_domain=False,
-            parent_name=None, domain_parameter=None, use_eth_gas_lookup=False)
-        patcher = patch.dict(AllConnectorSettings.get_connector_settings(), {setting.name: setting})
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     async def prepare(self):
         """What the bot does at its start, with what was saved last, if there is something."""

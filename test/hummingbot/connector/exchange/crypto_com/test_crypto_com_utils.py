@@ -2,16 +2,25 @@
 
 import importlib.util
 import os
+import sys
 import unittest
 from decimal import Decimal
 from pathlib import Path
-from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComDialect, CryptoComExchangeTestCase
+from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import (
+    CryptoComDialect,
+    CryptoComExchangeTestCase,
+    CryptoComOrdersTestCase,
+)
 from typing import Set
 from unittest.mock import patch
 
 from pydantic import SecretStr, ValidationError
 
-from hummingbot.client.config.config_helpers import ClientConfigAdapter, api_keys_from_connector_config_map
+from hummingbot.client.config.config_helpers import (
+    ClientConfigAdapter,
+    ConfigValidationError,
+    api_keys_from_connector_config_map,
+)
 from hummingbot.client.config.fee_overrides_config_map import fee_overrides_dict
 from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
 from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS, crypto_com_utils as utils
@@ -20,6 +29,7 @@ from hummingbot.connector.exchange.paper_trade import create_paper_trade_market
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAuthError
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.trade_fee import TradeFeeSchema
+from hummingbot.data_feed.market_data_provider import MarketDataProvider
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
 KEY_FIELDS = ("crypto_com_api_key", "crypto_com_secret_key")
@@ -28,8 +38,8 @@ MAKER_FEE, TAKER_FEE = Decimal("0.0025"), Decimal("0.005")
 
 def names_with(test: unittest.TestCase, only: str) -> Set[str]:
     """
-    Makes the settings of the bot anew, with these exchanges only, until the end of the test. Other tests put an entry of their
-    own there for this connector, so the one from before can be theirs.
+    Makes the settings of the bot anew, with these exchanges only, until the end of the test. So a test sees what the bot makes
+    of the file at a start, and not what became of the entry since then.
     """
     for name in ("all_connector_settings", "paper_trade_connectors_names"):
         test.addCleanup(setattr, AllConnectorSettings, name, getattr(AllConnectorSettings, name))
@@ -82,8 +92,39 @@ class TestSettings(unittest.TestCase):
         config_class = type(new_setting(self).config_keys)
         for name in KEY_FIELDS:
             with self.subTest(given=name):
-                with self.assertRaises(ValidationError):
+                with self.assertRaises(ValidationError) as caught:
                     config_class(**{name: "FAKE-MADE-UP"})
+                self.assertNotIn("FAKE-MADE-UP", str(caught.exception))
+
+    def test_the_schema_of_the_config_has_the_two_keys(self):
+        """It cannot be made if one field has no prompt, also if nobody is asked for that field."""
+        schema = utils.CryptoComConfigMap.model_json_schema()
+        self.assertEqual({"connector", *KEY_FIELDS}, set(schema["properties"]))
+        self.assertEqual(set(KEY_FIELDS), set(schema["required"]))
+
+    def test_nobody_is_asked_for_the_name_of_the_connector(self):
+        """By the two things that prompt_for_model_config looks at."""
+        config = ClientConfigAdapter(utils.KEYS)
+        asked_for = [name for name in config.keys() if config.get_client_data(name).prompt_on_new or config.is_required(name)]
+        self.assertEqual(list(KEY_FIELDS), asked_for)
+
+    def test_an_empty_key_is_refused_and_replaces_nothing(self):
+        """Whoever only presses Enter gives an empty text. The bot shows the error then and asks once more."""
+        keys = {name: f"FAKE-MADE-UP-{number}" for number, name in enumerate(KEY_FIELDS)}
+        config = ClientConfigAdapter(utils.CryptoComConfigMap(**keys))
+        for name in KEY_FIELDS:
+            for empty in ("", " ", "\t\r\n"):
+                with self.subTest(name=name, empty=empty):
+                    with self.assertRaises(ConfigValidationError) as shown:
+                        setattr(config, name, empty)
+                    self.assertEqual("Value error, This must not be empty.", str(shown.exception))
+                    self.assertEqual(keys, api_keys_from_connector_config_map(config))
+                    with self.assertRaises(ValidationError) as caught:
+                        utils.CryptoComConfigMap(**{**keys, name: empty})
+                    self.assertEqual([(name,)], [error["loc"] for error in caught.exception.errors()])
+                    self.assertNotIn("input_value", str(caught.exception))
+        setattr(config, KEY_FIELDS[0], "FAKE-MADE-UP-NEW")
+        self.assertEqual({**keys, KEY_FIELDS[0]: "FAKE-MADE-UP-NEW"}, api_keys_from_connector_config_map(config))
 
     def test_no_text_of_a_config_has_a_key(self):
         keys = {name: f"FAKE-MADE-UP-{number}" for number, name in enumerate(KEY_FIELDS)}
@@ -136,6 +177,15 @@ class TestTheConnectorOfTheSettings(CryptoComExchangeTestCase):
             (connector.name, connector.trading_pairs, connector.is_trading_required, connector._api_key,
              connector._secret_key))
         self.assertEqual([], self.stand_in.requests)
+
+    async def test_the_provider_of_the_market_data_makes_one_with_empty_texts(self):
+        """It hands them to the connector itself, so it makes no difference that the config refuses them."""
+        connector = MarketDataProvider({}).get_non_trading_connector("crypto_com")
+        self.assertIs(CryptoComExchange, type(connector))
+        self.assertEqual(
+            (False, "", ""), (connector.is_trading_required, connector._api_key, connector._secret_key))
+        await connector._update_trading_rules()
+        self.assertEqual({self.PAIR, self.OTHER_PAIR}, set(connector.trading_rules))
 
     async def test_without_keys_it_reads_the_public_instruments(self):
         connector = self.new_keyless_connector()
@@ -193,6 +243,21 @@ class TestTheConnectorOfTheSettings(CryptoComExchangeTestCase):
         finally:
             await paper.stop_network()
         self.assertEqual({"GET"}, {request.method for request in self.stand_in.requests})
+
+
+class TestWhatTheOrderTestsStandOn(CryptoComOrdersTestCase):
+    async def test_it_is_the_real_file_and_the_real_entry_in_the_settings(self):
+        """With a file of their own in its place, the tests of this file would pass or fail by what has run before them."""
+        self.assertIs(utils, sys.modules[utils.__name__])
+        setting = AllConnectorSettings.get_connector_settings()[CONSTANTS.EXCHANGE_NAME]
+        self.assertIs(utils.KEYS, setting.config_keys)
+        self.assertIs(utils.DEFAULT_FEES, setting.trade_fee_schema)
+
+    async def test_no_fee_of_the_owner_is_one_of_the_file(self):
+        """Otherwise no test could tell which of them the connector has taken."""
+        self.assertEqual(self.DEFAULT_TAKER_FEE, self.connector._default_fee_percent)
+        self.assertEqual(TradeFeeSchema(None, MAKER_FEE, self.DEFAULT_TAKER_FEE), utils.DEFAULT_FEES)
+        self.assertEqual(4, len({self.MAKER_FEE, self.TAKER_FEE, MAKER_FEE, self.DEFAULT_TAKER_FEE}))
 
 
 if __name__ == "__main__":
