@@ -45,6 +45,7 @@ KEY_REFUSED_STATUSES = (401, 403)  # the key or the signature
 _EXACT = Context(prec=60, traps=[])
 
 _UUID = re.compile("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")  # the documented form of both ids of an order
+_NO_ID = (None, "", POLLED_CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID)  # what an order has as long as Robinhood has not named it
 
 
 class AnswersByStatus(RESTPostProcessorBase):
@@ -445,7 +446,7 @@ class RobinhoodExchange(PolledExchangeBase):
         """
         return (
             order.trade_type is TradeType.BUY and order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
-            and order.exchange_order_id not in (None, "", POLLED_CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID))
+            and order.exchange_order_id not in _NO_ID)
 
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
         """
@@ -752,16 +753,23 @@ class RobinhoodExchange(PolledExchangeBase):
         UNPROVEN: the documentation does not say whether the filter "open" also gives orders that are partly filled. So those
         that the bot itself follows as open are added if both answers lack them. One of another origin can be missing.
 
-        A row with another pair, another state or no usable id makes the answer unreadable. If the pages move while they are
-        read, or if the first one is empty and calls itself the last one, nothing tells that.
+        A row with another pair, another state or no usable id makes the answer unreadable, and so does an order that comes
+        twice with the same filter: the pages have moved then. If they move in another way while they are read, or if the first
+        one is empty and calls itself the last one, nothing tells that.
         """
         found: Dict[str, PolledOrderSnapshot] = {}  # by exchange order id
         for state in ("pending", "open"):
-            for row in await self._request_orders(refuses_empty_pages=True, symbol=trading_pair, state=state):
+            rows = await self._request_orders(refuses_empty_pages=True, symbol=trading_pair, state=state)
+            for row in rows:
                 if (row.trading_pair != trading_pair or not row.exchange_order_id
                         or row.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)):
                     raise PolledAnswerIncompleteError("An open order at Robinhood has another pair, another state or no usable id.")
-                found[row.exchange_order_id] = row
+                known_id = found.get(row.exchange_order_id, row).client_order_id  # this row can lack it
+                found[row.exchange_order_id] = replace(row, client_order_id=row.client_order_id or known_id)
+            if len({row.exchange_order_id for row in rows}) < len(rows):
+                raise PolledAnswerIncompleteError("An open order at Robinhood comes twice with one filter.")
+        # Two orders can have the same client order id. So that one counts only as long as the other id is not known.
+        own_ids = {row.client_order_id for row in found.values()}
         followed = [
             PolledOrderSnapshot(
                 client_order_id=order.client_order_id, exchange_order_id=order.exchange_order_id, trading_pair=trading_pair,
@@ -769,5 +777,6 @@ class RobinhoodExchange(PolledExchangeBase):
                 cumulative_base=order.executed_amount_base, cumulative_quote=order.executed_amount_quote, average_price=None,
                 cumulative_fee=None, fee_token=None, update_time=order.last_update_timestamp)
             for order in self.in_flight_orders.values()
-            if order.trading_pair == trading_pair and order.is_open and not any(row.is_about(order) for row in found.values())]
+            if order.trading_pair == trading_pair and order.is_open and order.exchange_order_id not in found
+            and (order.exchange_order_id not in _NO_ID or order.client_order_id not in own_ids)]
         return [([*found.values(), *followed], None)]

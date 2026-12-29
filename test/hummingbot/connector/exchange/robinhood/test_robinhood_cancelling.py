@@ -18,6 +18,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledA
 from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledOrderTracker
 from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.data_type.trade_fee import TradeFeeSchema
 from hummingbot.logger.logger import HummingbotLogger
 
 
@@ -404,6 +405,17 @@ class TestCancelsOfOneOrder(CancellingTestCase):
                 self.assertEqual(name == "accepted", order.client_order_id in self.connector.accepted_cancellations)
                 self.assertEqual(expected, await self.usd())
 
+    async def test_the_usd_total_has_what_is_left_of_a_hold_that_is_larger_than_the_cost_of_today(self):
+        """The fee was 2 percent at the placing. That hold counts until a balance ends it, and from then on the fee of today."""
+        higher = TradeFeeSchema(maker_percent_fee_decimal=Decimal("0.02"), taker_percent_fee_decimal=Decimal("0.02"))
+        with patch.object(CONSTANTS, "DEFAULT_FEES", higher):
+            order = await self.new_order()
+        self.fill(order, "0.4", "100", fee="0.38")
+        self.assertTrue(await self.read())
+        self.assert_open(order, OrderState.PARTIALLY_FILLED)
+        for open_part in ("61.2", "60.57"):  # 60 percent of 102 USD, and 60 USD with 0.95 percent
+            self.assertEqual((BUYING_POWER + Decimal(open_part), BUYING_POWER), await self.usd())
+
     async def test_no_log_line_has_a_query_a_header_or_the_body_of_an_answer(self):
         """The stand-in puts a key and the number of the account into the text of each error."""
         order = await self.new_order()
@@ -521,6 +533,58 @@ class TestOpenOrders(CancellingTestCase):
         self.show_next(self.row(own, client_order_id=None))
         self.assertEqual([f"{POLLED_CONSTANTS.NO_CLIENT_ID_MARKER}{own.exchange_order_id}"], await self.ask())
 
+    async def test_an_order_of_unknown_outcome_counts_once_if_only_one_of_its_two_rows_has_its_client_order_id(self):
+        """The bot does not know its exchange order id yet. So only the row with both ids tells whose order it is."""
+        order = await self.order_of_unknown_outcome(amount="0.1")
+        whole = self.row(order)
+        for lacking in (None, "FAKE"):
+            without = {**whole, "client_order_id": lacking}
+            for name, first, second in (("the pending one", whole, without), ("the open one", without, whole)):
+                with self.subTest(lacking=lacking, has_both_ids=name):
+                    self.show_next({**first, "state": self.PENDING})
+                    self.show_next({**second, "state": self.OPEN})
+                    self.assertEqual([order.client_order_id], await self.ask())
+        self.assert_unknown(order)
+
+    async def test_an_order_with_the_same_client_order_id_and_another_exchange_order_id_is_another_order(self):
+        """So it does not hide the one that the bot follows, if both answers lack that."""
+        order = await self.new_order(amount="0.5")
+        self.fill(order, "0.2", "99", fee="0.19")
+        self.assertTrue(await self.read())
+        other = self.row(order, id=str(uuid.uuid4()), state=self.OPEN)
+        self.show_next()
+        self.show_next(other)
+        ((rows, _),) = await self.connector._request_open_orders("BTC-USD")
+        self.assertCountEqual([order.exchange_order_id, other["id"]], [row.exchange_order_id for row in rows])
+        self.show_next()
+        self.show_next(other)
+        self.assertEqual([order.client_order_id] * 2, await self.ask())
+
+    async def test_an_order_that_comes_twice_with_one_filter_makes_the_answer_unreadable(self):
+        """Before the second page the last order ends, and a new one comes to the front. So the second one is on both pages."""
+        self.dialect.PAGE_SIZE = 2
+        request_page = self.connector._request_page
+        for word in (self.PENDING, self.OPEN):
+            with self.subTest(word):
+                last, *others = [await self.place_elsewhere(word) for _ in range(3)]  # the list has the newest one first
+                pages = []
+
+                async def request_and_move(path_url, parameters):
+                    answer = await request_page(path_url, parameters)
+                    if parameters["state"] == word:
+                        pages.append([row["client_order_id"] for row in answer["results"]])
+                        if len(pages) == 1:
+                            self.stand_in.end_order(last, RobinhoodDialect.CANCELED)
+                            others.append(await self.place_elsewhere(word))
+                    return answer
+
+                with patch.object(self.connector, "_request_page", request_and_move):
+                    await self.assert_no_list("comes twice with one filter")
+                self.assertEqual([[others[1], others[0]], [others[0]]], pages)
+                self.assertCountEqual(others, await self.ask())
+                for order_id in others:
+                    self.stand_in.end_order(order_id, RobinhoodDialect.CANCELED)
+
     async def test_an_order_that_the_bot_follows_as_open_is_there_although_both_answers_lack_it(self):
         """
         MADE UP: that the filter "open" leaves out what is partly filled. The documentation does not say it. An order of
@@ -552,10 +616,22 @@ class TestOpenOrders(CancellingTestCase):
         followed = [order.client_order_id for order in (known, unread, unknown)]
         self.assertCountEqual([foreign, *followed], await self.ask())
         self.assertEqual([other_pair.client_order_id], await self.ask("ETH-USD"))
-        # If the filter gives such an order too, that row is taken, and the order counts once.
+        # If the filter gives such orders too, their rows are taken, also that of somebody else, and each order counts once. The
+        # amount tells the row from what the bot follows, because the bot has not read this fill yet.
+        self.fill(known, "0.1", "99", fee="0.09")
+        partial_rows = self.row(known), self.dialect._order_row(self.stand_in.orders[partly_filled])
         self.show_next()
-        self.show_next(self.row(known))
-        self.assertCountEqual(followed, await self.ask())
+        self.show_next(*partial_rows)
+        ((rows, _),) = await self.connector._request_open_orders("BTC-USD")
+        self.assertEqual(Decimal("0.2"), known.executed_amount_base)
+        self.assertEqual({
+            known.client_order_id: (OrderState.PARTIALLY_FILLED, Decimal("0.3")),
+            partly_filled: (OrderState.PARTIALLY_FILLED, Decimal("0.2")),
+            unread.client_order_id: (OrderState.OPEN, 0), unknown.client_order_id: (OrderState.OPEN, 0)},
+            {row.client_order_id: (row.state, row.cumulative_base) for row in rows})
+        self.show_next()
+        self.show_next(*partial_rows)
+        self.assertCountEqual([partly_filled, *followed], await self.ask())
 
     async def test_an_order_whose_placing_is_not_answered_yet_is_there_too(self):
         self.patch(POLLED_CONSTANTS, "PLACE_ORDER_TIMEOUT", 1.5)
