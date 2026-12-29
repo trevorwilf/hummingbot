@@ -9,7 +9,8 @@ Made up, because the documentation does not say it:
 - the answer to a client order id that is taken, to a cancel of an order that has ended, and to a wrong account number
 - the answer to an amount outside of the limits of its pair, and that the smallest value counts for both sides
 - that a client order id is taken with hyphens and small letters only: the documentation says "uuid" and no more
-- that the filter for the state "open" leaves out an order that is partly filled: no filter is documented for that state
+- that the filter for the state "open" leaves out an order that is partly filled: no filter is documented for that state. So
+  the open orders lack such an order if somebody else has placed it. If the real filter gives it, they lack none
 - that a timestamp may be ahead by 30 seconds too
 - that an order is cancelled at once, unless a test wants its cancel to be accepted only: see only_accepts_cancels_of
 - that the word for a pair that can be traded is "tradable"

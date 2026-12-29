@@ -125,10 +125,12 @@ class RobinhoodAPIOrderBookDataSource(PolledOrderBookDataSource):
         The tracker makes the first books one after the other. The first poll has asked for all of them, so one wait is enough
         for a start. With one for each pair that has no price it would take as many polls as there are such pairs.
         """
-        if not self._connector._has_tracker_started or trading_pair not in self._trading_pairs:
+        tracker = self._connector.order_book_tracker
+        is_running = tracker._init_order_books_task is not None  # from its start until its stop, also in paper trading
+        if not is_running or trading_pair not in self._trading_pairs:
             return await super()._order_book_snapshot(trading_pair)  # no poll has this pair
         quote = self._connector._last_good_quote(trading_pair)
-        is_asked_for = self._has_polled and not self._connector.order_book_tracker.ready
+        is_asked_for = self._has_polled and not tracker.ready
         if (quote is None or quote.is_old) and not is_asked_for:
             await self._end_of_poll.wait()
         self._put_snapshot(trading_pair)

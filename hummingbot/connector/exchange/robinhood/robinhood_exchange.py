@@ -114,7 +114,6 @@ class RobinhoodExchange(PolledExchangeBase):
         self._starts = 0  # of the network, how many there were
         self._good_start: Optional[int] = None  # the last one in which the balances were asked for with a good answer
         self._orders_of_unknown_account = set()  # their client order ids: see restore_tracking_states
-        self._orders_with_a_cancel = set()  # those for which one was sent, until they end: see _is_open_buy
         self._network_problem = ""  # what the log says already
         self._has_logged_estimate = False
         self._account_task: Optional[asyncio.Task] = None  # only without trading: see start_network
@@ -229,7 +228,7 @@ class RobinhoodExchange(PolledExchangeBase):
         """
         The number of the account is not saved, so nothing tells whose orders these are: the key can be one of another account
         by now. They are tracked as always, but the USD total leaves them out until a list of orders of this account has a report
-        about them that is used: see _apply_snapshot. Until then the total is too low, and never too high.
+        about them that is used: see _apply_snapshot. Until then the total is too low.
         """
         known = set(self.in_flight_orders)
         super().restore_tracking_states(saved_states)
@@ -438,26 +437,25 @@ class RobinhoodExchange(PolledExchangeBase):
             coins[token] = amounts
         return coins
 
-    def _is_open_buy(self, order: InFlightOrder) -> bool:
+    @staticmethod
+    def _is_open_buy(order: InFlightOrder) -> bool:
         """
         Only one that Robinhood has named. While its placing is under way, or if nobody can say whether it has arrived, its money
-        can still be in the buying power, and would count twice. So it is with one for which a cancel was sent, whatever is known
-        of that cancel: its money can be back there before a list shows its end. If the cancel has not worked, the total is too
-        low until the order ends, and never too high.
+        can still be in the buying power, and would count twice.
         """
         return (
             order.trade_type is TradeType.BUY and order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
-            and order.exchange_order_id not in (None, "", POLLED_CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID)
-            and order.client_order_id not in self._orders_with_a_cancel)
+            and order.exchange_order_id not in (None, "", POLLED_CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID))
 
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
         """
         Robinhood tells the USD that can be spent, and not those that open orders hold. So the total is an estimate: what the
-        open buy orders can still cost is added, with the fee at the standard rate.
+        base class holds for the open buy orders is added, with the fee at the standard rate.
 
         Only an order counts that was open before the first request and still is after the last one, with what it lacks then. The
-        money of another one can be in the buying power or in a coin already, so the total would be too high. A fill that the
-        bot has not read yet still counts as open money, until it is read.
+        money of another one can be in the buying power or in a coin already. A fill or an end that the bot has not read yet
+        still counts as open money. So the total can be too high for a moment while a cancel is under way. The bot trades with
+        the available amount, which has no part of this estimate.
 
         All orders that were started in here belong to the account of the first good answer. So another account is refused for as
         long as this connector exists, also after a stop: its money would be added up with the orders of the first one. Orders
@@ -477,9 +475,7 @@ class RobinhoodExchange(PolledExchangeBase):
                 " Make sure that none of them is open there before the bot is started again with the other account.")
         balances = self._coins(holdings, account_number)
         buying_power = self._decimal(account.get("buying_power"))
-        held = sum(
-            self._highest_cost(order, order.amount - order.executed_amount_base)
-            for order in open_buys if self._is_open_buy(order))
+        held = sum(self._cost_of_open_part(order) for order in open_buys if self._is_open_buy(order))
         balances["USD"] = (buying_power + held, buying_power)
         self._answered_account = account_number
         return balances
@@ -719,34 +715,17 @@ class RobinhoodExchange(PolledExchangeBase):
 
     # === Cancelling and open orders ===
 
-    def _note_end(self, order: InFlightOrder):
-        super()._note_end(order)
-        self._orders_with_a_cancel.discard(order.client_order_id)
-
-    @staticmethod
-    def _fits(snapshot: PolledOrderSnapshot, order: InFlightOrder) -> bool:
-        """
-        Whether a row has both ids, the pair and the side of this order, whose exchange order id is known. As in the base class,
-        a row without a client order id is about the order that has its exchange order id.
-        """
-        return (
-            snapshot.exchange_order_id == order.exchange_order_id
-            and snapshot.client_order_id in (None, order.client_order_id)
-            and snapshot.trading_pair == order.trading_pair
-            and snapshot.is_buy is (order.trade_type is TradeType.BUY))
-
     async def _send_cancel(self, order: InFlightOrder) -> bool:
         """
-        HTTP 200 with this order in the answer means that Robinhood has accepted the request, and no more. Whatever state the
-        order has there, only a list says that it has ended: the base class reads one after this. For another good status see
-        AnswersByStatus.
+        HTTP 200 with the ids, the pair and the side of this order in the answer means that Robinhood has accepted the request,
+        and no more. As in the base class, the client order id may be missing. Whatever state the order has there, only a list
+        says that it has ended: the base class reads one after this. For another good status see AnswersByStatus.
 
         HTTP 400 in the documented form refuses the cancel. The documentation does not say when. The order can have filled or
         ended, so it is asked for at once too. Any other error leaves open what has become of the cancel.
 
         After a restart a cancel does not wait until the account is known. Its answer cannot be compared with that then.
         """
-        self._orders_with_a_cancel.add(order.client_order_id)  # before it leaves: it can work and never be answered
         try:
             answer = await self._api_post(
                 path_url=CONSTANTS.CANCEL_ORDER_PATH_URL.format(id=order.exchange_order_id),
@@ -757,45 +736,38 @@ class RobinhoodExchange(PolledExchangeBase):
             self.logger().warning(
                 f"Robinhood has refused to cancel order {order.client_order_id} ({error}). Now it is asked for the order.")
             return False
-        if (not isinstance(answer, dict) or not self._fits(self._snapshot_of(answer), order)
+        said = self._snapshot_of(answer if isinstance(answer, dict) else {})
+        if (said.exchange_order_id != order.exchange_order_id or said.client_order_id not in (None, order.client_order_id)
+                or said.trading_pair != order.trading_pair or said.is_buy is not (order.trade_type is TradeType.BUY)
                 or self._account_number not in (None, answer.get("account_number"))):
             raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
         return True
 
-    async def _request_open_orders(self, trading_pair: str) -> List[PolledOrderSnapshot]:
+    async def _request_open_orders(self, trading_pair: str) -> List[Tuple[List[PolledOrderSnapshot], Optional[int]]]:
         """
-        The orders of this pair that are pending, open or partly filled, also those of somebody else. The filter for the state
-        has no word for an order that is partly filled. So all orders of the pair are read, which can be many pages. If a new
-        one moves the pages while they are read, an order can be in here twice.
+        The list is read with the two filters that an open order can have, because the history of a pair grows for ever. First
+        those that are pending: one that goes on to open meanwhile is in one of the two answers for certain. One that is in both
+        counts once, so all rows are given as one page. Robinhood names no total.
 
-        Raises PolledAnswerIncompleteError if an open order could be missing here: if the list does not say that it is at its
-        end or has a page without a row, if an order has another pair or a state that is not known, or if the list lacks an
-        order that Robinhood has named before. That one has to be there in whatever state it is, with its ids and its side. If
-        some orders of somebody else are missing on a page that has others, or if the first page is empty and calls itself the
-        last one, nothing tells that.
+        UNPROVEN: the documentation does not say whether the filter "open" also gives orders that are partly filled. So those
+        that the bot itself follows as open are added if both answers lack them. One of another origin can be missing.
 
-        It keeps to the wait after HTTP 429 like each question about orders, and has as much time as one of them. This is done
-        here because the base class does not ask for the open orders yet. If it does one day, only one of the two may call
-        _ask_about_orders: an outer call would shorten the wait that the inner one has noted.
-
-        This changes no order of the bot, and none ends because it is not in here.
+        A row with another pair, another state or no usable id makes the answer unreadable. If the pages move while they are
+        read, or if the first one is empty and calls itself the last one, nothing tells that.
         """
-        if self._has_to_wait:
-            raise PolledRefusalError(429, "", "There were too many requests, so nothing is asked about orders for a while.")
-        named = [
-            order for order_id, order in self.in_flight_orders.items()
-            if order.trading_pair == trading_pair and order_id in self._ids_of_orders]
-        listed = await self._ask_about_orders(self._request_orders(refuses_empty_pages=True, symbol=trading_pair))
-        if any(snapshot.trading_pair != trading_pair for snapshot in listed):
-            raise PolledAnswerIncompleteError("The list of all orders of a pair at Robinhood has one of another pair.")
-        for order in named:
-            about = [snapshot for snapshot in listed if snapshot.is_about(order)]
-            if not about:
-                raise PolledAnswerIncompleteError(
-                    "The list of all orders of a pair at Robinhood lacks one that has to be there.")
-            if not all(self._fits(snapshot, order) for snapshot in about):
-                raise PolledAnswerIncompleteError(
-                    "The list of all orders of a pair at Robinhood has one with another id or another side than it has.")
-        if any(snapshot.state is None for snapshot in listed):
-            raise PolledAnswerIncompleteError("An order at Robinhood has a word for its state that is not in the list.")
-        return [snapshot for snapshot in listed if snapshot.state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)]
+        found: Dict[str, PolledOrderSnapshot] = {}  # by exchange order id
+        for state in ("pending", "open"):
+            for row in await self._request_orders(refuses_empty_pages=True, symbol=trading_pair, state=state):
+                if (row.trading_pair != trading_pair or not row.exchange_order_id
+                        or row.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)):
+                    raise PolledAnswerIncompleteError("An open order at Robinhood has another pair, another state or no usable id.")
+                found[row.exchange_order_id] = row
+        followed = [
+            PolledOrderSnapshot(
+                client_order_id=order.client_order_id, exchange_order_id=order.exchange_order_id, trading_pair=trading_pair,
+                is_buy=order.trade_type is TradeType.BUY, state=order.current_state,
+                cumulative_base=order.executed_amount_base, cumulative_quote=order.executed_amount_quote, average_price=None,
+                cumulative_fee=None, fee_token=None, update_time=order.last_update_timestamp)
+            for order in self.in_flight_orders.values()
+            if order.trading_pair == trading_pair and order.is_open and not any(row.is_about(order) for row in found.values())]
+        return [([*found.values(), *followed], None)]

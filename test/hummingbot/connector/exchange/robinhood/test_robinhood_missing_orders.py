@@ -146,15 +146,14 @@ class TestMissingOrders(CancellingTestCase):
         self.assertEqual(([], 2), (self.event_names, len(self.sent_orders())))
 
     async def test_no_order_ends_because_the_open_orders_lack_it(self):
-        """If Robinhood has named the order before, the answer lacks a row and is not used at all."""
+        """The bot goes on to follow it as open, so it is in the result all the same."""
         unknown, known = await self.order_of_unknown_outcome(amount="0.5"), await self.new_order(amount="0.5")
-        self.stand_in.hide_order(unknown.client_order_id)
-        found = await self.connector._request_open_orders("BTC-USD")
-        self.assertEqual([known.client_order_id], [snapshot.client_order_id for snapshot in found])
-        self.stand_in.hide_order(known.client_order_id)
-        with self.assertRaises(PolledAnswerIncompleteError):
-            await self.connector._request_open_orders("BTC-USD")
-        self.assertEqual([], await self.connector._request_open_orders("ETH-USD"))  # it is not one of this pair
+        for order in (unknown, known):
+            self.stand_in.hide_order(order.client_order_id)
+            self.assertCountEqual(
+                [unknown.client_order_id, known.client_order_id],
+                await self.connector.open_order_ids_on_exchange("BTC-USD"))
+        self.assertEqual([], await self.connector.open_order_ids_on_exchange("ETH-USD"))  # they are not of this pair
         self.assert_unknown(unknown)
         self.assert_open(known)
         self.assertEqual([self.CREATED] * 2, self.event_names)
