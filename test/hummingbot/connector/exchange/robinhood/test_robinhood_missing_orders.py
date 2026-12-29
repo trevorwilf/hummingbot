@@ -11,7 +11,9 @@ from test.hummingbot.connector.utilities.polled_exchange import polled_stand_in
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import StandInRequest
 from types import SimpleNamespace
 from typing import Callable, Dict, List, Tuple
+from urllib.parse import parse_qs
 
+from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
 from hummingbot.connector.utilities.polled_exchange import (
     polled_constants as POLLED_CONSTANTS,
@@ -168,9 +170,14 @@ class TestTwentyOpenOrders(CancellingTestCase):
 
     ACCOUNTS, HOLDINGS = f"GET {RobinhoodDialect.ACCOUNTS_PATH}", f"GET {RobinhoodDialect.HOLDINGS_PATH}"
     QUOTES = f"GET {RobinhoodDialect.QUOTES_PATH}"
+    # Nine, as in the plan of the requests. Which ones they are makes no difference.
+    PAIRS = [f"{coin}-USD" for coin in ("BTC", "ETH", "DOGE", "SOL", "XRP", "ADA", "LTC", "LINK", "AVAX")]
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        self.dialect.pairs = self.PAIRS
+        for trading_pair in self.PAIRS:
+            self.stand_in.set_quote(trading_pair, 100, 101)
         self.patch(HummingbotLogger, "notify")  # it would start the application to show that a limit is reached
         self.patch(async_request_context_base.AsyncRequestContextBase, "_last_max_cap_warning_ts", 0.0)
         self.patch(self.connector._throttler, "_retry_interval", 0.01)
@@ -187,8 +194,7 @@ class TestTwentyOpenOrders(CancellingTestCase):
         self.give_orders_the_time_of_this_clock()
 
         self.loops: Dict[str, Tuple[float, Callable]] = {
-            "prices": (
-                RobinhoodExchange.QUOTE_POLL_INTERVAL, lambda: self.connector._update_quotes(["BTC-USD", "ETH-USD"])),
+            "prices": (RobinhoodExchange.QUOTE_POLL_INTERVAL, lambda: self.connector._update_quotes(self.PAIRS)),
             "status": (RobinhoodExchange.ORDER_POLL_INTERVAL, self.connector._status_polling_loop_fetch_updates),
             "network": (self.connector.check_network_interval, self.connector.check_network)}
         self.running: Dict[str, asyncio.Task] = {}
@@ -259,9 +265,17 @@ class TestTwentyOpenOrders(CancellingTestCase):
         moments = [moment for request, moment in self.arrived() if is_counted(request)]
         return max(sum(first <= moment <= first + 60 for moment in moments) for first in moments)
 
+    def start_twenty_orders(self) -> List[asyncio.Task]:
+        """On all nine pairs. Each task gives an order once its placing is over."""
+        return [
+            asyncio.ensure_future(self.outcome_of(
+                self.start_order(amount="0.1", trading_pair=self.PAIRS[number % len(self.PAIRS)]))) for number in range(20)]
+
     async def test_no_more_requests_in_a_minute_than_the_pools_allow(self):
         await self.prepare()
-        orders = await asyncio.gather(*(self.outcome_of(self.start_order(amount="0.1")) for _ in range(20)))
+        await self.connector._update_quotes(self.PAIRS)
+        orders = await asyncio.gather(*self.start_twenty_orders())
+        self.assertEqual(set(self.PAIRS), {order.trading_pair for order in orders})
         await self.live(180)
         self.assertEqual({order.client_order_id for order in orders}, set(self.connector.in_flight_orders))
         # In a quiet minute: 28 reads for the prices, the orders and the balances, and 6 for the network check of the bot.
@@ -269,11 +283,20 @@ class TestTwentyOpenOrders(CancellingTestCase):
             {self.QUOTES: 12, self.LIST: 12, self.ACCOUNTS: 2 + 6, self.HOLDINGS: 2},
             Counter(f"{request.method} {request.path}" for request, second in self.arrived() if 120 < second <= 180))
 
+        # One more order, which never arrives. Each pass asks for it too, and that takes all that the pool of the reads has.
+        self.stand_in.drop_next_request(self.PLACE, is_closed=True)
+        missing = await self.new_order(amount="0.1")
+        self.assert_unknown(missing)
+        await self.live(130)
+        window = RobinhoodExchange._time_text(missing.creation_timestamp - CONSTANTS.ROBINHOOD_LOOKUP_WINDOW)
+        lookups = sum(request.parameters.get("created_at_start") == window for request, _ in self.arrived())
+        self.assertIn(lookups, range(6, 14))  # one for each pass, and a pass can have to wait for the pool
+
         # Now each order is replaced, twice in a row, with a cancel of its own for each. That is more than the limits allow.
         replaced = []
         for _ in range(2):
             cancels = [asyncio.ensure_future(self.cancel(order)) for order in orders]
-            placings = [asyncio.ensure_future(self.outcome_of(self.start_order(amount="0.1"))) for _ in orders]
+            placings = self.start_twenty_orders()
             while not all(task.done() for task in (*cancels, *placings)):
                 await self.live(1, *cancels, *placings)
             replaced.extend(orders)
@@ -284,9 +307,16 @@ class TestTwentyOpenOrders(CancellingTestCase):
 
         self.assertEqual([OrderState.CANCELED] * 40, [order.current_state for order in replaced])
         self.assertCountEqual([self.id_on_exchange(order) for order in replaced], self.cancelled_ids())
-        self.assertEqual({order.client_order_id for order in orders}, set(self.connector.in_flight_orders))
+        self.assertEqual(
+            {order.client_order_id for order in (*orders, missing)}, set(self.connector.in_flight_orders))
         self.assertEqual([OrderState.OPEN] * 20, [order.current_state for order in orders])
-        self.assertEqual(60, len(self.sent_orders()))
+        self.assert_unknown(missing)
+        self.assertEqual({1}, set(Counter(sent["client_order_id"] for sent in self.sent_orders()).values()))
+        self.assertEqual(61, len(self.sent_orders()))
+        # Each request for the prices is one for all nine pairs, also while the limits are reached.
+        self.assertEqual({tuple(self.PAIRS)}, {
+            tuple(parse_qs(request.query)["symbol"]) for request, second in self.arrived()
+            if f"{request.method} {request.path}" == self.QUOTES and second > 0})
         placed = self.most_in_a_minute(lambda request: f"{request.method} {request.path}" == self.PLACE)
         self.assertEqual(20, placed)
         self.assertLessEqual(self.most_in_a_minute(lambda request: request.method == "GET"), 40)
