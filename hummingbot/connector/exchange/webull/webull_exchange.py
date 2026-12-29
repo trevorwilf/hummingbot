@@ -18,7 +18,7 @@ from hummingbot.connector.exchange.webull.webull_api_order_book_data_source impo
 )
 from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
 from hummingbot.connector.trading_rule import TradingRule
-from hummingbot.connector.utilities.polled_exchange import polled_constants
+from hummingbot.connector.utilities.polled_exchange import polled_constants, polled_exchange_base
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     OrderNotSentError,
     PolledAnswerIncompleteError,
@@ -107,7 +107,7 @@ def _seconds(text: Any) -> Optional[float]:
 def _reported_fee(row: Dict[str, Any]) -> Optional[Decimal]:
     """
     The commission and the fees that Webull calls actual, for everything that has filled. None if one of them is missing or
-    cannot be read, or if the total does not fit into 27 digits with 18 decimal places. The base class books no fill with more.
+    cannot be read, or if the total has more digits than the base class takes: it would not book the fill then either.
     """
     try:
         [commission] = _rows([row.get("commission")])
@@ -116,7 +116,7 @@ def _reported_fee(row: Dict[str, Any]) -> Optional[Decimal]:
             total = _EXACT.add(total, _number(fee, "actual_value"))
     except PolledAnswerIncompleteError:
         return None  # only the fee is missing. The amounts and the state in the same answer count all the same
-    return None if (total := total.quantize(_LAST_DECIMAL_PLACE, context=Context(prec=27, traps=[]))).is_nan() else total
+    return None if (total := _rounded(total)).is_nan() or not polled_exchange_base._has_few_digits(total) else total
 
 
 class WebullTradingRule(TradingRule):
@@ -647,10 +647,10 @@ class WebullExchange(PolledExchangeBase):
     def _usable_id(self, text: Any) -> str:
         """
         An id of an order goes into events and into the log. So it has to have the form of the documented ones, which are
-        letters and digits, and nothing in it that may not be there. Any other one becomes the empty text, which is no id.
+        letters and digits, and nothing in it that may not be there. Any other one, and UNKNOWN, becomes the empty text: no id.
         """
         is_usable = isinstance(text, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", text) and not self._auth.has_secret(text)
-        return text if is_usable else ""
+        return text if is_usable and text != polled_constants.UNKNOWN_EXCHANGE_ORDER_ID else ""
 
     async def _send_order(self, order: InFlightOrder) -> str:
         """
@@ -715,9 +715,9 @@ class WebullExchange(PolledExchangeBase):
         """
         answer = answer if isinstance(answer, dict) else {}
         listed = answer.get("orders") if isinstance(answer.get("orders"), list) else []
-        rows = [row for row in listed if row and isinstance(row, dict)]
+        rows = [row for row in listed if isinstance(row, dict) and row.keys() & {"client_order_id", "order_id"}]
         if not rows and not answer.get("client_order_id"):
-            raise PolledAnswerIncompleteError("The answer of Webull shows no order.")
+            raise PolledAnswerIncompleteError("The answer of Webull has no id of an order, so it shows none.")
         named = {self._usable_id(each.get("client_order_id")) for each in (answer, *rows)} - {""}
         client_order_id, row = named.pop() if len(named) == 1 else "", rows[0] if len(listed) == len(rows) == 1 else {}
         is_as_documented = (

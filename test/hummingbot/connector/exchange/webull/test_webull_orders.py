@@ -718,6 +718,22 @@ class TestFees(WebullOrdersTestCase):
                 self.assertTrue(await self.read())
                 self.assertEqual((OrderState.FILLED, [(Decimal(fee), REPORTED)]), (order.current_state, self.fees_of(order)))
 
+    async def test_a_large_total_is_taken_as_long_as_the_base_class_counts_with_it(self):
+        """Up to 27 digits, and zeros at the end of the decimal places are none. The test after this one has totals with more."""
+        for commission, fee, total in (
+            ("1000000000", "0", "1000000000"), ("1000000000.000000000000000000", "0", "1000000000"),
+            ("999999999.5", "0.5", "1000000000"), ("1234567890.12345678901234567", "0", "1234567890.12345678901234567"),
+            ("9" * 27, "0", "9" * 27),
+        ):
+            with self.subTest(commission=commission, fee=fee):
+                order = await self.place()
+                self.stand_in.fill(order.client_order_id, "1", "100")
+                self.change_row(order, commission=self.commission(commission), fees=[self.fee(fee)])
+                self.assertTrue(await self.read())
+                self.assertEqual((OrderState.FILLED, [(Decimal(total), REPORTED)]), (order.current_state, self.fees_of(order)))
+        order = await self.place(amount="2")
+        await self.book_fills(order, ("1000000000", "1000000000", REPORTED), ("1000000000.25", "0.25", REPORTED))
+
     async def test_a_fee_that_is_not_reported_is_estimated_and_logged_as_that(self):
         """
         1 percent of the 50 USD of the fill, never zero. So it is if the commission or the fees are missing, or one number in

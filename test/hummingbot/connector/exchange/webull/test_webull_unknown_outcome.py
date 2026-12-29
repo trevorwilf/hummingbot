@@ -414,7 +414,10 @@ class TestAnOrderThatWebullDoesNotHave(UnknownOutcomeTestCase):
         for changes in (
             {"status": "NEW"}, {"filled_quantity": None}, {"filled_price": "some"}, {"order_id": None},
             {"filled_quantity": "1E+50", "filled_price": "1E+50"}, {"client_order_id": None}, {"side": None},
-            {"symbol": None}, {"total_quantity": None}, {"orders": []}, {"orders": None},
+            {"symbol": None}, {"total_quantity": None}, {"orders": []}, {"orders": None}, {"client_order_id": UNKNOWN},
+            # These have a field for an id, but nothing in it names an order. So they are about the one that was asked for.
+            {"client_order_id": UNKNOWN, "orders": []},
+            {"client_order_id": None, "orders": [{"client_order_id": None, "order_id": None}]},
         ):
             with self.subTest(changes=changes):
                 order = await self.place_with_unknown_outcome()
@@ -455,11 +458,16 @@ class TestAnOrderThatWebullDoesNotHave(UnknownOutcomeTestCase):
         self.assertNotIn(order.client_order_id, self.connector._holds)
 
     async def test_a_good_status_without_any_order_starts_the_count_over_and_shows_nothing(self):
-        """It names no order. So it is no sign that Webull has this one, which would hold its money for ever otherwise."""
+        """
+        It has no id of an order, wherever its text stands. So it is no sign that Webull has this one, which would hold its
+        money for ever otherwise.
+        """
         await self.place(amount="0.1")
+        error = {"error_code": "SYSTEM_ERROR", "message": "made up"}
         for answer in (
-            {"error_code": "SYSTEM_ERROR", "message": "made up"}, {}, [], {"combo_type": "NORMAL", "orders": []},
-            {"client_order_id": None, "combo_type": "NORMAL", "orders": [{}]},
+            error, {}, [], {"combo_type": "NORMAL", "orders": []},
+            {"client_order_id": None, "combo_type": "NORMAL", "orders": [{}]}, {"orders": [error]},
+            {"combo_type": "NORMAL", "orders": [error, error]}, {"orders": [{"symbol": "BTCUSD", "status": "FAILED"}]},
         ):
             with self.subTest(answer=answer):
                 order, sent_at = await self.place_without_arriving(), self.clock
@@ -471,19 +479,23 @@ class TestAnOrderThatWebullDoesNotHave(UnknownOutcomeTestCase):
                 await self.assert_ends_only_by_three_new_answers(order, sent_at)
 
     async def test_an_incomplete_answer_shows_the_order_that_it_names_and_not_the_one_that_was_asked_for(self):
-        """It comes in the pass that would have ended the order that it names, after the third miss of that one."""
+        """
+        It comes in the pass that would have ended the order that it names, after the third miss of that one. The first id
+        stands next to the row and the second one in it, {} for the right one. Without a second one there is no row.
+        """
         await self.place(amount="0.1")
         detail = self.dialect.order_detail
-        for has_row in (False, True):
-            with self.subTest(has_row=has_row):
+        for ids in (("{}",), ("{}", None), ("{}", UNKNOWN), (UNKNOWN, "{}")):
+            with self.subTest(ids=ids):
                 named, asked_for = [await self.place_with_unknown_outcome() for _ in range(2)]
                 sent_at, misses = self.clock, []
                 for order in (named, asked_for):
                     self.stand_in.hide_order(order.client_order_id)
                 await self.passes_at(sent_at, 10, 300, 450)
+                next_to_the_row, *in_the_row = [each and each.format(named.client_order_id) for each in ids]
                 answer = {
-                    "client_order_id": named.client_order_id, "combo_type": "NORMAL",
-                    "orders": [self.row_of(named, client_order_id=None)] if has_row else []}
+                    "client_order_id": next_to_the_row, "combo_type": "NORMAL",
+                    "orders": [self.row_of(named, client_order_id=each) for each in in_the_row]}
 
                 def answer_about_the_named_one(order):
                     if order.client_order_id != asked_for.client_order_id:
