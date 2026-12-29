@@ -17,7 +17,7 @@ from decimal import Decimal, InvalidOperation
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect, PolledStandIn
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
 
@@ -318,22 +318,34 @@ class PlainPolledExchange(PolledExchangeBase):
             raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
         return True
 
-    async def _request_open_orders(self, trading_pair: str) -> List[PolledOrderSnapshot]:
+    async def _request_open_orders(self, trading_pair: str) -> AsyncIterator[PolledOrderSnapshot]:
         """
-        The pages go by position, and each of them says how many open orders there are at its moment. So the list is complete
-        if all pages say the same number, and if so many different orders were read.
+        The pages go by position, and each of them says how many open orders there are at its moment. All pages have to say
+        the same number, and so many different orders have to be read. But if one order ends between two pages and another
+        one is placed, both are so, and a third order is on no page. So a list with more than one page is read twice. An order
+        that has ended does not come back, so the two readings differ if any order has moved up during the first one.
         """
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
-        snapshots, totals, start = [], set(), 0
-        while start is not None:
-            answer = await self._ask_for_account(
-                PlainDialect.OPEN_ORDERS_PATH, params={"pair": symbol, "start": str(start)})
-            snapshots += [self._snapshot_of(row) for row in answer["orders"]]
-            totals.add(answer["total"])
-            start = answer["next"]
-        if totals != {len({snapshot.exchange_order_id for snapshot in snapshots})}:
-            raise PolledAnswerIncompleteError("The pages of the open orders do not make a complete list.")
-        return snapshots
+        readings: List[List[Tuple[Optional[str], Optional[str]]]] = []
+        while len(readings) < 2:
+            ids, totals, pages, start = [], set(), 0, 0
+            while start is not None:
+                answer = await self._ask_for_account(
+                    PlainDialect.OPEN_ORDERS_PATH, params={"pair": symbol, "start": str(start)})
+                for row in answer["orders"]:
+                    snapshot = self._snapshot_of(row if isinstance(row, dict) else {})  # no row hides the ones after it
+                    ids.append((snapshot.client_order_id, snapshot.exchange_order_id))
+                    yield snapshot
+                totals.add(answer["total"])
+                pages += 1
+                start = answer["next"]
+            if totals != {len({exchange_order_id for _, exchange_order_id in ids})}:
+                raise PolledAnswerIncompleteError("The pages of the open orders do not make a complete list.")
+            readings.append(ids)
+            if len(readings) == pages == 1:
+                return
+        if readings[0] != readings[1]:
+            raise PolledAnswerIncompleteError("The list of the open orders has changed while it was read.")
 
 
 class PlainExchangeWithDepth(PlainPolledExchange):

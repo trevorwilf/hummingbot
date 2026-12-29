@@ -14,7 +14,20 @@ from contextvars import ContextVar
 from dataclasses import dataclass, fields, replace
 from decimal import Context, Decimal
 from fractions import Fraction
-from typing import AbstractSet, Any, Awaitable, Callable, Dict, FrozenSet, List, NamedTuple, Optional, Set, Tuple
+from typing import (
+    AbstractSet,
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    FrozenSet,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+)
 
 import aiohttp
 
@@ -108,6 +121,11 @@ def _is_text(value: Any) -> bool:
 
 def _is_exchange_order_id(value: Any) -> bool:
     return _is_text(value) and value not in _NO_EXCHANGE_ORDER_ID
+
+
+def _is_trading_pair(value: Any) -> bool:
+    """Two tokens with one hyphen in between, and no blank anywhere. So a pair that is only written badly is none."""
+    return _is_text(value) and re.fullmatch(r"[^\s-]+-[^\s-]+", value) is not None
 
 
 def _can_be_recorded(order: InFlightOrder) -> bool:
@@ -452,6 +470,8 @@ class PolledExchangeBase(ExchangePyBase):
     _HOLD_STATE_KEY = "polled_hold"
     # So is the last report of the exchange that was booked, if there is one. See _BookedReport.
     _REPORT_STATE_KEY = "polled_report"
+    # So is that the exchange has shown the order, as long as no exchange order id says the same. See _was_shown.
+    _SHOWN_STATE_KEY = "polled_shown"
     # And so is its fingerprint. The recorder works out its own fee totals anew at each save, so those are not in it. See
     # _fingerprint.
     _FINGERPRINT_STATE_KEY = "polled_fingerprint"
@@ -510,11 +530,12 @@ class PolledExchangeBase(ExchangePyBase):
         self._turns: Dict[str, None] = {}
         self._missing_warned_at: Dict[str, float] = {}
         self._booked_reports: Dict[str, _BookedReport] = {}
-        # The same for the rule for missing orders, all of it by time.monotonic() and in memory only: when the request that
-        # places the order has left, or when the order came back with a start; and when each of its misses in a row was
-        # counted. See _count_miss. And whether there was a report about the order, usable or not, see _note_shown.
+        # The same for the rule for missing orders, both by time.monotonic() and in memory only: when the request that places
+        # the order has left, or when the order came back with a start; and when each of its misses in a row was counted. See
+        # _count_miss.
         self._sent_at: Dict[str, float] = {}
         self._misses: Dict[str, List[float]] = {}
+        # And whether there was a report about the order, usable or not, see _note_shown and _was_shown.
         self._shown_orders: Set[str] = set()
         # Whether a direct question has given a report about its order that could be used, since the start.
         self._has_found_an_order = False
@@ -636,14 +657,18 @@ class PolledExchangeBase(ExchangePyBase):
         """
         raise NotImplementedError
 
-    async def _request_open_orders(self, trading_pair: str) -> List[PolledOrderSnapshot]:
+    def _request_open_orders(self, trading_pair: str) -> AsyncIterator[PolledOrderSnapshot]:
         """
-        Asks the exchange for all orders of this pair that are open now, whoever has placed them, and reads every page. Each
-        row becomes a snapshot, as in _request_order_snapshot. Rows of other pairs may be among them.
+        An async generator. Asks the exchange for all orders of this pair that are open now, whoever has placed them, and
+        reads every page. Each row becomes a snapshot, as in _request_order_snapshot, and is given out before anything else
+        of its page is looked at and before the next page is asked for: an order that was shown stays shown, whatever goes
+        wrong after that. The same row may come more than once, and rows of other pairs may be among them.
 
         Raises if a page is missing or cannot be read. So whatever the exchange says about the length of its list has to be
-        compared with what was read. If its pages go by position, an order that ends between two of them moves the others up,
-        and one of these is on no page then: a list that has changed meanwhile has to raise too.
+        compared with what was read. If its pages go by position, that is not enough. An order that ends between two pages
+        moves the others up, and one of these is on no page then. If another order is placed at the same time, the length is
+        the same as before. So such a list counts only if it has one page, or if a second reading from its start gives the
+        same orders.
         """
         raise NotImplementedError
 
@@ -906,9 +931,14 @@ class PolledExchangeBase(ExchangePyBase):
 
         Whatever goes wrong in here, the order was not sent. And once it is sent, no later request of the same placing can
         say so any more.
+
+        A question about orders can take several requests, and another one can get HTTP 429 meanwhile. Then the rest of its
+        requests do not leave. No cancel waits for that.
         """
         placing = _PLACING.get()
         if placing is None:
+            if _WAITS.get() is not None:
+                self._raise_if_it_has_to_wait()
             return
         placing.begin_request()
         if placing.has_left:
@@ -1265,8 +1295,8 @@ class PolledExchangeBase(ExchangePyBase):
         pair. That ends only when the owner starts the bot with a configuration that does not bring this order along.
 
         The sound ones stop new orders too, but only until each of them was looked up. That is what the first status pass
-        does. It also gives the id UNKNOWN to those that were saved without an exchange order id, see _reconcile_orders:
-        their placing was not answered, or not even sent, when the bot stopped.
+        does. Those that were saved without an exchange order id get the id UNKNOWN then, see _mark_as_unknown: their
+        placing was not answered, or not even sent, when the bot stopped.
         """
         for order_id, saved_order in saved_states.items():
             if not self._bring_back(order_id, saved_order):
@@ -1300,17 +1330,24 @@ class PolledExchangeBase(ExchangePyBase):
             self._booked_reports[order_id] = report
         if order_id in self._order_tracker.active_orders:
             self._not_looked_up.add(order_id)
+            if self._SHOWN_STATE_KEY in saved_order:
+                self._shown_orders.add(order_id)
         return True
 
     def _to_save(self, order_id: str, order: Dict[str, Any], hold: Optional[Tuple[str, Decimal]],
                  report: Optional[_BookedReport] = None) -> Dict[str, Any]:
-        """The saved form of this order, with its hold, its booked report and the fingerprint of all that."""
+        """
+        The saved form of this order, with its hold, its booked report, whether the exchange has shown it although no
+        exchange order id is known, and the fingerprint of all that.
+        """
         from hummingbot.connector.markets_recorder import MarketsRecorder  # it imports the connectors
 
         if hold is not None:
             order = {**order, self._HOLD_STATE_KEY: [hold[0], str(hold[1])]}
         if report is not None:
             order = {**order, self._REPORT_STATE_KEY: report.to_texts()}
+        if order_id in self._shown_orders and order["exchange_order_id"] in _NO_EXCHANGE_ORDER_ID:
+            order = {**order, self._SHOWN_STATE_KEY: True}
         # As the recorder writes it and the next start reads it: a NaN is null, and each name is a text.
         saved_order = json.loads(json.dumps(MarketsRecorder._strict_json(order)))
         return {**saved_order, self._FINGERPRINT_STATE_KEY: self._fingerprint(order_id, saved_order)}
@@ -1518,8 +1555,7 @@ class PolledExchangeBase(ExchangePyBase):
             if not orders:
                 return
             for order in orders:
-                if order.client_order_id in self._not_looked_up and order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
-                    order.update_exchange_order_id(CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID)
+                self._mark_as_unknown(order)
             if self._has_to_wait:
                 self._note_incomplete_pass()
                 return
@@ -1547,9 +1583,21 @@ class PolledExchangeBase(ExchangePyBase):
                 self._changes_since = asked_at
             self._end_missing_orders()
 
+    def _mark_as_unknown(self, order: InFlightOrder):
+        """
+        For an order that came back with the start, before it is looked up for the first time, by a pass or by a question
+        about it alone. Without an exchange order id it is one of unknown outcome from then on, whatever the answer says.
+        """
+        if order.client_order_id in self._not_looked_up and order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
+            order.update_exchange_order_id(CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID)
+
     @property
     def _has_to_wait(self) -> bool:
         return time.monotonic() < self._no_orders_until
+
+    def _raise_if_it_has_to_wait(self):
+        if self._has_to_wait:
+            raise PolledRefusalError(429, "", "There were too many requests, so nothing is asked about orders for a while.")
 
     def _may_be_read(self, order: InFlightOrder) -> bool:
         """
@@ -1816,8 +1864,8 @@ class PolledExchangeBase(ExchangePyBase):
         """
         if not self._may_be_read(order):
             return None
-        if self._has_to_wait:
-            raise PolledRefusalError(429, "", "There were too many requests, so nothing is asked about orders for a while.")
+        self._mark_as_unknown(order)
+        self._raise_if_it_has_to_wait()
         order_id, asked_at = order.client_order_id, time.monotonic()
         self._turns.pop(order_id, None)  # it goes to the end of the row
         self._turns[order_id] = None
@@ -1842,7 +1890,8 @@ class PolledExchangeBase(ExchangePyBase):
         """
         Whether the exchange has ever shown this order. Then it had the order, and its absence says nothing. The signs are a
         real exchange order id, a booked fill, a kept report that is not all zero, and any report about the order, usable or
-        not. The last one is known only as long as this process runs, see _note_shown.
+        not, see _note_shown. The last one is saved with the order too, as long as no real id is. The list of all open orders
+        has it saved at once. After a report of a pass that could not be used it is saved only with the next save.
         """
         order_id = order.client_order_id
         kept = self._booked_reports.get(order_id, _BookedReport())
@@ -2143,20 +2192,19 @@ class PolledExchangeBase(ExchangePyBase):
         part of the list. All pages together have as much time as any other question about orders, and nothing is asked while
         the exchange has had too many requests.
 
-        No order changes by this. But one of this connector that is in the list was shown by that, see _note_shown.
+        No order changes by this. But one of this connector that is in the list was shown by that, see _read_open_orders.
         """
         try:
-            if self._has_to_wait:
-                raise PolledRefusalError(429, "", "There were too many requests, so nothing is asked about orders for a while.")
-            snapshots = await self._ask_about_orders(self._request_open_orders(trading_pair))
-            for snapshot in snapshots:
-                self._note_shown(snapshot)
+            self._raise_if_it_has_to_wait()
+            snapshots = await self._ask_about_orders(self._read_open_orders(trading_pair))
             # By both ids: an exchange can show an order on two pages, if another one was placed in between.
             texts: Dict[Tuple[Optional[str], Optional[str]], str] = {}
             for snapshot in snapshots:
-                if not _is_text(snapshot.trading_pair):
-                    raise PolledAnswerIncompleteError("An order in the list does not say its pair.")
-                if snapshot.trading_pair != trading_pair:
+                pair = snapshot.trading_pair
+                # A pair that is only written badly can be this one. If its order was left out, the list would lack it.
+                if not _is_trading_pair(pair) or (pair != trading_pair and pair.casefold() == trading_pair.casefold()):
+                    raise PolledAnswerIncompleteError("An order in the list does not say its pair as it has to.")
+                if pair != trading_pair:
                     continue
                 if not snapshot.client_order_id and not snapshot.exchange_order_id:
                     raise PolledAnswerIncompleteError("An order in the list has none of the two ids.")
@@ -2166,6 +2214,21 @@ class PolledExchangeBase(ExchangePyBase):
         except Exception as error:
             raise PolledAnswerIncompleteError(
                 f"The open orders of {trading_pair} could not be read completely ({_safe_text(error)}).") from None
+
+    async def _read_open_orders(self, trading_pair: str) -> List[PolledOrderSnapshot]:
+        """
+        Each order of this connector counts as shown as soon as its row is there, also if a later page fails, see _note_shown.
+        If its exchange order id is not known, nothing else that is saved says so, and no report is applied here that would
+        save the id. So the orders are saved at once: after a restart the exchange may not show this one any more.
+        """
+        snapshots = []
+        async for snapshot in self._request_open_orders(trading_pair):
+            self._note_shown(snapshot)
+            order = self._order_tracker.active_orders.get(snapshot.client_order_id)
+            if order is not None and order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
+                self._commit_tracking_states()
+            snapshots.append(snapshot)
+        return snapshots
 
     # === Depth ===
     # In a class with ORDER_BOOK_IS_BEST_PRICES_ONLY nobody gets an answer that is worked out from placeholders. The best bid,

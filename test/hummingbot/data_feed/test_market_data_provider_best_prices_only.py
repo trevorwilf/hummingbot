@@ -3,11 +3,8 @@
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-from hummingbot.connector.exchange.kraken.kraken_exchange import KrakenExchange
-from hummingbot.connector.exchange.mexc.mexc_exchange import MexcExchange
-from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledDepthNotAvailableError
 from hummingbot.core.data_type.common import PriceType
 from hummingbot.core.data_type.order_book import OrderBook
@@ -91,13 +88,13 @@ class TestMarketDataProviderBestPricesOnly(IsolatedAsyncioWrapperTestCase):
         self.connectors["a_mock"] = connector
         self.assert_all_answered("a_mock", connector)
 
-    def test_a_connector_of_hummingbot_is_answered_as_before(self):
-        connector = self.provider.get_non_trading_connector("binance")
-        with patch.object(type(connector), "get_order_book", MagicMock(return_value=self.book)):
-            self.assert_all_answered("binance", connector)
-        for connector_class in (NonkycExchange, MexcExchange, KrakenExchange):
-            with self.subTest(connector_class.__name__):
-                self.assertFalse(hasattr(connector_class, "ORDER_BOOK_IS_BEST_PRICES_ONLY"))
+    def test_a_connector_without_keys_is_answered_as_before_unless_its_books_have_the_best_prices_only(self):
+        for attributes in ({}, {"ORDER_BOOK_IS_BEST_PRICES_ONLY": False}):
+            with self.subTest(**attributes):
+                connector = self.add_connector(**attributes)
+                self.connectors.clear()
+                self.provider._non_trading_connectors["an_exchange"] = connector
+                self.assert_all_answered("an_exchange", connector)
 
     def test_one_connector_does_not_change_what_another_one_is_asked(self):
         refused = self.add_connector("best_prices", ORDER_BOOK_IS_BEST_PRICES_ONLY=True)

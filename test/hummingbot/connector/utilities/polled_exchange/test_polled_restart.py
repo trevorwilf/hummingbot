@@ -107,6 +107,31 @@ class TestTheOrdersThatComeBack(RestartTestCase):
         self.assertEqual(([], []), (
             self.sent_orders(order_id), [event for event in self.events if event.order_id == order_id]))
 
+    async def test_one_that_was_never_sent_is_unknown_too_if_somebody_asks_for_it_before_the_first_pass(self):
+        """
+        The exchange says that it does not have the order, after a cancel or to the question about its state. That looks up
+        this order only, so new ones still wait for the other one that has come back.
+        """
+        await self.place(amount="0.1")
+        for is_cancel in (True, False):
+            with self.subTest(is_cancel=is_cancel):
+                order_id = await self.stop_before_sending()
+                order = self.restored(order_id)
+                self.assertEqual((OrderState.PENDING_CREATE, None), (order.current_state, order.exchange_order_id))
+                if is_cancel:
+                    self.assertIs(False, await self.connector._place_cancel(order_id, order))
+                else:
+                    self.assertEqual(
+                        OrderState.PENDING_CREATE, (await self.connector._request_order_status(order)).new_state)
+                self.assertEqual((UNKNOWN, 1), (order.exchange_order_id, self.reads_of(order_id)))
+                await self.assert_refused()
+                self.assertTrue(await self.read())
+                self.assertEqual((UNKNOWN, True), (order.exchange_order_id, order.is_open))
+                self.assertEqual(self.HOLD, self.connector._holds[order_id])
+                await self.assert_accepted()  # all orders are saved with that
+                self.assertEqual(UNKNOWN, self.saved_orders()[order_id]["exchange_order_id"])
+                self.assertEqual([], self.sent_orders(order_id))
+
     async def test_one_that_was_never_sent_ends_by_the_rule_for_missing_orders_and_only_by_that(self):
         """The rule counts only after a question of the same kind has found another order. The waits have tests of their own."""
         self.patch(CONSTANTS, "MISSING_ORDER_MIN_SECONDS", 0.0)
@@ -225,6 +250,27 @@ class TestNewOrdersWait(RestartTestCase):
         self.assertTrue(await self.read())
         await self.assert_accepted()
         self.assertEqual((UNKNOWN, self.HOLD), (self.restored(order_id).exchange_order_id, self.connector._holds[order_id]))
+
+    async def test_what_an_order_holds_that_has_come_back_cannot_be_spent_after_the_first_pass(self):
+        """
+        900 USD are there. Each of the two orders can cost 505, so each of them alone could be paid. The exchange does not
+        show the first one, and no balance ends its hold as long as that is so.
+        """
+        order_id = (await self.place_with_unknown_outcome(amount="5")).client_order_id
+        self.stand_in.hide_order(order_id)
+        await self.restart()
+        await self.assert_refused(amount="5")
+        self.assertTrue(await self.read())
+        for _ in range(2):
+            order = await self.outcome_of(self.start_order(amount="5"))
+            self.assertEqual((OrderState.FAILED, []), (order.current_state, self.sent_orders(order.client_order_id)))
+            failure = self.failed.event_log[-1]
+            self.assertEqual((order.client_order_id, "OrderNotSentError"), (failure.order_id, failure.error_type))
+            self.assertIn("The available balance of USD is lower", failure.error_message)
+            self.assertEqual({order_id: ("USD", Decimal(505))}, self.connector._holds)
+            await self.connector._update_balances()
+        await self.assert_accepted()  # one that fits next to the first one
+        self.assertEqual(2, len(self.sent_orders()))
 
     async def test_nothing_waits_if_no_open_order_has_come_back(self):
         await self.restart()
