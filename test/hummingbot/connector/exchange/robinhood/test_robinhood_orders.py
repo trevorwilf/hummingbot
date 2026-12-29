@@ -603,22 +603,25 @@ class TestFills(RobinhoodOrdersTestCase):
                         (order.current_state, [fill.fill_quote_amount for fill in self.fills_of(order)]))
 
     async def test_a_report_that_is_not_used_does_not_use_up_the_line_about_another_value(self):
-        """Neither before the end of the order nor after it."""
+        """Neither before the end of the order nor after it, and also if the rows have only its exchange order id."""
         await self.new_order(amount="0.1")  # it stays open, so the list is also read after the end of the other ones
-        for is_ended in (False, True):
-            with self.subTest(is_ended=is_ended):
+        no_client_id = {"client_order_id": None}
+        for is_ended, changes in ((False, {}), (False, no_client_id), (True, {}), (True, no_client_id)):
+            with self.subTest(is_ended=is_ended, changes=changes):
                 self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                 order = await self.new_order()
                 self.fill(order, "0.5", "100", fee="0.4")
                 if is_ended:
                     self.stand_in.end_order(order.client_order_id, "canceled")
                 self.assertTrue(await self.read())
-                for wrong in ({"symbol": "ETH-USD"}, {"side": "sell"}, {"state": "FAKE"}):
-                    self.show_next(self.row(order, executions=[], average_price=90.0, **wrong))
+                for wrong in (  # the last one calls it filled, but only half of its amount has
+                    {"symbol": "ETH-USD"}, {"side": "sell"}, {"state": "FAKE"}, {"state": "filled"},
+                ):
+                    self.show_next(self.row(order, executions=[], average_price=90.0, **changes, **wrong))
                     with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
                         self.assertEqual(is_ended, await self.read())  # one about an order that has ended is only logged
                     self.assertNotIn("are booked with a value", "\n".join(logs.output))
-                self.show_next(self.row(order, state="canceled", executions=[], average_price=99.0))
+                self.show_next(self.row(order, state="canceled", executions=[], average_price=99.0, **changes))
                 with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
                     self.assertTrue(await self.read())
                 (line,) = [record.getMessage() for record in logs.records]
@@ -626,34 +629,62 @@ class TestFills(RobinhoodOrdersTestCase):
                     self.assertIn(part, line)
                 self.assertEqual(OrderState.CANCELED, order.current_state)
 
-    async def test_an_open_order_goes_on_if_its_executions_do_not_fit_the_filled_amount(self):
+    async def test_an_open_order_goes_on_if_a_double_has_rounded_its_filled_amount_down(self):
         """
-        They have more, or one of them cannot be read. The order does not end by that, so the filled amount is booked by the
-        average price, and a later report makes up for the rest. An end with the same numbers is not used.
+        Its executions have a little more then. The order does not end by that, so the filled amount is booked by the average
+        price, and a later report makes up for the rest. An end with the same numbers is not used.
         """
         self.assertEqual(0.5, float("0.500000000000000001"))
-        for executions in (
-            [{"effective_price": "100", "quantity": "0.500000000000000001"}], [{"effective_price": "100", "quantity": "0.9"}],
-            [{"effective_price": "100", "quantity": "0.5"}, {"effective_price": "100"}],
+        order = await self.new_order()
+        self.fill(order, "0.2", "100", fee="0.1")
+        self.assertTrue(await self.read())
+        self.fill(order, "0.3", "100", fee="0.2")
+        report = self.row(
+            order, executions=[{"effective_price": "100", "quantity": "0.500000000000000001"}], average_price=99.0)
+        for word, is_used in (("partially_filled", True), ("open", True), ("canceled", False)):
+            self.show_next({**report, "state": word})
+            self.assertEqual(is_used, await self.read())
+            self.assertEqual(
+                (OrderState.PARTIALLY_FILLED, [Decimal(20), Decimal("29.5")]),
+                (order.current_state, [fill.fill_quote_amount for fill in self.fills_of(order)]))
+        self.fill(order, "0.4", "101", fee="0.3")
+        self.show_next(self.row(order, state="canceled"))
+        self.assertTrue(await self.read())
+        self.assertEqual(
+            (OrderState.CANCELED, [Decimal(20), Decimal("29.5"), Decimal("40.9")]),
+            (order.current_state, [fill.fill_quote_amount for fill in self.fills_of(order)]))
+
+    async def test_a_filled_amount_that_is_too_old_is_not_booked_with_the_average_price_of_more(self):
+        """
+        The average price is one of all executions. With an amount that lacks the last one it would give the new fill a price of
+        101 USD, and the order buys for 100 at most. So the report is not used, whatever its state is, and whatever of the last
+        execution cannot be read. The next one has the right price.
+        """
+        for last in (
+            {"effective_price": "100", "quantity": "0.3"}, {"quantity": "0.3"}, {"effective_price": "100"},
+            {"effective_price": "100", "quantity": "FAKE"},
         ):
-            with self.subTest(executions):
+            with self.subTest(last):
                 self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
-                order = await self.new_order()
-                self.fill(order, "0.2", "100", fee="0.1")
+                order = await self.new_order(price="100")
+                self.fill(order, "0.3", "97", fee="0.1")
                 self.assertTrue(await self.read())
-                self.fill(order, "0.3", "100", fee="0.2")
-                report = self.row(order, executions=executions, average_price=99.0)
-                for word, is_used in (("partially_filled", True), ("open", True), ("canceled", False)):
-                    self.show_next({**report, "state": word})
-                    self.assertEqual(is_used, await self.read())
+                for _ in range(2):
+                    self.fill(order, "0.3", "100", fee="0.1")
+                good = self.row(order)
+                self.assertEqual(99.0, good["average_price"])
+                self.assertEqual(Decimal(101), (99 * Decimal("0.6") - Decimal("29.1")) / Decimal("0.3"))
+                too_old = {**good, "filled_asset_quantity": 0.6, "executions": [*good["executions"][:2], last]}
+                for word in ("partially_filled", "open", "pending", "canceled"):
+                    self.show_next({**too_old, "state": word})
+                    self.assertFalse(await self.read())
                     self.assertEqual(
-                        (OrderState.PARTIALLY_FILLED, [Decimal(20), Decimal("29.5")]),
+                        (OrderState.PARTIALLY_FILLED, [Decimal("29.1")]),
                         (order.current_state, [fill.fill_quote_amount for fill in self.fills_of(order)]))
-                self.fill(order, "0.4", "101", fee="0.3")
-                self.show_next(self.row(order, state="canceled"))
+                self.show_next({**good, "state": "canceled"})
                 self.assertTrue(await self.read())
                 self.assertEqual(
-                    (OrderState.CANCELED, [Decimal(20), Decimal("29.5"), Decimal("40.9")]),
+                    (OrderState.CANCELED, [Decimal("29.1"), Decimal(60)]),
                     (order.current_state, [fill.fill_quote_amount for fill in self.fills_of(order)]))
 
     async def test_an_end_at_the_booked_amount_is_not_used_if_its_executions_have_more(self):

@@ -2,7 +2,7 @@ import asyncio
 import math
 import re
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Context, Decimal, InvalidOperation, localcontext
 from typing import Any, Dict, List, Optional, Tuple
@@ -62,13 +62,16 @@ class RefusedReads(RESTPostProcessorBase):
         raise PolledRefusalError(response.status, "", web_utils.ERROR_STATUS_TEXTS[response.status])
 
 
+@dataclass(frozen=True)
 class RobinhoodOrderSnapshot(PolledOrderSnapshot):
     """
     said_value is the value of the fills by the report itself, if cumulative_quote is the booked one in its place, else None.
-    Only the log needs it. It is no field of the dataclass, so two reports are not compared by it.
+    Only the log needs it, so two reports are not compared by it.
     """
+    said_value: Optional[Decimal] = None
 
-    said_value = None
+    def says_the_same_as(self, other: PolledOrderSnapshot) -> bool:
+        return super().says_the_same_as(replace(other, said_value=self.said_value))
 
 
 class RobinhoodExchange(PolledExchangeBase):
@@ -623,18 +626,18 @@ class RobinhoodExchange(PolledExchangeBase):
             return snapshot
         if snapshot.cumulative_base != kept.base:
             return snapshot if value is None else replace(snapshot, cumulative_quote=max(value, kept.quote))
-        booked = replace(snapshot, cumulative_quote=kept.quote, average_price=None)
-        booked.said_value = value
-        return booked
+        return replace(snapshot, cumulative_quote=kept.quote, average_price=None, said_value=value)
 
     def _check_snapshot(self, order: Any, snapshot: RobinhoodOrderSnapshot, kept: Any):
         """
-        The base class asks here whether a report fits the order, also after the end of that. Only one that does can use up the
-        line about another value for the booked amount: there is one for each order, until the next start of the bot.
+        The base class asks here whether a report fits the order, also after the end of that. Only one that is used can use up
+        the line about another value for the booked amount: there is one for each order, until the next start of the bot. A
+        report that calls the order filled with less than its amount gets through here, and the base class refuses it later.
         """
         super()._check_snapshot(order, snapshot, kept)
         order_id, value = order.client_order_id, snapshot.said_value
-        if value is None or order_id in self._orders_with_two_values:
+        lacks_fills = snapshot.state is OrderState.FILLED and snapshot.cumulative_base != order.amount
+        if value is None or lacks_fills or order_id in self._orders_with_two_values:
             return
         if abs(value - kept.quote) > kept.quote / 10000:  # by more than 0.01 percent
             self._orders_with_two_values.add(order_id)
@@ -681,17 +684,17 @@ class RobinhoodExchange(PolledExchangeBase):
 
     def _value_of_executions(self, row: Dict[str, Any], filled: Decimal) -> Optional[Decimal]:
         """
-        Each execution counts as often as it is in the list. None if they do not add up to the filled amount, or if one cannot
-        be read.
+        Each execution counts as often as it is in the list. None if they do not add up to the filled amount, or if one has no
+        price that can be read.
 
-        If they have more than the filled amount, that one is too old, and the order could end without its last fill. So the
-        value of a report that ends the order is a NaN then, and it is not used. A report about an open order ends nothing: the
-        filled amount is booked, and a later report has the rest. An execution without a price has filled all the same, and one
-        whose amount cannot be read has filled something.
+        If they have more than the filled amount, that one is too old. The order could end without its last fill then. And the
+        average price is one of all executions, so with an amount that lacks some of them it would give a new fill a price that
+        nobody has paid. So the value is a NaN, the report is not used, and the order stays open until a later one. An
+        execution without a price has filled all the same, and one whose amount cannot be read has filled something.
 
-        The two amounts are compared digit by digit, although the filled one is documented as a double and the executions are
-        texts. A sum with more digits than a double has never fits then, and the average says the value. But if the double is
-        below the sum, nobody can tell it from an amount that is too old: such an end is not used, and the order stays open.
+        The filled amount is documented as a double, and the executions are texts. A sum with more digits than a double has
+        never fits then, and the average says the value. If the double is below the sum, that goes for an open order only.
+        Nobody can tell it from an amount that is too old by its last digit, so an end with it is not used.
         """
         is_open = CONSTANTS.ORDER_STATE.get(str(row.get("state"))) in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
         executions = row.get("executions")
@@ -705,10 +708,10 @@ class RobinhoodExchange(PolledExchangeBase):
                 elif quantity > 0:
                     listed, lacks_price = listed + quantity, lacks_price or price.is_nan() or price <= 0
                     value += price * quantity
-            is_reached = filled == listed
-            if not is_open and (lacks_amount if is_reached else listed > filled):
+            said, has = float(filled), float(listed)
+            if has > said or (has == said and lacks_amount) or (listed > filled and not is_open):
                 return s_decimal_NaN
-            return self._rounded(value) if is_reached and not (lacks_amount or lacks_price) else None
+            return self._rounded(value) if listed == filled and not lacks_price else None
 
     @staticmethod
     def _rounded(number: Decimal) -> Decimal:
