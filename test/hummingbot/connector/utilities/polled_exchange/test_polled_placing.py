@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+from copy import copy
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import PlacingTestCase
@@ -176,6 +177,115 @@ class TestBeforeTheRequest(PlacingTestCase):
         self.assertEqual((too_late, "OrderNotSentError"), (failure.order_id, failure.error_type))
         self.assertIn("There is no good price", failure.error_message)
         self.assertEqual({in_time}, set(self.saved_orders()))
+
+    async def assert_failed_before_sending(self, order_id, reason):
+        self.assertEqual(OrderState.FAILED, (await self.outcome_of(order_id)).current_state)
+        failure, = [event for event in self.failed.event_log if event.order_id == order_id]
+        self.assertEqual("OrderNotSentError", failure.error_type)
+        self.assertIn(reason, failure.error_message)
+        self.assertNotIn(order_id, self.connector.in_flight_orders)
+        self.assertNotIn(order_id, self.connector._placing_in_progress)
+        self.assertNotIn(order_id, self.saved_orders())
+        self.assertEqual([], self.sent_orders(order_id))
+
+    async def test_a_stop_before_the_placing_task_runs_leaves_no_order(self):
+        waiting, may_go_on = self.hold_the_rate_limit()
+        orders = [self.start_order(side) for side in (TradeType.BUY, TradeType.SELL)]
+        self.assertEqual({}, self.connector.in_flight_orders)
+        await self.connector.stop_network()
+        await self.until(lambda: len(waiting) == 2)
+        self.assertEqual(set(orders), set(self.saved_orders()))
+        may_go_on.set()
+        for order_id in orders:
+            await self.assert_failed_before_sending(order_id, "network of the connector has stopped")
+        self.assertEqual(([], [], {}), (self.sent_orders(), self.created.event_log, self.stand_in.orders))
+
+    async def test_a_stop_during_the_wait_refuses_only_the_orders_from_before_it(self):
+        waiting, may_go_on = self.hold_the_rate_limit()
+        old = self.start_order(TradeType.SELL)
+        await self.until(lambda: waiting)
+        self.assertIn(old, self.saved_orders())
+        await self.connector.stop_network()
+        await self.connector._update_quotes([self.PAIR])
+        await self.connector._update_balances()
+        new = self.start_order(TradeType.SELL)
+        await self.until(lambda: len(waiting) == 2)
+        may_go_on.set()
+        await self.assert_failed_before_sending(old, "network of the connector has stopped")
+        self.assertEqual(OrderState.OPEN, (await self.outcome_of(new)).current_state)
+        self.assertEqual([new], [body["client_order_id"] for body in self.sent_orders()])
+        self.assertEqual({new}, set(self.saved_orders()))
+
+    async def test_a_stop_after_sending_does_not_discard_the_answer(self):
+        may_arrive = self.hold_the_answers()
+        order_id = self.start_order()
+        await self.until(lambda: order_id in self.answered)
+        await self.connector.stop_network()
+        may_arrive.set()
+        order = await self.outcome_of(order_id)
+        self.assertEqual(OrderState.OPEN, order.current_state)
+        self.assertEqual(self.stand_in.orders[order_id].exchange_order_id, order.exchange_order_id)
+        self.assertEqual(1, len(self.sent_orders(order_id)))
+        self.assertEqual([], self.failed.event_log)
+
+    async def test_an_order_removed_during_the_wait_is_never_sent_or_restored(self):
+        waiting, may_go_on = self.hold_the_rate_limit()
+        order_id = self.start_order()
+        await self.until(lambda: waiting)
+        self.assertIn(order_id, self.saved_orders())
+        self.connector.stop_tracking_order(order_id)
+        self.assertIn(order_id, self.connector._order_tracker.cached_orders)
+        self.assertIn(order_id, self.connector._placing_in_progress)
+        may_go_on.set()
+        await self.until(lambda: order_id not in self.connector._placing_in_progress)
+        self.assertEqual(([], {}, {}), (self.sent_orders(), self.stand_in.orders, self.saved_orders()))
+        await self.restart()
+        self.assertEqual({}, self.connector.in_flight_orders)
+
+    async def test_an_equal_order_under_the_same_id_cannot_let_the_request_leave(self):
+        waiting, may_go_on = self.hold_the_rate_limit()
+        order_id = self.start_order()
+        await self.until(lambda: waiting)
+        active = self.connector._order_tracker.active_orders
+        original = active[order_id]
+        replacement = active[order_id] = copy(original)
+        self.assertEqual(original, replacement)
+        self.assertIsNot(original, replacement)
+        may_go_on.set()
+        await self.until(lambda: order_id not in self.connector._placing_in_progress)
+        self.assertEqual([], self.sent_orders())
+        self.assertIs(replacement, active[order_id])
+        self.assertTrue(replacement.is_pending_create)
+        self.assertEqual([], self.failed.event_log)
+
+    async def test_a_failed_balance_read_during_the_wait_refuses_the_order_despite_enough_funds(self):
+        waiting, may_go_on = self.hold_the_rate_limit()
+        order_id = self.start_order()
+        await self.until(lambda: waiting)
+        self.assertIn(order_id, self.saved_orders())
+        self.stand_in.refuse_next(PlainDialect.BALANCES_PATH, 500, "INTERNAL")
+        with self.assertRaises(PolledRefusalError):
+            await self.connector._update_balances()
+        self.assertFalse(self.connector._are_balances_good)
+        self.assertEqual(Decimal(799), self.connector.get_available_balance("USD"))
+        may_go_on.set()
+        await self.assert_failed_before_sending(order_id, "last request for the balances has failed")
+        self.assertEqual([], self.sent_orders())
+        await self.connector._update_balances()
+        self.assertEqual(Decimal(900), self.connector.get_available_balance("USD"))
+        self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
+
+    async def test_a_good_balance_read_after_a_failure_during_the_wait_counts(self):
+        waiting, may_go_on = self.hold_the_rate_limit()
+        order_id = self.start_order()
+        await self.until(lambda: waiting)
+        self.stand_in.refuse_next(PlainDialect.BALANCES_PATH, 500, "INTERNAL")
+        with self.assertRaises(PolledRefusalError):
+            await self.connector._update_balances()
+        await self.connector._update_balances()
+        may_go_on.set()
+        self.assertEqual(OrderState.OPEN, (await self.outcome_of(order_id)).current_state)
+        self.assertEqual(1, len(self.sent_orders(order_id)))
 
     async def test_the_key_and_the_rules_are_checked_once_more_after_that_wait(self):
         async def refuse_the_key():

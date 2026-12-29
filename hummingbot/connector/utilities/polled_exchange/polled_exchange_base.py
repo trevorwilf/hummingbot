@@ -178,8 +178,10 @@ class _UnseenKey(str):
 class _Placing:
     """How far the placing of one order has come. The hook that sends it and each task that it starts have the same one."""
 
-    def __init__(self, order: InFlightOrder):
+    def __init__(self, order: InFlightOrder, stops: int, balance_failures: int):
         self.order = order
+        self.stops = stops
+        self.balance_failures = balance_failures
         self.has_left = False  # the request that places the order
         self.is_followed = False  # whether another request has begun after that one
 
@@ -493,6 +495,10 @@ class PolledExchangeBase(ExchangePyBase):
         self._has_read_balances = False
         self._has_read_rules = False
         self._pairs_being_added: Dict[str, asyncio.Task] = {}  # since the last start of the order book tracker
+        # Webull already counts its stops before it calls stop_network of the base.
+        self._count_stops_in_base = not hasattr(self, "_stops")
+        if self._count_stops_in_base:
+            self._stops = 0
         self._placing_in_progress: Set[str] = set()  # the client order ids whose placing is not answered yet
         self._waiting_to_be_sent: Set[str] = set()  # those of them whose request has not left yet
         # The client order ids that the exchange does not have, because it has refused them for certain or by the rule for
@@ -510,6 +516,7 @@ class PolledExchangeBase(ExchangePyBase):
         self._balances_asked_at = -math.inf  # of time.monotonic()
         self._balance_lock = asyncio.Lock()  # one request for the balances at a time, see _update_balances
         self._are_balances_good = False  # whether the last one has worked
+        self._balance_failures = 0  # to recognize a failed read since buy or sell
         # True from a refusal of the key or the signature until a request for the balances that was made after it has worked.
         # Any other error says nothing about the key.
         self._is_account_refused = False
@@ -706,6 +713,8 @@ class PolledExchangeBase(ExchangePyBase):
             self._trading_rules_polling_task = safe_ensure_future(self._trading_rules_polling_loop())
 
     async def stop_network(self):
+        if self._count_stops_in_base:
+            self._stops += 1
         for trading_pair, adding in self._pairs_being_added.items():
             if inspect.getcoroutinestate(adding.get_coro()) == inspect.CORO_SUSPENDED:  # it has begun, and is not done
                 self._orderbook_ds.add_trading_pair(trading_pair)  # the next start makes its book
@@ -843,6 +852,8 @@ class PolledExchangeBase(ExchangePyBase):
 
     def _start_order(self, trade_type: TradeType, trading_pair: str, amount: Decimal, order_type: OrderType,
                      price: Decimal, **kwargs) -> str:
+        # A stop can come before the first step of the task, while the tracker still has no order to show.
+        kwargs["_at_order_start"] = self._stops, self._balance_failures
         order_id = self._new_client_order_id()
         safe_ensure_future(self._create_order(
             trade_type=trade_type,
@@ -903,6 +914,17 @@ class PolledExchangeBase(ExchangePyBase):
             trade_type=trade_type, order_id=order_id, trading_pair=trading_pair, amount=amount, order_type=order_type,
             price=price, **kwargs)
 
+    async def _place_order_and_process_update(self, order: InFlightOrder, **kwargs) -> Optional[str]:
+        try:
+            return await super()._place_order_and_process_update(order, **kwargs)
+        except OrderNotSentError:
+            if self._order_tracker.active_orders.get(order.client_order_id) is order:
+                raise
+            # The tracker cannot report this refusal any more. A failure by id could end a replacement instead.
+            self.logger().warning(f"Order {order.client_order_id} left the tracker before sending. It was not sent.")
+            self._commit_tracking_states()
+            return None
+
     def _on_order_failure(self, order_id: str, *args, **kwargs):
         """
         Only for an order that the exchange does not have for certain. The tracker reports its end a moment later, and until
@@ -920,8 +942,8 @@ class PolledExchangeBase(ExchangePyBase):
     def _check_before_sending(self, request: RESTRequest):
         """
         For each request, right before it leaves. An order can have waited for the rate limit since it was checked. By now
-        its price can be too old, a new balance can be too low for it, the exchange can have refused the key, the rules or
-        the fee can be others, or the order can have ended. So everything is checked once more.
+        the network can have stopped or the tracker can have let go of this order. Its price can be too old, a balance
+        request can have failed, the funds can be too low, the key refused, or the rules or the fee can have changed.
 
         Whatever goes wrong in here, the order was not sent. And once it is sent, no later request of the same placing can
         say so any more.
@@ -940,11 +962,16 @@ class PolledExchangeBase(ExchangePyBase):
         order = placing.order
         order_id = order.client_order_id
         try:
-            if order_id not in self._placing_in_progress:
+            if placing.stops != self._stops:
+                raise OrderNotSentError("The network of the connector has stopped before the order was sent.")
+            if order_id not in self._placing_in_progress or self._order_tracker.active_orders.get(order_id) is not order:
                 raise OrderNotSentError("The order has ended before it was sent.")
             if (order.price, order.amount) != self._price_and_amount_to_send(
                     order.trading_pair, order.order_type, order.price, order.amount):
                 raise OrderNotSentError(f"Price and amount no longer fit the steps of {order.trading_pair}.")
+            # Only a failed read since buy or sell invalidates the placing, and a later good read supersedes it.
+            if not self._are_balances_good and placing.balance_failures != self._balance_failures:
+                raise OrderNotSentError("The last request for the balances has failed since the order was started.")
             hold = self._holds[order_id]
             if self._new_hold(order)[1] > hold[1]:
                 raise OrderNotSentError("The fee has risen, so the order can cost more than its saved hold.")
@@ -1089,7 +1116,7 @@ class PolledExchangeBase(ExchangePyBase):
             raise OrderNotSentError("The order could not be saved, so it was not sent.")
         self._placing_in_progress.add(order_id)
         self._waiting_to_be_sent.add(order_id)
-        placing = _Placing(order)
+        placing = _Placing(order, *kwargs.get("_at_order_start", (self._stops, self._balance_failures)))
         context = _PLACING.set(placing)
         try:
             # The time includes the wait for the rate limit and the reading of the answer.
@@ -2345,6 +2372,7 @@ class PolledExchangeBase(ExchangePyBase):
                 balances = await self._read_balances()
             except Exception as error:
                 self._are_balances_good = False
+                self._balance_failures += 1
                 self._is_settled = False  # at once, also if this request was made for a hold and not by a pass
                 if isinstance(error, PolledAuthError):
                     self._note_refused_account()

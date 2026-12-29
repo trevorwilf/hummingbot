@@ -3,13 +3,18 @@ import hmac
 import itertools
 import json
 import time
+from contextvars import ContextVar
 from decimal import Decimal
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Tuple
 
 from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAuthError
 from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.connections.data_types import RESTRequest, WSRequest
+
+# RESTAssistant signs and checks the answer in the same task. Concurrent requests share the signer, so only that
+# task keeps the id and method it signed. Nothing else of the envelope is needed to check the answer.
+SIGNED_REQUEST: ContextVar[Optional[Tuple[str, str]]] = ContextVar("crypto_com_signed_request", default=None)
 
 
 class CryptoComAuth(AuthBase):
@@ -32,7 +37,9 @@ class CryptoComAuth(AuthBase):
         # The exchange wants all numbers as texts. A number that came as one becomes a plain text here, never 1E-7.
         parameters = json.loads(
             request.data or "{}", parse_int=str, parse_float=lambda number: f"{Decimal(number):f}")
-        request.data = json.dumps(self.signed_envelope(request.url[len(root):], parameters))
+        envelope = self.signed_envelope(request.url[len(root):], parameters)
+        request.data = json.dumps(envelope)
+        SIGNED_REQUEST.set((envelope["id"], envelope["method"]))
         return request
 
     async def ws_authenticate(self, request: WSRequest) -> WSRequest:

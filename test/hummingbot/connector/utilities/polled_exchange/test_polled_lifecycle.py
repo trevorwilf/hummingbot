@@ -722,12 +722,14 @@ class TestPlacingStarts(PlainExchangeTestCase):
         for name, trade_type in (("buy", TradeType.BUY), ("sell", TradeType.SELL)):
             with self.subTest(name):
                 create = self.patch(self.connector, "_create_order", AsyncMock())
+                at_call = self.connector._stops, self.connector._balance_failures
                 order_id = getattr(self.connector, name)(
                     self.PAIR, Decimal("1.5"), OrderType.LIMIT, Decimal(99), extra="kept")
+                await self.connector.stop_network()
                 await self.until(lambda: create.await_count)
                 create.assert_awaited_once_with(
                     trade_type=trade_type, order_id=order_id, trading_pair=self.PAIR, amount=Decimal("1.5"),
-                    order_type=OrderType.LIMIT, price=Decimal(99), extra="kept")
+                    order_type=OrderType.LIMIT, price=Decimal(99), extra="kept", _at_order_start=at_call)
 
     async def test_the_client_order_id_is_a_new_uuid_without_a_prefix(self):
         self.patch(self.connector, "_create_order", AsyncMock())
