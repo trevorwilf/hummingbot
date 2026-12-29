@@ -190,7 +190,7 @@ class TestCancelsOfOneOrder(CancellingTestCase):
 
     async def test_four_timeouts_in_a_row_leave_the_order_tracked(self):
         """The base class would call the order lost after the fourth one."""
-        self.patch(CONSTANTS, "CANCEL_REQUEST_TIMEOUT", 0.2)
+        self.patch(CONSTANTS, "CANCEL_REQUEST_TIMEOUT", 1.0)  # each request has to arrive, or its fault hits the last cancel
         self.assertLess(self.connector._order_tracker.lost_order_count_limit, 4)
         order = await self.place()
         for _ in range(4):

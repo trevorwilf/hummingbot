@@ -18,7 +18,7 @@ means the Exchange of Crypto.com here, and "the app" is the place where you see 
 | No price, no connection, and questions about depth | 7 |
 | Paper trading | 8 |
 | Fees, and what to set in the ladder | 9 |
-| The rate source in `conf_client.yml` | 10 |
+| Two entries in `conf_client.yml` | 10 |
 
 ## 1. The exchange does not show an order
 
@@ -179,6 +179,10 @@ again. This says nothing about your open orders. They stay as they are.
 read again, the bot goes on by itself. If you need a new key, enter it in the dashboard. A bot that is running keeps the old one,
 so it has to be started anew. While the key is refused the bot cannot cancel either. Use the app if an order has to go.
 
+**A key of another account** needs a new configuration, see "The new configuration" in section 1. The saved orders belong to the old
+account, and the new one does not know them. For the same reason never start a configuration again that another one has gone on from:
+it does not know what has been booked since.
+
 ## 6. One bot for each account or key
 
 Use one bot for each account at Robinhood and Crypto.com, and one for each app key at Webull. That bot can trade several pairs.
@@ -251,6 +255,10 @@ Paper trading works with Crypto.com only.
 
 **What to do.** Use Crypto.com for paper trading. It has to be allowed at the gate for that too.
 
+**If the bot ends right after its start** and `logs/errors.log` has a line with `uses_gateway_generic_connector`, the bot does not know
+`crypto_com_paper_trade` yet. An existing `conf_client.yml` keeps its old list of exchanges for paper trading. Section 10 says how
+Crypto.com gets into it.
+
 In paper trading a program that keeps holding an order book can read a price older than 15 seconds for a moment. No real order is
 priced that way.
 
@@ -300,7 +308,7 @@ write into `buy_prices` and `sell_prices`, also at a loss. It does not check the
 - What it means: this part of the fee is missing in the list of trades. The balance is right.
 - What to do: compare the fee of the order with the app. The app is right.
 
-## 10. The rate source in `conf_client.yml`
+## 10. Two entries in `conf_client.yml`
 
 The rate source tells the bot what a coin is worth in USD. A new installation of the stack without a VPN gets the source
 `us_local`. It asks nobody. The rates come from the order books of the bot itself.
@@ -312,13 +320,22 @@ you have never allowed.
 
 **What it means.** The old source asks one certain exchange. As long as that one is not allowed at the gate, it gets no answer.
 
-**What to do.** Changing it is a step of its own after the installation. It needs your yes, and nobody does it without that. The
-entry in the file is then:
+The second entry is the list of exchanges for paper trading. In an old file Crypto.com is missing in it, see section 8.
+
+**What to do.** Changing them is a step of its own after the installation. It needs your yes, and nobody does it without that. The
+entries in the file are then:
 
 ```yaml
 rate_oracle_source:
   name: us_local
+paper_trade:
+  paper_trade_exchanges:
+  - kraken
+  - coinbase_advanced_trade
+  - crypto_com
 ```
+
+Everything else in the file stays as it is.
 
 The file is `api/data/bots/credentials/master_account/conf_client.yml` in the folder of the stack. A new bot starts with what is
 in there. A bot that is running does not notice the change.
