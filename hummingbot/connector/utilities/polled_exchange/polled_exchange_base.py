@@ -350,7 +350,7 @@ class PolledOrderTracker(ClientOrderTracker):
     def start_tracking_order(self, order: InFlightOrder):
         self._connector._register_order(order)
         self._connector._ended_orders.pop(order.client_order_id, None)  # if somebody tracks it once more
-        self._connector._sent_at[order.client_order_id] = time.monotonic()  # _place_order sets it anew
+        self._connector._sent_at[order.client_order_id] = time.monotonic()  # _check_before_sending sets it anew
         super().start_tracking_order(order)
 
     def stop_tracking_order(self, client_order_id: str):
@@ -497,12 +497,13 @@ class PolledExchangeBase(ExchangePyBase):
         self._turns: Dict[str, None] = {}
         self._missing_warned_at: Dict[str, float] = {}
         self._booked_reports: Dict[str, _BookedReport] = {}
-        # The same for the rule for missing orders, all of it by time.monotonic() and in memory only: when the placing of the
-        # order was over, or when it came back with a start; and when each of its misses in a row was counted. See
-        # _find_missing_order.
+        # The same for the rule for missing orders, all of it by time.monotonic() and in memory only: when the request that
+        # places the order has left, or when the order came back with a start; and when each of its misses in a row was
+        # counted. See _find_missing_order.
         self._sent_at: Dict[str, float] = {}
         self._misses: Dict[str, List[float]] = {}
-        self._has_found_an_order = False  # whether a direct question has found the order that it was about, since the start
+        # Whether a direct question has given a report about its order that could be used, since the start.
+        self._has_found_an_order = False
         self._accepted_cancellations: Set[str] = set()  # also until the order ends, see accepted_cancellations
         self._ended_orders: Dict[str, Decimal] = {}  # by client order id: how much base was booked, see _is_late
         # The one register of the exchange order ids, in both directions. An order has one id, and no other order gets that
@@ -610,8 +611,11 @@ class PolledExchangeBase(ExchangePyBase):
         sent. In that order: one that ends in between would be in neither of them otherwise. Gives the row that has the
         client order id or the exchange order id of the order.
 
-        None only if every page has arrived and no row shows the order. Everything else raises, as above, also a list that
-        may lack a row. All pages together have the time of one request, see _ask_about_orders.
+        None only if every page has arrived and no row shows the order. Everything else raises, as above. So does a list that
+        may lack a row, as when another order has left it between two pages and has moved a row out of sight, and a list
+        with a row that does not say which order it is about. As long as the exchange order id of the order is not known, a
+        row without a client order id that can be about this order is such a row too. All pages together have the time of one
+        request, see _ask_about_orders.
 
         The order was sent after its creation_timestamp, which is by the clock of this computer. That of the exchange can
         differ, so the exchange class goes back a little further.
@@ -914,6 +918,8 @@ class PolledExchangeBase(ExchangePyBase):
         if request.method is not RESTMethod.GET:
             self._waiting_to_be_sent.discard(order_id)
             placing.has_left = True
+            if order_id in self._sent_at:  # it can have left the tracker meanwhile
+                self._sent_at[order_id] = time.monotonic()
 
     def in_flight_asset_balances(self, in_flight_orders: Dict[str, InFlightOrder]) -> Dict[str, Decimal]:
         """
@@ -1063,8 +1069,6 @@ class PolledExchangeBase(ExchangePyBase):
         finally:
             self._placing_in_progress.discard(order_id)
             self._waiting_to_be_sent.discard(order_id)
-            if order_id in self._sent_at:  # it can have left the tracker meanwhile
-                self._sent_at[order_id] = time.monotonic()
             _PLACING.reset(context)
         return exchange_order_id, self._time()
 
@@ -1134,7 +1138,7 @@ class PolledExchangeBase(ExchangePyBase):
             self.logger().info(f"No cancel is sent for order {order_id}, because its exchange order id is not known yet.")
             return False
         try:
-            is_accepted = await asyncio.wait_for(self._send_cancel(order), timeout=CONSTANTS.CANCEL_REQUEST_TIMEOUT)
+            is_accepted = await self._answer_within(CONSTANTS.CANCEL_REQUEST_TIMEOUT, self._send_cancel(order))
         except Exception as error:
             self.logger().warning(
                 f"Nobody can say whether the cancel of order {order_id} has worked ({_safe_text(error)}). The order stays as "
@@ -1473,6 +1477,10 @@ class PolledExchangeBase(ExchangePyBase):
         something of this pass could not be used.
 
         What could not be saved is saved first, also if there is no order left to ask for: the last one can have ended.
+
+        If the task is cancelled in the middle, as by the time limit of cancel_all, nothing that was read is used: the
+        connector can be about to stop, and then nobody would record a fill any more. The next pass gets the same running
+        totals. But one of the reports can have shown an order that had misses, so all orders start their count over.
         """
         async with self._reconcile_lock:
             if self._is_save_due:
@@ -1483,26 +1491,34 @@ class PolledExchangeBase(ExchangePyBase):
             if self._has_to_wait:
                 self._note_incomplete_pass()
                 return
-            listed, asked_at = await self._read_list()
-            reports = [(None, snapshot) for snapshot in listed or ()]
-            for order in orders if listed is None else self._not_shown(orders, listed):
-                if self._has_to_wait:
-                    self._note_incomplete_pass()
-                    break
-                looked_up_at = time.monotonic()
-                try:
-                    snapshot = await self._read_order(order)
-                    if snapshot is None:
-                        snapshot = await self._find_missing_order(order, looked_up_at)
-                except Exception as error:
-                    if self._may_be_read(order):
-                        self._note_failed_read(f"Order {order.client_order_id}", error)
-                    else:  # it has left the tracker meanwhile, so it is not asked for again
+            asked_directly = set()
+            try:
+                listed, asked_at = await self._read_list()
+                reports = [(None, snapshot) for snapshot in listed or ()]
+                for order in orders if listed is None else self._not_shown(orders, listed):
+                    if self._has_to_wait:
                         self._note_incomplete_pass()
-                    continue
-                if snapshot is not None:
-                    reports.append((order.client_order_id, snapshot))
-            if self._use_reports(reports) and asked_at is not None:
+                        break
+                    looked_up_at = time.monotonic()
+                    try:
+                        snapshot = await self._read_order(order)
+                        if snapshot is not None:
+                            asked_directly.add(order.client_order_id)
+                        else:
+                            snapshot = await self._find_missing_order(order, looked_up_at)
+                    except Exception as error:
+                        if self._may_be_read(order):
+                            self._note_failed_read(f"Order {order.client_order_id}", error)
+                        else:  # it has left the tracker meanwhile, so it is not asked for again
+                            self._note_incomplete_pass()
+                        continue
+                    if snapshot is not None:
+                        reports.append((order.client_order_id, snapshot))
+            except asyncio.CancelledError:
+                self._misses.clear()
+                self._note_incomplete_pass()
+                raise
+            if self._use_reports(reports, asked_directly) and asked_at is not None:
                 self._changes_since = asked_at
             self._end_missing_orders()
 
@@ -1572,13 +1588,17 @@ class PolledExchangeBase(ExchangePyBase):
             return [], None
         return snapshots, None if snapshots is None else asked_at
 
-    def _use_reports(self, reports: List[Tuple[Optional[str], PolledOrderSnapshot]]) -> bool:
+    def _use_reports(self, reports: List[Tuple[Optional[str], PolledOrderSnapshot]],
+                     asked_directly: AbstractSet[str] = frozenset()) -> bool:
         """
         Applies all of these reports that can be used, each with the client order id that was asked for, None for a row of a
         list. False if one is left out that is about an open order of this connector, or could be. An order whose placing is
         under way can be in a list, and has to wait for the next one.
 
         Each order that a report could be about has no misses any more, also if the report cannot be used.
+
+        :param asked_directly: the orders whose report comes from _request_order_snapshot, and not from a list. If one of
+            these is applied, that question can find an order. One that contradicts what is known does not show that.
         """
         for asked_for, snapshot in reports:
             for order_id in (asked_for, snapshot.client_order_id, *self._owners_of_ids.get(snapshot.exchange_order_id, ())):
@@ -1596,6 +1616,7 @@ class PolledExchangeBase(ExchangePyBase):
             elif order is not None:
                 try:
                     self._apply_snapshot(order, snapshot)
+                    self._has_found_an_order = self._has_found_an_order or order_id in asked_directly
                 except Exception as error:
                     are_all_used = False
                     self._note_failed_read(f"Order {order_id}", error)
@@ -1699,6 +1720,20 @@ class PolledExchangeBase(ExchangePyBase):
         """No error counts towards the end of an order here, whatever it says. See _end_missing_orders."""
         self._note_failed_read(f"Order {order.client_order_id}", error)
 
+    @staticmethod
+    async def _answer_within(seconds: float, request: Awaitable[Any]) -> Any:
+        """
+        Raises asyncio.TimeoutError if the request takes longer. A CancelledError gets out only if the task that waits here
+        is cancelled itself. Something else that the request has waited for can be cancelled too, and that is an error of this
+        request like any other one.
+        """
+        try:
+            return await asyncio.wait_for(request, timeout=seconds)
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            raise ConnectionError("Something that the request has waited for was cancelled.") from None
+
     async def _ask_about_orders(self, request: Awaitable[Any]) -> Any:
         """
         The time includes the wait for the rate limit. Without an end one request could hold up all passes for ever.
@@ -1709,7 +1744,7 @@ class PolledExchangeBase(ExchangePyBase):
         waits: List[float] = []
         context = _WAITS.set(waits)
         try:
-            return await asyncio.wait_for(request, timeout=self.ORDER_POLL_INTERVAL)
+            return await self._answer_within(self.ORDER_POLL_INTERVAL, request)
         except PolledAuthError:
             self._note_refused_account()
             raise
@@ -1744,8 +1779,6 @@ class PolledExchangeBase(ExchangePyBase):
             if self._may_be_read(order):
                 self._dropped_ends |= dropped
             raise
-        if snapshot is not None and snapshot.client_order_id == order.client_order_id:
-            self._has_found_an_order = True
         if snapshot is None and self._may_be_read(order):
             self._warn_of_missing_order(order)
         return snapshot
@@ -1762,6 +1795,12 @@ class PolledExchangeBase(ExchangePyBase):
 
         The time since the order was sent counts by time.monotonic(). After a restart it counts from the start, so that a
         wrong clock ends no order.
+
+        A miss counts from the moment at which the lists have arrived, because only then it is proven. So slow answers never
+        make the time between two misses shorter than it is.
+
+        :param looked_up_at: when the direct question was asked. It has to be late enough after the sending, and after the
+            last miss.
         """
         order_id = order.client_order_id
         misses = self._misses.get(order_id, [])
@@ -1776,7 +1815,7 @@ class PolledExchangeBase(ExchangePyBase):
             self._misses.pop(order_id, None)
             raise
         if snapshot is None and self._may_be_read(order):
-            self._misses[order_id] = [*misses, looked_up_at]
+            self._misses[order_id] = [*misses, time.monotonic()]
         return snapshot
 
     def _end_missing_orders(self):
@@ -1802,7 +1841,8 @@ class PolledExchangeBase(ExchangePyBase):
         """For a question about this order alone. Raises if it cannot be read, or if the report cannot be used."""
         async with self._reconcile_lock:
             snapshot = await self._read_order(order)
-            if snapshot is not None and not self._use_reports([(order.client_order_id, snapshot)]):
+            if snapshot is not None and not self._use_reports(
+                    [(order.client_order_id, snapshot)], asked_directly={order.client_order_id}):
                 raise PolledAnswerIncompleteError("The answer about the order could not be used.")
 
     def _warn_of_missing_order(self, order: InFlightOrder):

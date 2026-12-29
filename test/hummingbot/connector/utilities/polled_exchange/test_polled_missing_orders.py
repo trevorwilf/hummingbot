@@ -1,5 +1,6 @@
 """An order that the exchange does not show: what counts as a miss, what starts the count over, and when the order ends."""
 
+import asyncio
 import math
 import time
 from decimal import Decimal
@@ -154,22 +155,57 @@ class TestTheEndOfAMissingOrder(MissingOrdersTestCase):
         self.assertEqual(2, await self.passes_at(two, 300, 1300))
         await self.assert_ends_at(two, 1350)
 
-    async def test_one_whose_exchange_order_id_is_known_ends_too_and_its_time_counts_from_the_end_of_the_placing(self):
+    async def test_one_whose_exchange_order_id_is_known_ends_too_and_its_time_counts_from_the_sending(self):
+        """The order waits for the rate limit before that, and its answer comes long after that. Neither of them counts."""
+        await self.place_others()
+        waiting, may_go_on = self.hold_the_rate_limit()
+        may_arrive = self.hold_the_answers()
+        order_id = self.start_order(amount="0.1")
+        await self.until(lambda: waiting)
+        self.clock += 1000
+        self.sent_at = self.clock
+        may_go_on.set()
+        await self.until(lambda: self.answered)
+        self.stand_in.hide_order(order_id)
+        self.clock += 200
+        may_arrive.set()
+        order = await self.outcome_of(order_id)
+        self.assertEqual(self.stand_in.orders[order_id].exchange_order_id, order.exchange_order_id)
+        self.assertEqual(0, await self.passes_at(order, 200, 299.5))
+        self.assertEqual(2, await self.passes_at(order, 300, 450))
+        await self.assert_ends_at(order, 600)
+
+    async def test_nothing_counts_while_the_placing_is_under_way_however_long_that_takes(self):
         await self.place_others()
         may_arrive = self.hold_the_answers()
         order_id = self.start_order(amount="0.1")
         await self.until(lambda: self.answered)
         self.stand_in.hide_order(order_id)
-        self.clock += 1000  # the placing is under way all the time
-        self.assertTrue(await self.read())
+        for _ in range(4):
+            self.clock += 250
+            self.assertTrue(await self.read())
         self.assertEqual((0, 0), (self.times_looked_in_lists(), self.reads_of(order_id)))
         may_arrive.set()
         order = await self.outcome_of(order_id)
-        self.assertEqual(self.stand_in.orders[order_id].exchange_order_id, order.exchange_order_id)
-        self.sent_at = self.clock
-        self.assertEqual(0, await self.passes_at(order, 10, 299.5))
-        self.assertEqual(2, await self.passes_at(order, 300, 450))
-        await self.assert_ends_at(order, 600)
+        self.assertEqual(2, await self.passes_at(order, 1000, 1150))
+        await self.assert_ends_at(order, 1300)
+
+    async def test_the_time_between_two_misses_counts_from_the_answers_and_not_from_the_questions(self):
+        """The first check takes 18 seconds, so its miss is proven 318 seconds after the sending."""
+        order = await self.place_without_arriving()
+        await self.place_others()
+        find = self.connector._find_order_in_lists
+
+        async def find_slowly(asked_for):
+            snapshot = await find(asked_for)
+            self.clock += 18
+            return snapshot
+
+        with patch.object(self.connector, "_find_order_in_lists", find_slowly):
+            self.assertEqual(1, await self.passes_at(order, 300))
+        self.assertEqual(0, await self.passes_at(order, 450, 467.5))
+        self.assertEqual(1, await self.passes_at(order, 468, 600, 617.5))
+        await self.assert_ends_at(order, 618)
 
     async def test_each_missing_order_has_its_own_count(self):
         first = await self.place_without_arriving()
@@ -253,7 +289,14 @@ class TestWhatStartsTheCountOver(MissingOrdersTestCase):
                     ("half an answer", self.stand_in.cut_next_answer),
                     ("an error of the server", lambda each: self.stand_in.refuse_next(each, 500, "INTERNAL")),
                     ("too many requests", lambda each: self.stand_in.refuse_next(each, 429, "TOO_MANY")),
-                    ("the key is refused", lambda each: self.stand_in.refuse_next(each, *PlainDialect.BAD_SIGNATURE))):
+                    ("the key is refused", lambda each: self.stand_in.refuse_next(each, *PlainDialect.BAD_SIGNATURE)),
+                    ("a row without ids", lambda each: self.stand_in.change_next_answer(
+                        each, orders=[{"client_order_id": None, "order_id": None}])),
+                    ("a row with ids that are none", lambda each: self.stand_in.change_next_answer(
+                        each, orders=[{"client_order_id": 7, "order_id": UNKNOWN}])),
+                    # The exchange order id of the missing order is not known, so this row can be about that order.
+                    ("a row with an exchange order id alone", lambda each: self.stand_in.change_next_answer(
+                        each, orders=[{"client_order_id": None, "order_id": "E-of-any-order"}]))):
                 with self.subTest(name, path=path):
                     order = await self.place_without_arriving()
                     self.assertEqual(2, await self.passes_at(order, 300, 450))
@@ -299,6 +342,99 @@ class TestWhatStartsTheCountOver(MissingOrdersTestCase):
                     await self.assert_count_has_started_over(order)
                 self.failed.clear()
 
+    async def test_a_list_that_shows_the_order_by_its_exchange_order_id_alone(self):
+        """The row has no client order id, and the direct question still says that there is no such order."""
+        await self.place_others()
+        row_of = self.stand_in.dialect._order_row
+        for filled, state in ((None, OrderState.OPEN), ("0.05", OrderState.PARTIALLY_FILLED)):
+            with self.subTest(state):
+                order = await self.place_hidden()
+                order_id = order.client_order_id
+                self.assertEqual(2, await self.passes_at(order, 300, 450))
+                if filled is not None:
+                    self.stand_in.fill(order_id, filled, "100", fee="0.01")
+                rows = [row_of(each) for each in self.stand_in.shown_orders() if not each.is_ended]
+                rows.append({**row_of(self.stand_in.orders[order_id]), "client_order_id": None})
+                self.stand_in.change_next_answer(OPEN_PATH, orders=rows, total=len(rows), next=None)
+                self.clock = self.sent_at + 600
+                self.assertTrue(await self.read())
+                self.assert_open(order, state)
+                fills = [] if filled is None else [trade_id_of(order_id, Decimal(filled))]
+                self.assertEqual(fills, list(order.order_fills))
+                if filled is None:
+                    await self.assert_count_has_started_over(order)
+
+    async def assert_that_nothing_counts_if_the_list_changes(self, change):
+        """
+        The order is the third one of the open orders, so it is on the second page. The change is made right after the first
+        page, and gets the client order id of the first order.
+        """
+        first, _ = [await self.place(amount="0.1") for _ in range(2)]
+        self.assertTrue(await self.read())
+        order = await self.place_with_unknown_outcome(amount="0.1")
+        order_id, self.sent_at = order.client_order_id, self.clock
+        self.stand_in.hide_order(order_id)
+        self.assertEqual(2, await self.passes_at(order, 300, 450))
+        self.stand_in.hide_order(order_id, seconds=0)
+        ask, refuse = self.connector._ask_for_account, self.stand_in.refuse_next
+
+        async def ask_and_change(path_url, params=None):
+            answer = await ask(path_url, params)
+            if path_url == OPEN_PATH and params["start"] == "0":
+                self.assertEqual((2, 3), (len(answer["orders"]), answer["total"]))
+                change(first.client_order_id)
+            return answer
+
+        self.clock = self.sent_at + 600
+        with (self.before_asking_for(order, lambda: refuse(ORDER_PATH, *PlainDialect.NOT_FOUND)),
+              patch.object(self.connector, "_ask_for_account", ask_and_change),
+              self.assertLogs(self.connector.logger(), level="ERROR") as logs):
+            self.assertFalse(await self.read())
+        self.assertIn(f"Order {order_id} could not be read", "\n".join(logs.output))
+        self.assertEqual(UNKNOWN, order.exchange_order_id)  # no page has shown it
+        self.assert_open(order)
+        self.stand_in.hide_order(order_id)
+        await self.assert_count_has_started_over(order)
+
+    async def test_an_order_that_leaves_the_list_between_two_pages(self):
+        await self.assert_that_nothing_counts_if_the_list_changes(
+            lambda first_id: self.stand_in.end_order(first_id, PlainDialect.CANCELED))
+
+    async def test_an_order_that_leaves_the_list_between_two_pages_while_another_one_comes_in(self):
+        """So each page says the same total, and as many rows arrive."""
+        def end_and_place(first_id):
+            self.stand_in.end_order(first_id, PlainDialect.CANCELED)
+            self.stand_in.place_order("of-somebody-else", self.PAIR, "buy", "limit", "100", "0.1")
+
+        await self.assert_that_nothing_counts_if_the_list_changes(end_and_place)
+
+    async def test_a_pass_that_is_broken_off_after_it_has_read_the_order(self):
+        """Nothing that it has read is used. But the exchange has shown the order, so the misses before that do not count."""
+        await self.place_others()
+        order = await self.place_hidden()
+        last = await self.place(amount="0.1")
+        self.assertEqual(2, await self.passes_at(order, 300, 450))
+        self.clock = self.sent_at + 460
+        self.stand_in.hide_order(order.client_order_id, seconds=0)
+        request, reads, waiting = self.connector._request_order_snapshot, self.reads_of(order.client_order_id), []
+
+        async def never_answer_about_the_last_one(asked_for):
+            if asked_for is last:
+                waiting.append(asked_for)
+                await asyncio.Event().wait()
+            return await request(asked_for)
+
+        with patch.object(self.connector, "_request_order_snapshot", never_answer_about_the_last_one):
+            passing = asyncio.ensure_future(self.connector._update_order_status())
+            await self.until(lambda: waiting)
+            passing.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await passing
+        self.assertEqual(reads + 1, self.reads_of(order.client_order_id))
+        self.stand_in.hide_order(order.client_order_id)
+        self.assert_open(order)
+        await self.assert_count_has_started_over(order)
+
     async def test_a_row_of_the_list_of_changed_orders_that_cannot_be_used(self):
         """It does not say what has become of the order, but it says that there is one."""
         await self.place_others()
@@ -332,15 +468,34 @@ class TestWhatIsNoMiss(MissingOrdersTestCase):
         self.assertEqual(2, await self.passes_at(order, 3620, 3770, 3919.5))
         await self.assert_ends_at(order, 3920)
 
-    async def test_an_answer_about_another_order_does_not_show_that_the_question_finds_orders(self):
+    async def test_an_answer_that_cannot_be_used_does_not_show_that_the_question_finds_orders(self):
+        """Also if it repeats the client order id that was asked for."""
         order, other = await self.place_without_arriving(), await self.place(amount="0.1")
-        rename = self.stand_in.change_next_answer
-        with self.before_asking_for(other, lambda: rename(ORDER_PATH, client_order_id="of-somebody-else")):
-            for seconds in (300, 450, 600):
-                self.clock = self.sent_at + seconds
-                self.assertFalse(await self.read())
-                self.assert_open(order)
-        self.assertEqual(0, self.times_looked_in_lists())
+        change = self.stand_in.change_next_answer
+        for changes in ({"client_order_id": "of-somebody-else"}, {"client_order_id": None, "order_id": None},
+                        {"order_id": "E-other"}, {"pair": self.OTHER_PAIR}, {"side": "sell"}, {"state": "a new word"}):
+            with self.subTest(**changes), self.before_asking_for(other, lambda: change(ORDER_PATH, **changes)):
+                self.clock += 300
+                for _ in range(3):
+                    self.clock += 150
+                    self.assertFalse(await self.read())
+                    self.assert_open(order)
+                self.assertEqual(0, self.times_looked_in_lists())
+
+    async def test_a_report_from_a_list_does_not_show_it_either(self):
+        order, other = await self.place_without_arriving(), await self.place(amount="0.1")
+        self.report(other.client_order_id, PlainDialect.CANCELED)
+        self.assertEqual(OrderState.CANCELED, other.current_state)
+        self.assertEqual(0, await self.passes_at(order, 300, 450, 600))
+
+    async def test_an_answer_with_the_exchange_order_id_alone_does_show_it(self):
+        """Every answer about the other order lacks the client order id, and is used all the same."""
+        order, other = await self.place_without_arriving(), await self.place(amount="0.1")
+        change = self.stand_in.change_next_answer
+        with self.before_asking_for(other, lambda: change(ORDER_PATH, client_order_id=None)):
+            self.assertEqual(0, await self.passes_at(order, 10))
+            self.assertEqual(2, await self.passes_at(order, 300, 450))
+            await self.assert_ends_at(order, 600)
 
     async def test_an_order_with_a_fill_never_ends_by_that_also_not_after_a_restart(self):
         """
