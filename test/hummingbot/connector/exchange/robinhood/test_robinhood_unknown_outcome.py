@@ -9,6 +9,7 @@ from datetime import datetime
 from decimal import Decimal
 from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodOrdersTestCase
 from types import SimpleNamespace
+from typing import Optional
 
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
 from hummingbot.connector.exchange.robinhood.robinhood_web_utils import RobinhoodClientOrderIdError
@@ -151,31 +152,45 @@ class TestRefusals(UnknownOutcomeTestCase):
 
     async def test_an_id_that_is_taken_is_seen_in_other_words_too(self):
         """MADE UP: the documentation has no text for it. The errors after them have some of the same words, and refuse."""
-        def say(detail: str):
-            self.patch(self.dialect, "refusal", return_value=(
-                400, {"type": "client_error", "errors": [{"detail": detail, "attr": None}]}))
+        def say(detail: str, attr: Optional[str] = None):
+            self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
+            code = "client_error" if attr is None else "validation_error"
+            self.patch(self.dialect, "refusal", return_value=(400, {"type": code, "errors": [{"detail": detail, "attr": attr}]}))
 
         orders = []
-        for detail in (
-            "Duplicate order ID", "An order with this ID already exists.", "This order has already been placed.",
-            "The id has to be unique.", "This id is taken.", "Idempotency check failed.",
+        for error in (
+            ("Duplicate order ID",), ("An order with this ID already exists.",), ("This order has already been placed.",),
+            ("The id has to be unique.",), ("This id is taken.",), ("Idempotency check failed.",), ("Order ID is in use.",),
+            ("That identifier was used before.",), ("The orderId is not a new one.",), ("This order was already received.",),
+            ("Order already exists",), ("There is an order with this reference: it exists.",),
+            ("This request was previously processed.",), ("Already in use.", "order_id"), ("Already in use.", "id"),
+            ("The fields account_number, reference must make a unique set.", "non_field_errors"),
         ):
-            with self.subTest(detail):
-                say(detail)
+            with self.subTest(error):
+                say(*error)
                 self.stand_in.refuse_next(self.PLACE, 400, "client_error", is_carried_out=True)
                 orders.append(await self.new_order(amount="0.1"))
                 self.assert_unknown(orders[-1])
         self.assertTrue(await self.read())
         for order in orders:
             self.assert_found(order)
-        for detail in (
-            "The account id does not exist.", "You already have too many open orders.", "This pair is not valid.",
-            "Not enough buying power.",
+        for error in (
+            ("The account id does not exist.",), ("You already have too many open orders.",), ("This pair is not valid.",),
+            ("Not enough buying power.",), ("Trading for this symbol has already been disabled.", "symbol"),
+            ("Trading for this symbol has already been disabled.",), ("You have already used your daily limit.",),
+            ("Your funds are already in use.",), ("The order limit of this account has already been reached.",),
+            ("Not a valid value.", "currency_pair_id"), ("The asset ID is not known.",), ("Your tax ID is not confirmed.",),
+            # This one is from the documentation, where it comes with HTTP 422.
+            ("Your account is subject to backup withholding. Please confirm your tax status at"
+             " https://robinhood.com/tax-certification/ to continue using API trading.",),
         ):
-            with self.subTest(detail):
-                say(detail)
+            with self.subTest(error):
+                say(*error)
                 self.stand_in.refuse_next(self.PLACE, 400, "client_error")
                 self.assertEqual(OrderState.FAILED, (await self.new_order(amount="0.1")).current_state)
+        self.assertEqual(16 + 13, len(self.sent_orders()))
+        await self.connector._update_balances()
+        self.assertEqual(BUYING_POWER, self.available_usd)  # so none of them holds any money
 
 
 class TestUnknownOutcome(UnknownOutcomeTestCase):

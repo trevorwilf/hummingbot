@@ -512,16 +512,17 @@ class TestStart(RobinhoodExchangeTestCase):
                 self.assertEqual((fee_class, Decimal("0.0095")), (type(fee), fee.percent))
 
     async def test_an_order_is_refused_and_nothing_is_sent(self):
-        """The order itself is good: there are a rule, a price and enough money. But it could not be saved."""
+        """The order is good: there are a rule, a price and enough money. Only the hook that sends it refuses."""
         await self.connector._update_trading_rules()
         await self.connector._update_quotes(["BTC-USD", "ETH-USD"])
         await self.connector._update_balances()
-        self.patch(self.connector, "_commit_tracking_states", return_value=False)
+        self.connector._account_number = None
+        self.patch(self.connector, "_commit_tracking_states", return_value=True)
         with self.assertLogs(level="INFO") as logs:
             order_id = self.connector.buy("BTC-USD", Decimal(1), OrderType.LIMIT, Decimal(100))
             await self.until(lambda: any(order_id in line and "has failed" in line for line in logs.output))
         self.assertIn("OrderNotSentError", "\n".join(logs.output))
-        self.assertIn("The order could not be saved, so it was not sent.", "\n".join(logs.output))
+        self.assertIn("The account of this key at Robinhood is not known yet.", "\n".join(logs.output))
         self.assertEqual({}, self.connector.in_flight_orders)
         self.assertEqual({"GET"}, {request.method for request in self.stand_in.requests})
 
