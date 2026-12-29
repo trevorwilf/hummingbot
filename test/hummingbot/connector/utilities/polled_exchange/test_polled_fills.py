@@ -493,8 +493,8 @@ class TestFees(FillsTestCase):
                 self.stand_in.end_order(order.client_order_id, PlainDialect.CANCELED)
                 self.assertTrue(await self.read())
 
-    async def test_after_a_fill_without_a_known_fee_the_next_one_has_all_that_the_exchange_names_then(self):
-        """No fee was named before, so the kept report has none. The first fill keeps its estimate."""
+    async def test_after_a_fill_without_a_known_fee_the_next_one_has_what_the_exchange_names_above_the_estimate(self):
+        """No fee was named before. The first fill keeps its estimate of 0.25, which is a part of the 0.40."""
         order = await self.place()
         self.stand_in.fill(order.client_order_id, "0.25", "100")
         self.assertTrue(await self.read())
@@ -504,8 +504,41 @@ class TestFees(FillsTestCase):
         first, second = order.order_fills.values()
         self.assert_estimated(first, order)
         self.assertEqual(
-            (Decimal(0), [TokenAmount("USD", Decimal("0.4"))], REPORTED),
+            (Decimal(0), [TokenAmount("USD", Decimal("0.15"))], REPORTED),
             (second.fee.percent, second.fee.flat_fees, second.source_channel))
+
+    async def test_a_total_in_the_base_token_is_less_the_estimates_in_that_token(self):
+        """
+        Each estimate is 1 percent of the amount, 0.0025 COIN, whatever the price was. If the first report does not say the
+        value of the fills, their average price counts.
+        """
+        for price, changes in (("200", {}), ("100", {"filled_value": None})):
+            with self.subTest(price=price):
+                order = await self.place()
+                for total, fill_price, others in (
+                        (None, "100", changes), ("0.004", price, {}), (None, "100", {}), ("0.01", "100", {})):
+                    self.stand_in.fill(order.client_order_id, "0.25", fill_price)
+                    self.stand_in.change_next_answer(ORDER_PATH, fee=total, fee_token="COIN", **others)
+                    self.assertTrue(await self.read())
+                self.assertEqual(OrderState.FILLED, order.current_state)
+                first, second, third, fourth = order.order_fills.values()
+                for fill in (first, third):
+                    self.assert_estimated(fill, order)
+                self.assertEqual(
+                    [[TokenAmount("COIN", Decimal(fee))] for fee in ("0.0015", "0.0035")],
+                    [fill.fee.flat_fees for fill in (second, fourth)])
+
+    async def test_no_estimate_is_taken_from_a_total_in_a_token_that_has_no_price_here(self):
+        order = await self.place()
+        for total, fee in ((None, None), ("0.5", "0.5"), (None, None), ("0.75", "0.25")):
+            self.stand_in.fill(order.client_order_id, "0.25", "100")
+            self.stand_in.change_next_answer(ORDER_PATH, fee=total, fee_token="THIRD")
+            self.assertTrue(await self.read())
+            fill = list(order.order_fills.values())[-1]
+            if fee is None:
+                self.assert_estimated(fill, order)
+            else:
+                self.assertEqual([TokenAmount("THIRD", Decimal(fee))], fill.fee.flat_fees)
 
     async def assert_fees(self, order, *steps):
         """
@@ -528,20 +561,20 @@ class TestFees(FillsTestCase):
                         (Decimal(0), [TokenAmount("USD", Decimal(fee))], REPORTED),
                         (fill.fee.percent, fill.fee.flat_fees, fill.source_channel))
 
-    async def test_the_fee_of_a_fill_is_the_difference_to_the_last_one_that_was_named_with_a_fill(self):
-        """Also if fills in between are booked with an estimate. A total that comes without a new fill does not count."""
+    async def test_the_fee_of_a_fill_is_the_named_total_less_all_that_is_booked(self):
+        """Each estimate is 0.10 and counts as booked. A total that comes without a new fill does not count."""
         await self.assert_fees(
-            await self.place(), (True, None, None), (True, "0.4", "0.4"), (True, "0.45", "0.05"), (True, None, None),
-            (True, "0.7", "0.25"), (True, None, None), (False, "0.9", None), (True, "1.0", "0.3"), (True, "1.2", "0.2"))
+            await self.place(), (True, None, None), (True, "0.4", "0.3"), (True, "0.45", "0.05"), (True, None, None),
+            (True, "0.7", "0.15"), (True, None, None), (False, "0.9", None), (True, "1.0", "0.2"), (True, "1.2", "0.2"))
 
     async def test_after_a_restart_that_is_so_too(self):
-        """The total is saved with the order and under its fingerprint, as a part of the last booked report."""
+        """The sum is saved with the order and under its fingerprint, as a part of the last booked report."""
         order_id = (await self.place()).client_order_id
         for steps, report in (
-                (((True, None, None),), ["0.1", "10.0", "0", None]),
-                (((True, "0.4", "0.4"),), ["0.2", "20.0", "0.4", "USD"]),
-                (((True, "0.45", "0.05"), (True, None, None), (False, "0.9", None)), ["0.4", "40.0", "0.45", "USD"]),
-                (((True, "1.0", "0.55"),), ["0.5", "50.0", "1.0", "USD"]),
+                (((True, None, None),), ["0.1", "10.0", "0.100", None]),
+                (((True, "0.4", "0.3"),), ["0.2", "20.0", "0.4", "USD"]),
+                (((True, "0.45", "0.05"), (True, None, None), (False, "0.9", None)), ["0.4", "40.0", "0.550", "USD"]),
+                (((True, "1.0", "0.45"),), ["0.5", "50.0", "1.0", "USD"]),
                 (((True, "1.1", "0.1"),), ["0.6", "60.0", "1.1", "USD"])):
             await self.assert_fees(self.connector.in_flight_orders[order_id], *steps)
             saved = self.saved_orders()[order_id]
@@ -584,12 +617,17 @@ class TestFees(FillsTestCase):
                     order.current_state, order.cumulative_fee_paid("USD")))
 
     async def test_if_the_order_ends_first_the_line_about_the_end_names_the_amount(self):
-        """Only the report with the end counts, whatever the exchange has said before it and whether there was a restart."""
-        for totals, is_restarted in ((("0.35",), False), (("0.2", "0.35"), False), (("0.35", "0.35"), True)):
-            with self.subTest(totals=totals, is_restarted=is_restarted):
+        """
+        Only the report with the end counts, whatever the exchange has said before it and whether there was a restart. The
+        fee of the fill is 0.10, named or as an estimate.
+        """
+        for first, totals, is_restarted, amount in (
+                ("0.1", ("0.35",), False, "0.25"), ("0.1", ("0.2", "0.35"), False, "0.25"),
+                ("0.1", ("0.35", "0.35"), True, "0.25"), (None, ("0.35",), True, "0.250")):
+            with self.subTest(first=first, totals=totals, is_restarted=is_restarted):
                 order_id = (await self.place(amount="0.2")).client_order_id
                 await self.assert_fees(
-                    self.connector.in_flight_orders[order_id], (True, "0.1", "0.1"),
+                    self.connector.in_flight_orders[order_id], (True, first, first),
                     *((False, total, None) for total in totals[:-1]))
                 if is_restarted:
                     await self.restart()
@@ -600,40 +638,42 @@ class TestFees(FillsTestCase):
                     for _ in range(2):
                         self.assertTrue(await self.read())
                 [line] = [record.getMessage() for record in logs.records]
-                self.assertIn(f"Order {order_id} has ended as CANCELED, and the exchange names 0.25 USD more of fee", line)
+                self.assertIn(
+                    f"Order {order_id} has ended as CANCELED, and the exchange names {amount} USD more of fee", line)
                 self.assertEqual((OrderState.CANCELED, 1), (order.current_state, len(order.order_fills)))
                 self.assertEqual(Decimal("0.1"), order.cumulative_fee_paid("USD"))
 
     async def test_without_such_a_rise_there_is_no_line(self):
-        """The last report has the kept fee again, or none, or a lower one."""
-        for totals in (("0.3", "0.1", "0.1"), ("0.2", None), ("0.05",)):
-            with self.subTest(totals):
+        """The last report has the kept fee again, or none, or a lower one. Or it names what was booked as an estimate."""
+        for first, totals in (
+                ("0.1", ("0.3", "0.1", "0.1")), ("0.1", ("0.2", None)), ("0.1", ("0.05",)), (None, ("0.1",))):
+            with self.subTest(first=first, totals=totals):
                 order = await self.place(amount="0.2")
-                await self.assert_fees(order, (True, "0.1", "0.1"), *((False, total, None) for total in totals[:-1]))
+                await self.assert_fees(order, (True, first, first), *((False, total, None) for total in totals[:-1]))
                 self.stand_in.end_order(order.client_order_id, PlainDialect.CANCELED)
                 self.stand_in.change_next_answer(ORDER_PATH, fee=totals[-1], fee_token="USD")
                 with self.assertNoLogs(self.connector.logger(), level="WARNING"):
                     self.assertTrue(await self.read())
                 self.assertEqual(OrderState.CANCELED, order.current_state)
 
-    async def test_after_a_fill_without_a_named_fee_between_two_with_one_the_total_is_right_again(self):
+    async def test_after_every_fill_with_a_named_total_the_fees_of_the_trades_add_up_to_it(self):
         """
-        The kept report still has the fee that was named last, also after a restart. So the named fees of the trades add up to
-        the last total. The estimate of 0.10 stays in its trade, marked as one, and comes on top. The fourth fill is the last.
+        Each estimate is 0.10. It stays in its trade, marked as one, and the next named fee is so much lower. In the second
+        order it was too high, so that fee is below zero. The fourth fill is the last one of each order.
         """
-        for is_restarted in (False, True):
-            with self.subTest(is_restarted=is_restarted):
+        for steps in (
+                ((True, "0.40", "0.40"), (True, None, None), (True, "0.90", "0.40"), (True, "1.00", "0.10")),
+                ((True, None, None), (True, "0.05", "-0.05"), (True, None, None), (True, "0.12", "-0.03"))):
+            for is_restarted in (False, True):
                 order_id = (await self.place(amount="0.4")).client_order_id
-                await self.assert_fees(self.connector.in_flight_orders[order_id], (True, "0.4", "0.4"), (True, None, None))
-                self.assertEqual(["0.2", "20.0", "0.4", "USD"], self.saved_orders()[order_id]["polled_report"])
-                if is_restarted:
-                    await self.restart()
-                order = self.connector.in_flight_orders[order_id]
-                await self.assert_fees(order, (True, "0.9", "0.5"), (True, "1.0", "0.1"))
-                self.assertEqual(OrderState.FILLED, order.current_state)
-                named = [fill.fee.flat_fees[0].amount for fill in order.order_fills.values() if fill.fee.flat_fees]
-                self.assertEqual((3, Decimal("1.0")), (len(named), sum(named)))
-                self.assertEqual(Decimal("1.1"), order.cumulative_fee_paid("USD"))
+                for step in steps:
+                    if is_restarted:
+                        await self.restart()
+                    order = self.connector.in_flight_orders[order_id]
+                    await self.assert_fees(order, step)
+                    if step[1] is not None:
+                        self.assertEqual(Decimal(step[1]), order.cumulative_fee_paid("USD"))
+                self.assertEqual((OrderState.FILLED, 4), (order.current_state, len(order.order_fills)))
 
     async def test_a_total_in_another_token_does_not_say_the_fee_of_its_fill_but_of_the_next_one(self):
         order = await self.place()
