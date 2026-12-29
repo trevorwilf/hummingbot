@@ -2,16 +2,20 @@
 
 From the documentation (docs/crypto_com/common_reference.md): the addresses, the type of a request and its envelope, what is
 signed, the form of an answer and of an error, the codes with their HTTP status, and the 60 seconds that a nonce can be off.
-From docs/crypto_com/rest_*.txt: the fields of the instruments, the books, the tickers and the balances, and the four examples
-below whose names begin with DOCUMENTED.
+From docs/crypto_com/rest_*.txt: the fields of the instruments, the books, the tickers, the balances and an order, the
+parameters of an order, and the five examples below whose names begin with DOCUMENTED. Also that the answer to an order only
+confirms the request, and that a look at the order is needed to know what became of it.
 
 Made up: the keys, and the text of the error message, which has the key and an account in it, so that a test sees whether
 somebody repeats it. That a private method has to be a POST is not written there either; it only shows a JSON body. Made up
 are also all spot instruments, as the only example is a perpetual, the levels of a book below the best one, what a cursor looks
-like, and an answer that lacks its list.
+like, and an answer that lacks its list. So is all that the example of an order does not show: that a post-only order that would
+take liquidity ends as REJECTED, that a spot order has the same fields as a perpetual, and that an order whose fee is not known
+has no field for it. Which sign the fee of a fill has, and in which token it is, is what a test says. See the list of the
+unproven points.
 
-Of the methods for orders only the placing of an order and the look at one order are carried out, with the few fields that the
-phases so far know. A test can give the result of any other method itself, see `results`.
+Of the methods for orders only the placing of an order and the look at one order are carried out. A test can give the result of
+any method itself, see `results`.
 """
 
 import asyncio
@@ -23,26 +27,42 @@ import secrets
 import time
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import (
+    PlainDialect,
     PolledStandIn,
+    StandInOrder,
     StandInQuote,
     StandInRequest,
 )
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
-from typing import Any, Callable, Dict, List, Tuple
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, patch
 
 import aiohttp
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
+from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
+from hummingbot.client.config.trade_fee_schema_loader import TradeFeeSchemaLoader
 from hummingbot.connector.exchange.crypto_com import (
     crypto_com_constants as CONSTANTS,
     crypto_com_web_utils as web_utils,
 )
 from hummingbot.connector.exchange.crypto_com.crypto_com_exchange import CryptoComExchange
+from hummingbot.connector.markets_recorder import MarketsRecorder
+from hummingbot.connector.utilities.polled_exchange import polled_constants
 from hummingbot.core.api_throttler.data_types import RateLimit
+from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
+from hummingbot.core.data_type.trade_fee import TradeFeeSchema
+from hummingbot.core.event.event_forwarder import EventForwarder
+from hummingbot.core.event.events import MarketEvent, OrderFilledEvent
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
+from hummingbot.model import HummingbotBase
+from hummingbot.model.market_state import MarketState
 
 # The example of docs/crypto_com/rest_public-get-instruments.txt, and the only one: a perpetual.
 DOCUMENTED_INSTRUMENT = {
@@ -91,6 +111,15 @@ DOCUMENTED_BALANCE = {
             "collateral_eligible": True, "haircut": "0", "collateral_amount": "3113.50747209",
             "max_withdrawal_balance": "3113.50747209", "reserved_qty": "0.00000000"}]}
 
+# The result in the example of docs/crypto_com/rest_private-get-order-detail.txt, without its account id. A perpetual again.
+DOCUMENTED_ORDER = {
+    "order_id": "19848525", "client_oid": "1613571154900", "order_type": "LIMIT", "time_in_force": "GOOD_TILL_CANCEL",
+    "side": "BUY", "exec_inst": [], "quantity": "0.0100", "limit_price": "50000.0", "order_value": "500.000000",
+    "maker_fee_rate": "0.000250", "taker_fee_rate": "0.000400", "avg_price": "0.0", "cumulative_quantity": "0.0000",
+    "cumulative_value": "0.000000", "cumulative_fee": "0.000000", "status": "ACTIVE", "instrument_name": "BTCUSD-PERP",
+    "fee_instrument_name": "USD", "reason": "43012", "create_time": "1613575617173", "create_time_ns": "1613575617173123456",
+    "update_time": "1613575617173"}
+
 
 def spot_instrument(base: str, **changes) -> Dict[str, Any]:
     """
@@ -120,6 +149,7 @@ class CryptoComDialect:
 
     # A partly filled order stays ACTIVE. Only its cumulative_quantity tells.
     OPEN, PARTIALLY_FILLED, FILLED, CANCELED = "ACTIVE", "ACTIVE", "FILLED", "CANCELED"
+    REJECTED, EXPIRED = "REJECTED", "EXPIRED"
 
     # HTTP status and code, as the documentation lists them.
     NOT_FOUND = (200, "40401")
@@ -145,6 +175,8 @@ class CryptoComDialect:
         self.results: Dict[str, Any] = {}  # by path: what a test wants as the result of a method, whatever is known here
         self.instruments: List[Dict[str, Any]] = []
         self.page_size = 1000  # how many instruments one answer has
+        self.fee_token = "USD"  # of all orders
+        self.sent_parameters: Dict[str, Dict[str, Any]] = {}  # by client order id: with what each order was placed
         self.requests: List[StandInRequest] = []
 
     @classmethod
@@ -241,9 +273,7 @@ class CryptoComDialect:
             order = stand_in.find_order(parameters.get("client_oid") or parameters.get("order_id", ""))
             if order is None or stand_in.is_hidden(order):
                 return self.refusal(*self.NOT_FOUND)
-            return self._success(request, {
-                "order_id": order.exchange_order_id, "client_oid": order.client_order_id, "status": order.state,
-                "cumulative_quantity": f"{order.filled_base:f}"})
+            return self._success(request, self.order_row(order))
         if request.path == self.INSTRUMENTS_PATH:
             return self._instruments(request)
         if request.path == self.BOOK_PATH:
@@ -314,7 +344,35 @@ class CryptoComDialect:
         order = stand_in.place_order(*(parameters[name] for name in names))
         if order is None:
             return self.refusal(*self.DUPLICATE_ID)
+        self.sent_parameters[order.client_order_id] = parameters
+        if "POST_ONLY" in parameters.get("exec_inst", []) and self._takes_liquidity(order, stand_in.quotes.get(order.pair)):
+            stand_in.end_order(order.client_order_id, self.REJECTED)  # the answer to the placing does not say so
         return self._success(request, {"order_id": order.exchange_order_id, "client_oid": order.client_order_id})
+
+    @staticmethod
+    def _takes_liquidity(order: StandInOrder, quote: Optional[StandInQuote]) -> bool:
+        if quote is None:
+            return False
+        return order.price >= quote.ask if order.side == "BUY" else order.price <= quote.bid
+
+    def order_row(self, order: StandInOrder) -> Dict[str, Any]:
+        """What the look at an order shows. A field that has nothing to do with this order is as in the documented example."""
+        sent = self.sent_parameters.get(order.client_order_id, {})
+        row = {
+            **DOCUMENTED_ORDER, "account_id": self.account, "order_id": order.exchange_order_id,
+            "client_oid": order.client_order_id, "order_type": order.order_type, "side": order.side,
+            "time_in_force": sent.get("time_in_force", "GOOD_TILL_CANCEL"), "exec_inst": sent.get("exec_inst", []),
+            "quantity": f"{order.amount:f}", "limit_price": f"{order.price:f}",
+            "order_value": f"{order.amount * order.price:f}", "avg_price": PlainDialect._average_price(order) or "0.0",
+            "cumulative_quantity": f"{order.filled_base:f}", "cumulative_value": f"{order.filled_quote:f}",
+            "status": order.state, "instrument_name": order.pair, "fee_instrument_name": self.fee_token,
+            "create_time": str(int(order.created_at * 1000)), "create_time_ns": str(int(order.created_at * 1000) * 1_000_000),
+            "update_time": str(int(order.updated_at * 1000))}
+        if order.filled_base:
+            del row["cumulative_fee"]
+            if order.fee is not None:
+                row["cumulative_fee"] = f"{order.fee:f}"
+        return row
 
     def _success(self, request: StandInRequest, result: Any) -> Tuple[int, Dict[str, Any]]:
         return 200, {
@@ -419,3 +477,95 @@ class CryptoComExchangeTestCase(CryptoComStandInTestCase):
         await self.connector.start_network()
         await self.one_status_pass()
         await self.until(lambda: self.connector.ready)
+
+
+class CryptoComOrdersTestCase(CryptoComExchangeTestCase):
+    """
+    The connector has its rules, prices and balances, and the real recorder saves its orders in a database in memory. The
+    loops of the connector do not run: a test fills or ends an order at the stand-in, and then asks for a pass with read().
+    self.events has each event about an order, in the order in which they came.
+
+    The fees are made up. The connector has none of its own yet: its file for the settings of the bot comes in a later phase.
+    """
+
+    CONFIG_FILE = "crypto_com_test.yml"
+    MAKER_FEE, TAKER_FEE = Decimal("0.0025"), Decimal("0.01")
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.patch(MarketsRecorder, "_shared_instance", None)  # another test can have left one
+        self.patch(polled_constants, "PRICE_MAX_AGE", 300.0)  # nobody polls for the prices here
+        self.patch(TradeFeeSchemaLoader, "configured_schema_for_exchange", return_value=TradeFeeSchema(
+            maker_percent_fee_decimal=self.MAKER_FEE, taker_percent_fee_decimal=self.TAKER_FEE))
+        engine = create_engine("sqlite:///:memory:")
+        HummingbotBase.metadata.create_all(engine)
+        self.addCleanup(engine.dispose)
+        self.sql = SimpleNamespace(get_new_session=lambda: Session(bind=engine))
+        await self.prepare()
+
+    async def prepare(self):
+        """What the bot does at its start, with what was saved last, if there is something."""
+        self.recorder = MarketsRecorder(
+            sql=self.sql, markets=[self.connector], config_file_path=self.CONFIG_FILE, strategy_name="crypto_com_test",
+            market_data_collection=MarketDataCollectionConfigMap(market_data_collection_enabled=False))
+        self.recorder.start()
+        self.recorder.restore_market_states(self.CONFIG_FILE, self.connector)
+        self.events: List[Any] = []
+        self.forwarder = EventForwarder(self.events.append)  # the connector alone would not keep it
+        for tag in (MarketEvent.BuyOrderCreated, MarketEvent.SellOrderCreated, MarketEvent.OrderFilled,
+                    MarketEvent.BuyOrderCompleted, MarketEvent.SellOrderCompleted, MarketEvent.OrderCancelled,
+                    MarketEvent.OrderFailure):
+            self.connector.add_listener(tag, self.forwarder)
+        self.connector._set_current_timestamp(self.now)
+        await self.connector._update_trading_rules()
+        await self.connector._update_quotes([self.PAIR, self.OTHER_PAIR])
+        await self.connector._update_balances()
+
+    async def restart(self):
+        """As after a crash: a new connector gets what was saved last, and nothing else."""
+        self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
+        await self.prepare()
+
+    def start_order(self, trade_type: TradeType = TradeType.BUY, amount: str = "1", price: str = "99",
+                    order_type: OrderType = OrderType.LIMIT, trading_pair: str = CryptoComExchangeTestCase.PAIR) -> str:
+        start = self.connector.buy if trade_type is TradeType.BUY else self.connector.sell
+        return start(trading_pair, Decimal(amount), order_type, Decimal(price))
+
+    async def outcome_of(self, order_id: str) -> InFlightOrder:
+        """Waits until the connector has said what became of the placing."""
+        orders = self.connector._order_tracker
+        await self.until(lambda: order_id in orders.all_orders and not orders.all_orders[order_id].is_pending_create)
+        return orders.all_orders[order_id]
+
+    async def place_order(self, *args, **kwargs) -> InFlightOrder:
+        """See start_order."""
+        return await self.outcome_of(self.start_order(*args, **kwargs))
+
+    async def read(self) -> bool:
+        """One pass over the orders. False if one of them could not be read."""
+        self.connector._has_read_failed = False
+        await self.connector._update_order_status()
+        return not self.connector._has_read_failed
+
+    def change_next_row(self, order: InFlightOrder, without: Tuple[str, ...] = (), **changes):
+        """The next look at an order shows this one as it is, but without some fields or with others."""
+        row = {**self.dialect.order_row(self.stand_in.orders[order.client_order_id]), **changes}
+        self.stand_in.change_next_answer(
+            CryptoComDialect.ORDER_PATH, result={name: value for name, value in row.items() if name not in without})
+
+    def parameters_of(self, path: str) -> List[Dict[str, Any]]:
+        """Of each request for a private method that came."""
+        return [json.loads(request.body)["params"] for request in self.stand_in.requests_for(path)]
+
+    def saved_orders(self) -> Dict[str, Any]:
+        with self.sql.get_new_session() as session:
+            row = session.query(MarketState).one_or_none()
+            return {} if row is None else row.saved_state
+
+    @property
+    def event_names(self) -> List[str]:
+        return [type(event).__name__ for event in self.events]
+
+    @property
+    def fills(self) -> List[OrderFilledEvent]:
+        return [event for event in self.events if isinstance(event, OrderFilledEvent)]

@@ -16,6 +16,7 @@ from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import (
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from hummingbot.client.config.trade_fee_schema_loader import TradeFeeSchemaLoader
 from hummingbot.connector.exchange.crypto_com import (
     crypto_com_constants as CONSTANTS,
     crypto_com_web_utils as web_utils,
@@ -76,6 +77,7 @@ class TestWhatTheConnectorSays(CryptoComExchangeTestCase):
     async def test_an_order_is_refused_before_anything_is_sent(self):
         """Also if there is all that the shared base wants to have before it sends one: rule, price, funds and a save."""
         self.patch(self.connector, "_commit_tracking_states", return_value=True)
+        self.patch(TradeFeeSchemaLoader, "configured_schema_for_exchange", side_effect=LookupError("made up by this test"))
         self.connector._set_current_timestamp(self.now)
         await self.connector._update_trading_rules()
         await self.connector._update_quotes([self.PAIR])
@@ -83,11 +85,12 @@ class TestWhatTheConnectorSays(CryptoComExchangeTestCase):
         self.stand_in.requests.clear()
         failed = EventLogger()
         self.connector.add_listener(MarketEvent.OrderFailure, failed)
-        for start, error_type in (
-            (self.connector.sell, "OrderNotSentError"), (self.connector.buy, "NotImplementedError"),  # no fee is known yet
+        for start, order_type, error_type in (
+            (self.connector.sell, OrderType.MARKET, "OrderNotSentError"),
+            (self.connector.buy, OrderType.LIMIT, "LookupError"),  # without a fee nobody knows what the order can cost
         ):
             with self.subTest(error_type=error_type):
-                order_id = start(self.PAIR, Decimal(1), OrderType.LIMIT, Decimal(99))
+                order_id = start(self.PAIR, Decimal(1), order_type, Decimal(99))
                 await self.until(lambda: order_id in [event.order_id for event in failed.event_log])
                 self.assertEqual(error_type, failed.event_log[-1].error_type)
                 self.assertTrue(self.connector._order_tracker.all_orders[order_id].is_failure)

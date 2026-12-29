@@ -20,18 +20,20 @@ from hummingbot.connector.exchange.crypto_com.crypto_com_api_order_book_data_sou
 from hummingbot.connector.exchange.crypto_com.crypto_com_auth import CryptoComAuth
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
+    OrderNotSentError,
     PolledAnswerIncompleteError,
     PolledAuthError,
     PolledRefusalError,
 )
-from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase
+from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase, PolledOrderSnapshot
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledBook, PolledQuote
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
+from hummingbot.core.utils.estimate_fee import build_trade_fee
 from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
@@ -40,7 +42,8 @@ class CryptoComExchange(PolledExchangeBase):
     """
     The Exchange of Crypto.com, spot against USD only. Built from its documentation; nobody has called this interface yet.
 
-    So far it knows the trading rules, the balances and the prices. It places no orders.
+    So far it knows the trading rules, the balances and the prices, places limit orders, and reads what becomes of them. It
+    cancels none yet.
     """
 
     ORDER_POLL_INTERVAL = 5.0
@@ -285,13 +288,7 @@ class CryptoComExchange(PolledExchangeBase):
         From `position_balances` only. The amounts next to it, like total_available_balance, are about margin, and
         `isolated_positions` about derivatives.
         """
-        try:
-            answer = await self._api_post(path_url=CONSTANTS.USER_BALANCE_METHOD, data={}, is_auth_required=True)
-        except PolledRefusalError as error:
-            if error.status == 401 or error.code in CONSTANTS.AUTH_REFUSAL_CODES:
-                raise PolledAuthError(f"The exchange does not let this key read the account ({error}).") from None
-            raise
-        rows = read_rows(answer)
+        rows = read_rows(await self._read_account(CONSTANTS.USER_BALANCE_METHOD, {}))
         if not rows:  # also an account without money has its row
             raise PolledAnswerIncompleteError("The answer about the balances has no account.")
         balances = {}
@@ -309,10 +306,147 @@ class CryptoComExchange(PolledExchangeBase):
                 balances[token] = total, Context(rounding=ROUND_FLOOR).subtract(total, reserved)
         return balances
 
-    # === Not here yet: orders and fees. Nothing below sends a request. ===
+    async def _read_account(self, method: str, parameters: Dict[str, str]) -> Dict[str, Any]:
+        """For the methods that only read. An order that is placed does not go through here: its errors have another meaning."""
+        try:
+            return await self._api_post(path_url=method, data=parameters, is_auth_required=True)
+        except PolledRefusalError as error:
+            if error.status == 401 or error.code in CONSTANTS.AUTH_REFUSAL_CODES:
+                raise PolledAuthError(f"The exchange does not let this key read the account ({error}).") from None
+            raise
+
+    # === Orders ===
+
+    async def _send_order(self, order: InFlightOrder) -> str:
+        """
+        The answer confirms only that the request has arrived. Whether the exchange takes the order is what the look-up says: one
+        that is post-only and would take liquidity ends there as REJECTED.
+
+        Every order says SPOT for `spot_margin`, so that none can borrow. No other field about margin is ever sent.
+        """
+        market = self.markets.get(order.trading_pair)
+        if market is None:
+            raise OrderNotSentError(f"The symbol of {order.trading_pair} is not known.")
+        parameters = {
+            "instrument_name": market.symbol,
+            "side": order.trade_type.name,
+            "type": "LIMIT",
+            "price": f"{order.price:f}",
+            "quantity": f"{order.amount:f}",
+            "client_oid": order.client_order_id,
+            "time_in_force": "GOOD_TILL_CANCEL",
+            "spot_margin": "SPOT",
+        }
+        if order.order_type is OrderType.LIMIT_MAKER:
+            parameters["exec_inst"] = ["POST_ONLY"]
+        try:
+            answer = await self._api_post(path_url=CONSTANTS.CREATE_ORDER_METHOD, data=parameters, is_auth_required=True)
+        except PolledAuthError as error:
+            # Only our own signer raises this one, before the request leaves. What the exchange says is a PolledRefusalError.
+            raise OrderNotSentError(str(error)) from None
+        result = answer.get("result")
+        if not isinstance(result, dict) or result.get("client_oid") != order.client_order_id:
+            raise PolledAnswerIncompleteError("The answer to the placing is not about this order.")
+        return self._exchange_order_id_in(result)
+
+    def _is_place_refusal(self, error: Exception) -> bool:
+        """
+        The documentation has all codes of the list with HTTP 400. One that comes with another status is not the answer that is
+        described there, so it proves nothing, and the order is looked up.
+        """
+        return (isinstance(error, PolledRefusalError) and error.status == 400
+                and error.code in CONSTANTS.CRYPTO_COM_PLACE_REFUSAL_CODES)
+
+    async def _request_order_snapshot(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
+        """Always by the client order id: it is known from the start, whatever became of the answer to the placing."""
+        try:
+            answer = await self._read_account(CONSTANTS.ORDER_DETAIL_METHOD, {"client_oid": order.client_order_id})
+        except PolledRefusalError as error:
+            if self._is_order_not_found_during_status_update_error(error):
+                return None
+            if error.code == CONSTANTS.TOO_MANY_REQUESTS_CODE:  # the shared base knows it by the HTTP status only
+                raise PolledRefusalError(429, error.code, error.message) from None
+            raise
+        row = answer.get("result")
+        if not isinstance(row, dict):
+            raise PolledAnswerIncompleteError("The answer about the order lacks the order.")
+        return self._snapshot_of(order, row)
+
+    def _snapshot_of(self, order: InFlightOrder, row: Dict[str, Any]) -> PolledOrderSnapshot:
+        """
+        The value and the average price can be missing, as in the examples of the order history. The shared base needs one of the
+        two for a new fill. Without the filled amount nothing can be said.
+
+        A symbol that belongs to another pair is a contradiction. One that belongs to no pair is not: the order can be older than
+        a change of the symbol or the end of the trading of its pair, and its client order id is one that nobody else has.
+        """
+        def text(name: str) -> str:
+            value = row.get(name)
+            return value if isinstance(value, str) else ""
+
+        def number(name: str) -> Optional[Decimal]:
+            return None if row.get(name) is None else read_number(row[name])
+
+        filled, symbol = read_number(row.get("cumulative_quantity")), text("instrument_name")
+        pairs = {market.symbol: trading_pair for trading_pair, market in self.markets.items()}
+        fee, fee_token = self._total_fee_in(order, row, filled)
+        return PolledOrderSnapshot(
+            client_order_id=row.get("client_oid"),
+            exchange_order_id=self._exchange_order_id_in(row),
+            trading_pair=pairs.get(symbol, order.trading_pair) if symbol else "",
+            is_buy={"BUY": True, "SELL": False}.get(text("side")),
+            state=CONSTANTS.ORDER_STATE.get(text("status")),
+            cumulative_base=filled,
+            cumulative_quote=number("cumulative_value"),
+            average_price=number("avg_price"),
+            cumulative_fee=fee,
+            fee_token=fee_token,
+            update_time=self._seconds(row.get("update_time")))
+
+    def _total_fee_in(self, order: InFlightOrder, row: Dict[str, Any], filled: Decimal) -> Tuple[Optional[Decimal], Any]:
+        """
+        The fee of all fills so far and its token. The fee is None if it is missing or cannot be read, and a new fill has an
+        estimate then.
+
+        Nobody has seen yet whether a fee that the account pays comes with a minus. So only the size of the number counts. The
+        log has it as it came, once for each new fill, for whoever wants to find out what the sign means.
+        """
+        fee_token = row.get("fee_instrument_name")
+        try:
+            fee = read_number(row.get("cumulative_fee"))
+        except PolledAnswerIncompleteError:
+            return None, fee_token
+        if filled > order.executed_amount_base:
+            self.logger().info(
+                f"Order {order.client_order_id}: for the {filled} that have filled so far the exchange reports a fee of "
+                f"{row['cumulative_fee']} {fee_token!r}. What its sign means is not proven, so its size is booked.")
+        return fee.copy_abs(), fee_token
+
+    @staticmethod
+    def _exchange_order_id_in(row: Dict[str, Any]) -> Any:
+        """The documentation calls it a number, but its examples have a text. The shared base refuses what is no text."""
+        order_id = row.get("order_id")
+        return str(order_id) if type(order_id) is int else order_id
+
+    @staticmethod
+    def _seconds(milliseconds: Any) -> Optional[float]:
+        """None if it does not say a time. The shared base takes the time of the look-up then."""
+        try:
+            return float(read_number(milliseconds)) / 1000 or None
+        except PolledAnswerIncompleteError:
+            return None
+
+    def _new_fill(self, order: InFlightOrder, *args) -> Optional[TradeUpdate]:
+        """A post-only order takes no liquidity, so its fills are the ones of a maker. The shared base has no word for that."""
+        fill = super()._new_fill(order, *args)
+        if fill is not None and order.order_type is OrderType.LIMIT_MAKER:
+            fill = fill._replace(is_taker=False)
+        return fill
 
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder) -> bool:
-        raise NotImplementedError
+        raise NotImplementedError  # not here yet, and nothing is sent
+
+    # === Fees ===
 
     def _get_fee(self,
                  base_currency: str,
@@ -322,7 +456,12 @@ class CryptoComExchange(PolledExchangeBase):
                  amount: Decimal,
                  price: Decimal = s_decimal_NaN,
                  is_maker: Optional[bool] = None) -> TradeFeeBase:
-        raise NotImplementedError
+        """The percentages that are set in the bot for this exchange, and not the ones of the account."""
+        if is_maker is None:
+            is_maker = order_type is OrderType.LIMIT_MAKER
+        return build_trade_fee(
+            self.name, is_maker, base_currency=base_currency, quote_currency=quote_currency, order_type=order_type,
+            order_side=order_side, amount=amount, price=price)
 
     async def _update_trading_fees(self):
         """The two methods of the exchange for the fees are not called."""

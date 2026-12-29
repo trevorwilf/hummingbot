@@ -75,6 +75,7 @@ MAX_CLIENT_ORDER_ID_LENGTH = 36
 # Codes are compared as texts: the documentation has them as numbers, and a text has to mean the same.
 SUCCESS_CODE = "0"
 CRYPTO_COM_NOT_FOUND_CODE = "40401"
+TOO_MANY_REQUESTS_CODE = "42901"
 
 # What the documentation calls the codes that the methods above can answer with. An error text has these words and never the
 # ones of the answer.
@@ -119,7 +120,7 @@ CODE_NAMES = {
     "40104": "USER_TIER_INVALID",
     CRYPTO_COM_NOT_FOUND_CODE: "NOT_FOUND",
     "40801": "REQUEST_TIMEOUT",
-    "42901": "TOO_MANY_REQUESTS",
+    TOO_MANY_REQUESTS_CODE: "TOO_MANY_REQUESTS",
     "43005": "POST_ONLY_REJ",
     "43012": "SELF_TRADE_PREVENTION",
     "50001": "ERR_INTERNAL",
@@ -131,11 +132,11 @@ CODE_NAMES = {
 # other private request would get through either.
 AUTH_REFUSAL_CODES = frozenset({"40101", "40102", "40103", "40104"})
 
-# The codes that say that an order was refused, so that none exists: something in the request is wrong, a limit does not allow
-# it, or the sender is not let in. Each other code leaves it open whether the order exists. Left out on purpose: a duplicate id
-# (the order may be there), too many requests, a timeout, what the matching engine says about an order that had already reached
-# it, and every code that the documentation has under HTTP 500. The last ones sound clear in part, like 306 for too little
-# money, but after an HTTP 5xx the outcome of an order is unknown, and it is looked up. That goes for the codes below too, if
-# one of them ever comes with an HTTP 5xx: whoever uses this list has to look at the status as well.
-CRYPTO_COM_PLACE_REFUSAL_CODES = frozenset({
-    "208", "209", "213", "218", "220", "221", "308", "314", "315", "318", "40004", "40101", "40102", "40103", "40104"})
+# The codes that say that an order was refused, so that none exists. The documentation has each of them with HTTP 400, and its
+# text names what is wrong with the order itself: instrument, quantity, type, side, time in force, price, size, or the number of
+# orders. Each other code leaves it open whether the order exists. Left out on purpose: a duplicate id (the order may be there),
+# too many requests, a timeout, what is about the request or its sender and not about the order (40004, 40101 to 40104), what
+# the matching engine says about an order that had already reached it, and every code that the documentation has under HTTP 500.
+# The last ones sound clear in part, like 306 for too little money, but after an HTTP 5xx the outcome of an order is unknown, and
+# it is looked up. With another HTTP status than 400 a code below is not the documented answer: see _is_place_refusal.
+CRYPTO_COM_PLACE_REFUSAL_CODES = frozenset({"208", "209", "213", "218", "220", "221", "308", "314", "315", "318"})
