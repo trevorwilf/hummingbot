@@ -312,8 +312,7 @@ class Gate:
         self.open = {}  # the task of each connection that is passed on: its name, and the two ends
         self.coming = 0
         self.cache = {}
-        self.refused = collections.Counter()
-        self.told = {}
+        self.refused = collections.OrderedDict()  # most recent names, including those still waiting for a line
         self.refusal_times = collections.deque()
         self.unreported = 0
         self.report_at = 0
@@ -324,30 +323,35 @@ class Gate:
 
     def report_refusals(self, now):
         if self.unreported and now >= self.report_at:
-            self.log("REFUSED", self.unreported, "more names in the last minute")
+            word = "name" if self.unreported == 1 else "names"
+            self.log("REFUSED", self.unreported, f"more {word} in the last minute")
             self.unreported = 0
 
     def refuse(self, what, name):
         """Group repeats over ten minutes and limit the whole gate to thirty detail lines in any minute."""
-        name = re.sub(r"[^a-z0-9._-]", "?", name.lower())[:100] or "(no name)"
+        name = re.sub(r"[^a-z0-9._-]", "?", name.lower())[:100]
+        # A lookup and a connection for the same name share one line. Keep nameless failures apart.
+        key = name or f"({what})"
         now = time.monotonic()
         self.report_refusals(now)
-        if len(self.told) > 1000:
-            self.told.clear()
-            self.refused.clear()
-        self.refused[what, name] += 1
-        if now - self.told.get((what, name), -601) > 600:
-            self.told[what, name] = now
-            count = self.refused.pop((what, name))
+        last, count, skipped_in = self.refused.pop(key, (None, 0, None))
+        count += 1
+        if last is None or now - last > 600:
             while self.refusal_times and now - self.refusal_times[0] >= 60:
                 self.refusal_times.popleft()
             if len(self.refusal_times) >= REFUSALS_PER_MINUTE:
                 if not self.unreported:
                     self.report_at = now + 60
-                self.unreported += 1
-                return
-            self.refusal_times.append(now)
-            self.log("REFUSED", what, name, "(NEVER allowed here)" if is_never(name) else "(not on the owner's list)", f"{count}x")
+                if skipped_in != self.report_at:  # count this name once in the summary, keep all its attempts
+                    self.unreported += 1
+                    skipped_in = self.report_at
+            else:
+                self.refusal_times.append(now)
+                self.log("REFUSED", what, name or "(no name)", "(NEVER allowed here)" if is_never(name) else "(not on the owner's list)", f"{count}x")
+                last, count = now, 0
+        self.refused[key] = last, count, skipped_in
+        if len(self.refused) > 1000:
+            self.refused.popitem(last=False)
 
     def look_at_the_list(self):
         """Takes over a new list, and ends what is not allowed any more."""

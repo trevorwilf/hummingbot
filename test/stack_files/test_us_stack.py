@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from test.stack_files.test_stack_invariants import BASH, NO_VPN_STACK, REPO_ROOT, VPN_STACK, env_map, load_stack, read_text
-from test.stack_files.test_us_gate import us_gate
+from test.stack_files.test_us_gate import question, us_gate
 from unittest.mock import MagicMock, patch
 
 import yaml
@@ -242,13 +242,18 @@ class TestTheToolForTheNas(unittest.TestCase):
             with patch.object(self.tool.subprocess, "run", return_value=MagicMock(returncode=code, stdout=out, stderr=err)):
                 self.assertEqual(expected, self.tool.state_of("x"))
 
-    def inside(self, script, arguments, answer):
+    def inside(self, script, arguments, answer, closed_gate):
         """Run the very program sent to the API with no sockets or lookups outside this test."""
         gate, _, _ = json.loads(arguments)
         self.assertEqual("10.254.20.2", gate)
         probe = self.tool.NON_EXCHANGE_HOST
 
         def lookup(host, port, family):
+            self.assertTrue(host.endswith("."))  # never try a search domain
+            host = host[:-1]
+            if closed_gate:
+                self.assertEqual(3, closed_gate.answer(question(host))[3] & 15)
+                return []
             if host == "api.crypto.com" or (host == probe and answer == "dns"):
                 return [(family, 0, 0, "", (gate, port))]
             return []
@@ -259,6 +264,10 @@ class TestTheToolForTheNas(unittest.TestCase):
             return contextlib.nullcontext()
 
         def handshake(link, server_hostname):
+            if closed_gate:
+                self.assertFalse(closed_gate.is_allowed(server_hostname))
+                closed_gate.refuse("connection", server_hostname)
+                raise OSError
             if server_hostname == probe and answer == "wrong certificate":
                 raise ssl.SSLCertVerificationError
             if server_hostname == "api.crypto.com" or (server_hostname == probe and answer == "tls"):
@@ -272,13 +281,19 @@ class TestTheToolForTheNas(unittest.TestCase):
             exec(script, {})
         return printed.getvalue()
 
-    def check(self, *, answer=None, extra_on=None, unreadable=None, log=""):
+    def check(self, *, answer=None, extra_on=None, sharing=None, unreadable=None, log="", closed_gate=None):
         tool = self.tool
         services = load_stack(NO_VPN_STACK)["services"]
         config = {"services": {name: {"container_name": service["container_name"]} for name, service in services.items()},
                   "networks": {"inside": {"name": "inner"}, "outside": {"name": "outer"}}}
         started = "2026-12-01T12:00:00.000000000Z"
         other = "hummingbot-us-bot-impostor"
+        allowed = {} if closed_gate else {"crypto_com": {}}
+        modes = {service["container_name"]: service.get("network_mode", "inner").replace("service:net", "container:" + "a" * 64)
+                 for service in services.values()}
+        modes.update({"worker": "container:" + tool.NET, other: extra_on or "bridge", "visitor": "container:" + (sharing or other)})
+        ids = {name: f"{i:064x}" for i, name in enumerate(modes)}
+        ids.update({tool.NET: "a" * 64, tool.GATE: "b" * 64})
 
         def run(*command, **options):
             if command[0] == "/usr/sbin/nft":
@@ -288,22 +303,29 @@ class TestTheToolForTheNas(unittest.TestCase):
             if command[:2] == ("docker", "compose"):
                 return json.dumps(config)
             if command[:2] == ("docker", "ps"):
+                if command[2:] == ("--quiet", "--no-trunc"):
+                    return "\n".join(ids.values())
                 self.assertIn("label=com.docker.compose.project=hummingbot-us", command)
                 if "-a" in command:
                     return "\n".join(f"{service['container_name']}|Up (healthy)" for service in services.values()) + f"\n{other}|Up"
                 return f"worker hummingbot-us-bot-worker\n{other} unrelated"
+            if command[:3] == ("docker", "container", "inspect"):
+                self.assertEqual(("--format", "{{.Id}}|{{.Name}}|{{.HostConfig.NetworkMode}}"), command[3:5])
+                self.assertEqual(set(ids.values()), set(command[5:]))
+                return "\n".join(f"{ids[name]}|/{name}|{mode}" for name, mode in modes.items()
+                                 if name != "visitor" or unreadable != "modes")
             if command[:3] == ("docker", "network", "inspect"):
                 self.assertEqual(("--format", "{{json .Containers}}"), command[4:])
                 if command[3] == unreadable:
                     return ""
-                names = {"inner": [tool.GATE, tool.NET, "worker"], "outer": [tool.GATE]}[command[3]]
+                names = {"inner": [tool.GATE, tool.NET], "outer": [tool.GATE]}[command[3]]
                 if command[3] == extra_on:
                     names.append(other)
-                return json.dumps({str(i): {"Name": name} for i, name in enumerate(names)})
+                return json.dumps({ids[name]: {"Name": name} for name in names})
             if command[:3] == ("docker", "exec", tool.API):
                 if command[3] == "printenv":
                     return " ".join(us_gate.EXCHANGES)
-                return self.inside(command[-2], command[-1], answer)
+                return self.inside(command[-2], command[-1], answer, closed_gate)
             if command[:2] == ("docker", "logs"):
                 self.assertEqual(("docker", "logs", "--since", started, tool.GATE), command)
                 if log is None:
@@ -314,7 +336,7 @@ class TestTheToolForTheNas(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as printed:
             root = Path(folder)
             (root / "firewall.loaded").write_text("loaded")
-            with patch.multiple(tool, OWN=root, APP=root, run=run, answers=lambda: True, the_list=lambda: ({"crypto_com": {}}, None)), \
+            with patch.multiple(tool, OWN=root, APP=root, run=run, answers=lambda: True, the_list=lambda: (allowed, None)), \
                     patch.object(tool, "state_of", return_value=started) as state:
                 result = tool.check(None)
             state.assert_called_once_with(tool.GATE, "{{.State.StartedAt}}")
@@ -341,6 +363,67 @@ class TestTheToolForTheNas(unittest.TestCase):
         self.assertEqual(self.tool.NOT_CLOSED, result)
         self.assertIn("BAD cannot check the containers on outer", output)
 
+    def test_a_container_sharing_a_network_has_no_endpoint_but_is_still_seen(self):
+        for target in (self.tool.NET, "a" * 64, self.tool.API, "worker", self.tool.GATE, "b" * 64, "b" * 12):
+            with self.subTest(target=target):
+                result, output = self.check(sharing=target)
+                self.assertEqual(self.tool.NOT_CLOSED, result)
+                self.assertIn("BAD other containers on inner: visitor", output)
+                if target in (self.tool.GATE, "b" * 64, "b" * 12):
+                    self.assertIn("BAD other containers on outer: visitor", output)
+                else:
+                    self.assertIn("ok  other containers on outer: none", output)
+        result, output = self.check(unreadable="modes")
+        self.assertEqual(self.tool.NOT_CLOSED, result)
+        self.assertIn("BAD cannot check which containers share networks", output)
+        self.assertNotIn("other containers on inner: none", output)
+
+    def test_a_check_with_every_exchange_closed_leaves_room_for_other_names(self):
+        gate = us_gate.Gate("127.0.0.1", "")
+        log = io.StringIO()  # separate from the probe program's JSON output
+        gate.log = lambda *words: print(*words, file=log)
+        with patch.object(us_gate, "time") as clock:
+            clock.monotonic.return_value = 0
+            self.assertEqual(0, self.check(closed_gate=gate)[0])
+            gate.answer(question("collector.test"))
+        lines = log.getvalue().splitlines()
+        probes = {host for hosts in us_gate.EXCHANGES.values() for host in hosts} | set(self.tool.NEVER_HOSTS) | {self.tool.NON_EXCHANGE_HOST}
+        self.assertCountEqual(probes, [line.split()[2] for line in lines[:-1]])
+        self.assertIn("REFUSED name collector.test ", lines[-1])
+        result, output = self.check(log=log.getvalue())
+        self.assertEqual(0, result)
+        self.assertIn("collector.test 1x", output)
+        self.assertIn("example.com 1x (this check asks for it)", output)
+
+    def test_the_hint_hides_only_the_known_blocked_hosts_and_keeps_sanitized_names(self):
+        gate = us_gate.Gate("127.0.0.1", "")
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            for host in ("api.nonkyc.io", "ws.nonkyc.io", "api.mexc.com", "wbs-api.mexc.com", "api.kraken.com",
+                         "contract.mexc.com", "mexc.collector.example", "logs.nonkyc.io", "a!b.collector.example"):
+                gate.answer(question(host))
+        result, output = self.check(log=log.getvalue())
+        self.assertEqual(0, result)
+        names = output.split("Hint from the gate", 1)[1].split("RESULT")[0].splitlines()[1:]
+        self.assertCountEqual(["contract.mexc.com 1x", "mexc.collector.example 1x", "logs.nonkyc.io 1x", "a?b.collector.example 1x"],
+                              [line.strip() for line in names])
+
+    def test_the_hint_explains_grouped_repeats_and_reports_omissions_even_without_a_name(self):
+        gate = us_gate.Gate("127.0.0.1", "")
+        with contextlib.redirect_stdout(io.StringIO()) as log, patch.object(us_gate, "time") as clock:
+            clock.monotonic.return_value = 0
+            for _ in range(500):
+                gate.answer(question("collector.test"))
+        result, output = self.check(log=log.getvalue())
+        self.assertEqual(0, result)
+        self.assertIn("collector.test 1x", output)
+        self.assertIn("Counts are minimums", output)
+        summary = "REFUSED 6 more names in the last minute\n"
+        result, output = self.check(log=summary)
+        self.assertEqual(0, result)
+        self.assertIn("left names out", output)
+        _, output = self.check(log=summary + us_gate.GATE_STARTED + "\n" + log.getvalue())
+        self.assertNotIn("left names out", output)
+
     def test_logged_refusals_are_a_hint_since_the_last_start_and_do_not_change_the_result(self):
         gate = us_gate.Gate("127.0.0.1", "")
         with contextlib.redirect_stdout(io.StringIO()) as log, patch.object(us_gate, "time") as clock:
@@ -363,6 +446,7 @@ class TestTheToolForTheNas(unittest.TestCase):
         self.assertEqual(20, len(hint))
         self.assertEqual(["repeated.test 6x"], [line.strip() for line in hint if "repeated.test" in line])
         self.assertIn("api.crypto.com 1x", output)  # now allowed
+        self.assertIn("api.crypto.com 1x (allowed now, earlier checks may have asked before approval)", output)
         for omitted in ("before.test", "nonkyc", "mexc", "trading.robinhood.com", "(no name)"):
             self.assertNotIn(omitted, "\n".join(hint))
         self.assertEqual(0, self.check(log=None)[0])

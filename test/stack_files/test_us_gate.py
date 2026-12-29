@@ -425,6 +425,27 @@ class TestTheGate(WithAList, unittest.IsolatedAsyncioTestCase):
             gate.answer(question("pypi.org"))
         self.assertEqual(1, sum("pypi.org" in line for line in self.log))
 
+    async def test_a_name_skipped_at_the_limit_keeps_its_count_and_can_be_logged_next_minute(self):
+        gate = await self.gate()
+        self.log.clear()
+        with patch.object(us_gate, "time") as clock:
+            clock.monotonic.return_value = 0
+            for number in range(30):
+                gate.answer(question(f"host{number}.test"))
+            clock.monotonic.return_value = 1
+            gate.answer(question("collector.test"))
+            gate.refuse("connection", "COLLECTOR.test")
+            clock.monotonic.return_value = 59
+            gate.answer(question("collector.test"))
+            self.assertEqual(30, len(self.log))
+            clock.monotonic.return_value = 60
+            gate.answer(question("collector.test"))
+            self.assertEqual("REFUSED name collector.test (not on the owner's list) 4x", self.log[-1])
+            clock.monotonic.return_value = 61
+            gate.refuse("connection", "collector.test")
+            self.assertEqual(32, len(self.log))
+            self.assertEqual("REFUSED 1 more name in the last minute", self.log[-1])
+
     async def test_different_names_share_one_limit_and_a_quiet_minute_still_gets_a_summary(self):
         gate = await self.gate()
         self.log.clear()
