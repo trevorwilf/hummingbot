@@ -534,13 +534,7 @@ class CryptoComExchange(PolledExchangeBase):
             value = row.get(name)
             return value if isinstance(value, str) else ""
 
-        def number(name: str) -> Optional[Decimal]:
-            try:
-                return None if row.get(name) is None else read_number(row[name])
-            except PolledAnswerIncompleteError:
-                return Decimal("NaN")
-
-        filled, average_price = number("cumulative_quantity"), number("avg_price")
+        filled, average_price = self._number_in(row, "cumulative_quantity"), self._number_in(row, "avg_price")
         if _is_positive(filled) and _is_number(average_price):
             average_price = None
         is_its_instrument = text("instrument_name") == symbol
@@ -552,9 +546,9 @@ class CryptoComExchange(PolledExchangeBase):
             is_buy={"BUY": True, "SELL": False}.get(text("side")),
             state=CONSTANTS.ORDER_STATE.get(text("status")),
             cumulative_base=filled,
-            cumulative_quote=number("cumulative_value"),
+            cumulative_quote=self._number_in(row, "cumulative_value"),
             average_price=average_price,
-            cumulative_fee=number("cumulative_fee"),
+            cumulative_fee=self._number_in(row, "cumulative_fee"),
             fee_token=fee_token if re.fullmatch(CONSTANTS.CURRENCY_PATTERN, fee_token) else None,
             update_time=self._seconds(row.get("update_time")))
 
@@ -618,6 +612,22 @@ class CryptoComExchange(PolledExchangeBase):
         is_id = re.fullmatch(CONSTANTS.ORDER_ID_PATTERN, text) is not None and int(text) <= CONSTANTS.MAX_ORDER_ID
         return text if is_id else None
 
+    def _belong_to_two_orders(self, client_order_id: str, exchange_order_id: str) -> bool:
+        """
+        Whether an answer cannot be right that has these two as the ids of one order: the order has another exchange order id, or
+        another order has this one. For an order without a known id only the second one can show it. See _register_order.
+        """
+        known = self._ids_of_orders.get(client_order_id, exchange_order_id)
+        return known != exchange_order_id or not self._owners_of_ids.get(exchange_order_id, set()) <= {client_order_id}
+
+    @staticmethod
+    def _number_in(row: Dict[str, Any], name: str) -> Optional[Decimal]:
+        """None if the row does not say it, and a NaN if that cannot be read."""
+        try:
+            return None if row.get(name) is None else read_number(row[name])
+        except PolledAnswerIncompleteError:
+            return Decimal("NaN")
+
     @staticmethod
     def _seconds(milliseconds: Any) -> Optional[float]:
         """None if it does not say a time. The shared base takes the time of the look-up then."""
@@ -638,6 +648,9 @@ class CryptoComExchange(PolledExchangeBase):
         By the client order id, so also if the exchange order id is not known. The answer confirms only that the request has
         arrived. What became of the order is what the look at it says that the shared base takes next. It takes one, too, if
         the answer says that there is nothing to cancel: the order can have filled meanwhile.
+
+        But an answer with an exchange order id shows that the exchange has the order, and it can have filled before the cancel.
+        So such an order never ends as a missing one, see _note_shown. Nothing else is taken from the answer, not even that id.
         """
         try:
             answer = await self._api_post(
@@ -649,8 +662,11 @@ class CryptoComExchange(PolledExchangeBase):
         result = answer.get("result")
         if not isinstance(result, dict) or result.get("client_oid") != order.client_order_id:
             raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
-        known = self._ids_of_orders.get(order.client_order_id)
-        if None not in (known, result.get("order_id")) and self._exchange_order_id_in(result) != known:
+        named = self._exchange_order_id_in(result)
+        if named is not None:
+            self._note_shown(self._snapshot_of(order.trading_pair, None, result))
+        if result.get("order_id") is not None and (
+                named is None or self._belong_to_two_orders(order.client_order_id, named)):
             raise PolledAnswerIncompleteError("The answer to the cancel has another exchange order id than the order.")
         return True
 
@@ -676,11 +692,12 @@ class CryptoComExchange(PolledExchangeBase):
         except PolledAuthError:
             self._note_refused_account()  # as the shared base does for the look at one order: no new order is sent then
             raise
-        orders = [self._snapshot_of(trading_pair, market.symbol, row) for row in read_rows(answer)]
+        rows = read_rows(answer)
+        orders = [self._snapshot_of(trading_pair, market.symbol, row) for row in rows]
         for order in orders:
             self._note_shown(order)
-        if not all(map(self._is_open_order, orders)):
-            raise PolledAnswerIncompleteError("An entry in the list of the open orders cannot be read.")
+        if not all(map(self._is_open_order, rows, orders)):
+            raise PolledAnswerIncompleteError("An entry in the list of the open orders cannot be read, or cannot be right.")
         if len({order.exchange_order_id for order in orders}) < len(orders):
             raise PolledAnswerIncompleteError("The list of the open orders has the same order twice.")
         # Now and not before the request: the symbol can have changed since then.
@@ -691,16 +708,29 @@ class CryptoComExchange(PolledExchangeBase):
                 f"The symbol of {trading_pair} has changed, so the list of its open orders can lack one.")
         return orders
 
-    @staticmethod
-    def _is_open_order(snapshot: PolledOrderSnapshot) -> bool:
+    def _is_open_order(self, row: Dict[str, Any], snapshot: PolledOrderSnapshot) -> bool:
         """
-        Whether an entry in the list of the open orders is about one, and can be read. The filled amount has to be there. The
-        value and the average price can be missing, but if there is one it has to be a number. None of the three is below zero.
+        Whether an entry in the list of the open orders is about one, can be read, and can be right.
+
+        The amount and the filled amount have to be there, and not more can have filled than the amount. The value and the average
+        price of the fills can be missing. If there is one, it is above zero if something has filled, and zero if nothing has. The
+        numbers come from the row: the snapshot has no amount, and lacks an average price that nobody needs for a booking.
+
+        An entry about an order of this connector also has to fit to what is known of that order.
         """
-        totals = snapshot.cumulative_base, snapshot.cumulative_quote, snapshot.average_price
-        return (snapshot.exchange_order_id is not None and snapshot.trading_pair != "" and snapshot.is_buy is not None
-                and snapshot.state is OrderState.OPEN and snapshot.cumulative_base is not None
-                and all(total is None or (_is_number(total) and total >= 0) for total in totals))
+        amount, filled = self._number_in(row, "quantity"), snapshot.cumulative_base
+        if (snapshot.exchange_order_id is None or snapshot.trading_pair == "" or snapshot.is_buy is None
+                or snapshot.state is not OrderState.OPEN or not _is_positive(amount) or not _is_number(filled)
+                or not 0 <= filled <= amount):
+            return False
+        for number in (self._number_in(row, "cumulative_value"), self._number_in(row, "avg_price")):
+            if number is not None and not (_is_positive(number) if filled > 0 else number == 0):
+                return False
+        order_id = snapshot.client_order_id
+        if order_id is not None and self._belong_to_two_orders(order_id, snapshot.exchange_order_id):
+            return False
+        order = self._order_tracker.active_orders.get(order_id)
+        return order is None or (filled <= order.amount and snapshot.is_buy is (order.trade_type is TradeType.BUY))
 
     # === Fees ===
 

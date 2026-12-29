@@ -165,8 +165,15 @@ class TestCheckAnswer(unittest.TestCase):
                 self.assertNotIn("FAKE-ID", str(caught.exception))
 
     def test_an_error_that_ends_no_order_keeps_its_meaning_whatever_comes_with_it(self):
-        """Otherwise nobody would wait after too many requests, or stop new orders after a refusal of the key."""
-        for status, code in ((400, "42901"), (401, "40101"), (400, "204"), (500, "50001")):
+        """
+        Otherwise nobody would wait after too many requests, or stop new orders after a refusal of the key. The codes from the
+        second line on would end an order with their documented HTTP status, or say success. With another status they do not.
+        """
+        for status, code in (
+            (400, "42901"), (401, "40101"), (400, "204"), (500, "50001"),
+            (401, "40401"), (401, "213"), (401, "0"), (429, "40401"), (429, "213"), (500, "40401"), (500, "213"),
+            (400, "40401"), (404, "40401"), (200, "213"),
+        ):
             with self.subTest(code=code), self.assertRaises(PolledRefusalError) as caught:
                 web_utils.check_answer(
                     status, {"code": code, "method": CREATE, "result": {}}, web_utils.private_rest_url(DETAIL))

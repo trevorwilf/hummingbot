@@ -18,7 +18,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledA
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 
 PLACE_PATH, ORDER_PATH = CryptoComDialect.PLACE_PATH, CryptoComDialect.ORDER_PATH
-OPEN_ORDERS_PATH = CryptoComDialect.OPEN_ORDERS_PATH
+CANCEL_PATH, OPEN_ORDERS_PATH = CryptoComDialect.CANCEL_PATH, CryptoComDialect.OPEN_ORDERS_PATH
 UNKNOWN = polled_constants.UNKNOWN_EXCHANGE_ORDER_ID
 CREATED, FAILED = "BuyOrderCreatedEvent", "MarketOrderFailureEvent"
 AN_HOUR = range(750, 3601, 150)  # of passes, from the first one after the end of an order that never arrived
@@ -172,7 +172,8 @@ class TestWhatIsNoMiss(MissingOrdersTestCase):
     async def test_no_other_code_and_no_other_status(self):
         await self.place_and_find()
         for status, code in (
-            (404, "40401"), (400, "40401"), (500, "40401"), (503, "40401"),  # the right code, but not as it is documented
+            # The right code, but not as it is documented.
+            (404, "40401"), (400, "40401"), (401, "40401"), (500, "40401"), (503, "40401"),
             (200, "316"), (500, "316"), (400, "212"), (200, "99999"), (500, "50001"), (502, "50001"), (408, "40801"),
             (429, "42901"), (400, "42901"), (401, "40101"), (400, "40102"),
         ):
@@ -341,6 +342,39 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
         self.assertTrue(await self.read())
         self.assertEqual({OrderState.PARTIALLY_FILLED}, {order.current_state for order in orders})
         self.assertEqual([Decimal("0.04")] * 2, [fill.amount for fill in self.fills])
+
+    async def test_a_confirmed_cancel_with_an_exchange_order_id_shows_the_order_also_after_a_restart(self):
+        """
+        The exchange has cancelled an order that no look shows, and part of it had filled before. If the order ended as a missing
+        one, that fill would be lost. A confirmation without the id says only that a request has arrived, so the order that never
+        did ends all the same.
+        """
+        found_id = (await self.place_and_find()).client_order_id
+        never_arrived, order = await self.place_without_arriving(), await self.place_hidden()
+        never_arrived_id, order_id = never_arrived.client_order_id, order.client_order_id
+        self.stand_in.fill(order_id, "0.04", 99, "0.01")
+        await self.passes_at(order, 300, 450)
+        self.stand_in.change_next_answer(CANCEL_PATH, code=0, result={"client_oid": never_arrived_id})
+        for each, misses in ((never_arrived, 2), (order, 0)):
+            self.assertEqual(2, len(self.connector._misses[each.client_order_id]))
+            self.assertFalse(await self.cancel(each))
+            self.assertIn(each.client_order_id, self.connector.accepted_cancellations)
+            self.assertEqual(misses, len(self.connector._misses.get(each.client_order_id, [])))
+            self.assert_open(each)
+        self.assertEqual("CANCELED", self.stand_in.orders[order_id].state)
+        self.assertEqual((UNKNOWN, Decimal(0)), (order.exchange_order_id, order.executed_amount_base))
+        await self.assert_ends_at(never_arrived, 600)
+        self.assertEqual([never_arrived_id], self.failed_orders())
+
+        await self.restart()
+        self.sent_at, order = self.clock, self.connector.in_flight_orders[order_id]
+        await self.passes_at(order, 10, 300, 450, 600, *AN_HOUR)
+        self.assertEqual(([], self.hold), (self.events, self.connector._holds[order_id][1]))
+        self.stand_in.hide_order(order_id, seconds=0)
+        self.assertTrue(await self.read())
+        self.assertIs(OrderState.CANCELED, order.current_state)
+        self.assertEqual([(order_id, Decimal("0.04"))], [(fill.order_id, fill.amount) for fill in self.fills])
+        self.assert_only_these_were_sent(found_id, never_arrived_id, order_id)
 
     async def test_a_restart_does_not_forget_that_an_order_was_shown(self):
         """

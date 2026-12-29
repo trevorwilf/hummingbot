@@ -48,19 +48,22 @@ def check_answer(status: int, answer: Any, url: str = ""):
 
     By some codes the exchange says that it does not have an order: the one for not found, and those that refuse a placing.
     They can end an order. So an answer with one of them has to be of the documented form, or nothing is concluded from it.
+    They can do that only with the HTTP status that the documentation has for them. With any other one the status keeps its own
+    meaning, whatever comes with it: HTTP 401 stops all new orders, also if the code next to it is the one for success.
 
     :param status: the HTTP status. It is 200 for some errors, too
     :param answer: the answer as it was parsed, None if it cannot be parsed
     :param url: what was asked
     """
     code, is_http_error = read_code(answer), status >= 400
-    can_end_an_order = code in (CONSTANTS.CRYPTO_COM_NOT_FOUND_CODE, *CONSTANTS.CRYPTO_COM_PLACE_REFUSAL_CODES)
+    can_end_an_order = (status == 200 and code == CONSTANTS.CRYPTO_COM_NOT_FOUND_CODE) or (
+        status == 400 and code in CONSTANTS.CRYPTO_COM_PLACE_REFUSAL_CODES)
     is_contradiction = can_end_an_order and _contradicts_its_error(answer, url)
     del answer  # the traceback of an error leads to what this function still holds
     if is_contradiction:
         raise PolledAnswerIncompleteError(
             f"The exchange answered with HTTP {status} and code {code}, and with something that does not go with this code.")
-    if code == CONSTANTS.SUCCESS_CODE:
+    if code == CONSTANTS.SUCCESS_CODE and status != 401:
         if is_http_error:
             raise PolledAnswerIncompleteError(f"The exchange answered with HTTP {status} and with the code for success.")
         return

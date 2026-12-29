@@ -200,6 +200,7 @@ class CryptoComDialect:
         self.fee_token = "USD"  # of all orders
         self.sent_parameters: Dict[str, Dict[str, Any]] = {}  # by client order id: with what each order was placed
         self.only_accepts_cancels_of: Set[str] = set()  # client order ids: the answer is good, but the order stays open
+        self.more_in_refusals: Dict[str, Any] = {}  # fields that a test wants in each error answer. The documentation has none
         self.requests: List[StandInRequest] = []
 
     @classmethod
@@ -261,6 +262,7 @@ class CryptoComDialect:
             "code": int(code),
             "message": f"key {self.key} of account {self.account} is refused",
             "original": request.body.decode("utf-8") or request.target,
+            **self.more_in_refusals,
         }
 
     @staticmethod
