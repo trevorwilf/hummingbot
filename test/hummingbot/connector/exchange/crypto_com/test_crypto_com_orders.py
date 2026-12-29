@@ -123,6 +123,17 @@ class TestPlacing(CryptoComOrdersTestCase):
         self.assertEqual([], self.stand_in.requests_for(PLACE_PATH))
         self.assertEqual({}, self.connector.in_flight_orders)
 
+    async def test_the_fee_is_the_percentage_that_the_owner_has_set_for_a_maker_or_for_a_taker(self):
+        """A post-only order is the one of a maker, unless somebody says something else. Any other order is the one of a taker."""
+        for order_type, is_maker, percent in (
+            (LIMIT, None, self.TAKER_FEE), (LIMIT, True, self.MAKER_FEE), (LIMIT, False, self.TAKER_FEE),
+            (LIMIT_MAKER, None, self.MAKER_FEE), (LIMIT_MAKER, True, self.MAKER_FEE), (LIMIT_MAKER, False, self.TAKER_FEE),
+        ):
+            for side in (BUY, SELL):
+                with self.subTest(order_type=order_type, is_maker=is_maker, side=side):
+                    fee = self.connector.get_fee("COIN", "USD", order_type, side, Decimal("0.1"), Decimal(99), is_maker)
+                    self.assertEqual((percent, []), (fee.percent, fee.flat_fees))
+
     async def test_without_a_fee_no_order_is_sent(self):
         """The shared base needs one for each fill. A sell order could be placed without it, but its fills not be booked."""
         self.patch(TradeFeeSchemaLoader, "configured_schema_for_exchange", side_effect=LookupError("made up by this test"))

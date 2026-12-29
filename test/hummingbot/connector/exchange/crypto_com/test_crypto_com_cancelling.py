@@ -16,12 +16,14 @@ from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import (
 from typing import Any, Callable, List
 from unittest.mock import patch
 
+from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange import polled_constants
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAnswerIncompleteError,
     PolledAuthError,
     PolledRefusalError,
 )
+from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
@@ -508,6 +510,11 @@ class TestRefusedCredentials(CancellingTestCase):
 class TestOpenOrders(CancellingTestCase):
     """The connector asks for the list and reads its rows. The shared base checks them, so the tests ask as a user of it does."""
 
+    # Why there is no list. An error that nobody has thought of gives only its type there, so a test looks for one of these.
+    LACKS_DATA = "(The answer of the exchange lacks the list of its data.)"
+    LACKS_IDS = "(An order in the list has none of the two ids.)"
+    LACKS_PAIR = "(An order in the list does not say its pair as it has to.)"
+
     async def refuse_and_ask(self, make_fault: Callable[[], Any], trading_pair: str = CancellingTestCase.PAIR) -> str:
         """The text of the one error that there is for a list that cannot be had. It says why."""
         make_fault()
@@ -606,18 +613,22 @@ class TestOpenOrders(CancellingTestCase):
         order = await self.place_order()
         row = self.dialect.order_row(self.stand_in.orders[order.client_order_id])
         other_row = {**row, "client_oid": "of-somebody-else", "order_id": "7"}
-        results = [None, [], {}, {"data": None}, {"data": {}}, {"data": ["a row"]}]
-        for changes in (
-            {"instrument_name": self.OTHER_SYMBOL}, {"instrument_name": None}, {"instrument_name": ""},
-            *({"client_oid": client_order_id, "order_id": exchange_order_id}
+        cases = [(self.LACKS_DATA, result) for result in (None, [], {}, {"data": None}, {"data": {}}, {"data": ["a row"]})]
+        for said, changes in (
+            *((self.LACKS_PAIR, {"instrument_name": symbol}) for symbol in (self.OTHER_SYMBOL, None, "")),
+            *((self.LACKS_IDS, {"client_oid": client_order_id, "order_id": exchange_order_id})
               for client_order_id in (None, "", 7, " a", "a ") for exchange_order_id in (None, "", "another", 0, " 7", "7 ")),
         ):
-            results += [{"data": [row, {**other_row, **changes}]}, {"data": [{**row, **changes}]}]
-        for result in results:
+            cases += [(said, {"data": [row, {**other_row, **changes}]}), (said, {"data": [{**row, **changes}]})]
+        for said, result in cases:
             with self.subTest(result=result):
-                await self.refuse_and_ask(lambda: self.stand_in.change_next_answer(OPEN_ORDERS_PATH, result=result))
-        await self.refuse_and_ask(lambda: self.stand_in.truncate_next_list(OPEN_ORDERS_PATH))
-        await self.refuse_and_ask(lambda: self.stand_in.cut_next_answer(OPEN_ORDERS_PATH))
+                self.assertIn(said, await self.refuse_and_ask(
+                    lambda: self.stand_in.change_next_answer(OPEN_ORDERS_PATH, result=result)))
+        self.assertIn(
+            self.LACKS_DATA, await self.refuse_and_ask(lambda: self.stand_in.truncate_next_list(OPEN_ORDERS_PATH)))
+        self.assertIn(
+            "(The answer of the exchange has no code that can be read.)",
+            await self.refuse_and_ask(lambda: self.stand_in.cut_next_answer(OPEN_ORDERS_PATH)))
         self.assertEqual([order.client_order_id], await self.connector.open_order_ids_on_exchange(self.PAIR))
 
     async def test_a_row_counts_by_its_ids_whatever_else_it_says(self):
@@ -678,8 +689,8 @@ class TestOpenOrders(CancellingTestCase):
         for entry in (None, "a row", 7, True, [], rows):
             for position in range(len(rows) + 1):
                 with self.subTest(entry=entry, position=position):
-                    await self.refuse_and_ask(lambda: self.stand_in.change_next_answer(
-                        OPEN_ORDERS_PATH, result={"data": [*rows[:position], entry, *rows[position:]]}))
+                    self.assertIn(self.LACKS_DATA, await self.refuse_and_ask(lambda: self.stand_in.change_next_answer(
+                        OPEN_ORDERS_PATH, result={"data": [*rows[:position], entry, *rows[position:]]})))
                     self.assertEqual(before, all_that_is_known())
         # Without such an entry the same list can be read, and the look at each order still books what has filled.
         self.assertEqual(
@@ -687,6 +698,73 @@ class TestOpenOrders(CancellingTestCase):
         self.assertEqual(before, all_that_is_known())
         self.assertTrue(await self.read())
         self.assertEqual([Decimal("0.04")] * 2, [order.executed_amount_base for order in orders])
+
+    async def test_a_list_right_after_a_restart_is_no_look_up_of_the_orders_that_it_shows(self):
+        """
+        New orders wait until each order that came back was looked up, and until then each of them keeps what it holds. The list
+        shows both orders, and a new balance comes after it. Neither changes that.
+        """
+        known, unknown = await self.place_order(amount="0.1"), await self.place_with_unknown_outcome(amount="0.1")
+        order_ids = [known.client_order_id, unknown.client_order_id]
+        await self.restart()
+        holds, hold = dict(self.connector._holds), 99 * Decimal("0.1") * (1 + self.TAKER_FEE)
+        self.assertEqual(dict.fromkeys(order_ids, ("USD", hold)), holds)
+        for _ in range(2):
+            self.assertEqual(order_ids, await self.connector.open_order_ids_on_exchange(self.PAIR))
+            await self.connector._update_balances()
+            self.assertEqual(holds, self.connector._holds)
+            self.assertEqual(900 - 2 * hold, self.connector.get_available_balance("USD"))
+            refused = await self.place_order(amount="0.1")
+            self.assertIs(OrderState.FAILED, refused.current_state)
+            self.assertIn("That is still to come for 2 of them", self.events[-1].error_message)
+            self.assert_only_these_were_sent(*order_ids)
+        self.assertTrue(await self.read())
+        await self.connector._update_balances()
+        self.assertEqual(({}, Decimal(900)), (self.connector._holds, self.connector.get_available_balance("USD")))
+        new = await self.place_order(amount="0.1")
+        self.assertIs(OrderState.OPEN, new.current_state)
+        self.assert_only_these_were_sent(*order_ids, new.client_order_id)
+
+    async def test_a_list_that_waits_for_its_budget_does_not_leave_after_a_pass_has_had_too_many_requests(self):
+        """The list has begun to wait before the exchange says so. A cancel leaves all the same."""
+        self.patch(CONSTANTS, "RATE_LIMITS", [
+            RateLimit(
+                limit_id=limit.limit_id, limit=1 if limit.limit_id == CONSTANTS.OPEN_ORDERS_METHOD else 1000, time_interval=60)
+            for limit in CONSTANTS.RATE_LIMITS])
+        await self.restart()  # the new connector has these budgets
+        self.patch(self.connector, "ORDER_POLL_INTERVAL", 60.0)  # so that nothing is over before the test says so
+        order = await self.place_order(amount="0.1")
+        self.assertEqual([order.client_order_id], await self.connector.open_order_ids_on_exchange(self.PAIR))
+        read_account, is_waiting = self.connector._read_account, asyncio.Event()
+
+        def requests_about_orders():
+            return [len(self.stand_in.requests_for(path)) for path in (OPEN_ORDERS_PATH, ORDER_PATH, CANCEL_PATH)]
+
+        async def read_account_and_say_so(method, parameters):
+            if method == CONSTANTS.OPEN_ORDERS_METHOD:
+                is_waiting.set()  # from here on only the budget holds it back, and that is used up
+            return await read_account(method, parameters)
+
+        self.patch(self.connector, "_read_account", read_account_and_say_so)
+        asking = asyncio.ensure_future(self.refuse_and_ask(lambda: None))
+        await asyncio.wait_for(is_waiting.wait(), timeout=10)
+        self.assertFalse(self.connector._has_to_wait)
+        self.stand_in.refuse_next(ORDER_PATH, 429, "42901")
+        self.assertFalse(await self.read())
+        self.assertEqual((True, False, [1, 1, 0]), (self.connector._has_to_wait, asking.done(), requests_about_orders()))
+        self.connector._throttler._task_logs.clear()  # as if the minute was over
+        self.assertIn(
+            "There were too many requests, so nothing is asked about orders for a while.",
+            await asyncio.wait_for(asking, timeout=10))
+        self.assertEqual([1, 1, 0], requests_about_orders())
+        self.assertFalse(await self.cancel(order))  # nobody may look at the order yet
+        self.assertEqual([1, 1, 1], requests_about_orders())
+        self.assertEqual("CANCELED", self.state_on_exchange(order))
+        self.assert_open(order)
+        self.connector._no_orders_until = -math.inf  # as if the wait was over, and with it the next minute of the budget
+        self.connector._throttler._task_logs.clear()
+        self.assertEqual([], await self.connector.open_order_ids_on_exchange(self.PAIR))
+        await self.assert_next_pass_ends(order)
 
     async def test_a_refusal_of_the_key_stops_new_orders_until_the_balances_can_be_read_again(self):
         sent = []

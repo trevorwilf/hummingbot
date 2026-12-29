@@ -622,8 +622,9 @@ class CryptoComExchange(PolledExchangeBase):
         the answer says that there is nothing to cancel: the order can have filled meanwhile.
 
         But an answer with an exchange order id shows that the exchange has the order, and it can have filled before the cancel.
-        So as long as this process runs, such an order never ends as a missing one, see _note_shown of the shared base. Nothing
-        else is taken from the answer, not even that id.
+        So as long as this process runs, such an order never ends as a missing one. That is noted first, because it is so also
+        if the answer is no confirmation. Which order it shows is decided by _note_shown of the shared base. Nothing else is
+        taken from the answer, not even that id.
         """
         try:
             answer = await self._api_post(
@@ -633,11 +634,13 @@ class CryptoComExchange(PolledExchangeBase):
                 return False
             raise
         result = answer.get("result")
-        if not isinstance(result, dict) or result.get("client_oid") != order.client_order_id:
-            raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
+        if not isinstance(result, dict):
+            result = {}
         named = self._exchange_order_id_in(result)
         if named is not None:
             self._note_shown(self._snapshot_of(order.trading_pair, None, result), order.client_order_id)
+        if result.get("client_oid") != order.client_order_id:
+            raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
         if result.get("order_id") is not None and (
                 named is None or self._belong_to_two_orders(order.client_order_id, named)):
             raise PolledAnswerIncompleteError("The answer to the cancel has another exchange order id than the order.")

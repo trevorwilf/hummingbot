@@ -457,9 +457,9 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
         self.assertEqual(
             {order.client_order_id: (self.sent_at + 300, self.sent_at + 450) for order in (never_arrived, *orders)},
             times_of_misses())
-        for order, fault, is_good in zip(
+        for order, fault, error in zip(
                 orders, (None, "a word that is not known", "another instrument", "an entry that is no object"),
-                (True, True, False, False)):
+                (None, None, "An order in the list does not say its pair", "The answer of the exchange lacks the list of its data")):
             with self.subTest(fault=fault):
                 order_id = order.client_order_id
                 before = order.to_json(), self.saved_orders(), times_of_misses(), set(self.connector._shown_orders)
@@ -473,12 +473,13 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
                     rows.append("a row")
                 if fault is not None:
                     self.stand_in.change_next_answer(OPEN_ORDERS_PATH, result={"data": rows})
-                if is_good:
+                if error is None:
                     self.assertEqual(
                         [found.client_order_id, order_id], await self.connector.open_order_ids_on_exchange(self.PAIR))
                 else:
-                    with self.assertRaises(PolledAnswerIncompleteError):
+                    with self.assertRaises(PolledAnswerIncompleteError) as caught:
                         await self.connector.open_order_ids_on_exchange(self.PAIR)
+                    self.assertIn(error, str(caught.exception))
                 self.stand_in.hide_order(order_id)
                 self.assertEqual(before, (
                     order.to_json(), self.saved_orders(), times_of_misses(), self.connector._shown_orders))
@@ -523,6 +524,54 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
         self.assertIs(OrderState.CANCELED, order.current_state)
         self.assertEqual([(order_id, Decimal("0.04"))], [(fill.order_id, fill.amount) for fill in self.fills])
         self.assert_only_these_were_sent(found_id, never_arrived_id, order_id)
+
+    async def test_an_answer_to_a_cancel_shows_the_order_by_its_exchange_order_id_also_if_it_confirms_nothing(self):
+        """
+        The first ones have the exchange order id, but no client order id that can be read. So no cancel counts as accepted, but
+        the exchange has the order, and a part of it has filled. The last two have the id of another order, one that is known
+        here and one that is not. They show nothing about the order that was asked for and only start its count over, so an order
+        that never arrived still ends.
+        """
+        found = await self.place_and_find()
+        answers = []
+        for named in ({}, {"client_oid": None}, {"client_oid": ""}, {"client_oid": 7}):
+            order = await self.place_hidden()
+            self.stand_in.fill(order.client_order_id, "0.04", 99, "0.01")
+            answers.append((order, {**named, "order_id": self.stand_in.orders[order.client_order_id].exchange_order_id}))
+        hidden = [order for order, _ in answers]
+        for result in ({"order_id": found.exchange_order_id}, {"client_oid": "another", "order_id": "7"}):
+            answers.append((await self.place_without_arriving(), result))
+        never_arrived = [order for order, _ in answers[len(hidden):]]
+        hidden_ids, never_arrived_ids = [[order.client_order_id for order in orders] for orders in (hidden, never_arrived)]
+
+        await self.passes_at(found, 300, 450)
+        for order, result in answers:
+            with self.subTest(result=result):
+                order_id = order.client_order_id
+                self.assertEqual(2, len(self.connector._misses[order_id]))
+                self.stand_in.change_next_answer(CANCEL_PATH, code=0, result=result)
+                self.assertFalse(await self.cancel(order))
+                self.assertEqual(frozenset(), self.connector.accepted_cancellations)
+                self.assertNotIn(order_id, self.connector._misses)
+                self.assertIs(order_id in hidden_ids, order_id in self.connector._shown_orders)
+                self.assert_open(order)
+                self.assertEqual((UNKNOWN, Decimal(0)), (order.exchange_order_id, order.executed_amount_base))
+        self.assertEqual({"CANCELED"}, {self.stand_in.orders[order_id].state for order_id in hidden_ids})
+
+        await self.passes_at(never_arrived[0], 600, 750, 899.5)
+        for order in never_arrived:
+            await self.assert_ends_at(order, 900)
+        await self.passes_at(found, *range(1050, 3601, 150))
+        self.assertCountEqual(never_arrived_ids, self.failed_orders())
+        for order in hidden:
+            self.assert_open(order)
+            self.assertEqual(self.hold, self.connector._holds[order.client_order_id][1])
+            self.stand_in.hide_order(order.client_order_id, seconds=0)
+        self.assertTrue(await self.read())
+        self.assertEqual({OrderState.CANCELED}, {order.current_state for order in hidden})
+        self.assertCountEqual(
+            [(order_id, Decimal("0.04")) for order_id in hidden_ids], [(fill.order_id, fill.amount) for fill in self.fills])
+        self.assert_only_these_were_sent(found.client_order_id, *hidden_ids, *never_arrived_ids)
 
     async def test_after_a_restart_only_what_was_saved_says_that_an_order_was_shown(self):
         """
