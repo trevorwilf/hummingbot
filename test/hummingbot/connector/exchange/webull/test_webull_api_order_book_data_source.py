@@ -174,44 +174,89 @@ class TestAskingForPrices(WebullConnectorTestCase):
         self.assertEqual(pairs, list(self.connector._last_quotes))
 
     async def test_prices_that_waited_for_the_symbols_during_a_stop_do_not_count(self):
-        """Somebody else has asked for the symbols, and the stop comes before they are there. The read has begun before it."""
+        """
+        Somebody else has asked for the symbols, and the stop comes before they are there. The read has begun before it. So
+        nothing more is asked for, also if it is another one who waits for the symbols alone.
+        """
         has_come, may_go_on = self.hold_back(INSTRUMENTS)
         listing = asyncio.ensure_future(self.connector.all_trading_pairs())
         await asyncio.wait_for(has_come.wait(), timeout=20)
-        asking = asyncio.ensure_future(self.connector._update_quotes([self.PAIR]))
-        await asyncio.sleep(0.05)  # from now on it waits for them too
+        waiting = [
+            asyncio.ensure_future(ask) for ask in (
+                self.connector._update_quotes([self.PAIR]), self.connector.all_trading_pairs())]
+        await asyncio.sleep(0.05)  # from now on they wait for them too
         await self.connector.stop_network()
+        known = self.what_is_known()
         may_go_on.set()
         self.assertEqual([], await asyncio.wait_for(listing, timeout=20))
-        with self.assertRaises(ConnectionError):
-            await asyncio.wait_for(asking, timeout=20)
+        results = await asyncio.wait_for(asyncio.gather(*waiting, return_exceptions=True), timeout=20)
+        self.assertEqual([ConnectionError] * 2, [type(result) for result in results])
+        await asyncio.sleep(0.1)  # long enough for another request
+        self.assertEqual([INSTRUMENTS], [request.path for request in self.stand_in.requests])
+        self.assertEqual(known, self.what_is_known())
         self.assertEqual({}, self.connector._last_quotes)
         await self.connector._update_quotes([self.PAIR])  # the next one who asks is not concerned
         self.assertEqual([self.PAIR], list(self.connector._last_quotes))
 
     async def test_who_gives_up_does_not_take_the_price_of_another_one_away(self):
+        """
+        The first one of the two gives up while its request is under way, or while both wait for the one of somebody else.
+        That one gives up right after it then, as nothing answers it.
+        """
+        self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 60.0)  # so nothing here ends by it
+        pairs = self.list_coins(3)
+        for last, trading_pair in enumerate(pairs, start=1):
+            self.stand_in.set_quote(trading_pair, last, last + 1, last=last)
+        self.connector = self.new_connector(pairs)
         await self.connector._update_trading_rules()
         for is_sent in (False, True):
             with self.subTest(is_sent=is_sent):
                 self.connector._last_quotes.clear()
                 asked = self.number_of_requests(SNAPSHOTS)
-                if is_sent:
-                    self.stand_in.lose_next_answer(SNAPSHOTS)
-                else:
-                    await self.connector._price_lock.acquire()  # as if the request of somebody else were under way
-                first, second = (
+                self.stand_in.lose_next_answer(SNAPSHOTS)
+                *somebody, first, second = (
                     asyncio.ensure_future(self.connector._get_last_traded_price(trading_pair))
-                    for trading_pair in (self.PAIR, self.OTHER_PAIR))
-                if is_sent:
-                    await self.until(lambda: self.number_of_requests(SNAPSHOTS) == asked + 1)
-                    first.cancel()
-                else:
-                    await asyncio.sleep(0)  # from now on both wait for their turn
-                    first.cancel()
-                    self.connector._price_lock.release()
-                self.assertEqual(5.25, await asyncio.wait_for(second, timeout=20))
-                self.assertTrue(first.cancelled())
-                self.assertEqual([["BTCUSD"]] * is_sent + [["ETHUSD"]], self.symbols_asked_for()[asked:])
+                    for trading_pair in (pairs[:2] if is_sent else [pairs[2], *pairs[:2]]))
+                await self.until(lambda: self.number_of_requests(SNAPSHOTS) == asked + 1)
+                for lookup in (first, *somebody):
+                    lookup.cancel()
+                self.assertEqual(2, await asyncio.wait_for(second, timeout=20))
+                self.assertEqual([True] * (2 - is_sent), [lookup.cancelled() for lookup in (first, *somebody)])
+                self.assertEqual([["C1USD"] if is_sent else ["C3USD"], ["C2USD"]], self.symbols_asked_for()[asked:])
+
+    async def test_who_waits_has_the_price_as_soon_as_another_one_has_brought_it(self):
+        """
+        Three ask at the same time. The first answer has all that the last one needs, and nothing answers the request of the
+        second one. By its quote_time the price is good for a few seconds more, so there is no time to wait for that.
+        """
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", 60)
+        self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 60.0)  # so nothing here ends by it
+        self.stand_in.set_quote(self.PAIR, 70, 71, last="70.25", age_seconds=55)
+        await self.connector._update_trading_rules()
+        self.stand_in.change_next_answer(SNAPSHOTS)  # the first one is as it has to be
+        self.stand_in.lose_next_answer(SNAPSHOTS)
+        first, second, third = (
+            asyncio.ensure_future(self.connector._get_last_traded_price(trading_pair))
+            for trading_pair in (self.PAIR, self.OTHER_PAIR, self.PAIR))
+        self.assertEqual([70.25, 70.25], await asyncio.wait_for(asyncio.gather(first, third), timeout=10))
+        await self.until(lambda: self.number_of_requests(SNAPSHOTS) == 2)
+        self.assertFalse(second.done())
+        self.assertEqual([["BTCUSD"], ["ETHUSD"]], self.symbols_asked_for())
+        second.cancel()
+        await asyncio.gather(second, return_exceptions=True)
+
+    async def test_who_waits_has_its_turn_before_the_next_request_of_a_larger_call(self):
+        pairs = self.list_coins(62)
+        await self.connector._update_trading_rules()
+        has_come, may_go_on = self.hold_back(SNAPSHOTS, is_first_only=True)
+        asking = [asyncio.ensure_future(self.connector._update_quotes(pairs[:60]))]
+        await asyncio.wait_for(has_come.wait(), timeout=20)
+        asking += [asyncio.ensure_future(self.connector._update_quotes([trading_pair])) for trading_pair in pairs[60:]]
+        await asyncio.sleep(0.05)  # from now on they wait for their turn
+        may_go_on.set()
+        await asyncio.wait_for(asyncio.gather(*asking), timeout=20)
+        self.assertEqual([20, 1, 1, 20, 20], [len(symbols) for symbols in self.symbols_asked_for()])
+        self.assertEqual(set(pairs), set(self.connector._last_quotes))
 
     async def test_a_request_that_nobody_waits_for_any_more_is_never_sent(self):
         """Three requests are needed. Whoever has asked gives up while the first one is under way."""

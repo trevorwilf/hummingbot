@@ -64,6 +64,9 @@ WEBULL_MIN_ORDER_USD = Decimal("2")
 # After a sell this much of the coin has to be left. The margin is for a price that falls until the order arrives.
 WEBULL_MIN_REMAINING_USD = Decimal("2")
 WEBULL_RESIDUAL_MARGIN = Decimal("0.25")
+# What a buy holds, in USD, while nobody knows the fee: more than any account has, so no money is available and no buy is sent.
+# Not infinite, because the base class works out a part of it.
+WEBULL_COST_WITHOUT_FEE = Decimal("1E+12")
 WEBULL_QUOTE_MAX_AGE = 60.0
 WEBULL_MAX_SYMBOLS_PER_SNAPSHOT = 20
 
