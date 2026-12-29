@@ -5,7 +5,7 @@ every request as evidence. Its dialect knows how one exchange talks:
 
     OPEN, PARTIALLY_FILLED, FILLED, CANCELED    what the exchange calls the state of an order
     BAD_SIGNATURE                               HTTP status and code for a request that is not signed as it has to be
-    SECRET_HEADERS                              the headers that no log line may contain
+    SECRET_HEADERS                            the headers that no log line may contain
     is_signed(request)                          whether the bytes that came are signed. It never uses the signer of a connector
     answer(stand_in, request)                   carries out the request, and gives HTTP status and answer
     refusal(status, code)                       HTTP status and answer of an error
@@ -28,6 +28,7 @@ import time
 from dataclasses import dataclass, field
 from decimal import Decimal
 from email.message import Message
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import parse_qsl
@@ -143,13 +144,32 @@ class PolledStandIn:
     # it once more by itself: a connector sees that error only after two of these faults. It never repeats a POST.
 
     def refuse_next(self, path: str, status: int, code: str, retry_after: Optional[str] = None,
-                    is_carried_out: bool = False):
-        """The request gets an error. Its text has a key and an account, which no log line may contain."""
-        self._add_fault(path, error=(status, code), retry_after=retry_after, is_carried_out=is_carried_out)
+                    is_carried_out: bool = False, is_cut: bool = False, has_body: bool = True, is_closed: bool = False,
+                    is_broken_off: bool = False):
+        """
+        The request gets an error. Its text has a key and an account, which no log line may contain. With is_cut only the
+        first half of it arrives. Without a body only the status and the headers do. Then nothing comes any more, or with
+        is_closed the connection ends. With is_broken_off the headers announce the whole body, and the connection ends in
+        the middle of it.
+        """
+        self._add_fault(
+            path, error=(status, code), retry_after=retry_after, is_carried_out=is_carried_out, is_cut=is_cut,
+            has_headers=not has_body, is_closed=is_closed, is_broken_off=is_broken_off)
 
-    def lose_next_answer(self, path: str, is_closed: bool = False):
-        """The request is carried out, and no answer arrives. With is_closed the connection ends at once."""
-        self._add_fault(path, is_unanswered=True, is_closed=is_closed)
+    def redirect_next(self, path: str, status: int):
+        """The request is not carried out. The answer wants it to be sent once more, to the same address."""
+        self._add_fault(path, redirect=status)
+
+    def lose_next_answer(self, path: str, is_closed: bool = False, has_headers: bool = False):
+        """
+        The request is carried out, and no answer arrives. With is_closed the connection ends at once. With has_headers the
+        answer begins as it should, but its body never comes.
+        """
+        self._add_fault(path, is_unanswered=True, is_closed=is_closed, has_headers=has_headers)
+
+    def cut_next_answer(self, path: str):
+        """The request is carried out. The answer arrives, but is only the first half of a text that can be read."""
+        self._add_fault(path, is_cut=True)
 
     def drop_next_request(self, path: str, is_closed: bool = False):
         """The request is not carried out, and no answer arrives. With is_closed the connection ends at once."""
@@ -257,20 +277,30 @@ class PolledStandIn:
             if fault:
                 self._faults.remove(fault)
             status, answer = (0, None) if fault.get("is_dropped") else self._answer(request, fault)
-        if fault.get("is_unanswered"):
+        if fault.get("is_unanswered") and not fault.get("has_headers"):
             if not fault["is_closed"]:
                 has_stopped.wait()
             return
         data = json.dumps(answer).encode("utf-8")
+        if fault.get("is_cut"):
+            data = data[:len(data) // 2]
         handler.send_response(status)
         if fault.get("retry_after"):
             handler.send_header("Retry-After", fault["retry_after"])
+        if "redirect" in fault:
+            handler.send_header("Location", handler.path)
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", str(len(data)))
         handler.end_headers()
-        handler.wfile.write(data)
+        if fault.get("has_headers"):
+            if not fault["is_closed"]:
+                has_stopped.wait()
+            return
+        handler.wfile.write(data[:len(data) // 2] if fault.get("is_broken_off") else data)
 
     def _answer(self, request: StandInRequest, fault: Dict[str, Any]) -> Tuple[int, Any]:
+        if "redirect" in fault:
+            return fault["redirect"], {}
         # First of all, so that a test gets the error it asked for, and not the one for a bad signature.
         if "error" in fault and not fault["is_carried_out"]:
             return self.dialect.refusal(*fault["error"])
@@ -296,12 +326,17 @@ class PlainDialect:
     ORDER_PATH = "/orders/get"
     OPEN_ORDERS_PATH = "/orders/open"
     PAST_ORDERS_PATH = "/orders/history"
+    CHANGED_ORDERS_PATH = "/orders/changed"
     PUBLIC_PATHS = (PAIRS_PATH, QUOTES_PATH)
 
     OPEN, PARTIALLY_FILLED, FILLED, CANCELED = "open", "partially_filled", "filled", "canceled"
+    EXPIRED, FAILED = "expired", "failed"  # only end_order makes one of these
     BAD_SIGNATURE = (401, "BAD_SIGNATURE")
     NOT_FOUND = (404, "ORDER_NOT_FOUND")
     DUPLICATE_ID = (409, "DUPLICATE_ID")
+    # After one of these there is no order. A connector may take no other answer for a refusal.
+    PLACE_REFUSALS = (
+        BAD_SIGNATURE, (422, "UNKNOWN_PAIR"), (422, "NOT_A_PLAIN_NUMBER"), (400, "NOT_ENOUGH_FUNDS"))
     SECRET_HEADERS = ("X-Plain-Key", "X-Plain-Signature")
 
     MAX_CLOCK_DIFFERENCE = 30
@@ -312,6 +347,7 @@ class PlainDialect:
         self.secret = f"FAKE-SECRET-{secrets.token_hex(16)}"
         self.account = f"FAKE-ACCOUNT-{secrets.token_hex(4)}"
         self.pairs = ["COIN-USD", "OTHER-USD"]
+        self.amount_step = "0.0001"
 
     def is_signed(self, request: StandInRequest) -> bool:
         if request.path in self.PUBLIC_PATHS:
@@ -339,7 +375,8 @@ class PlainDialect:
         route, parameters = (request.method, request.path), request.parameters
         if route == ("GET", self.PAIRS_PATH):
             return 200, {"pairs": [
-                {"pair": pair, "amount_step": "0.0001", "price_step": "0.01", "min_amount": "0.001", "min_value": "1"}
+                {"pair": pair, "amount_step": self.amount_step, "price_step": "0.01", "min_amount": "0.001",
+                 "min_value": "1"}
                 for pair in self.pairs]}
         if route == ("GET", self.QUOTES_PATH):
             pairs = parameters.get("pairs", "").split(",")
@@ -370,6 +407,10 @@ class PlainDialect:
             return 200, {
                 "orders": [self._order_row(order) for order in orders[start:end]], "total": len(orders),
                 "next": end if end < len(orders) else None}
+        if route == ("GET", self.CHANGED_ORDERS_PATH):
+            since = float(parameters["since"])
+            orders = [order for order in stand_in.shown_orders() if order.updated_at >= since]
+            return 200, {"orders": [self._order_row(order) for order in orders], "total": len(orders)}
         return self.refusal(404, "NO_SUCH_PATH")
 
     def _place(self, stand_in: PolledStandIn, body: Dict[str, str]) -> Tuple[int, Any]:
@@ -391,10 +432,25 @@ class PlainDialect:
             "last": None if quote.last is None else f"{quote.last:f}", "time": time.time() - quote.age_seconds}
 
     @staticmethod
+    def _average_price(order: StandInOrder) -> Optional[str]:
+        """
+        With eight decimal places, or with fewer if the number would have more than 27 digits otherwise: a connector uses no
+        report that has more. The exact fraction is rounded, and only once. A quotient that is rounded already can lie in
+        the middle between two such numbers where the fraction does not, and would go to the wrong one.
+        """
+        if not order.filled_base:
+            return None
+        average = Fraction(order.filled_quote) / Fraction(order.filled_base)
+        places = max(0, min(8, 27 - len(str(int(average)))))
+        return f"{Decimal(round(average * 10 ** places)) / 10 ** places:f}"
+
+    @staticmethod
     def _order_row(order: StandInOrder) -> Dict[str, Any]:
         return {
             "order_id": order.exchange_order_id, "client_order_id": order.client_order_id, "pair": order.pair,
             "side": order.side, "type": order.order_type, "price": f"{order.price:f}", "amount": f"{order.amount:f}",
-            "state": order.state, "filled_amount": f"{order.filled_base:f}",
-            "average_price": f"{order.filled_quote / order.filled_base:f}" if order.filled_base else None,
-            "fee": None if order.fee is None else f"{order.fee:f}", "created_at": order.created_at}
+            "state": order.state, "filled_amount": f"{order.filled_base:f}", "filled_value": f"{order.filled_quote:f}",
+            "average_price": PlainDialect._average_price(order),
+            "fee": None if order.fee is None else f"{order.fee:f}",
+            "fee_token": None if order.fee is None else order.pair.split("-")[1], "created_at": order.created_at,
+            "updated_at": order.updated_at}
