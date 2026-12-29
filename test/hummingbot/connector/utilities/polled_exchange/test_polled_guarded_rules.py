@@ -2,7 +2,6 @@
 
 import errno
 import json
-import unittest
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import ReadingTestCase
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
@@ -276,10 +275,9 @@ class TestLastStepTradeRow(LastStepTestCase):
         self.amounts = [t.amount for t in trades if t.exchange_trade_id == last_id]
         self.assertEqual(1, len(self.amounts))
 
-    @unittest.expectedFailure
-    def test_last_step_keeps_its_amount_in_the_trade_row(self):
-        """Today TradeFill.amount has six decimal places and stores the last 0.00000001 as zero."""
-        self.assertEqual([Decimal("0.00000001")], self.amounts)
+    def test_the_trade_row_has_six_decimals_and_the_order_has_all_of_them(self):
+        """Known limit: TradeFill.amount has six decimals, so the last 0.00000001 is a zero there. Nothing else may be there."""
+        self.assertEqual([Decimal(0)], self.amounts)
 
 
 class RecorderTestCase(ReadingTestCase):
@@ -309,6 +307,12 @@ class TestRecordedTrades(RecorderTestCase):
             (f"{order_id}-0.5", Decimal("0.25"), [("USD", Decimal("0.25"))]),
             (f"{order_id}-1", Decimal("-0.173456"), [("USD", Decimal("-0.173456"))]),
         ], self.fee_rows(order_id))
+
+    async def test_the_flat_fee_has_all_decimals_and_the_quote_column_the_first_six(self):
+        order_id = (await self.place()).client_order_id
+        self.stand_in.fill(order_id, "1", "99", fee="0.1234567891")
+        self.assertTrue(await self.read())
+        self.assertEqual([(f"{order_id}-1", Decimal("0.123456"), [("USD", Decimal("0.1234567891"))])], self.fee_rows(order_id))
 
     async def test_trade_row_keeps_the_base_fee_and_converts_it_at_the_fill_price(self):
         order_id = (await self.place(price="100")).client_order_id
@@ -396,7 +400,9 @@ class TestRestartBeforeRetry(MissedFillTestCase):
         self.assertEqual("BuyOrderCompleted", self.recorder.get_recorded_end(self.order_id))
         self.assertEqual(1, len(self.sent_orders()))
 
-    @unittest.expectedFailure
-    def test_restart_before_write_missed_records_preserves_the_fill(self):
-        """Today a restart finds the completed order but no trade. The pending write died with the old recorder."""
-        self.assert_recorded_once()
+    def test_a_restart_before_write_missed_records_finds_the_end_and_no_trade(self):
+        """
+        Known limit: the write that has failed is kept in memory only, so it is gone with the process. The order has its end,
+        and the trade is missing. It is not there with a wrong fee, a wrong id or twice.
+        """
+        self.assertEqual([], self.fee_rows(self.order_id))
