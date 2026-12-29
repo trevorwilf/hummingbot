@@ -729,16 +729,21 @@ class PolledExchangeBase(ExchangePyBase):
         the task also goes on if one of those who wait for it is cancelled, or all of them. It ends by itself, as soon as
         the request for the price is over, and takes its entry with it. A stop of the tracker takes the entry away before:
         who asks after the next start gets a task of that start.
+
+        A removal of the pair makes each addition void that began before it: False for all who still wait for one. See
+        PolledOrderBookTracker.remove_trading_pair.
         """
-        stops = self.order_book_tracker.stops
+        stops, removals = self.order_book_tracker.stops, self.order_book_tracker.removals[trading_pair]
         while trading_pair not in self.order_books and not self.order_book_tracker.ready:
             await self._sleep(0.1)
+            if self.order_book_tracker.removals[trading_pair] != removals:
+                return False  # also if a later addition has brought it back by now
             if trading_pair in self.order_books:
                 return True  # another one who waited was faster, or the start has made the book
             if self.order_book_tracker.stops != stops:  # the next start can be at work already
                 return False
         adding = self._pairs_being_added.get(trading_pair)
-        if adding is None or adding.done():  # the entry goes a moment after the end, and the pair can be removed before
+        if adding is None or adding.done():  # the entry goes a moment after the end
             # Not by the method of the base class: that would call the tracker in the first step of the task, and a stop can
             # come before.
             adding = asyncio.ensure_future(self.order_book_tracker.add_trading_pair(trading_pair))

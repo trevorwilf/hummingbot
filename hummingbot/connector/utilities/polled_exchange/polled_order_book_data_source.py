@@ -1,5 +1,6 @@
 import asyncio
 import time
+from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Awaitable, Dict, Iterator, List, Optional, Tuple
@@ -138,6 +139,10 @@ class PolledOrderBookTracker(OrderBookTracker):
 
     stops = 0  # how often it was stopped after a start
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.removals = Counter()  # how often each pair was removed
+
     @property
     def order_books(self) -> Dict[str, OrderBook]:
         self._data_source.update_books()
@@ -160,11 +165,33 @@ class PolledOrderBookTracker(OrderBookTracker):
         False too if the tracker was stopped since the call, also if it runs again by now. Paper trading stops the tracker
         only, so nothing else ends an addition that waits for its first quote.
 
-        The stops are read right here and not in the coroutine: a task can be made of it that a stop comes before.
-        """
-        return self._add_unless_stopped(trading_pair, self.stops)
+        And False if the pair was removed since the call: another addition can have been faster, and this one must not bring
+        the pair back.
 
-    async def _add_unless_stopped(self, trading_pair: str, stops: int) -> bool:
+        Both are read right here and not in the coroutine: a task can be made of it that a stop comes before, or a removal.
+        """
+        return self._add_unless_void(trading_pair, self._stops_and_removals(trading_pair))
+
+    def _stops_and_removals(self, trading_pair: str) -> Tuple[int, int]:
+        """An addition of the pair is void as soon as this is not what it was at its call."""
+        return self.stops, self.removals[trading_pair]
+
+    async def remove_trading_pair(self, trading_pair: str) -> bool:
+        """
+        Makes each earlier addition of the pair void, in the same step in which the book goes.
+
+        One through the connector ends at once and loses its entry. Otherwise a stop would put the pair into the list for the
+        next start, and who asks from now on would wait for that addition.
+        """
+        is_removed = await super().remove_trading_pair(trading_pair)
+        if is_removed:
+            self.removals[trading_pair] += 1
+            adding = self._data_source._connector._pairs_being_added.pop(trading_pair, None)
+            if adding is not None:
+                adding.cancel()
+        return is_removed
+
+    async def _add_unless_void(self, trading_pair: str, at_call: Tuple[int, int]) -> bool:
         """
         Until the first quote has come nothing of the pair is put anywhere, not even into the list of the pairs: a start in
         between would make a book for it. Then all of it is done in one step, without awaiting anything.
@@ -175,9 +202,9 @@ class PolledOrderBookTracker(OrderBookTracker):
         if trading_pair in self._order_books:
             self.logger().warning(f"Trading pair {trading_pair} is already being tracked")
             return False
-        while self.stops == stops and not self.ready:  # wait_ready would go on waiting after a stop
-            await asyncio.sleep(0.1)
-        if self.stops != stops:
+        while self._stops_and_removals(trading_pair) == at_call and not self.ready:
+            await asyncio.sleep(0.1)  # wait_ready would go on waiting after a stop
+        if self._stops_and_removals(trading_pair) != at_call:
             return False
         self.logger().info(f"Adding trading pair {trading_pair} to order book tracker...")
         try:
@@ -185,7 +212,7 @@ class PolledOrderBookTracker(OrderBookTracker):
         except Exception:
             self.logger().exception(f"Error adding trading pair {trading_pair}")
             return False
-        if self.stops != stops:
+        if self._stops_and_removals(trading_pair) != at_call:
             return False
         if trading_pair not in self._order_books:  # two can have asked for it at the same time
             self._data_source.add_trading_pair(trading_pair)  # the connector and the tracker have the same list
