@@ -143,8 +143,8 @@ CODE_NAMES = {
 # The codes that say that the sender is not let in: key or signature, time of the request, internet address, kind of user. No
 # other private request would get through either.
 AUTH_REFUSAL_CODES = frozenset({"40101", "40102", "40103", "40104"})
-# The HTTP statuses that say it by themselves, whatever comes with them, and also if nothing does. The documentation has only
-# the first one, with three of these codes.
+# The HTTP statuses that say it by themselves in the answer to a signed request, whatever comes with them, and also if nothing
+# does. The documentation has only the first one, with three of these codes.
 AUTH_REFUSAL_STATUSES = frozenset({401, 403})
 
 # The codes that say that an order was refused, so that none exists. The documentation has each of them with HTTP 400, and its

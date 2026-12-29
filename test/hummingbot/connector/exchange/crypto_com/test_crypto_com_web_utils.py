@@ -176,18 +176,44 @@ class TestCheckAnswer(unittest.TestCase):
                 web_utils.check_answer(status, {"code": code, "method": CREATE, "result": {}})
             self.assertEqual((status, code), (caught.exception.status, caught.exception.code))
 
+    def test_only_a_signed_request_can_have_a_key_that_is_refused(self):
+        """For a public method HTTP 403 has no meaning of its own, and no error says anything about a key."""
+        no_name = "The exchange answered with an error that has no name here."
+        the_key = "The exchange refuses the key, the signature, the internet address or the kind of user."
+        for status in (401, 403):
+            for code, is_signed, message in (
+                ("40103", False, "IP_ILLEGAL"), ("40103", True, "IP_ILLEGAL"), ("99999", False, no_name),
+                ("99999", True, the_key),
+            ):
+                with self.subTest(status=status, code=code, is_signed=is_signed):
+                    with self.assertRaises(PolledRefusalError) as caught:
+                        web_utils.check_answer(status, {"code": code}, is_signed)
+                    error = caught.exception
+                    self.assertEqual((status, code, message), (error.status, error.code, error.message))
+        for status, is_signed, expected in (
+            (401, False, PolledRefusalError), (401, True, PolledRefusalError), (403, False, PolledAnswerIncompleteError),
+            (403, True, PolledRefusalError),
+        ):
+            with self.subTest(status=status, is_signed=is_signed), self.assertRaises(expected):
+                web_utils.check_answer(status, {"code": "0", "result": {}}, is_signed)
+
 
 class TestAnswerThatCannotBeRead(CryptoComStandInTestCase):
     async def error_of(self, status, **text) -> Exception:
-        response = RESTResponse(SimpleNamespace(status=status, text=AsyncMock(**text)))
+        response = RESTResponse(SimpleNamespace(status=status, method="POST", text=AsyncMock(**text)))
         with self.assertRaises((PolledAnswerIncompleteError, PolledRefusalError)) as caught:
             await web_utils.CryptoComAnswerCheck().post_process(response)
         return caught.exception
 
     async def test_nobody_reads_the_body_if_the_status_says_that_the_key_is_refused(self):
-        for status, is_read in ((401, False), (403, False), (400, True), (404, True), (500, True)):
-            with self.subTest(status=status):
-                answer = SimpleNamespace(status=status, text=AsyncMock(return_value='{"code": 40101}'), close=Mock())
+        """The key goes with each POST and with no GET. So the answer to a GET is read, whatever its status is."""
+        for method, status, is_read in (
+            ("POST", 401, False), ("POST", 403, False), ("POST", 400, True), ("POST", 404, True), ("POST", 500, True),
+            ("GET", 401, True), ("GET", 403, True), ("GET", 500, True),
+        ):
+            with self.subTest(method=method, status=status):
+                answer = SimpleNamespace(
+                    status=status, method=method, text=AsyncMock(return_value='{"code": 40101}'), close=Mock())
                 with self.assertRaises(PolledRefusalError) as caught:
                     await web_utils.CryptoComAnswerCheck().post_process(RESTResponse(answer))
                 self.assertEqual((status, "40101" if is_read else ""), (caught.exception.status, caught.exception.code))
@@ -225,7 +251,7 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
         # The stand-in cannot write more digits than a float has, so this text does not come from it.
         text = '{"code": 0, "result": {"available": 0.99999999999999999}}'
         self.assertEqual(1, json.loads(text)["result"]["available"])  # a float is more than there is
-        response = RESTResponse(SimpleNamespace(status=200, text=AsyncMock(return_value=text)))
+        response = RESTResponse(SimpleNamespace(status=200, method="POST", text=AsyncMock(return_value=text)))
         answer = await (await web_utils.CryptoComAnswerCheck().post_process(response)).json()
         self.assertEqual(Decimal("0.99999999999999999"), answer["result"]["available"])
 
@@ -294,6 +320,22 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
                 known = self.stand_in.secrets()
                 self.assertIn(json.loads(self.stand_in.requests[-1].body)["sig"], known)
                 self.assertEqual([], [secret for secret in known if secret in kept])
+
+    async def test_the_error_of_a_public_method_keeps_its_code_also_with_http_401_and_403(self):
+        """Nobody has sent a key there, so the status alone does not say what is wrong."""
+        path, method = CryptoComDialect.TICKERS_PATH, CONSTANTS.TICKERS_METHOD
+        for status in (401, 403):
+            with self.subTest(status=status):
+                self.stand_in.refuse_next(path, status, "40103")
+                with self.assertRaises(PolledRefusalError) as caught:
+                    await self.ask(method)
+                self.assertEqual(f"HTTP {status}, code 40103: IP_ILLEGAL", str(caught.exception))
+                self.stand_in.refuse_next(path, status, "40103", is_broken_off=True)
+                with self.assertRaises(aiohttp.ClientError):  # what has arrived says nothing
+                    await self.ask(method)
+        self.stand_in.refuse_next(path, 403, "0")
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.ask(method)
 
     async def test_without_the_check_the_web_layer_would_repeat_key_and_signature(self):
         """So the test above looks at an answer that has them, and it can fail."""

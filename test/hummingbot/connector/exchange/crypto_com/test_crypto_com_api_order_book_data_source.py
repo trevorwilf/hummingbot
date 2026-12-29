@@ -443,6 +443,19 @@ class TestAnswers(CryptoComExchangeTestCase):
         self.assertIn("HTTP 500, code 50001: ERR_INTERNAL", logs.output[0])
         self.assertIn("TimeoutError", logs.output[1])
 
+    async def test_the_log_has_the_code_of_a_refusal_with_http_401_or_403(self):
+        """No key goes with this request. So the line must not say that one is refused, but what the exchange says."""
+        await self.connector.trading_pair_symbol_map()
+        for status in (401, 403):
+            with self.subTest(status=status):
+                self.stand_in.refuse_next(TICKERS_PATH, status, "40103")
+                with self.assertLogs(self.connector._orderbook_ds.logger(), level="WARNING") as logs:
+                    for last_price in (None, Decimal("100.25")):  # after one that works the next error is logged again
+                        await self.connector._update_quotes([self.PAIR])
+                        self.assertEqual(last_price, self.connector._last_good_quote(self.PAIR).book.last_price)
+                line, = logs.output
+                self.assertIn(f"(HTTP {status}, code 40103: IP_ILLEGAL)", line)
+
 
 class TestOrderBooks(CryptoComExchangeTestCase):
     async def asyncSetUp(self):

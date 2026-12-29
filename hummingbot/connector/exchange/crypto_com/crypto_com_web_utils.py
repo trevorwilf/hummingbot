@@ -5,7 +5,7 @@ from typing import Any, Optional
 
 from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
-from hummingbot.core.web_assistant.connections.data_types import RESTRequest, RESTResponse
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest, RESTResponse
 from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessorBase
 from hummingbot.core.web_assistant.rest_pre_processors import RESTPreProcessorBase
 
@@ -31,7 +31,7 @@ def read_code(answer: Any) -> str:
     return str(code) if re.fullmatch(r"-?[0-9]{1,10}", str(code)) else ""
 
 
-def check_answer(status: int, answer: Any):
+def check_answer(status: int, answer: Any, is_signed: bool = True):
     """
     Returns if the answer says success, and raises otherwise. The error has nothing of the answer but its code: the message can
     say anything, and the field `original` repeats the request with key and signature.
@@ -44,6 +44,8 @@ def check_answer(status: int, answer: Any):
 
     :param status: the HTTP status. It is 200 for some errors, too
     :param answer: the answer as it was parsed, None if it cannot be parsed, or if nobody has read it
+    :param is_signed: whether the request had a key and a signature. Only then does HTTP 403 mean by itself what HTTP 401 does,
+        and only then can the error say that the key is refused
     """
     code, is_http_error = read_code(answer), status >= 400
     can_end_an_order = (status == 200 and code == CONSTANTS.CRYPTO_COM_NOT_FOUND_CODE) or (
@@ -53,8 +55,8 @@ def check_answer(status: int, answer: Any):
     if is_contradiction:
         raise PolledAnswerIncompleteError(
             f"The exchange answered with HTTP {status} and code {code}, and with a result, which does not go with this code.")
-    is_refused_by_status = status in CONSTANTS.AUTH_REFUSAL_STATUSES
-    if code == CONSTANTS.SUCCESS_CODE and not is_refused_by_status:
+    is_refused_by_status = is_signed and status in CONSTANTS.AUTH_REFUSAL_STATUSES
+    if code == CONSTANTS.SUCCESS_CODE and status != 401 and not is_refused_by_status:
         if is_http_error:
             raise PolledAnswerIncompleteError(f"The exchange answered with HTTP {status} and with the code for success.")
         return
@@ -87,13 +89,15 @@ class CryptoComAnswerCheck(RESTPostProcessorBase):
     400 or more into its error, and would take an error with HTTP 200 for a success. The shared base makes the connections, so
     this is also where an answer becomes one that is read with Decimals.
 
-    With HTTP 401 and 403 the status says it all, and it is here as soon as the headers are. The body can break off, come late
-    or never come, so nobody waits for it. The price for that is that the error does not have the code of the exchange.
+    With HTTP 401 and 403 for a signed request the status says it all, and it is here as soon as the headers are. The body can
+    break off, come late or never come, so nobody waits for it. The price for that is that the error does not have the code of
+    the exchange. The answer to a public method is read as with any other status: its code says what is wrong.
     """
 
     async def post_process(self, response: RESTResponse) -> RESTResponse:
         checked, answer = CryptoComResponse(response._aiohttp_response), None
-        if checked.status in CONSTANTS.AUTH_REFUSAL_STATUSES:
+        is_signed = checked.method is RESTMethod.POST  # that is how each private method is asked, and no public one
+        if is_signed and checked.status in CONSTANTS.AUTH_REFUSAL_STATUSES:
             checked._aiohttp_response.close()  # with the rest of the answer
         else:
             try:
@@ -102,7 +106,7 @@ class CryptoComAnswerCheck(RESTPostProcessorBase):
                 pass
         # Not in the except clause: the error for a text that cannot be parsed has the whole text, and would be kept.
         try:
-            check_answer(checked.status, answer)
+            check_answer(checked.status, answer, is_signed)
         except (PolledAnswerIncompleteError, PolledRefusalError):
             # The traceback of the error leads to this function and to the ones that wait for it. All of them have the response,
             # and that has the text with the field `original`. So the response loses it here.

@@ -453,11 +453,54 @@ class TestRefusedCredentials(CancellingTestCase):
                     await self.connector._request_open_orders(self.PAIR)
                 self.assertTrue(self.connector.status_dict["account_balance"])
         for status in (401, 403):
-            with self.subTest(status=status):
-                self.stand_in.refuse_next(CryptoComDialect.INSTRUMENTS_PATH, status, "40101")
-                with self.assertRaises(PolledRefusalError):
-                    await self.connector._update_trading_rules()
-                self.assertTrue(self.connector.status_dict["account_balance"])
+            for code, name in (("40101", "UNAUTHORIZED"), ("40103", "IP_ILLEGAL")):
+                with self.subTest(status=status, code=code):
+                    self.stand_in.refuse_next(CryptoComDialect.INSTRUMENTS_PATH, status, code)
+                    with self.assertRaises(PolledRefusalError) as caught:
+                        await self.connector._update_trading_rules()
+                    self.assertEqual(f"HTTP {status}, code {code}: {name}", str(caught.exception))
+                    self.assertTrue(self.connector.status_dict["account_balance"])
+
+    async def balances_that_arrive_after(self, ask_for_it):
+        """The exchange answers the request for the balances at once, and well. That arrives only when ask_for_it is over."""
+        request_balances, has_answered, may_arrive = self.connector._request_balances, asyncio.Event(), asyncio.Event()
+
+        async def request_balances_and_wait():
+            balances = await request_balances()
+            has_answered.set()
+            await may_arrive.wait()
+            return balances
+
+        with patch.object(self.connector, "_request_balances", request_balances_and_wait):
+            asking = asyncio.ensure_future(self.connector._update_balances())
+            try:
+                await asyncio.wait_for(has_answered.wait(), timeout=10)
+                await ask_for_it()
+                self.assertEqual((False, True), (asking.done(), self.connector._is_account_refused))
+            finally:  # otherwise nobody else could ask for the balances any more
+                may_arrive.set()
+                await asking
+
+    async def test_balances_from_before_the_refusal_of_a_cancel_or_a_placing_do_not_take_it_back(self):
+        """They are good, but say nothing about the key from then on. Only a request that is made after the refusal does."""
+        self.patch(self.connector, "ORDER_POLL_INTERVAL", 60.0)  # the balances have half of it, however slow this computer is
+        for path, ask_for_it in ((CANCEL_PATH, self.cancel_the_order), (PLACE_PATH, self.place_another_order)):
+            for status in (401, 403):
+                with self.subTest(path=path, status=status):
+                    self.assertTrue(self.connector.status_dict["account_balance"])
+                    self.stand_in.refuse_next(path, status, "40101")
+                    await self.balances_that_arrive_after(ask_for_it)
+                    self.assertTrue(self.connector._are_balances_good)
+                    self.assertFalse(self.connector.status_dict["account_balance"])
+                    self.assert_open(self.order)
+                    refused = await self.place_order(amount="0.1")
+                    self.assertIs(OrderState.FAILED, refused.current_state)
+                    self.assertIn("The exchange refuses the key", self.events[-1].error_message)
+                    self.assert_only_these_were_sent(*self.sent)
+                    await self.connector._update_balances()
+                    self.assertTrue(self.connector.status_dict["account_balance"])
+                    self.sent.append((await self.place_order(amount="0.1")).client_order_id)
+                    self.assert_only_these_were_sent(*self.sent)
 
 
 class TestOpenOrders(CancellingTestCase):

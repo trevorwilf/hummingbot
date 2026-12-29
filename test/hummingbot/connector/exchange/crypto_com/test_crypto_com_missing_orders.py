@@ -270,8 +270,11 @@ class TestACancelThatIsUnderWay(MissingOrdersTestCase):
         self.stand_in.fill(order.client_order_id, "0.04", 99, "0.01")
         return order
 
-    async def assert_goes_on_to_its_real_end(self, order: InFlightOrder):
-        """Whatever the looks say for an hour. If it had ended as a missing order, its fill would be lost."""
+    async def assert_goes_on_to_its_real_end(self, order: InFlightOrder, *failed_ids: str):
+        """
+        Whatever the looks say for an hour. If it had ended as a missing order, its fill would be lost. The others are the ones
+        that have failed by then.
+        """
         order_id = order.client_order_id
         self.assertEqual({}, dict(self.connector._cancels_under_way))
         self.assertNotIn(order_id, self.connector._misses)
@@ -281,7 +284,25 @@ class TestACancelThatIsUnderWay(MissingOrdersTestCase):
         self.assertTrue(await self.read())
         self.assertIs(OrderState.CANCELED, order.current_state)
         self.assertEqual([(order_id, Decimal("0.04"))], [(fill.order_id, fill.amount) for fill in self.fills])
-        self.assertEqual([], self.failed_orders())
+        self.assertEqual(list(failed_ids), self.failed_orders())
+
+    async def test_the_cancel_of_one_order_does_not_put_off_the_end_of_another_one(self):
+        """Otherwise a strategy that cancels often would keep an order that never arrived, and all that it holds, for ever."""
+        await self.place_and_find()
+        order, never_arrived = await self.place_hidden_with_a_fill(), await self.place_without_arriving()
+        order_id, never_arrived_id = order.client_order_id, never_arrived.client_order_id
+        await self.passes_at(never_arrived, 300)
+        answers = self.hold_back_the_answers_to_cancels()
+        cancelling = await self.begin_to_cancel(order)
+        await self.passes_at(never_arrived, 450)
+        self.assertEqual([1, 2], [len(self.connector._misses[each]) for each in (order_id, never_arrived_id)])
+        await self.assert_ends_at(never_arrived, 600)
+        self.assertFalse(cancelling.done())
+        self.assert_open(order)
+        self.assertEqual(1, len(self.connector._misses[order_id]))
+        answers[0].set()
+        self.assertFalse(await cancelling)
+        await self.assert_goes_on_to_its_real_end(order, never_arrived_id)
 
     async def test_the_third_answer_does_not_count_while_a_cancel_is_under_way(self):
         await self.place_and_find()
@@ -427,26 +448,36 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
         """
         found = await self.place_and_find()
         never_arrived = await self.place_without_arriving()
-        orders = [await self.place_hidden() for _ in range(2)]
+        orders = [await self.place_hidden() for _ in range(3)]
         await self.passes_at(never_arrived, 300, 450)
-        for order, is_usable in zip(orders, (True, False)):
-            order_id = order.client_order_id
-            before = order.to_json(), self.saved_orders(), dict(self.connector._misses), set(self.connector._shown_orders)
-            self.assertEqual(2, len(self.connector._misses[order_id]))
-            self.stand_in.hide_order(order_id, seconds=0)
-            if is_usable:
-                snapshots = await self.connector._request_open_orders(self.PAIR)
-                self.assertEqual([found.client_order_id, order_id], [snapshot.client_order_id for snapshot in snapshots])
-            else:
-                rows = [self.dialect.order_row(self.stand_in.orders[each.client_order_id]) for each in (order, found)]
-                rows[1]["status"] = "a new word"
-                self.stand_in.change_next_answer(OPEN_ORDERS_PATH, result={"data": rows})
-                with self.assertRaises(PolledAnswerIncompleteError):
-                    await self.connector._request_open_orders(self.PAIR)
-            self.stand_in.hide_order(order_id)
-            self.assertEqual(before, (
-                order.to_json(), self.saved_orders(), self.connector._misses, self.connector._shown_orders))
-            self.assertEqual(UNKNOWN, order.exchange_order_id)
+
+        def times_of_misses():
+            return {order_id: tuple(misses) for order_id, misses in self.connector._misses.items()}
+
+        self.assertEqual(
+            {order.client_order_id: (self.sent_at + 300, self.sent_at + 450) for order in (never_arrived, *orders)},
+            times_of_misses())
+        for order, fault in zip(orders, (None, "a word that is not known", "an entry that is no object")):
+            with self.subTest(fault=fault):
+                order_id = order.client_order_id
+                before = order.to_json(), self.saved_orders(), times_of_misses(), set(self.connector._shown_orders)
+                self.stand_in.hide_order(order_id, seconds=0)
+                if fault is None:
+                    snapshots = await self.connector._request_open_orders(self.PAIR)
+                    self.assertEqual([found.client_order_id, order_id], [snapshot.client_order_id for snapshot in snapshots])
+                else:
+                    rows = [self.dialect.order_row(self.stand_in.orders[each.client_order_id]) for each in (order, found)]
+                    if fault == "a word that is not known":
+                        rows[1]["status"] = "a new word"
+                    else:
+                        rows.append("a row")
+                    self.stand_in.change_next_answer(OPEN_ORDERS_PATH, result={"data": rows})
+                    with self.assertRaises(PolledAnswerIncompleteError):
+                        await self.connector._request_open_orders(self.PAIR)
+                self.stand_in.hide_order(order_id)
+                self.assertEqual(before, (
+                    order.to_json(), self.saved_orders(), times_of_misses(), self.connector._shown_orders))
+                self.assertEqual(UNKNOWN, order.exchange_order_id)
         await self.passes_at(never_arrived, 599.5)
 
         missing = [never_arrived, *orders]
@@ -455,7 +486,7 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
         missing_ids = [order.client_order_id for order in missing]
         self.assertCountEqual(missing_ids, self.failed_orders())
         self.assertEqual({found.client_order_id}, set(self.connector.in_flight_orders))
-        self.assertEqual(2, len(self.stand_in.requests_for(OPEN_ORDERS_PATH)))
+        self.assertEqual(3, len(self.stand_in.requests_for(OPEN_ORDERS_PATH)))
         self.assert_only_these_were_sent(found.client_order_id, *missing_ids)
 
     async def test_a_confirmed_cancel_with_an_exchange_order_id_shows_the_order(self):
