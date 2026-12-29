@@ -415,6 +415,13 @@ class TestLookup(RobinhoodOrdersTestCase):
 
 
 class TestFills(RobinhoodOrdersTestCase):
+    """The limits have their real numbers here, but count for a moment and not for a minute. Otherwise long tests would wait."""
+
+    async def asyncSetUp(self):
+        for limit in CONSTANTS.RATE_LIMITS:  # before the connector is made, which takes a copy of them
+            self.patch(limit, "time_interval", 0.05)
+        await super().asyncSetUp()
+
     async def order_with_two_fills(self, amount: str = "1"):
         """0.3 BTC for 30.2 USD. The average price is 100.666..., so it is rounded, and its product is not that value."""
         order = await self.new_order(amount=amount)
@@ -479,7 +486,6 @@ class TestFills(RobinhoodOrdersTestCase):
         for word, state in (("open", OrderState.PARTIALLY_FILLED), ("canceled", OrderState.CANCELED)):
             for filled, average_price in ((0.6, 90.0), (0.0, None), (0.7, 90.0)):
                 with self.subTest(word=word, filled=filled):
-                    self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                     order = await self.new_order()
                     for amount, price in (("0.3", "100"), ("0.3", "98"), ("0.1", "97")):
                         self.fill(order, amount, price, fee="0.1")
@@ -499,7 +505,6 @@ class TestFills(RobinhoodOrdersTestCase):
         """
         for is_restarted, state in ((False, OrderState.PARTIALLY_FILLED), (True, OrderState.OPEN)):
             with self.subTest(is_restarted=is_restarted):
-                self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                 order = await self.new_order()
                 for amount in ("0.3", "0.3", "0.1"):
                     self.fill(order, amount, "100", fee="0.1")
@@ -528,6 +533,42 @@ class TestFills(RobinhoodOrdersTestCase):
                     (OrderState.CANCELED, [Decimal(70)]),
                     (order.current_state, [fill.fill_quote_amount for fill in self.fills_of(order)]))
 
+    async def test_a_report_of_less_than_what_is_booked_carries_the_booked_value_and_no_price(self):
+        """The 0.6 are worth more by their average price than the 0.7 that are booked: 60 USD, and not 56."""
+        order = await self.new_order()
+        self.fill(order, "0.7", "80", fee="0.1")
+        self.assertTrue(await self.read())
+        row = self.row(order, state="canceled", filled_asset_quantity=0.6, average_price=100.0, executions=[])
+        self.assertEqual(Decimal(60), self.connector._snapshot_of(row).cumulative_quote)
+        for ids in ({}, {"client_order_id": None}):
+            report = self.connector._with_booked_value(self.connector._snapshot_of({**row, **ids}))
+            self.assertEqual(
+                (Decimal("0.6"), Decimal(56), None),
+                (report.cumulative_base, report.cumulative_quote, report.average_price))
+        self.show_next(row)
+        self.assertFalse(await self.read())
+        self.assertEqual(
+            (OrderState.PARTIALLY_FILLED, [Decimal(56)]),
+            (order.current_state, [fill.fill_quote_amount for fill in self.fills_of(order)]))
+
+    async def test_the_executions_of_a_report_that_is_not_used_count_for_nothing_later(self):
+        """Its 0.7 were never booked. So they are no reason to refuse the end with 0.6, which is more than the booked 0.3."""
+        order = await self.new_order()
+        self.fill(order, "0.3", "100", fee="0.1")
+        self.assertTrue(await self.read())
+        self.fill(order, "0.3", "99", fee="0.1")
+        end = self.row(order, state="canceled", executions=[])
+        executions = [{"effective_price": "100", "quantity": "0.7", "timestamp": iso(0)}]
+        self.show_next({**end, "state": "FAKE", "executions": executions})
+        self.assertFalse(await self.read())
+        self.assertEqual(
+            (OrderState.PARTIALLY_FILLED, Decimal("0.3")), (order.current_state, order.executed_amount_base))
+        self.show_next(end)
+        self.assertTrue(await self.read())
+        self.assertEqual(
+            (OrderState.CANCELED, [(Decimal("0.3"), Decimal(30)), (Decimal("0.3"), Decimal("29.7"))]),
+            (order.current_state, [(fill.fill_base_amount, fill.fill_quote_amount) for fill in self.fills_of(order)]))
+
     async def test_a_report_whose_executions_cannot_be_read_counts_as_one_without_executions(self):
         """The filled amount and the average price say it all then, also for an end. The good execution does not count either."""
         good = {"effective_price": "100", "quantity": "0.2"}
@@ -542,7 +583,6 @@ class TestFills(RobinhoodOrdersTestCase):
         ):
             for executions in ([good, execution], [execution, good]):
                 with self.subTest(executions):
-                    self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                     order = await self.new_order(amount="0.5")
                     self.fill(order, "0.2", "100", fee="0.1")
                     self.show_next(self.row(
@@ -584,7 +624,6 @@ class TestFills(RobinhoodOrdersTestCase):
             (True, False, "30.200000000000001"), (True, True, "30.200000000000001"), (False, False, "30.2"), (False, True, "30.2"),
         ):
             with self.subTest(is_missing_first=is_missing_first, is_restarted=is_restarted):
-                self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                 order = await self.order_with_two_fills()
                 without_executions = {"executions": []}
                 self.show_next(self.row(order, state="partially_filled", **(without_executions if is_missing_first else {})))
@@ -613,7 +652,6 @@ class TestFills(RobinhoodOrdersTestCase):
             (None, None), ("100.02", 100.0), (None, 99.98), (None, 1E+300),
         ):
             with self.subTest(price=price, average_price=average_price):
-                self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                 order = await self.new_order()
                 self.fill(order, "0.5", "100", fee="0.4")
                 self.assertTrue(await self.read())
@@ -638,7 +676,6 @@ class TestFills(RobinhoodOrdersTestCase):
         """At the booked amount the prices say nothing new, so the two rows agree. Any other difference is a contradiction."""
         for is_in_window, changes in ((False, {}), (False, {"client_order_id": None}), (True, {})):
             with self.subTest(is_in_window=is_in_window, changes=changes):
-                self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                 order = await self.new_order()
                 self.fill(order, "0.5", "100", fee="0.4")
                 self.assertTrue(await self.read())
@@ -668,7 +705,6 @@ class TestFills(RobinhoodOrdersTestCase):
         no_client_id = {"client_order_id": None}
         for is_ended, changes in ((False, {}), (False, no_client_id), (True, {}), (True, no_client_id)):
             with self.subTest(is_ended=is_ended, changes=changes):
-                self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                 order = await self.new_order()
                 self.fill(order, "0.5", "100", fee="0.4")
                 if is_ended:
@@ -706,7 +742,6 @@ class TestFills(RobinhoodOrdersTestCase):
         for is_in_window in (False, True):
             for average_prices in ((90.0, 100.0), (100.0, 90.0), (90.0, None), (None, 90.0)):
                 with self.subTest(is_in_window=is_in_window, average_prices=average_prices):
-                    self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                     order = await self.new_order()
                     self.fill(order, "0.5", "100", fee="0.4")
                     self.assertTrue(await self.read())
@@ -732,7 +767,6 @@ class TestFills(RobinhoodOrdersTestCase):
             for shown in ("one without its price", "one without its amount", "one with a wrong amount", "the first", "none"):
                 for is_by_average in (False, True):
                     with self.subTest(trade_type=trade_type, shown=shown, is_by_average=is_by_average):
-                        self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                         order = await self.new_order(trade_type, price="100")
                         self.fill(order, "0.3", first_price, fee="0.1")
                         self.assertTrue(await self.read())
@@ -875,7 +909,6 @@ class TestFills(RobinhoodOrdersTestCase):
         """
         for is_repeated, is_restarted in ((False, False), (False, True), (True, False), (True, True)):
             with self.subTest(is_repeated=is_repeated, is_restarted=is_restarted):
-                self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                 order = await self.order_with_two_fills()
                 self.show_next(self.row(order, executions=[]))
                 self.assertTrue(await self.read())
@@ -901,7 +934,6 @@ class TestFills(RobinhoodOrdersTestCase):
         fills = (("0.1", "100"), ("0.2", "101"), ("0.3", "99.99"))
         for by_average in ((True, True, True), (True, False, False), (False, True, False), (False, False, True)):
             with self.subTest(by_average):
-                self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                 order = await self.new_order(price="101")  # it buys for no more, so each of the fills is possible
                 for is_by_average, (amount, price) in zip(by_average, fills):
                     self.fill(order, amount, price, fee="0.1")
