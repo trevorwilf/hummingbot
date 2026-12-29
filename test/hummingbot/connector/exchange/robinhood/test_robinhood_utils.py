@@ -6,6 +6,8 @@ import sys
 import unittest
 from decimal import Decimal
 from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodTestCase
+from test.stack_files.test_stack_invariants import NO_VPN_STACK, env_map, load_stack
+from test.stack_files.test_us_gate import us_gate
 from types import SimpleNamespace
 from typing import Dict, Optional
 from unittest.mock import patch
@@ -28,6 +30,7 @@ from hummingbot.connector.exchange.robinhood.robinhood_exchange import Robinhood
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAuthError
 from hummingbot.core.data_type.trade_fee import TradeFeeSchema
 from hummingbot.core.network_iterator import NetworkStatus
+from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.user.user_balances import UserBalances
 
 UTILS = "hummingbot.connector.exchange.robinhood.robinhood_utils"
@@ -41,11 +44,13 @@ def find_connectors(test_case: unittest.TestCase, only: Optional[str] = None) ->
 
     :param only: what HUMMINGBOT_ONLY_EXCHANGES says, None if it is not set
     """
-    loaded = sys.modules.pop(UTILS, None)
-    if loaded is None:
-        test_case.addCleanup(sys.modules.pop, UTILS, None)
-    else:
-        test_case.addCleanup(sys.modules.__setitem__, UTILS, loaded)
+    package, _, name = UTILS.rpartition(".")
+    # An import can find the module in two places: in the list of all modules, and under its name in the package.
+    for place, key in ((sys.modules, UTILS), (vars(importlib.import_module(package)), name)):
+        if key in place:
+            test_case.addCleanup(place.__setitem__, key, place.pop(key))
+        else:
+            test_case.addCleanup(place.pop, key, None)
     test_case.addCleanup(
         setattr, AllConnectorSettings, "all_connector_settings", AllConnectorSettings.all_connector_settings)
     with patch.dict(os.environ):
@@ -72,6 +77,26 @@ class TestTheListing(unittest.TestCase):
     def test_a_stack_that_does_not_name_it_does_not_have_it(self):
         self.assertEqual({"kraken", "robinhood"}, set(find_connectors(self, only="kraken robinhood")))
         self.assertEqual({"kraken"}, set(find_connectors(self, only="kraken")))
+
+    def test_the_stack_without_a_vpn_names_it_with_its_one_address(self):
+        """The tests of the stack compare its two lists with each other only. If both lost this exchange, they would pass."""
+        self.assertEqual(("trading.robinhood.com",), us_gate.EXCHANGES["robinhood"])
+        settings = env_map(load_stack(NO_VPN_STACK)["services"]["hummingbot-api"])
+        self.assertIn("robinhood", settings["HUMMINGBOT_ONLY_EXCHANGES"].split())
+
+    def test_the_search_leaves_nothing_behind(self):
+        """Otherwise a later test could get the module in which another one has changed the fees."""
+        def places():
+            package = importlib.import_module(UTILS.rpartition(".")[0])
+            return sys.modules[UTILS], package.robinhood_utils, AllConnectorSettings.all_connector_settings
+
+        before, other = places(), unittest.TestCase()
+        find_connectors(other)
+        for old, new in zip(before, places()):
+            self.assertIsNot(old, new)
+        self.assertTrue(other.doCleanups())
+        for old, new in zip(before, places()):
+            self.assertIs(old, new)
 
     def test_the_fees_are_the_standard_rate_for_both_sides(self):
         expected = TradeFeeSchema(
@@ -155,6 +180,32 @@ class TestWhatTheSettingsBuild(RobinhoodTestCase):
         self.assertIn("Robinhood refused the key or the signature (HTTP 401", problem)
         for secret in (*self.stand_in.secrets(), "FAKE-OTHER-KEY"):
             self.assertNotIn(secret, problem)
+
+    def for_prices_only(self, **keys: str) -> RobinhoodExchange:
+        """What a strategy gets that asks for the order book of an exchange on which it does not trade."""
+        config_map = importlib.import_module(UTILS).RobinhoodConfigMap
+        AllConnectorSettings.update_connector_config_keys(config_map(**keys) if keys else config_map.model_construct())
+        connector = MarketDataProvider({}).get_connector_with_fallback("robinhood")
+        self.assertIs(RobinhoodExchange, type(connector))
+        self.assertFalse(connector.is_trading_required)
+        return connector
+
+    async def test_a_connector_for_prices_only_gets_the_keys_that_are_set(self):
+        self.stand_in.set_quote("BTC-USD", 100, 101)
+        connector = self.for_prices_only(**self.keys)
+        books = await connector._request_quotes(["BTC-USD"])
+        self.assertEqual((100, 101), (books["BTC-USD"].bids[0][0], books["BTC-USD"].asks[0][0]))
+        self.assertIn(f"GET {self.dialect.QUOTES_PATH}", [f"{each.method} {each.path}" for each in self.stand_in.requests])
+        self.assertEqual({True}, {self.dialect.is_signed(request) for request in self.stand_in.requests})
+
+    async def test_a_connector_for_prices_only_can_be_built_without_both_keys(self):
+        for keys in ({}, {name: "" for name in KEY_NAMES}, {**self.keys, "robinhood_private_key": ""}):
+            with self.subTest(set=[name for name in keys if keys[name]]):
+                connector = self.for_prices_only(**keys)
+                with self.assertRaises(PolledAuthError) as caught:
+                    await connector._make_network_check_request()
+                self.assertIn("robinhood_private_key is empty", str(caught.exception))
+        self.assertEqual([], self.stand_in.requests)
 
     async def test_without_keys_the_first_request_fails_and_nothing_is_sent(self):
         for name in ("_make_network_check_request", "_make_trading_rules_request", "_make_trading_pairs_request",
