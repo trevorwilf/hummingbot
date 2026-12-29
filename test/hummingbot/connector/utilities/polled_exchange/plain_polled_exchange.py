@@ -6,8 +6,11 @@ A test points it at the stand-in by patching REST_URL. The address below leads n
 import asyncio
 import hashlib
 import hmac
+import importlib.util
 import json
+import os
 import sys
+import tempfile
 import time
 from contextlib import asynccontextmanager, contextmanager
 from decimal import Decimal
@@ -25,7 +28,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
-from hummingbot.connector.constants import s_decimal_NaN
+from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
@@ -44,7 +47,7 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
-from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TradeFeeBase
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TradeFeeBase, TradeFeeSchema
 from hummingbot.core.event.event_forwarder import EventForwarder
 from hummingbot.core.event.event_logger import EventLogger
 from hummingbot.core.event.events import MarketEvent
@@ -211,16 +214,6 @@ class PlainPolledExchange(PolledExchangeBase):
     async def _update_trading_fees(self):
         pass
 
-    def _get_fee(self,
-                 base_currency: str,
-                 quote_currency: str,
-                 order_type: OrderType,
-                 order_side: TradeType,
-                 amount: Decimal,
-                 price: Decimal = s_decimal_NaN,
-                 is_maker: Optional[bool] = None) -> TradeFeeBase:
-        return AddedToCostTradeFee(percent=Decimal("0.01"))
-
     async def _request_quotes(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
         symbols = (await self.trading_pair_symbol_map()).inverse
         known = {symbols[trading_pair]: trading_pair for trading_pair in trading_pairs if trading_pair in symbols}
@@ -334,6 +327,7 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
 
     PAIR = "COIN-USD"
     OTHER_PAIR = "OTHER-USD"
+    UTILS = "hummingbot.connector.exchange.plain_polled.plain_polled_utils"  # see set_default_fees
     CONNECTOR = PlainPolledExchange
 
     async def asyncSetUp(self):
@@ -352,7 +346,39 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
         self.patch(PlainPolledExchange, "BALANCE_POLL_INTERVAL", 0.0)  # each status pass asks for the balances
         self.ws_connect = self.patch(aiohttp.ClientSession, "ws_connect", side_effect=AssertionError("a WebSocket"))
         self.now = 1_000_000.0
+        self.set_default_fees()
         self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
+
+    def set_default_fees(self, **changes):
+        """
+        The settings know this exchange until the end of the test, with these DEFAULT_FEES: 1 percent for a taker, and another
+        percentage for a maker, so that a test sees which one was taken. For a connector that is made from now on.
+
+        As for a real one they are in a file of their own, and the settings have the very object of the imported module. Each
+        call writes a new file: Python could take an old compiled one for one that is written in the same second.
+        """
+        schema = TradeFeeSchema(**{
+            "maker_percent_fee_decimal": Decimal("0.002"), "taker_percent_fee_decimal": Decimal("0.01"), **changes})
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = os.path.join(folder.name, "plain_polled_utils.py")
+        with open(path, "w") as file:
+            file.write(
+                "from decimal import Decimal\n\n"
+                "from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeSchema\n\n"
+                f"DEFAULT_FEES = {schema!r}\n")
+        spec = importlib.util.spec_from_file_location(self.UTILS, path)
+        utils = sys.modules[self.UTILS] = importlib.util.module_from_spec(spec)
+        self.addCleanup(sys.modules.pop, self.UTILS, None)
+        spec.loader.exec_module(utils)
+        self.assertEqual(repr(schema), repr(utils.DEFAULT_FEES))
+        setting = ConnectorSetting(
+            name="plain_polled", type=ConnectorType.Exchange, example_pair=self.PAIR, centralised=True,
+            use_ethereum_wallet=False, trade_fee_schema=utils.DEFAULT_FEES, config_keys=None, is_sub_domain=False,
+            parent_name=None, domain_parameter=None, use_eth_gas_lookup=False)
+        patcher = patch.dict(AllConnectorSettings.get_connector_settings(), {"plain_polled": setting})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     async def asyncTearDown(self):
         await self.connector.stop_network()
