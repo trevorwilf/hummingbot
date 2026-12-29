@@ -13,6 +13,7 @@ from typing import Any, Union
 from urllib.parse import urlencode
 
 import aiohttp
+from setuptools import find_packages
 
 from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS, webull_web_utils as web_utils
 from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
@@ -37,6 +38,13 @@ class TestTheConstants(unittest.TestCase):
         self.assertIn("webull_auth.py", [other.name for other in others])
         for other in others:
             self.assertNotIn("://", other.read_text(encoding="utf-8"), other.name)
+
+    def test_the_setup_finds_the_connector(self):
+        """Without __init__.py everything here would still work, and only the installed package would lack the connector."""
+        folder = Path(CONSTANTS.__file__).resolve().parent
+        self.assertTrue((folder / "__init__.py").is_file())
+        packages = find_packages(str(folder.parents[3]), include=["hummingbot", "hummingbot.*"])  # as setup.py asks
+        self.assertIn("hummingbot.connector.exchange.webull", packages)
 
     def test_the_urls_begin_with_the_address(self):
         for rest_url in (web_utils.public_rest_url, web_utils.private_rest_url):
