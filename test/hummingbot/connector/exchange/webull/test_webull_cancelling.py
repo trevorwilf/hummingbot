@@ -15,6 +15,7 @@ from test.hummingbot.connector.exchange.webull.test_webull_orders import (
 from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import ACCOUNTS, BUDGETS, ORDER
 from test.hummingbot.connector.exchange.webull.test_webull_unknown_outcome import UNKNOWN, UnknownOutcomeTestCase
 from test.hummingbot.connector.exchange.webull.webull_dialect import WebullDialect
+from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import with_fingerprint
 from typing import List
 from unittest.mock import AsyncMock, patch
 
@@ -245,6 +246,65 @@ class TestWhatIsNoSuccess(CancellingTestCase):
                 await self.assert_next_pass_ends(order)
                 self.assertEqual([CREATED, CANCELLED], self.names_of(order.client_order_id))
                 self.assertEqual(is_ended, other.is_done)
+
+    async def test_so_it_is_also_if_that_id_came_back_with_its_order_and_is_not_usable_any_more(self):
+        """
+        The bot starts with another token, and that is in the id of the other order. So the connector takes the id for none in
+        every answer. But the other order still has it. No log line may contain it now.
+        """
+        other, order_id = await self.place(amount="0.1"), (await self.place_with_unknown_outcome()).client_order_id
+        self.dialect.access_token = id_of_other = other.exchange_order_id
+        await self.start_anew()
+        order = self.connector.in_flight_orders[order_id]
+        self.assertEqual("", self.connector._usable_id(id_of_other))
+        self.assertEqual({other.client_order_id}, self.connector._owners_of_ids[id_of_other])
+        self.stand_in.change_next_answer(CANCEL, order_id=id_of_other)
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            self.assertIsNone(await self.cancel(order))
+        text = "\n".join(logs.output)
+        self.assertIn("not about this order", text)
+        self.assertNotIn(id_of_other, text)
+        self.assertEqual((0, frozenset()), (self.reads_of(order), self.connector.accepted_cancellations))
+        self.assertNotIn(order_id, self.connector._shown_orders)
+        self.assert_open(order)
+        self.assertEqual((UNKNOWN, "CANCELLED"), (order.exchange_order_id, self.state_on_exchange(order)))
+        await self.connector._read_and_use(order)  # the answer to this has its own id
+        self.assertEqual(OrderState.CANCELED, order.current_state)
+
+    async def test_of_two_orders_that_came_back_with_one_id_no_answer_with_it_is_about_either(self):
+        """
+        Nothing here saves them like that. Both are sound by their fingerprints, and one of the two ids is wrong. So an answer
+        is not good even if both of its ids are those of the order.
+        """
+        first_id, second_id = [(await self.place(amount="0.1")).client_order_id for _ in range(2)]
+        saved = self.connector.tracking_states
+        shared_id = saved[first_id]["exchange_order_id"]
+        self.connector = self.new_connector()
+        self.connector.restore_tracking_states({
+            **saved, second_id: with_fingerprint({**saved[second_id], "exchange_order_id": shared_id})})
+        await self.read_everything()
+        self.assertEqual({first_id, second_id}, self.connector._owners_of_ids[shared_id])
+        for order_id in (first_id, second_id):
+            order = self.connector.in_flight_orders[order_id]
+            self.assertEqual(shared_id, order.exchange_order_id)
+            for answer, is_good in (
+                ({"client_order_id": order_id, "order_id": shared_id}, False), ({"order_id": shared_id}, False),
+                ({"client_order_id": order_id}, True),
+            ):
+                with self.subTest(is_first=order_id == first_id, names=list(answer)):
+                    with patch.object(self.connector, "_api_post", AsyncMock(return_value=answer)):
+                        if is_good:
+                            self.assertIs(True, await self.connector._send_cancel(order))
+                        else:
+                            with self.assertRaisesRegex(PolledAnswerIncompleteError, "not about this order"):
+                                await self.connector._send_cancel(order)
+        first = self.connector.in_flight_orders[first_id]
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            self.assertIsNone(await self.cancel(first))  # the stand-in answers with both ids of this order
+        self.assertIn("not about this order", "\n".join(logs.output))
+        self.assertEqual("CANCELLED", self.state_on_exchange(first))
+        self.assertEqual((0, frozenset()), (self.reads_of(first), self.connector.accepted_cancellations))
+        self.assert_open(first)
 
     async def test_refused_credentials_change_nothing_and_stop_new_orders(self):
         order = await self.place()

@@ -753,16 +753,19 @@ class WebullExchange(PolledExchangeBase):
                 return False
             raise
         answer = answer if isinstance(answer, dict) else {}
-        its_id, known_id = self._usable_id(answer.get("order_id")), self._usable_id(order.exchange_order_id)
+        order_id = answer.get("order_id")
+        its_id, known_id = self._usable_id(order_id), self._usable_id(order.exchange_order_id)
         if its_id:
             self._note_shown(self._snapshot_of(order.trading_pair, answer), order.client_order_id)
         # The documentation calls neither of the two ids required. So one of them has to be that of this order, and the other
         # one not that of another order. An exchange order id alone says nothing as long as nobody knows the one of the order.
-        # But whether another order has it, open or ended, is known all the same.
+        # But whether another order has it, open or ended, is known all the same. That goes by the text as it came: an order
+        # from before a restart keeps its id, also if that is not usable any more because a new key or token is in it.
         is_named = "client_order_id" in answer or (known_id != "" and its_id == known_id)
         is_another = answer.get("client_order_id", order.client_order_id) != order.client_order_id or (
             known_id != "" and its_id not in ("", known_id))
-        is_of_another = bool(self._owners_of_ids.get(its_id, set()) - {order.client_order_id})
+        owners = self._owners_of_ids.get(order_id, set()) if isinstance(order_id, str) else set()
+        is_of_another = bool(owners - {order.client_order_id})
         if is_another or is_of_another or not is_named:
             raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
         return True

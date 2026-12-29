@@ -25,7 +25,7 @@ This file lists what is assumed, what happens if it is wrong, and how the owner 
 - One app key is used by one bot only. Webull counts the requests per key, and each bot counts only its own.
 - In the stack without a VPN, Webull can be reached only after the owner has allowed it at the gate. That is a decision of its own, and nothing here makes it.
 
-`hbot connect webull` asks for the key, the secret and the token. An empty key or secret is refused. The token stays empty without two-factor authentication. With `--keys-stdin` its field has to be there all the same: `"webull_access_token": ""`. The keys go to the trading connector only, so a strategy that needs prices of Webull without trading there gets none.
+`hbot connect webull` asks for the key, the secret and the token. An empty key or secret is refused. The token stays empty without two-factor authentication. With `--keys-stdin` its field has to be there all the same: `"webull_access_token": ""`. A strategy that needs prices of Webull without trading there gets none, because the connector that `MarketDataProvider` makes for prices only does not get the keys and sends nothing.
 
 ## The checks
 
