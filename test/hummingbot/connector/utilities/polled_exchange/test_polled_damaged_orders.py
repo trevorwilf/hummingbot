@@ -293,7 +293,8 @@ class TestWhichOrdersAreDamaged(DamagedOrdersTestCase):
         for name, value in (
                 ("amount", "no number"), ("trade_type", "SIDEWAYS"), ("last_state", "99"), ("order_fills", []),
                 ("client_order_id", ["no", "text"]), ("polled_hold", None), ("polled_hold", ["USD"]),
-                ("polled_report", None), ("polled_report", ["0.5"]), ("polled_report", ["a", "50", {}, "USD"])):
+                ("polled_report", None), ("polled_report", ["0.5"]), ("polled_report", ["a", "50", {}]),
+                ("polled_report", ["0.5", "50", {"USD": "a"}])):
             for is_first in (True, False):
                 with self.subTest(name=name, value=value, is_first=is_first):
                     wrong = with_fingerprint({**self.wrong, name: value}, self.wrong_id)
