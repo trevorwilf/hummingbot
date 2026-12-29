@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 import traceback
 import unittest
 from decimal import Decimal
@@ -17,17 +18,18 @@ from unittest.mock import AsyncMock
 
 from hummingbot.connector.exchange.crypto_com import (
     crypto_com_constants as CONSTANTS,
-    crypto_com_exchange,
     crypto_com_web_utils as web_utils,
 )
 from hummingbot.connector.exchange.crypto_com.crypto_com_exchange import CryptoComExchange
+from hummingbot.connector.utilities.polled_exchange import polled_constants as POLLED_CONSTANTS, polled_exchange_base
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
-    OrderNotSentError,
     PolledAnswerIncompleteError,
     PolledAuthError,
     PolledRefusalError,
 )
-from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.common import OrderType
+from hummingbot.core.event.event_logger import EventLogger
+from hummingbot.core.event.events import MarketEvent
 from hummingbot.core.web_assistant.connections.data_types import RESTResponse
 
 INSTRUMENTS_PATH, BALANCES_PATH = CryptoComDialect.INSTRUMENTS_PATH, CryptoComDialect.BALANCES_PATH
@@ -69,9 +71,24 @@ class TestWhatTheConnectorSays(CryptoComExchangeTestCase):
                 self.assertFalse(self.connector._is_order_not_found_during_cancelation_error(error))
 
     async def test_an_order_is_refused_before_anything_is_sent(self):
-        with self.assertRaises(OrderNotSentError):
-            await self.connector._place_order(
-                "A", self.PAIR, Decimal(1), TradeType.BUY, OrderType.LIMIT, Decimal(99))
+        """Also if there is all that the shared base wants to have before it sends one: rule, price, funds and a save."""
+        self.patch(self.connector, "_commit_tracking_states", return_value=True)
+        self.connector._set_current_timestamp(self.now)
+        await self.connector._update_trading_rules()
+        await self.connector._update_quotes([self.PAIR])
+        await self.connector._update_balances()
+        self.stand_in.requests.clear()
+        failed = EventLogger()
+        self.connector.add_listener(MarketEvent.OrderFailure, failed)
+        for start, error_type in (
+            (self.connector.sell, "OrderNotSentError"), (self.connector.buy, "NotImplementedError"),  # no fee is known yet
+        ):
+            with self.subTest(error_type=error_type):
+                order_id = start(self.PAIR, Decimal(1), OrderType.LIMIT, Decimal(99))
+                await self.until(lambda: order_id in [event.order_id for event in failed.event_log])
+                self.assertEqual(error_type, failed.event_log[-1].error_type)
+                self.assertTrue(self.connector._order_tracker.all_orders[order_id].is_failure)
+        self.assertEqual({}, self.connector.in_flight_orders)
         self.assertEqual([], self.stand_in.requests)
 
 
@@ -154,22 +171,23 @@ class TestRules(CryptoComExchangeTestCase):
         for exchange_step, amount_step in (
             ("0.00000001", "0.00000001"), ("0.000000001", "0.00000001"), ("0.0000000025", "0.00000001"),
             ("0.00000002", "0.00000002"), ("1000", "1000"),
+            # Every step that is not finer is the one in use, also if it is no multiple of the one of the bot, or a huge one.
+            ("0.000000015", "0.000000015"), ("1E+40", "1E+40"),
         ):
             with self.subTest(exchange_step=exchange_step):
                 rule = (await self.rules_of(spot_instrument("COIN", qty_tick_size=exchange_step)))["COIN-USD"]
                 self.assertEqual(
                     (Decimal(amount_step), Decimal(amount_step)), (rule.min_base_amount_increment, rule.min_order_size))
-        # An amount in steps of the bot would be none in steps of the exchange, or the other way round.
-        for exchange_step in ("0.000000003", "0.000000015"):
-            with self.subTest(exchange_step=exchange_step):
-                await self.assert_no_rule(spot_instrument("COIN", qty_tick_size=exchange_step))
+        self.assertEqual(0, self.connector.quantize_order_amount("COIN-USD", Decimal(1000)))  # with the huge one: no order
+        # An amount in steps of the bot would be none in steps of the exchange.
+        await self.assert_no_rule(spot_instrument("COIN", qty_tick_size="0.000000003"))
 
     async def test_an_instrument_whose_steps_cannot_be_read_gets_no_rule(self):
         for name in ("price_tick_size", "qty_tick_size"):
             for value in (*UNREADABLE_NUMBERS, "0", "-0.01"):
                 with self.subTest(name=name, value=value):
                     await self.assert_no_rule(spot_instrument("COIN", **{name: value}))
-        await self.assert_no_rule(spot_instrument("COIN", qty_tick_size="1E+40"))  # too many steps of the bot to count
+        await self.assert_no_rule(spot_instrument("COIN", qty_tick_size="1E-400"))  # too small for a number of the market
 
     async def test_a_currency_with_a_hyphen_gets_no_rule(self):
         """The bot cuts the name of a pair at the hyphen, and would fail for all pairs."""
@@ -406,12 +424,13 @@ class TestBalances(CryptoComExchangeTestCase):
                 self.assertTrue(self.connector.ready)
                 self.assertEqual(Decimal(900), self.connector.get_available_balance("USD"))
 
-    async def test_the_status_loop_reads_the_balances_every_30_seconds_or_after_a_failure(self):
-        self.moment = 100.0
-        self.patch(crypto_com_exchange, "time", SimpleNamespace(monotonic=lambda: self.moment))
+    async def test_the_status_loop_reads_the_balances_at_most_every_30_seconds_also_after_a_failure(self):
+        self.patch(CryptoComExchange, "BALANCE_POLL_INTERVAL", POLLED_CONSTANTS.BALANCE_POLL_INTERVAL)
+        self.moment = time.monotonic()  # it stands still from here on, unless this test moves it
+        self.patch(polled_exchange_base, "time", SimpleNamespace(monotonic=lambda: self.moment))
 
         async def reads_in(passes):
-            """The time between two passes is never exactly the interval."""
+            """The time between two passes is never exactly the interval. So the sixth one comes a little too early."""
             before = len(self.stand_in.requests_for(BALANCES_PATH))
             for _ in range(passes):
                 self.moment += self.connector.ORDER_POLL_INTERVAL - 0.01
@@ -420,18 +439,20 @@ class TestBalances(CryptoComExchangeTestCase):
 
         await self.start_until_ready()
         self.assertEqual(1, len(self.stand_in.requests_for(BALANCES_PATH)))
-        self.assertEqual([0, 1, 0, 1], [await reads_in(passes) for passes in (5, 1, 5, 1)])
+        self.assertEqual([0, 1, 0, 1], [await reads_in(passes) for passes in (6, 1, 6, 1)])
+        self.assertFalse(self.connector.is_balance_settling)
         self.stand_in.refuse_next(BALANCES_PATH, 500, "50001")
         self.stand_in.set_balance("USD", 1000, 800)
-        self.assertEqual([0, 1], [await reads_in(passes) for passes in (5, 1)])
-        self.assertEqual(Decimal(900), self.connector.get_available_balance("USD"))  # this read has failed
-        self.assertEqual([1, 0], [await reads_in(passes) for passes in (1, 5)])
-        self.assertEqual(Decimal(800), self.connector.get_available_balance("USD"))
-        # Whoever asks for the balances without the loop gets them at once.
+        # The first of these two reads fails, and nobody asks again before the next one is due.
+        for is_settling, available in ((True, 900), (False, 800)):
+            self.assertEqual([0, 1], [await reads_in(passes) for passes in (6, 1)])
+            self.assertIs(is_settling, self.connector.is_balance_settling)
+            self.assertEqual(Decimal(available), self.connector.get_available_balance("USD"))
+        # The same goes for whoever asks for the balances without the loop.
         await self.connector._update_balances()
-        self.assertEqual(6, len(self.stand_in.requests_for(BALANCES_PATH)))
+        self.assertEqual(5, len(self.stand_in.requests_for(BALANCES_PATH)))
 
-    async def test_two_reads_never_overlap_and_the_status_loop_waits_for_none(self):
+    async def test_two_reads_never_overlap_and_the_status_loop_waits_for_the_one_that_is_under_way(self):
         """Otherwise the second one could fail unseen behind the first one, or be overwritten by what the first one says."""
         await self.start_until_ready()
         request_balances, answered, may_go_on = self.connector._request_balances, [], asyncio.Event()
@@ -454,16 +475,16 @@ class TestBalances(CryptoComExchangeTestCase):
                 self.stand_in.set_balance("USD", 1000, 800)
                 if is_refused:
                     self.stand_in.refuse_next(BALANCES_PATH, 500, "50001")
-                other = asyncio.ensure_future(self.connector._update_balances())
-                await self.one_status_pass()  # it neither asks nor waits
-                self.assertEqual((before + 1, False), (len(self.stand_in.requests_for(BALANCES_PATH)), one.done()))
+                passing = asyncio.ensure_future(self.one_status_pass())
+                await asyncio.wait({one, passing}, timeout=0.2)  # time enough for a request that waits for nobody
+                self.assertEqual(
+                    (before + 1, False, False),
+                    (len(self.stand_in.requests_for(BALANCES_PATH)), one.done(), passing.done()))
                 may_go_on.set()
-                _, error = await asyncio.gather(one, other, return_exceptions=True)
-                self.assertIs(is_refused, isinstance(error, PolledRefusalError))
+                await asyncio.gather(one, passing)
+                self.assertEqual(before + 2, len(self.stand_in.requests_for(BALANCES_PATH)))
+                self.assertIs(is_refused, self.connector.is_balance_settling)
                 self.assertEqual(Decimal(900 if is_refused else 800), self.connector.get_available_balance("USD"))
-                await self.one_status_pass()  # it asks again only if the last read has failed, and then at once
-                self.assertEqual(before + 2 + is_refused, len(self.stand_in.requests_for(BALANCES_PATH)))
-                self.assertEqual(Decimal(800), self.connector.get_available_balance("USD"))
 
     async def test_the_request_is_signed_and_has_no_parameters(self):
         await self.connector._update_balances()
@@ -485,8 +506,7 @@ class TestNumberThatIsTooLarge(CryptoComExchangeTestCase):
         text = f'{{"code": 1e9999999999999999999, "original": "{self.dialect.key}"}}'
         for status, expected in ((200, PolledAnswerIncompleteError), (400, PolledRefusalError)):
             with self.subTest(status=status):
-                response = web_utils.CryptoComResponse(
-                    SimpleNamespace(status=status, text=AsyncMock(return_value=text)))
+                response = RESTResponse(SimpleNamespace(status=status, text=AsyncMock(return_value=text)))
                 caught = None
                 try:  # assertRaises would take the traceback away
                     await web_utils.CryptoComAnswerCheck().post_process(response)

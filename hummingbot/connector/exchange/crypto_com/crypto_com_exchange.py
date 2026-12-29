@@ -1,5 +1,4 @@
 import asyncio
-import time
 from collections import Counter
 from decimal import ROUND_FLOOR, Context, Decimal
 from typing import Any, Dict, List, Optional, Tuple
@@ -14,24 +13,23 @@ from hummingbot.connector.exchange.crypto_com import (
 from hummingbot.connector.exchange.crypto_com.crypto_com_api_order_book_data_source import (
     CryptoComAPIOrderBookDataSource,
     SpotMarket,
+    read_market_number,
     read_number,
     read_rows,
 )
 from hummingbot.connector.exchange.crypto_com.crypto_com_auth import CryptoComAuth
 from hummingbot.connector.trading_rule import TradingRule
-from hummingbot.connector.utilities.polled_exchange import polled_constants as POLLED_CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
-    OrderNotSentError,
     PolledAnswerIncompleteError,
     PolledAuthError,
     PolledRefusalError,
 )
 from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase
-from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledBook
+from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledBook, PolledQuote
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderUpdate, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.web_assistant.auth import AuthBase
@@ -64,10 +62,8 @@ class CryptoComExchange(PolledExchangeBase):
         self._trading_pairs = [] if trading_pairs is None else trading_pairs
         self._trading_required = trading_required
         self.markets: Dict[str, SpotMarket] = {}  # of each pair that has a trading rule
-        # One read at a time of each. The last one that was sent is then the last one that is taken, whatever takes how long.
+        # One read at a time. The last one that was sent is then the last one that is taken, whatever takes how long.
         self._instruments_lock = asyncio.Lock()
-        self._balances_lock = asyncio.Lock()
-        self._balances_asked_at: Optional[float] = None  # by time.monotonic(), None if the last read failed or there was none
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     @property
@@ -137,7 +133,8 @@ class CryptoComExchange(PolledExchangeBase):
         A fresh order book shows that the exchange answers, so nothing is asked then. A check that fails stops the network and
         empties all books: one method that fails alone must not do that while the books still come.
         """
-        if all(quote.is_old for quote in self._last_quotes.values()):  # also if there is none
+        quotes = [self._last_good_quote(trading_pair) for trading_pair in self.trading_pairs]
+        if all(quote is None or quote.is_old for quote in quotes):  # also if there is no pair
             await super()._make_network_check_request()
 
     # === Trading rules ===
@@ -182,18 +179,11 @@ class CryptoComExchange(PolledExchangeBase):
         return list(self._spot_rules(exchange_info_dict).values())
 
     def _initialize_trading_pair_symbols_from_exchange_info(self, exchange_info: List[Dict[str, Any]]):
-        """
-        The same pairs that have a trading rule, so no other instrument is ever asked for. A pair that is gone or has another
-        symbol or price step now loses its price: it was the one of the old symbol, or was checked with the old step.
-        """
-        markets = {
+        """The same pairs that have a trading rule, so no other instrument is ever asked for."""
+        self.markets = {
             rule.trading_pair: SpotMarket(symbol, rule.min_price_increment)
             for symbol, rule in self._spot_rules(exchange_info).items()}
-        for trading_pair, market in self.markets.items():
-            if markets.get(trading_pair) != market:
-                self._last_quotes.pop(trading_pair, None)
-        self.markets = markets
-        self._set_trading_pair_symbol_map(bidict({market.symbol: pair for pair, market in markets.items()}))
+        self._set_trading_pair_symbol_map(bidict({market.symbol: pair for pair, market in self.markets.items()}))
 
     @classmethod
     def _spot_rules(cls, instruments: List[Dict[str, Any]]) -> Dict[str, TradingRule]:
@@ -217,8 +207,8 @@ class CryptoComExchange(PolledExchangeBase):
             symbol: rule for (symbol, _), rule in rules.items()
             if rule is not None and meanings[symbol] == symbols[rule.trading_pair] == 1}
 
-    @staticmethod
-    def _spot_rule(instrument: Dict[str, Any]) -> Optional[TradingRule]:
+    @classmethod
+    def _spot_rule(cls, instrument: Dict[str, Any]) -> Optional[TradingRule]:
         """
         None if the instrument is not traded here or cannot be read. It has to be spot, tradable and against USD. A perpetual can
         be tradable and have the same two currencies, so the type decides. That the type of spot is CCY_PAIR is not in the
@@ -231,13 +221,9 @@ class CryptoComExchange(PolledExchangeBase):
             return None
         try:
             price_step = read_number(instrument.get("price_tick_size"))
-            exchange_step = read_number(instrument.get("qty_tick_size"))
-            if price_step <= 0 or exchange_step <= 0:
-                return None
-            # The bot cannot count in finer steps than MIN_AMOUNT_STEP. One of the two steps has to be made of the other, or an
-            # amount in steps of the bot would be none in steps of the exchange.
-            amount_step = max(exchange_step, POLLED_CONSTANTS.MIN_AMOUNT_STEP)
-            if amount_step % min(exchange_step, POLLED_CONSTANTS.MIN_AMOUNT_STEP) != 0:
+            # As a market number, because the shared base makes a fraction of it. One like 1E-999999999 would take for ever.
+            amount_step = cls._amount_step(read_market_number(instrument.get("qty_tick_size")))
+            if price_step <= 0 or amount_step is None:
                 return None
             return TradingRule(
                 combine_to_hb_trading_pair(base, quote),
@@ -245,10 +231,18 @@ class CryptoComExchange(PolledExchangeBase):
                 min_price_increment=price_step,
                 min_base_amount_increment=amount_step,
                 supports_market_orders=False)
-        except (ArithmeticError, ValueError, PolledAnswerIncompleteError):
+        except (ValueError, PolledAnswerIncompleteError):
             return None  # ValueError: a currency with a hyphen, at which the bot cuts the name of a pair
 
     # === Prices and balances ===
+
+    def _last_good_quote(self, trading_pair: str) -> Optional[PolledQuote]:
+        """
+        None, too, if the pair is gone or has another symbol or price step by now: the price is the one of the old symbol, or
+        was checked with the old step. The answer to a request from before the change can still bring such a price after it.
+        """
+        quote = super()._last_good_quote(trading_pair)
+        return quote if quote is not None and quote.book.market == self.markets.get(trading_pair) else None
 
     async def _update_quotes(self, trading_pairs: List[str]):
         """
@@ -283,30 +277,6 @@ class CryptoComExchange(PolledExchangeBase):
             raise PolledAnswerIncompleteError(f"There is no good price for {', '.join(quotes)}.")
         return prices
 
-    async def _update_all_balances(self):
-        """
-        The status loop comes here each time it looks at the orders. The balances are due every BALANCE_POLL_INTERVAL seconds
-        only, or right away if the last read failed. The passes of the loop are never exactly one interval apart, so half of one
-        too early is in time.
-
-        If somebody else is reading them, this pass leaves it at that: the look at the orders must not wait for others. If that
-        read fails, the next pass asks.
-        """
-        if self._balances_lock.locked():
-            return
-        if self._balances_asked_at is not None:
-            age = time.monotonic() - self._balances_asked_at
-            if age + self.ORDER_POLL_INTERVAL / 2 < POLLED_CONSTANTS.BALANCE_POLL_INTERVAL:
-                return
-        await super()._update_all_balances()
-
-    async def _update_balances(self):
-        """Always asks, after a read that is under way. Only the status loop waits until the balances are due."""
-        async with self._balances_lock:
-            asked_at, self._balances_asked_at = time.monotonic(), None
-            await super()._update_balances()
-            self._balances_asked_at = asked_at
-
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
         """
         From `position_balances` only. The amounts next to it, like total_available_balance, are about margin, and
@@ -329,7 +299,7 @@ class CryptoComExchange(PolledExchangeBase):
             for position in positions:
                 token = position.get("instrument_name")
                 total, reserved = read_number(position.get("quantity")), read_number(position.get("reserved_qty"))
-                if not isinstance(token, str) or not token or token in balances or reserved < 0:
+                if not isinstance(token, str) or not token or token in balances:
                     raise PolledAnswerIncompleteError("An entry in the answer about the balances is not clear.")
                 # More digits than a Decimal keeps are cut off, so that it is never more than there is.
                 balances[token] = total, Context(rounding=ROUND_FLOOR).subtract(total, reserved)
@@ -337,23 +307,7 @@ class CryptoComExchange(PolledExchangeBase):
 
     # === Not here yet: orders and fees. Nothing below sends a request. ===
 
-    async def _place_order(self,
-                           order_id: str,
-                           trading_pair: str,
-                           amount: Decimal,
-                           trade_type: TradeType,
-                           order_type: OrderType,
-                           price: Decimal,
-                           **kwargs) -> Tuple[str, float]:
-        raise OrderNotSentError("This connector cannot place orders yet.")
-
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder) -> bool:
-        raise NotImplementedError
-
-    async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
-        raise NotImplementedError
-
-    async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         raise NotImplementedError
 
     def _get_fee(self,

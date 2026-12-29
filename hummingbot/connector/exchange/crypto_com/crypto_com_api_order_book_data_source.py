@@ -1,5 +1,6 @@
 import asyncio
 import math
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
@@ -15,6 +16,11 @@ class SpotMarket(NamedTuple):
     """What the prices of a pair depend on. If one of the two changes, a price from before is no longer good."""
     symbol: str
     price_step: Decimal
+
+
+@dataclass
+class SpotBook(PolledBook):
+    market: Optional[SpotMarket] = None  # for which it was asked, see CryptoComExchange._last_good_quote
 
 
 def read_rows(answer: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -64,9 +70,6 @@ class CryptoComAPIOrderBookDataSource(PolledOrderBookDataSource):
         A pair whose book fails or takes too long is left out, and the others keep theirs. If no book could be read, that is the
         error of the first one. The exchange gives no time with a book, so the books have none.
 
-        A pair can get another symbol or price step while the answers are awaited. Its book is left out then, as it is the one of
-        the old symbol, or was checked with the old step.
-
         The symbols are not asked for here, as the time for a poll is running already: see CryptoComExchange._update_quotes.
         """
         markets = self._connector.markets  # a change makes a new dictionary, so this one stays as it is
@@ -84,9 +87,9 @@ class CryptoComAPIOrderBookDataSource(PolledOrderBookDataSource):
             last_prices = {}
         books = {}
         for trading_pair, (bids, asks) in good.items():
-            symbol, price_step = market = markets[trading_pair]
-            book = PolledBook(bids=bids, asks=asks, last_price=last_prices.get(symbol))
-            if self._connector.markets.get(trading_pair) == market and self._shows_its_best_prices(book, price_step):
+            market = markets[trading_pair]
+            book = SpotBook(bids=bids, asks=asks, last_price=last_prices.get(market.symbol), market=market)
+            if self._shows_its_best_prices(book, market.price_step):
                 books[trading_pair] = book
         return books
 

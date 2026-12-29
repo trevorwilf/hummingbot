@@ -10,7 +10,11 @@ import unittest
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
-from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComDialect, CryptoComStandInTestCase
+from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import (
+    CryptoComDialect,
+    CryptoComExchangeTestCase,
+    CryptoComStandInTestCase,
+)
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -138,11 +142,6 @@ class TestCheckAnswer(unittest.TestCase):
             web_utils.check_answer(200, {"code": "12345678901"})
         self.assertNotIn("12345678901", str(caught.exception))
 
-    def test_a_redirect_says_nothing_whatever_its_code_is(self):
-        for answer in (None, {"code": 0}, {"code": "213"}):
-            with self.subTest(answer=answer), self.assertRaises(PolledAnswerIncompleteError):
-                web_utils.check_answer(307, answer)
-
     def test_a_success_with_the_http_status_of_an_error_is_none(self):
         for status in (400, 500):
             for code in (0, "0"):
@@ -153,7 +152,7 @@ class TestCheckAnswer(unittest.TestCase):
 
 class TestAnswerThatCannotBeRead(CryptoComStandInTestCase):
     async def error_of(self, status, **text) -> Exception:
-        response = web_utils.CryptoComResponse(SimpleNamespace(status=status, text=AsyncMock(**text)))
+        response = RESTResponse(SimpleNamespace(status=status, text=AsyncMock(**text)))
         with self.assertRaises((PolledAnswerIncompleteError, PolledRefusalError)) as caught:
             await web_utils.CryptoComAnswerCheck().post_process(response)
         return caught.exception
@@ -190,24 +189,13 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
         # The stand-in cannot write more digits than a float has, so this text does not come from it.
         text = '{"code": 0, "result": {"available": 0.99999999999999999}}'
         self.assertEqual(1, json.loads(text)["result"]["available"])  # a float is more than there is
-        response = web_utils.CryptoComResponse(SimpleNamespace(status=200, text=AsyncMock(return_value=text)))
+        response = RESTResponse(SimpleNamespace(status=200, text=AsyncMock(return_value=text)))
         answer = await (await web_utils.CryptoComAnswerCheck().post_process(response)).json()
         self.assertEqual(Decimal("0.99999999999999999"), answer["result"]["available"])
 
-    async def test_a_redirect_is_not_followed(self):
-        self.stand_in.redirect_to = self.stand_in.base_url + PLACE_PATH
-        for number, (status, code) in enumerate(((301, "0"), (302, "0"), (303, "0"), (307, "0"), (308, "213")), start=1):
-            with self.subTest(status=status):
-                self.stand_in.refuse_next(PLACE_PATH, status, code)
-                with self.assertRaises(PolledAnswerIncompleteError):
-                    await self.place("A")
-                self.assertEqual(number, len(self.stand_in.requests))
-                self.assertEqual({}, self.stand_in.orders)
-
     async def test_without_this_connector_a_redirect_would_place_the_order_with_a_second_request(self):
-        """So the test above looks at a redirect that somebody can follow."""
-        self.stand_in.redirect_to = self.stand_in.base_url + PLACE_PATH
-        self.stand_in.refuse_next(PLACE_PATH, 307, "0")
+        """So TestRedirects looks at one that somebody can follow."""
+        self.stand_in.redirect_next(PLACE_PATH, 307)
         await self.place("A", factory=self.factory_without_this_connector())
         self.assertEqual(["POST", "POST"], [request.method for request in self.stand_in.requests_for(PLACE_PATH)])
         self.assertEqual(["A"], list(self.stand_in.orders))
@@ -278,7 +266,8 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
                     if frame.f_globals["__name__"].startswith("hummingbot.")}
                 self.assertIn("check_answer", frames)
                 # The frames do keep what they had, so there is something to look at.
-                self.assertIsInstance(frames["post_process"]["response"], web_utils.CryptoComResponse)
+                self.assertIsInstance(frames["post_process"]["response"], RESTResponse)
+                self.assertIsInstance(frames["call"]["resp"], RESTResponse)
                 for function, values in frames.items():
                     for name, value in values.items():
                         with self.subTest(function=function, name=name):
@@ -293,6 +282,29 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
             await self.place("A")
         self.assertEqual(["A"], list(self.stand_in.orders))
         self.assertEqual(1, len(self.stand_in.requests_for(PLACE_PATH)))
+
+
+class TestRedirects(CryptoComExchangeTestCase):
+    """The shared base makes connections that follow none. So these requests go out through the connector itself."""
+
+    async def place_and_learn_nothing(self):
+        asked = len(self.stand_in.requests)
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.place("A", factory=self.connector._web_assistants_factory)
+        self.assertEqual(asked + 1, len(self.stand_in.requests))
+        self.assertEqual({}, self.stand_in.orders)
+
+    async def test_a_redirect_is_not_followed(self):
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status):
+                self.stand_in.redirect_next(PLACE_PATH, status)
+                await self.place_and_learn_nothing()
+
+    async def test_a_redirect_says_nothing_whatever_its_code_is(self):
+        for code in ("0", "213"):  # a success, and a refusal that would prove that there is no order
+            with self.subTest(code=code):
+                self.stand_in.refuse_next(PLACE_PATH, 307, code)
+                await self.place_and_learn_nothing()
 
 
 class TestRequestsOnTheWire(CryptoComStandInTestCase):

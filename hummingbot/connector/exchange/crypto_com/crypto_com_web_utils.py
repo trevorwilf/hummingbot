@@ -8,9 +8,7 @@ from hummingbot.connector.exchange.crypto_com.crypto_com_auth import CryptoComAu
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.web_assistant.auth import AuthBase
-from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTRequest, RESTResponse
-from hummingbot.core.web_assistant.connections.rest_connection import RESTConnection
 from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessorBase
 from hummingbot.core.web_assistant.rest_pre_processors import RESTPreProcessorBase
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
@@ -47,9 +45,6 @@ def check_answer(status: int, answer: Any):
     """
     code, is_http_error = read_code(answer), status >= 400
     del answer  # the traceback of an error leads to what this function still holds
-    if 300 <= status < 400:
-        # Whatever else it says: the method was not answered, so nothing is known about an order that it was to place.
-        raise PolledAnswerIncompleteError(f"The exchange answered with HTTP {status}, a redirect. It was not followed.")
     if code == CONSTANTS.SUCCESS_CODE:
         if is_http_error:
             raise PolledAnswerIncompleteError(f"The exchange answered with HTTP {status} and with the code for success.")
@@ -67,32 +62,6 @@ class CryptoComResponse(RESTResponse):
         return json.loads(await self.text(), parse_float=Decimal)
 
 
-class CryptoComConnection(RESTConnection):
-    """
-    Follows no redirect. aiohttp does so unless it is told otherwise: it would send a signed request a second time, also one
-    that places an order, and to whatever address the answer names.
-    """
-
-    async def call(self, request: RESTRequest) -> RESTResponse:
-        return CryptoComResponse(await self._client_session.request(
-            method=request.method.value,
-            url=request.url,
-            params=request.params,
-            data=request.data,
-            headers=request.headers,
-            allow_redirects=False,
-        ))
-
-
-class CryptoComConnectionsFactory(ConnectionsFactory):
-    """One session for all requests of this connector, as the parent class has one for the other connectors."""
-
-    _instance = None  # its own: __new__ would otherwise give the object of the parent class, which follows redirects
-
-    async def get_rest_connection(self) -> RESTConnection:
-        return CryptoComConnection(aiohttp_client_session=await self._get_shared_client())
-
-
 class CryptoComContentType(RESTPreProcessorBase):
     """The exchange wants JSON as the type of every request. RESTAssistant gives a GET, so each public method, another one."""
 
@@ -104,23 +73,25 @@ class CryptoComContentType(RESTPreProcessorBase):
 class CryptoComAnswerCheck(RESTPostProcessorBase):
     """
     Looks at each answer before anybody else does. RESTAssistant would put the whole text of an answer with an HTTP status of
-    400 or more into its error, and would take an error with HTTP 200 for a success.
+    400 or more into its error, and would take an error with HTTP 200 for a success. The shared base makes the connections, so
+    this is also where an answer becomes one that is read with Decimals.
     """
 
     async def post_process(self, response: RESTResponse) -> RESTResponse:
+        checked = CryptoComResponse(response._aiohttp_response)
         try:
-            answer = await response.json()  # the text stays in the response, so it can be read again
+            answer = await checked.json()  # the text stays in the response, so it can be read again
         except (InvalidOperation, LookupError, ValueError):  # the first one: a number that is too large for a Decimal
             answer = None
         # Not in the except clause: the error for a text that cannot be parsed has the whole text, and would be kept.
         try:
-            check_answer(response.status, answer)
+            check_answer(checked.status, answer)
         except (PolledAnswerIncompleteError, PolledRefusalError):
             # The traceback of the error leads to this function and to the ones that wait for it. All of them have the response,
             # and that has the text with the field `original`. So the response loses it here.
-            answer = response._aiohttp_response = None
+            answer = checked._aiohttp_response = response._aiohttp_response = None
             raise
-        return response
+        return checked
 
 
 def create_throttler() -> AsyncThrottler:
@@ -128,10 +99,12 @@ def create_throttler() -> AsyncThrottler:
 
 
 def build_api_factory(throttler: Optional[AsyncThrottler] = None, auth: Optional[AuthBase] = None) -> WebAssistantsFactory:
-    """Without `auth` a private method fails here, as with empty keys. RESTAssistant alone would send it without a signature."""
+    """
+    Without `auth` a private method fails here, as with empty keys. RESTAssistant alone would send it without a signature. That
+    no redirect is followed is the matter of the shared base, which puts its own connections into the factory.
+    """
     return WebAssistantsFactory(
         throttler=throttler or create_throttler(),
         auth=auth or CryptoComAuth("", ""),
         rest_pre_processors=[CryptoComContentType()],
-        rest_post_processors=[CryptoComAnswerCheck()],
-        connections_factory=CryptoComConnectionsFactory())
+        rest_post_processors=[CryptoComAnswerCheck()])

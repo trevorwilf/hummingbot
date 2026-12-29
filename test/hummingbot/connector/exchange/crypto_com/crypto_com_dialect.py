@@ -22,7 +22,6 @@ import re
 import secrets
 import time
 from decimal import Decimal
-from http.server import BaseHTTPRequestHandler
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import (
     PolledStandIn,
     StandInQuote,
@@ -104,23 +103,6 @@ def spot_instrument(base: str, **changes) -> Dict[str, Any]:
         "tradable": True, "expiry_timestamp_ms": 0, **changes}
 
 
-class CryptoComStandIn(PolledStandIn):
-    """PolledStandIn cannot say where a redirect leads to, so the header for it is added here. No redirect is documented."""
-
-    redirect_to = ""  # goes with every answer, and means something only with an HTTP status of 3xx, see refuse_next()
-
-    def _handle(self, handler: BaseHTTPRequestHandler):
-        if self.redirect_to:
-            end_headers = handler.end_headers
-
-            def end_headers_with_the_address():
-                handler.send_header("Location", self.redirect_to)
-                end_headers()
-
-            handler.end_headers = end_headers_with_the_address
-        super()._handle(handler)
-
-
 class CryptoComDialect:
     """
     Make it with new_stand_in(). The key and the signature of this exchange are in the body of a request and not in its headers,
@@ -166,8 +148,8 @@ class CryptoComDialect:
         self.requests: List[StandInRequest] = []
 
     @classmethod
-    def new_stand_in(cls) -> CryptoComStandIn:
-        stand_in = CryptoComStandIn(cls())
+    def new_stand_in(cls) -> PolledStandIn:
+        stand_in = PolledStandIn(cls())
         stand_in.dialect.requests = stand_in.requests  # the same list: the last one is the request that is being answered
         return stand_in
 
@@ -340,7 +322,10 @@ class CryptoComDialect:
 
 
 class CryptoComStandInTestCase(IsolatedAsyncioWrapperTestCase):
-    """A stand-in exchange, and requests to it on the way that the ones of the connector take."""
+    """
+    A stand-in exchange, and requests to it through the web layer of the connector. Only the connections are not the ones of the
+    shared base: a test that needs those takes the factory of a connector.
+    """
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -351,12 +336,10 @@ class CryptoComStandInTestCase(IsolatedAsyncioWrapperTestCase):
         self.patch(CONSTANTS, "REST_URL", self.stand_in.base_url + CryptoComDialect.ROOT)
         # Another test can have left its session behind, which belongs to an event loop that no longer runs.
         self.patch(ConnectionsFactory, "_instance", None)
-        self.patch(web_utils.CryptoComConnectionsFactory, "_instance", None)
         self.factory = web_utils.build_api_factory(auth=CryptoComAuth(self.dialect.key, self.dialect.secret))
 
     async def asyncTearDown(self):
-        await self.factory.close()
-        await ConnectionsFactory().close()  # of a test that shows what the web layer does without this connector
+        await self.factory.close()  # all factories of a test have the same session
         await super().asyncTearDown()
 
     def patch(self, target, attribute: str, *args, **kwargs):
@@ -406,6 +389,7 @@ class CryptoComExchangeTestCase(CryptoComStandInTestCase):
         self.patch(CONSTANTS, "RATE_LIMITS", [
             RateLimit(limit_id=limit.limit_id, limit=1000, time_interval=1) for limit in CONSTANTS.RATE_LIMITS])
         self.patch(OrderBookTracker, "_sleep", AsyncMock())
+        self.patch(CryptoComExchange, "BALANCE_POLL_INTERVAL", 0.0)  # whoever asks for the balances gets new ones
         self.now = 1_000_000.0
         self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
 
