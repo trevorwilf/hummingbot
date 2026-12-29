@@ -356,17 +356,24 @@ class TestWhatStartsTheCountOver(MissingOrdersTestCase):
                     # So a refusal of the key does not keep the next order from leaving.
                     await self.connector._update_balances()
 
-    async def test_a_report_that_names_another_order_which_is_known_here(self):
-        """It shows that one, and nothing of the order that was asked for. So that one can still end."""
+    async def test_a_report_that_names_another_order(self):
+        """
+        It shows that one, and nothing of the order that was asked for. So that one can still end, and its hold too. The other
+        order is an open one, one that has ended, or one of somebody else, which the connector does not know.
+        """
         await self.place_others()
         still_open, ended = await self.place(amount="0.1"), await self.place(amount="0.1")
         self.stand_in.end_order(ended.client_order_id, PlainDialect.CANCELED)
         self.assertTrue(await self.read())
         self.assertEqual((OrderState.OPEN, OrderState.CANCELED), (still_open.current_state, ended.current_state))
+        foreign = self.stand_in.place_order("of-somebody-else", self.PAIR, "buy", "limit", "100", "0.1")
+        self.assertNotIn(foreign.client_order_id, self.connector._order_tracker.all_orders)
         request = self.connector._request_order_snapshot
-        for named, changes in (
-                (still_open, {}), (still_open, {"client_order_id": None}), (ended, {}), (ended, {"client_order_id": None})):
-            with self.subTest(state=named.current_state, **changes):
+        for name, named, changes in (
+                ("open", still_open, {}), ("open", still_open, {"client_order_id": None}),
+                ("ended", ended, {}), ("ended", ended, {"client_order_id": None}),
+                ("of somebody else", foreign, {}), ("of somebody else", foreign, {"exchange_order_id": None})):
+            with self.subTest(name, **changes):
                 order = await self.place_without_arriving()
                 await self.passes_at(order, 300, 450)
                 self.clock = self.sent_at + 460
@@ -379,7 +386,10 @@ class TestWhatStartsTheCountOver(MissingOrdersTestCase):
                 with patch.object(self.connector, "_request_order_snapshot", answer_about_the_named_one):
                     self.assertFalse(await self.read())
                 self.assert_open(order)
+                self.assertIn(order.client_order_id, self.connector._holds)
                 await self.assert_count_has_started_over(order)
+                await self.connector._update_balances()
+                self.assertNotIn(order.client_order_id, self.connector._holds)
         self.assert_open(still_open)
 
     async def test_a_pass_that_is_broken_off_while_it_asks_for_the_order(self):
@@ -432,8 +442,8 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
 
     async def test_one_about_which_there_was_one_report_whether_it_could_be_used_or_not(self):
         """
-        The two misses before the report do not count any more, and there are no new ones. In the last two cases the ids are
-        those of no order that is known here, so the report can be about this one.
+        The two misses before the report do not count any more, and there are no new ones. In the last two cases the report
+        names no order at all, so it can only be about the one that was asked for.
         """
         await self.place_others()
         change = self.stand_in.change_next_answer
@@ -441,7 +451,7 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
                 ({}, True), ({"state": "a new word"}, False), ({"state": ["open"]}, False), ({"side": {"buy": 1}}, False),
                 ({"pair": self.OTHER_PAIR}, False), ({"filled_amount": True}, False),
                 ({"filled_amount": "no number"}, False), ({"filled_value": "no number"}, False),
-                ({"client_order_id": None, "order_id": None}, False), ({"client_order_id": "of-somebody-else"}, False)):
+                ({"client_order_id": None, "order_id": None}, False), ({"client_order_id": [], "order_id": []}, False)):
             with self.subTest(**changes):
                 order = await self.place_hidden()
                 order_id = order.client_order_id

@@ -1586,13 +1586,14 @@ class PolledExchangeBase(ExchangePyBase):
         that it cannot be used, and the pass can be broken off before that. The order that it names, by one of the two ids,
         has no misses any more and never ends as a missing one, see _was_shown.
 
-        For the order that was asked for each report starts the count over. If the report names another order that is known
-        here, open or ended, it shows only that one. If it names no order that is known here, its ids can be wrong ones of
-        the order that was asked for, so it counts as a report about that.
+        For the order that was asked for each report starts the count over. But one with another client order id shows only the
+        order that it names, also if nobody here knows that. So does one that has only the exchange order id of another order
+        that is known here, open or ended. Any other report counts as one about the order that was asked for.
         """
         orders = self._order_tracker.active_orders
         shown = {order_id for order_id, order in orders.items() if snapshot.is_about(order)}
-        if not shown and not self._is_late(None, snapshot) and asked_for in orders:
+        names_another = bool(snapshot.client_order_id) or self._is_late(None, snapshot)
+        if not shown and not names_another and asked_for in orders:
             shown = {asked_for}
         self._shown_orders |= shown
         for order_id in shown | {asked_for}:
