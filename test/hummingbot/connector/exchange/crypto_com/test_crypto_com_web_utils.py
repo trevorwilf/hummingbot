@@ -118,7 +118,9 @@ class TestCheckAnswer(unittest.TestCase):
         return web_utils.check_answer(status, {"id": 1, "method": CREATE, **answer}, request=("1", CREATE))
 
     def test_the_signed_request_is_matched_before_its_answer_is_used(self):
-        for status, code, method in ((200, 0, CREATE), (400, 213, CREATE), (200, 40401, DETAIL)):
+        for status, code, method in (
+            (200, 0, CREATE), (400, 213, CREATE), (200, 40401, DETAIL), (200, 40101, DETAIL), (200, 42901, DETAIL),
+        ):
             request = ("1", method)
             with self.assertRaises(PolledAnswerIncompleteError):
                 web_utils.check_answer(status, {"id": 1, "method": method, "code": code})

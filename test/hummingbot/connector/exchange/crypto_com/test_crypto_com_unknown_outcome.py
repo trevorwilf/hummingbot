@@ -184,6 +184,41 @@ class TestAnswersToOtherRequests(UnknownOutcomeTestCase):
             self.assert_found(order)
         self.assert_only_these_were_sent(*(order.client_order_id for order in orders))
 
+    async def test_a_refusal_and_a_not_found_without_the_id_or_method_prove_nothing(self):
+        """Made-up omissions. The stand-in carries out the order despite the error and hides it for one look-up."""
+        self.patch(polled_constants, "MISSING_ORDER_MIN_SECONDS", 0.0)
+        first = await self.place_order(amount="0.1")
+        self.stand_in.end_order(first.client_order_id, CryptoComDialect.EXPIRED)
+        self.assertTrue(await self.read())
+        self.assertTrue(self.connector._has_found_an_order)  # a matching not-found answer would count now
+        refusal = self.dialect.refusal
+
+        def incomplete_refusal(status, code):
+            status, answer = refusal(status, code)
+            for name in missing:
+                del answer[name]
+            return status, answer
+
+        self.patch(self.dialect, "refusal", incomplete_refusal)
+        for missing in (("id",), ("method",), ("id", "method")):
+            with self.subTest(missing=missing):
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    order = await self.place_with_error(*CryptoComDialect.INVALID_QUANTITY, is_carried_out=True)
+                order_id = order.client_order_id
+                self.assert_mismatch_logged_once(logs, order_id)
+                self.assert_nobody_knows(order)
+                self.stand_in.hide_order(order_id)
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    self.assertFalse(await self.read())
+                self.assert_mismatch_logged_once(logs, order_id)
+                self.assertNotIn(order_id, self.connector._misses)
+                self.assertIn(order_id, self.connector._holds)
+                self.assert_nobody_knows(order)
+                self.stand_in.hide_order(order_id, seconds=0)
+                self.assertTrue(await self.read())
+                self.assert_found(order)
+                self.assertEqual(2, self.parameters_of(ORDER_PATH).count({"client_oid": order_id}))
+
     async def test_not_found_for_another_request_breaks_a_run_of_two_misses(self):
         self.patch(polled_constants, "MISSING_ORDER_MIN_SECONDS", 0.0)
         self.patch(polled_constants, "MISSING_ORDER_CHECK_INTERVAL", 0.0)

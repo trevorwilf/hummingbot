@@ -287,6 +287,24 @@ class TestBeforeTheRequest(PlacingTestCase):
         self.assertEqual(OrderState.OPEN, (await self.outcome_of(order_id)).current_state)
         self.assertEqual(1, len(self.sent_orders(order_id)))
 
+    async def test_a_failed_read_before_sell_does_not_hide_a_second_failure_during_the_wait(self):
+        async def fail_balance_read():
+            self.stand_in.refuse_next(PlainDialect.BALANCES_PATH, 500, "INTERNAL")
+            with self.assertRaises(PolledRefusalError):
+                await self.connector._update_balances()
+            self.assertFalse(self.connector._are_balances_good)
+
+        await fail_balance_read()
+        waiting, may_go_on = self.hold_the_rate_limit()
+        order_id = self.start_order(TradeType.SELL)
+        await self.until(lambda: waiting)
+        self.assertIn(order_id, self.saved_orders())
+        await fail_balance_read()
+        self.assertEqual(Decimal(1), self.connector.get_available_balance("COIN"))
+        may_go_on.set()
+        await self.assert_failed_before_sending(order_id, "last request for the balances has failed")
+        self.assertEqual({}, self.stand_in.orders)
+
     async def test_the_key_and_the_rules_are_checked_once_more_after_that_wait(self):
         async def refuse_the_key():
             self.stand_in.refuse_next(PlainDialect.BALANCES_PATH, *PlainDialect.BAD_SIGNATURE)
