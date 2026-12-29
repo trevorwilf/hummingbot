@@ -104,8 +104,6 @@ class RobinhoodExchange(PolledExchangeBase):
         self._starts = 0  # of the network, how many there were
         self._good_start: Optional[int] = None  # the last one in which the balances were asked for with a good answer
         self._orders_of_unknown_account = set()  # their client order ids: see restore_tracking_states
-        # By exchange order id, only if that was above the filled amount: the most that the executions of an order have shown.
-        self._most_executed: Dict[Optional[str], Decimal] = {}
         self._network_problem = ""  # what the log says already
         self._has_logged_estimate = False
         self._account_task: Optional[asyncio.Task] = None  # only without trading: see start_network
@@ -595,44 +593,33 @@ class RobinhoodExchange(PolledExchangeBase):
 
     def _with_booked_value(self, snapshot: PolledOrderSnapshot) -> PolledOrderSnapshot:
         """
-        The filled amount decides whether there is something new. If it is the one that is booked, the report gets the booked
+        The filled amount decides whether there is something new. If it is not above the booked one, the report gets the booked
         value and no price: the average is a rounded number, and the base class would not use an end with another value. If it is
-        more, the value is that of the executions, or without it the average price times the filled amount, and never below the
-        booked one. The base class books no fill that is worth nothing, so a report whose value has not risen is not used, and
-        the order stays open.
+        more, the value is never below the booked one. The base class books no fill that is worth nothing, so a report whose
+        value has not risen is not used, and the order stays open.
 
         This comes before any two reports are compared. A list can show an order twice, as when a new one moves its pages while
         they are read, and prices that say nothing new must not make the two rows contradict each other.
-
-        If a report has an old amount and a newer average price, the price of that one fill is off, and can be beyond the limit
-        of the order. That is accepted: each fill counts from the booked value, so the next report puts the sum right.
         """
-        order_id, value = snapshot.client_order_id, snapshot.cumulative_quote
+        order_id, filled = snapshot.client_order_id, snapshot.cumulative_base
         if order_id is None:  # the base class goes by the exchange order id then
             order_id = next(iter(self._owners_of_ids.get(snapshot.exchange_order_id, ())), None)
-        kept, filled = self._booked_reports.get(order_id), snapshot.cumulative_base
-        if value is not None and value.is_nan():  # an end that is not used: see _value_of_executions
+        kept = self._booked_reports.get(order_id)
+        if kept is None or filled.is_nan():
             return snapshot
-        if kept is not None and filled == kept.base:
+        if filled <= kept.base:
             return replace(snapshot, cumulative_quote=kept.quote, average_price=None)
-        if value is None:
-            value = self._rounded(_EXACT.multiply(snapshot.average_price, filled))
-        if kept is not None:
-            value = kept.quote.max(value)  # this is the booked one also if there is no average price, and so no value
-        return replace(snapshot, cumulative_quote=value, average_price=self._rounded(snapshot.average_price))
+        return replace(snapshot, cumulative_quote=kept.quote.max(snapshot.cumulative_quote))  # also if that is a NaN
 
     def _snapshot_of(self, row: Dict[str, Any]) -> PolledOrderSnapshot:
-        """
-        Never raises, whatever a field has in it: the row can be one of somebody else, and must not spoil the others. The value
-        is only that of the executions here, and the average price has each of its digits: see _with_booked_value.
-        """
-        filled = self._decimal(row.get("filled_asset_quantity"))
+        """Never raises, whatever a field has in it: the row can be one of somebody else, and must not spoil the others."""
+        filled, value = self._filled_and_value(row)
         return PolledOrderSnapshot(
             client_order_id=self._order_id(row.get("client_order_id")), exchange_order_id=self._order_id(row.get("id")),
             trading_pair=row.get("symbol"), is_buy={"buy": True, "sell": False}.get(str(row.get("side"))),
             state=CONSTANTS.ORDER_STATE.get(str(row.get("state"))),
-            cumulative_base=filled, cumulative_quote=self._value_of_executions(row, filled),
-            average_price=self._price(row.get("average_price")),
+            cumulative_base=filled, cumulative_quote=value,
+            average_price=self._rounded(self._price(row.get("average_price"))),
             cumulative_fee=self._rounded(self._decimal(row.get("fee_charged"))), fee_token="USD",
             update_time=self._seconds(row.get("updated_at")))
 
@@ -649,37 +636,31 @@ class RobinhoodExchange(PolledExchangeBase):
             return None
         return value.lower() if isinstance(value, str) and _UUID.fullmatch(value) else ""
 
-    def _value_of_executions(self, row: Dict[str, Any], filled: Decimal) -> Optional[Decimal]:
+    def _filled_and_value(self, row: Dict[str, Any]) -> Tuple[Decimal, Decimal]:
         """
-        What all fills are worth without the fee, if the executions add up to the filled amount exactly. Each one counts as often
-        as it is in the list. None if they do not, or if one of them cannot be read: the average price says the value then.
+        What has filled, and what that is worth without the fee. One of the two numbers that say it can be older than the other
+        one: the filled amount, and the sum of the executions, where each one counts as often as it is in the list. The larger
+        one counts. If that is the sum, or if both are the same, the value is that of the executions, and otherwise the average
+        price times the filled amount. If one of the executions cannot be read, the report counts as one without any.
 
-        An end whose executions have more than the filled amount is not used, because no next report would make up for what the
-        order has ended without. So the value is a NaN then, and the order stays open until a later report. An execution without
-        a price has filled all the same, and one whose amount cannot be read has filled something. The filled amount is
-        documented as a double. If that has rounded it down, nobody can tell it from one that is too old by its last digit.
-
-        The same goes for an end with less than the executions of an earlier report had, unless its own ones add up to it.
+        If the average price is newer than the filled amount, the price of that one fill is off, and can be beyond the limit of
+        the order. That is accepted: each fill counts from the booked value, so the next report puts the sum right.
         """
-        is_end = CONSTANTS.ORDER_STATE.get(str(row.get("state"))) in (
-            OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
-        executions, order_id = row.get("executions"), self._order_id(row.get("id"))
-        listed, value, lacks_amount, lacks_price = Decimal(0), Decimal(0), False, False
-        with localcontext(_EXACT):
+        filled, executions = self._decimal(row.get("filled_asset_quantity")), row.get("executions")
+        listed, value = Decimal(0), Decimal(0)
+        with localcontext(_EXACT):  # where a NaN is not above, below or equal to anything
             for execution in executions if isinstance(executions, list) else ():
                 parts = execution if isinstance(execution, dict) else {}
                 price, quantity = (self._decimal(parts.get(name)) for name in ("effective_price", "quantity"))
-                if quantity.is_nan() or quantity < 0:
-                    lacks_amount = True
-                elif quantity > 0:
-                    listed, lacks_price = listed + quantity, lacks_price or price.is_nan() or price <= 0
-                    value += price * quantity
-            if listed > filled:
-                self._most_executed[order_id] = max(listed, self._most_executed.get(order_id, listed))
-            adds_up = listed == filled and not lacks_amount
-            if is_end and not adds_up and (listed == filled or self._most_executed.get(order_id, listed) > filled):
-                return s_decimal_NaN
-            return self._rounded(value) if adds_up and not lacks_price else None
+                if price > 0 and quantity > 0:
+                    listed, value = listed + quantity, value + price * quantity
+                elif quantity != 0:  # one of nothing is no fill
+                    listed = value = Decimal(0)
+                    break
+            if 0 <= filled <= listed:
+                return listed, self._rounded(value)
+            # Also if the filled amount is no number or below zero. The base class uses no such report.
+            return filled, self._rounded(self._price(row.get("average_price")) * filled)
 
     @staticmethod
     def _rounded(number: Decimal) -> Decimal:
