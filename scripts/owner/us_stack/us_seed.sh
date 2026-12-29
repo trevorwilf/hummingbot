@@ -19,7 +19,8 @@ mkdir -p "$MASTER/connectors" "$BOTS/instances" "$BOTS/archived" "$BOTS/controll
 [ -s "$BASE/purse_panel/purse_panel.py" ] || { echo "[us-seed] ERROR: purse_panel/purse_panel.py is missing"; exit 1; }
 
 # The settings that every new bot starts with. The password of the database is not in here: the database asks for none from inside
-# the network that they share, and nobody else gets in there.
+# the network that they share, and nobody else gets in there. The rate source us_local asks nobody: the rates come from the order books
+# of the bot itself. A source that asks one exchange would fail as long as the owner has not allowed that exchange.
 CLIENT="$MASTER/conf_client.yml"
 [ -s "$CLIENT" ] || cat > "$CLIENT" <<'__CONF_CLIENT__'
 instance_id: null
@@ -63,7 +64,7 @@ gateway:
   gateway_use_ssl: false
 anonymized_metrics_mode: {}
 rate_oracle_source:
-  name: coinbase_advanced_trade
+  name: us_local
 global_token:
   global_token_name: USD
   global_token_symbol: $
