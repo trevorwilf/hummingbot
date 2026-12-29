@@ -72,6 +72,12 @@ MAX_INSTRUMENT_PAGES = 100
 
 MAX_CLIENT_ORDER_ID_LENGTH = 36
 
+# What an exchange order id looks like: a whole number of 64 bits above zero.
+ORDER_ID_PATTERN = r"[1-9][0-9]{0,18}"
+# The name of a currency, like USD, 1INCH or USD_Stable_Coin. The one of a fee goes into the log and into the records, so nothing
+# else passes. The length is our own choice.
+CURRENCY_PATTERN = r"[A-Za-z0-9_]{1,20}"
+
 # Codes are compared as texts: the documentation has them as numbers, and a text has to mean the same.
 SUCCESS_CODE = "0"
 CRYPTO_COM_NOT_FOUND_CODE = "40401"

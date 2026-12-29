@@ -5,13 +5,19 @@ sent again, and the look-up by its client order id says what became of it.
 """
 
 import asyncio
+import time
 from decimal import Decimal
 from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComDialect, CryptoComOrdersTestCase
+from types import SimpleNamespace
 from typing import List
 
 from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
 from hummingbot.connector.exchange.crypto_com.crypto_com_exchange import CryptoComExchange
-from hummingbot.connector.utilities.polled_exchange import polled_constants
+from hummingbot.connector.utilities.polled_exchange import (
+    polled_constants,
+    polled_exchange_base,
+    polled_order_book_data_source,
+)
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     OrderNotSentError,
     PolledAnswerIncompleteError,
@@ -185,8 +191,9 @@ class TestLostAnswers(UnknownOutcomeTestCase):
         for make_result in (
             lambda order_id: None, lambda order_id: [], lambda order_id: {}, lambda order_id: {"order_id": "7"},
             lambda order_id: {"client_oid": "another", "order_id": "7"}, lambda order_id: {"client_oid": order_id},
+            # The documentation has a whole number of 64 bits. With another text as its id no look-up would fit the order.
             *(lambda order_id, value=value: {"client_oid": order_id, "order_id": value}
-              for value in (None, "", True, 7.5, [], UNKNOWN)),
+              for value in (None, "", True, 7.5, [], UNKNOWN, "null", "E-1", "0", 0, "-7", "7.0", "1e5", " 7", "7" * 20)),
         ):
             order_id = self.start_order(amount="0.1")
             with self.subTest(result=make_result(order_id)):
@@ -205,21 +212,157 @@ class TestLostAnswers(UnknownOutcomeTestCase):
         self.assertEqual(["BuyOrderCreatedEvent", "MarketOrderFailureEvent"], self.event_names)
         self.assert_found(order)
 
+    async def test_a_report_about_another_instrument_does_not_end_an_unknown_order(self):
+        order = await self.place_with_error(503, "50001", is_carried_out=True)
+        for symbol in ("BTCUSD-PERP", "COIN_USDT", self.OTHER_SYMBOL):
+            for changes in ({"status": "REJECTED"}, {
+                    "status": "FILLED", "cumulative_quantity": "0.1", "cumulative_value": "9.9", "avg_price": "99"}):
+                with self.subTest(symbol=symbol, changes=changes):
+                    self.change_next_row(order, instrument_name=symbol, **changes)
+                    self.assertFalse(await self.read())
+                    self.assert_nobody_knows(order)
+        self.assertTrue(await self.read())
+        self.assert_found(order)
+
     async def test_after_a_restart_known_and_unknown_orders_are_looked_up_by_their_client_order_id(self):
         known = (await self.place_order(amount="0.1")).client_order_id
         unknown = (await self.place_with_error(503, "50001", is_carried_out=True)).client_order_id
+        self.assertEqual([], self.parameters_of(ORDER_PATH))
         await self.restart()
         orders = self.connector.in_flight_orders
         self.assertEqual({known, unknown}, set(orders))
         self.assertEqual(UNKNOWN, orders[unknown].exchange_order_id)
         for order_id in (known, unknown):
             self.stand_in.fill(order_id, "0.1", 99, "0.01")
-        self.stand_in.requests.clear()
         self.assertTrue(await self.read())
         self.assertCountEqual([{"client_oid": known}, {"client_oid": unknown}], self.parameters_of(ORDER_PATH))
-        self.assertEqual({known, unknown}, {fill.order_id for fill in self.fills})
+        self.assertCountEqual([known, unknown], [fill.order_id for fill in self.fills])
         self.assertEqual({}, self.connector.in_flight_orders)
-        self.assertEqual([], self.stand_in.requests_for(PLACE_PATH))
+        self.assertTrue(await self.read())
+        self.assertEqual(2, len(self.fills))
+        self.assert_only_these_were_sent(known, unknown)  # by all requests, also those of the restart
+
+
+class TestHolds(UnknownOutcomeTestCase):
+    async def test_a_confirmed_order_keeps_its_hold_until_a_look_up_has_shown_it(self):
+        """
+        The confirmation says only that the request has arrived. Until the exchange has taken the order its balance is the one
+        from before, and a second order could be placed with the same money.
+        """
+        order_id = (await self.place_order(amount="5")).client_order_id
+        self.stand_in.hide_order(order_id)
+        left = 900 - 5 * 99 * (1 + self.TAKER_FEE)
+        for has_restart in (False, True):
+            with self.subTest(has_restart=has_restart):
+                if has_restart:
+                    await self.restart()
+                order = self.connector.in_flight_orders[order_id]
+                self.assertEqual(self.stand_in.orders[order_id].exchange_order_id, order.exchange_order_id)
+                for _ in range(2):
+                    self.assertTrue(await self.read())
+                    await self.connector._update_balances()
+                    self.assertEqual(left, self.connector.get_available_balance("USD"))
+                refused = await self.place_order(amount="5")
+                self.assertIs(OrderState.FAILED, refused.current_state)
+                self.assertIn("The available balance of USD is lower", self.events[-1].error_message)
+        self.stand_in.hide_order(order_id, seconds=0)  # from now on it is shown
+        self.assertTrue(await self.read())
+        self.assertEqual(left, self.connector.get_available_balance("USD"))  # the last balance is from before that
+        self.stand_in.set_balance("USD", 1000, 400)
+        await self.connector._update_balances()
+        self.assertEqual(Decimal(400), self.connector.get_available_balance("USD"))
+        self.assert_only_these_were_sent(order_id)
+
+    async def test_the_look_up_that_shows_an_order_leads_to_a_new_balance_without_another_pass(self):
+        await self.start_until_ready()
+        order_id = (await self.place_order(amount="5")).client_order_id
+        self.assertIn(order_id, self.connector._holds)
+        self.stand_in.set_balance("USD", 1000, 400)
+        self.assertTrue(await self.read())
+        await self.until(lambda: not self.connector._holds, seconds=5)
+        self.assertEqual(Decimal(400), self.connector.get_available_balance("USD"))
+
+
+class TestLongOutage(UnknownOutcomeTestCase):
+    PASSES, SECONDS = 12, 300  # one hour, in which each pass asks for the balances and for every order
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.moment = time.monotonic()  # it stands still from here on, unless this test moves it
+        for module in (polled_exchange_base, polled_order_book_data_source):
+            self.patch(module, "time", SimpleNamespace(monotonic=lambda: self.moment))
+
+    async def one_pass(self) -> bool:
+        """What the loop does in each pass. True if everything could be read."""
+        self.moment += self.SECONDS
+        self.now += self.SECONDS
+        self.connector._set_current_timestamp(self.now)
+        await self.connector._status_polling_loop_fetch_updates()
+        return not self.connector.is_balance_settling
+
+    def events_of(self, order: InFlightOrder) -> List[str]:
+        return [type(event).__name__ for event in self.events if event.order_id == order.client_order_id]
+
+    async def test_after_an_hour_without_an_answer_all_orders_are_brought_up_to_date_at_once(self):
+        filled, expired, rejected, resting = [await self.place_order(amount="0.5") for _ in range(4)]
+        self.stand_in.fill(expired.client_order_id, "0.2", 99, "0.01")
+        self.assertEqual([True, True], [await self.one_pass() for _ in range(2)])  # the second balance ends the holds
+        # The exchange goes silent while two orders are being placed. It has got the first one of them only.
+        await self.connector._update_quotes([self.PAIR])
+        self.stand_in.lose_next_answer(PLACE_PATH, is_closed=True)
+        lost = await self.place_order(amount="0.5")
+        self.stand_in.drop_next_request(PLACE_PATH, is_closed=True)
+        never_arrived = await self.place_order(amount="0.5")
+        orders = [filled, expired, rejected, resting, lost, never_arrived]
+        order_ids = [order.client_order_id for order in orders]
+        hold = 99 * Decimal("0.5") * (1 + self.TAKER_FEE)
+
+        before, asked = [order.to_json() for order in orders], len(self.parameters_of(ORDER_PATH))
+        for number in range(self.PASSES):
+            if number == 5:
+                self.stand_in.fill(filled.client_order_id, "0.2", 98, "0.01")
+                self.stand_in.fill(filled.client_order_id, "0.3", 99, "0.02")
+                self.stand_in.fill(expired.client_order_id, "0.1", 98, "0.02")
+                self.stand_in.end_order(expired.client_order_id, CryptoComDialect.EXPIRED)
+                self.stand_in.end_order(rejected.client_order_id, CryptoComDialect.REJECTED)
+                self.stand_in.fill(lost.client_order_id, "0.5", 97, "0.03")
+            self.stand_in.drop_next_request(CryptoComDialect.BALANCES_PATH, is_closed=True)
+            for _ in orders:
+                self.stand_in.drop_next_request(ORDER_PATH, is_closed=True)
+            self.assertFalse(await self.one_pass())
+            self.assertEqual(before, [order.to_json() for order in orders])
+            self.assertEqual(900 - 2 * hold, self.connector.get_available_balance("USD"))
+        self.assertEqual(self.PASSES * order_ids, [
+            parameters["client_oid"] for parameters in self.parameters_of(ORDER_PATH)[asked:]])
+        self.assertEqual(set(order_ids), set(self.saved_orders()))
+        # The prices are an hour old, too, so nothing new is sent.
+        refused = await self.place_order(amount="0.1")
+        self.assertIs(OrderState.FAILED, refused.current_state)
+        self.assertIn("There is no good price of COIN-USD", self.events[-1].error_message)
+
+        self.stand_in.set_balance("USD", 1000, 700)
+        for _ in range(3):  # the first pass does it all, and nothing comes twice
+            self.assertTrue(await self.one_pass())
+            created, booked = "BuyOrderCreatedEvent", "OrderFilledEvent"
+            self.assertEqual([
+                (OrderState.FILLED, [created, booked, "BuyOrderCompletedEvent"]),
+                (OrderState.CANCELED, [created, booked, booked, "OrderCancelledEvent"]),
+                (OrderState.FAILED, [created, "MarketOrderFailureEvent"]), (OrderState.OPEN, [created]),
+                (OrderState.FILLED, [created, booked, "BuyOrderCompletedEvent"]), (OrderState.OPEN, [created]),
+            ], [(order.current_state, self.events_of(order)) for order in orders])
+        self.assertEqual({
+            filled.client_order_id: [(Decimal("0.5"), Decimal("98.6"), Decimal("0.03"))],
+            expired.client_order_id: [
+                (Decimal("0.2"), Decimal(99), Decimal("0.01")), (Decimal("0.1"), Decimal(98), Decimal("0.02"))],
+            lost.client_order_id: [(Decimal("0.5"), Decimal(97), Decimal("0.03"))],
+        }, {
+            order.client_order_id: [
+                (fill.fill_base_amount, fill.fill_price, fill.fee.flat_fees[0].amount) for fill in order.order_fills.values()]
+            for order in orders if order.order_fills})
+        self.assert_nobody_knows(never_arrived)
+        self.assertEqual({resting.client_order_id, never_arrived.client_order_id}, set(self.connector.in_flight_orders))
+        self.assertEqual(700 - hold, self.connector.get_available_balance("USD"))  # what the last one holds
+        self.assert_only_these_were_sent(*order_ids)
 
 
 class TestLookUpThatFails(UnknownOutcomeTestCase):

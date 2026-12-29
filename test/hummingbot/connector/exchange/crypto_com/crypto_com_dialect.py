@@ -132,6 +132,16 @@ def spot_instrument(base: str, **changes) -> Dict[str, Any]:
         "tradable": True, "expiry_timestamp_ms": 0, **changes}
 
 
+class CryptoComStandIn(PolledStandIn):
+    """The id that this exchange gives to an order is a whole number, and its examples have it as a text."""
+
+    def place_order(self, *args, **kwargs) -> Optional[StandInOrder]:
+        order = super().place_order(*args, **kwargs)
+        if order is not None:
+            order.exchange_order_id = str(10 ** 17 + secrets.randbelow(9 * 10 ** 17))
+        return order
+
+
 class CryptoComDialect:
     """
     Make it with new_stand_in(). The key and the signature of this exchange are in the body of a request and not in its headers,
@@ -180,8 +190,8 @@ class CryptoComDialect:
         self.requests: List[StandInRequest] = []
 
     @classmethod
-    def new_stand_in(cls) -> PolledStandIn:
-        stand_in = PolledStandIn(cls())
+    def new_stand_in(cls) -> CryptoComStandIn:
+        stand_in = CryptoComStandIn(cls())
         stand_in.dialect.requests = stand_in.requests  # the same list: the last one is the request that is being answered
         return stand_in
 
@@ -556,6 +566,13 @@ class CryptoComOrdersTestCase(CryptoComExchangeTestCase):
     def parameters_of(self, path: str) -> List[Dict[str, Any]]:
         """Of each request for a private method that came."""
         return [json.loads(request.body)["params"] for request in self.stand_in.requests_for(path)]
+
+    def assert_only_these_were_sent(self, *order_ids: str):
+        """
+        Each of them once, by all requests since the start of the test. So a test that uses this must not clear the requests.
+        """
+        self.assertCountEqual(
+            order_ids, [parameters["client_oid"] for parameters in self.parameters_of(CryptoComDialect.PLACE_PATH)])
 
     def saved_orders(self) -> Dict[str, Any]:
         with self.sql.get_new_session() as session:
