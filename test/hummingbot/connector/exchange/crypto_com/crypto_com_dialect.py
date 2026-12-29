@@ -26,6 +26,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import time
@@ -502,11 +503,17 @@ class CryptoComExchangeTestCase(CryptoComStandInTestCase):
         await super().asyncTearDown()
 
     def settings_of_this_test(self) -> Dict[str, ConnectorSetting]:
-        """The real settings of the bot, by exchange. What a test puts in or takes out from here on is undone at its end."""
-        settings = AllConnectorSettings.get_connector_settings()
-        patcher = patch.dict(settings)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        """
+        By exchange, what the bot makes of the real file at a start, with this exchange only. Until the end of the test this
+        takes the place of the settings of the process, whatever exchanges those have.
+
+        The bot makes its settings anew whenever they are empty. So without the second patch a test that takes this exchange out
+        would get it back, with its fees, as soon as a connector is made.
+        """
+        self.patch(AllConnectorSettings, "all_connector_settings", {})
+        with patch.dict(os.environ, HUMMINGBOT_ONLY_EXCHANGES=CONSTANTS.EXCHANGE_NAME):
+            settings = AllConnectorSettings.create_connector_settings()
+        self.patch(AllConnectorSettings, "get_connector_settings", return_value=settings)
         return settings
 
     async def until(self, condition: Callable[[], Any], seconds: float = 20):

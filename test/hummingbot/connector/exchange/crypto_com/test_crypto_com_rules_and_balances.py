@@ -86,17 +86,21 @@ class TestWhatTheConnectorSays(CryptoComExchangeTestCase):
         await self.connector._update_trading_rules()
         await self.connector._update_quotes([self.PAIR])
         await self.connector._update_balances()
+        self.assertEqual(
+            (2, 900), (self.connector.get_available_balance("COIN"), self.connector.get_available_balance("USD")))
         self.stand_in.requests.clear()
         failed = EventLogger()
         self.connector.add_listener(MarketEvent.OrderFailure, failed)
-        for start, error_type in (
-            (self.connector.sell, "OrderNotSentError"),
-            (self.connector.buy, "NotImplementedError"),  # without a fee nobody knows what the order can cost
+        for start, error_type, reason in (
+            (self.connector.sell, "OrderNotSentError", "The bot has no fee for crypto_com"),
+            # Without a fee nobody knows what the order can cost.
+            (self.connector.buy, "NotImplementedError", "The bot has no fees for crypto_com"),
         ):
             with self.subTest(error_type=error_type):
                 order_id = start(self.PAIR, Decimal(1), OrderType.LIMIT, Decimal(99))
                 await self.until(lambda: order_id in [event.order_id for event in failed.event_log])
                 self.assertEqual(error_type, failed.event_log[-1].error_type)
+                self.assertIn(reason, failed.event_log[-1].error_message)
                 self.assertTrue(self.connector._order_tracker.all_orders[order_id].is_failure)
         self.assertEqual({}, self.connector.in_flight_orders)
         self.assertEqual([], self.stand_in.requests)
