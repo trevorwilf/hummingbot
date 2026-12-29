@@ -325,7 +325,6 @@ class PlainDialect:
     CANCEL_PATH = "/orders/cancel"
     ORDER_PATH = "/orders/get"
     OPEN_ORDERS_PATH = "/orders/open"
-    PAST_ORDERS_PATH = "/orders/history"
     CHANGED_ORDERS_PATH = "/orders/changed"
     PUBLIC_PATHS = (PAIRS_PATH, QUOTES_PATH)
 
@@ -400,9 +399,8 @@ class PlainDialect:
             if order is None or stand_in.is_hidden(order):
                 return self.refusal(*self.NOT_FOUND)
             return 200, self._order_row(order)
-        if route in (("GET", self.OPEN_ORDERS_PATH), ("GET", self.PAST_ORDERS_PATH)):
-            is_past = request.path == self.PAST_ORDERS_PATH
-            orders = [order for order in stand_in.shown_orders() if order.is_ended == is_past
+        if route == ("GET", self.OPEN_ORDERS_PATH):
+            orders = [order for order in stand_in.shown_orders() if not order.is_ended
                       and parameters.get("pair", order.pair) == order.pair]
             start = int(parameters.get("start", "0"))
             end = start + self.PAGE_SIZE

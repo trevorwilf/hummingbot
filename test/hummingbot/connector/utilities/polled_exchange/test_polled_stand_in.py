@@ -14,7 +14,7 @@ import aiohttp
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 
 PLACE, CANCEL, ORDER = PlainDialect.PLACE_PATH, PlainDialect.CANCEL_PATH, PlainDialect.ORDER_PATH
-OPEN_ORDERS, PAST_ORDERS = PlainDialect.OPEN_ORDERS_PATH, PlainDialect.PAST_ORDERS_PATH
+OPEN_ORDERS = PlainDialect.OPEN_ORDERS_PATH
 
 
 class StandInTestCase(PlainExchangeTestCase):
@@ -246,7 +246,6 @@ class TestOrders(StandInTestCase):
         answer = await self.order("A")
         self.assertEqual(("expired", "0.5"), (answer["state"], answer["filled_amount"]))
         self.assertEqual([], (await self.ask(OPEN_ORDERS))[1]["orders"])
-        self.assertEqual(["A"], [row["client_order_id"] for row in (await self.ask(PAST_ORDERS))[1]["orders"]])
 
     async def test_a_cancel_ends_an_open_order_only(self):
         await self.place("A")
@@ -259,8 +258,7 @@ class TestOrders(StandInTestCase):
         self.stand_in.hide_order("A")
         await self.place("A")
         self.assertEqual("ORDER_NOT_FOUND", (await self.order("A"))["code"])
-        for path in (OPEN_ORDERS, PAST_ORDERS):
-            self.assertEqual(0, (await self.ask(path))[1]["total"])
+        self.assertEqual(0, (await self.ask(OPEN_ORDERS))[1]["total"])
         self.assertEqual("open", self.stand_in.orders["A"].state)
 
     async def test_an_order_can_be_hidden_for_a_time(self):

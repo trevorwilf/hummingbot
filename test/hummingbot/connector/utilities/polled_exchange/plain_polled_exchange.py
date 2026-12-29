@@ -64,7 +64,7 @@ REST_URL = "https://plain-exchange.invalid"
 RATE_LIMITS = [
     RateLimit(limit_id=path, limit=1000, time_interval=1) for path in (
         PlainDialect.PAIRS_PATH, PlainDialect.QUOTES_PATH, PlainDialect.BALANCES_PATH, PlainDialect.PLACE_PATH,
-        PlainDialect.CANCEL_PATH, PlainDialect.ORDER_PATH, PlainDialect.OPEN_ORDERS_PATH, PlainDialect.PAST_ORDERS_PATH,
+        PlainDialect.CANCEL_PATH, PlainDialect.ORDER_PATH, PlainDialect.OPEN_ORDERS_PATH,
         PlainDialect.CHANGED_ORDERS_PATH)]
 
 ORDER_STATE = {
@@ -248,30 +248,6 @@ class PlainPolledExchange(PolledExchangeBase):
                 return None
             raise
         return self._snapshot_of(row)
-
-    async def _find_order_in_lists(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
-        """
-        The lists go back to the first order, so they need no time. The total tells that a page lacks rows.
-
-        Each page begins at a number of rows. If an order ends between two pages, it leaves the list of the open orders, and
-        the first row of the next page moves up to where nobody looks any more. The total tells that, unless a new order has
-        come in for it. But the one that has ended is in the list of the past orders then, which is read later, and
-        _report_in_rows sees that it was open before.
-        """
-        rows = []
-        for path_url in (PlainDialect.OPEN_ORDERS_PATH, PlainDialect.PAST_ORDERS_PATH):
-            count, totals, start = 0, set(), 0
-            while start is not None:
-                answer = await self._ask_for_account(path_url, params={"pair": order.trading_pair, "start": str(start)})
-                for row in answer["orders"]:
-                    rows.append(self._snapshot_of(row))
-                    self._note_shown(rows[-1])
-                count += len(answer["orders"])
-                totals.add(answer["total"])
-                start = answer["next"]
-            if totals != {count}:
-                raise PolledAnswerIncompleteError("The list lacks some of the orders, or has changed between two pages.")
-        return self._report_in_rows(order, rows)
 
     @staticmethod
     def _snapshot_of(row: Dict[str, Any]) -> PolledOrderSnapshot:
