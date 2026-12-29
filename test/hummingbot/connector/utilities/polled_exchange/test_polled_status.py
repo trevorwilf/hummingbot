@@ -620,10 +620,12 @@ class TestKnownOrders(StatusTestCase):
         for text, base, value in (
                 ("is lower than the 0.2", "0.1", "10"), ("the filled amount is the same", "0.2", "30"),
                 ("the value of the fills has not risen", "0.3", "19"), ("the value of the fills has not risen", "0.3", "20"),
+                ("The price of a new fill cannot be worked out", "0.3", None),
                 ("but now the exchange says 0.3", "0.3", "30")):
             with self.subTest(text, value=value), self.assertLogs(self.connector.logger(), level="WARNING") as logs:
-                self.assertTrue(self.connector._use_reports([
-                    (None, replace(right, cumulative_base=Decimal(base), cumulative_quote=Decimal(value)))]))
+                self.assertTrue(self.connector._use_reports([(None, replace(
+                    right, cumulative_base=Decimal(base), cumulative_quote=None if value is None else Decimal(value),
+                    average_price=None))]))
                 [line] = [record.getMessage() for record in logs.records]
                 self.assertIn(order_id, line)
                 self.assertIn(text, line)
@@ -1580,6 +1582,8 @@ class TestTheListOfChangedOrders(StatusTestCase):
                 ("another pair", {"trading_pair": self.OTHER_PAIR}), ("another side", {"is_buy": False}),
                 ("a word for the state", {"state": None}),
                 ("calls the order filled, but says that less", {"state": OrderState.FILLED}),
+                ("The price of a new fill cannot", {"cumulative_quote": None, "average_price": Decimal(-100)}),
+                ("is too large to be recorded", {"cumulative_quote": None, "average_price": Decimal("1E+13")}),
                 ("is lower than the 0 ", {"cumulative_base": Decimal("-0.1")}),
                 ("is higher than the amount", {"cumulative_base": Decimal("0.6"), "cumulative_quote": Decimal(60)})):
             with self.subTest(text):

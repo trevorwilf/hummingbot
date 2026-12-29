@@ -18,6 +18,7 @@ from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, DeductedFro
 from hummingbot.core.event.events import OrderFilledEvent
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.model.trade_fill import TradeFill
+from hummingbot.strategy_v2.models.executors import TrackedOrder
 
 ORDER_PATH = PlainDialect.ORDER_PATH
 REPORTED, ESTIMATED = "rest_poll", "rest_poll (fee estimated)"
@@ -550,17 +551,30 @@ class TestFees(FillsTestCase):
         """
         It is 1 percent of 0.1 COIN for 10 USD, and a fixed charge. If the fee is deducted from what a purchase returns, the
         percentage is one of the COIN. A charge in a third token counts for a total in that token.
+
+        An executor has to hear of each charge in COIN, or it would sell more than there is. So the fee calls that its token
+        then. Otherwise it is the one that the estimate names, or the first one that it charges.
         """
-        get_fee = self.patch(PlainPolledExchange, "_get_fee")
-        for fee_class, fixed, percentage, total, rest in (
-                (AddedToCostTradeFee, ("USD", "0.05"), ("USD", "0.1"), ("USD", "0.2"), "0.05"),
-                (AddedToCostTradeFee, ("COIN", "0.0005"), ("USD", "0.1"), ("USD", "0.2"), "0.05"),
-                (DeductedFromReturnsTradeFee, ("USD", "0.05"), ("COIN", "0.001"), ("COIN", "0.002"), "0.0005"),
-                (AddedToCostTradeFee, ("THIRD", "0.05"), ("USD", "0.1"), ("THIRD", "0.2"), "0.15")):
-            fixed, percentage, total = (TokenAmount(token, Decimal(fee)) for token, fee in (fixed, percentage, total))
-            get_fee.return_value = fee_class(percent=Decimal("0.01"), flat_fees=[fixed])
+        def of(token, amount):
+            return TokenAmount(token, Decimal(amount))
+
+        get_fee, percent = self.patch(PlainPolledExchange, "_get_fee"), Decimal("0.01")
+        for estimate, charges, asset, total, rest in (
+                (AddedToCostTradeFee(percent, flat_fees=[of("USD", "0.05")]),
+                 [of("USD", "0.1"), of("USD", "0.05")], "USD", of("USD", "0.2"), "0.05"),
+                (AddedToCostTradeFee(percent, flat_fees=[of("COIN", "0.0005")]),
+                 [of("USD", "0.1"), of("COIN", "0.0005")], "COIN", of("USD", "0.2"), "0.05"),
+                (DeductedFromReturnsTradeFee(percent, flat_fees=[of("USD", "0.05")]),
+                 [of("COIN", "0.001"), of("USD", "0.05")], "COIN", of("COIN", "0.002"), "0.0005"),
+                (AddedToCostTradeFee(percent, flat_fees=[of("THIRD", "0.05")]),
+                 [of("USD", "0.1"), of("THIRD", "0.05")], "USD", of("THIRD", "0.2"), "0.15"),
+                (AddedToCostTradeFee(flat_fees=[of("COIN", "0.001")]),
+                 [of("COIN", "0.001")], "COIN", of("COIN", "0.003"), "0.002"),
+                (AddedToCostTradeFee(percent, "COIN"), [of("COIN", "0.001")], "COIN", of("COIN", "0.003"), "0.002"),
+                (AddedToCostTradeFee(percent, "THIRD"), [of("USD", "0.1")], "THIRD", of("USD", "0.2"), "0.1")):
+            get_fee.return_value = estimate
             for is_restarted in (False, True):
-                with self.subTest(fixed=fixed, total=total, is_restarted=is_restarted):
+                with self.subTest(estimate=estimate, total=total, is_restarted=is_restarted):
                     order_id = (await self.place(amount="0.2")).client_order_id
                     for changes in ({}, {"fee": str(total.amount), "fee_token": total.token}):
                         if is_restarted:
@@ -570,9 +584,12 @@ class TestFees(FillsTestCase):
                         self.stand_in.change_next_answer(ORDER_PATH, **changes)
                         self.assertTrue(await self.read())
                     first, second = order.order_fills.values()
+                    tracked = TrackedOrder(order_id)
+                    tracked.order = order
                     self.assertEqual(
-                        [fee_class(flat_fees=[percentage, fixed]),
-                         fee_class(flat_fees=[TokenAmount(total.token, Decimal(rest))])], [first.fee, second.fee])
+                        (type(estimate), Decimal(0), charges, asset),
+                        (type(first.fee), first.fee.percent, first.fee.flat_fees, tracked.fee_asset))
+                    self.assertEqual(type(estimate)(flat_fees=[of(total.token, rest)]), second.fee)
                     self.assertEqual([ESTIMATED, REPORTED], [first.source_channel, second.source_channel])
                     if total.token != "THIRD":  # only a rate could say what the percentage is in that one
                         self.assertEqual(total.amount, order.cumulative_fee_paid(total.token))

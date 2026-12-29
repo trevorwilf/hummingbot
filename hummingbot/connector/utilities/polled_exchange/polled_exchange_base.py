@@ -989,7 +989,7 @@ class PolledExchangeBase(ExchangePyBase):
         if (not _can_be_recorded(order)
                 or self._sound_order(order_id, self._to_save(order_id, order.to_json(), hold)) != (order, hold, None)):
             raise OrderNotSentError("The order could not be brought back after a restart, so it was not sent.")
-        # A fill with such a number is not booked, see _new_fill. So the order could stay open for ever.
+        # A fill with such a number is not booked, see _what_has_filled. So the order could stay open for ever.
         if max(price, amount) > _MAX_RECORDED_NUMBER:
             raise OrderNotSentError("The price or the amount is too large to be recorded, so the order was not sent.")
         self._holds[order_id] = hold
@@ -1468,9 +1468,9 @@ class PolledExchangeBase(ExchangePyBase):
         Nor if the exchange was asked for this order and has answered about another one, whose id stays its own.
 
         A refused order has no exchange order id. The first report that says it is remembered: a later one can say it alone.
-        But only if the report fits the order, as one about an open order has to, and calls it filled only with all of its
-        amount. The id can be that of an open order whose id is not known yet, and nothing of that one would be booked any
-        more.
+        But only if the report fits the order, as one about an open order has to, also with a price for what is new, and
+        calls it filled only with all of its amount. The id can be that of an open order whose id is not known yet, and
+        nothing of that one would be booked any more.
         """
         ended = self._ended_orders.get(order_id)
         if ended is None or snapshot.client_order_id != order_id:
@@ -1479,6 +1479,7 @@ class PolledExchangeBase(ExchangePyBase):
             self._check_snapshot(ended, snapshot, ended.report)
             if snapshot.state is OrderState.FILLED and snapshot.cumulative_base != ended.amount:
                 raise PolledAnswerIncompleteError("It calls the order filled, but says that less than its amount is.")
+            self._what_has_filled(snapshot, ended.report)
             if _is_exchange_order_id(snapshot.exchange_order_id):
                 self._enter_exchange_order_id(order_id, snapshot.exchange_order_id)
         except PolledAnswerIncompleteError as error:
@@ -1750,21 +1751,15 @@ class PolledExchangeBase(ExchangePyBase):
             order.update_exchange_order_id(exchange_order_id)
             self._commit_tracking_states()
 
-    def _new_fill(
-            self, order: InFlightOrder, snapshot: PolledOrderSnapshot, kept: _BookedReport) -> Optional[TradeUpdate]:
+    @staticmethod
+    def _what_has_filled(
+            snapshot: PolledOrderSnapshot, kept: _BookedReport) -> Optional[Tuple[Decimal, Decimal, Decimal]]:
         """
-        One fill for all that has filled between the kept report and the new one, None if nothing has. Its trade id comes
-        from the running total, so the same report gives the same id again, also after a restart.
+        The amount, the value and the price of all that has filled between the kept report and the new one, None if nothing
+        has. The price is the average of all fills if one of the two reports does not say their value.
 
-        Its price is the average of all fills if one of the two reports does not say their value. Its fee is the total that
-        the exchange names less all that is booked, as an amount of a token. If that cannot be told it is an estimate: the
-        percentage of a taker, as in the hold, and what get_fee adds to that. It is booked in amounts too: others convert a
-        percentage by the rate of the moment in which they ask, but an amount by the price of its fill. A trade is never
-        changed once it is booked. So the estimate stays in its trade, and the next fill with a named total has what is
-        missing, or gives back what was too much.
-
-        Raises if its price cannot be worked out, or if the recorder has no room for its price or its amount: it would be
-        missing in the database for ever. The order goes on, and a later report can have another price for all of them.
+        Raises if the price cannot be worked out, or if the recorder has no room for the price or the amount: the fill would
+        be missing in the database for ever. An open order goes on, and a later report can have another price.
         """
         amount = _EXACT.subtract(snapshot.cumulative_base, kept.base)
         if amount == 0:
@@ -1780,20 +1775,45 @@ class PolledExchangeBase(ExchangePyBase):
             raise PolledAnswerIncompleteError("The price of a new fill cannot be worked out from the answer.")
         if max(price, amount) > _MAX_RECORDED_NUMBER:
             raise PolledAnswerIncompleteError("The price or the amount of a new fill is too large to be recorded.")
-        fee = self.get_fee(
-            order.base_asset, order.quote_asset, order.order_type, order.trade_type, amount, price, is_maker=False)
+        return amount, value, price
+
+    def _new_fill(
+            self, order: InFlightOrder, snapshot: PolledOrderSnapshot, kept: _BookedReport) -> Optional[TradeUpdate]:
+        """
+        One fill for all of _what_has_filled, None if nothing has. Its trade id comes from the running total, so the same
+        report gives the same id again, also after a restart.
+
+        Its fee is the total that the exchange names less all that is booked, as an amount of a token. If that cannot be told
+        it is an estimate: the percentage of a taker, as in the hold, and what get_fee adds to that. It is booked in amounts
+        too: others convert a percentage by the rate of the moment in which they ask, but an amount by the price of its fill.
+        A trade is never changed once it is booked. So the estimate stays in its trade, and the next fill with a named total
+        has what is missing, or gives back what was too much.
+        """
+        new = self._what_has_filled(snapshot, kept)
+        if new is None:
+            return None
+        amount, value, price = new
+        base, quote = order.base_asset, order.quote_asset
+        fee = self.get_fee(base, quote, order.order_type, order.trade_type, amount, price, is_maker=False)
         risen_by = kept.fee_until(snapshot)
-        charges = [risen_by]
-        if risen_by is None:
-            is_part_of_base = isinstance(fee, DeductedFromReturnsTradeFee) and order.trade_type is TradeType.BUY
-            token, whole = (order.base_asset, amount) if is_part_of_base else (order.quote_asset, value)
-            charges = [TokenAmount(token, _EXACT.multiply(fee.percent, whole)), *fee.flat_fees]
+        if risen_by is not None:
+            fee = type(fee)(flat_fees=[risen_by])
+        else:
+            token = fee.percent_token
+            if token not in (base, quote):  # what a percentage in a third token is there, only a rate could say
+                is_part_of_base = isinstance(fee, DeductedFromReturnsTradeFee) and order.trade_type is TradeType.BUY
+                token = base if is_part_of_base else quote
+            percentage = TokenAmount(token, _EXACT.multiply(fee.percent, amount if token == base else value))
+            charges = [charge for charge in (percentage, *fee.flat_fees) if charge.amount != 0]
+            # For fee_asset: an executor leaves out what the fee has taken of the base token only if it reads that one there.
+            is_base_charged = any(charge.token == base for charge in charges)
+            fee = type(fee)(percent_token=base if is_base_charged else fee.percent_token, flat_fees=charges)
         return TradeUpdate(
             trade_id=self._trade_id(order.client_order_id, snapshot.cumulative_base),
             client_order_id=order.client_order_id, exchange_order_id=snapshot.exchange_order_id,
             trading_pair=order.trading_pair,
             fill_timestamp=snapshot.update_time if _is_time(snapshot.update_time) else self._time(),
-            fill_price=price, fill_base_amount=amount, fill_quote_amount=value, fee=type(fee)(flat_fees=charges),
+            fill_price=price, fill_base_amount=amount, fill_quote_amount=value, fee=fee,
             received_timestamp_ms=int(self._time() * 1e3),
             source_channel=self._FILL_SOURCE_WITH_ESTIMATED_FEE if risen_by is None else self._FILL_SOURCE)
 
