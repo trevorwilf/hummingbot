@@ -178,17 +178,34 @@ class PolledOrderBookTracker(OrderBookTracker):
 
     async def remove_trading_pair(self, trading_pair: str) -> bool:
         """
-        Makes each earlier addition of the pair void, in the same step in which the book goes.
+        The connector removes a pair by this too, so everything that belongs to a removal is done here.
 
-        One through the connector ends at once and loses its entry. Otherwise a stop would put the pair into the list for the
-        next start, and who asks from now on would wait for that addition.
+        While the first books are made, the start goes through the list of the pairs. It would skip another pair if this one
+        left the list, and make a new book for this one if it waits for its price just then. So it has to be done first, or
+        be stopped. From then on nothing is awaited here, as a start in between would go through the list again. That is why
+        the task of the pair, for whose end the base class would wait, is taken from it.
+
+        Each earlier addition of the pair is void in the same step in which the book goes. One through the connector ends at
+        once and loses its entry. Otherwise a stop would put the pair into the list for the next start, and who asks from now
+        on would wait for that addition.
+
+        Nothing looks at the age of its price any more. So the book is emptied for those who still hold it.
         """
+        while self._init_order_books_task is not None and not self.ready:  # it was started, also by paper trading
+            await asyncio.sleep(0.1)
+        order_book = self._order_books.get(trading_pair)
+        tracking = self._tracking_tasks.pop(trading_pair, None)
+        if tracking is not None:
+            tracking.cancel()
         is_removed = await super().remove_trading_pair(trading_pair)
         if is_removed:
             self.removals[trading_pair] += 1
-            adding = self._data_source._connector._pairs_being_added.pop(trading_pair, None)
+            connector = self._data_source._connector
+            adding = connector._pairs_being_added.pop(trading_pair, None)
             if adding is not None:
                 adding.cancel()
+            connector._drop_quotes(trading_pair)
+            self._data_source.empty_book(trading_pair, order_book)
         return is_removed
 
     async def _add_unless_void(self, trading_pair: str, at_call: Tuple[int, int]) -> bool:

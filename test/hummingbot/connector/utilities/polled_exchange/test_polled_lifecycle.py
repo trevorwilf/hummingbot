@@ -281,8 +281,9 @@ class TestStartAndStop(PlainExchangeTestCase):
         self.assertEqual([self.PAIR, self.OTHER_PAIR], self.connector.trading_pairs)
         self.assertEqual([self.PAIR, self.OTHER_PAIR], list(self.connector.order_book_tracker._tracking_tasks))
         self.assertEqual(Decimal(6), self.connector.get_price(self.OTHER_PAIR, True))
-        # The end of the first addition did not hide the second one: the third caller has waited for that.
-        self.assertEqual([True, True], await asyncio.gather(first, third))
+        # The removal came before the first caller knew, so its addition is void. The end of that one did not hide the second
+        # addition: the third caller has waited for that.
+        self.assertEqual([False, True], await asyncio.gather(first, third))
         self.assertEqual(
             2, sum(request.parameters.get("pairs") == self.OTHER_PAIR for request in self.stand_in.requests))
         self.assertEqual({}, self.connector._pairs_being_added)
@@ -558,7 +559,7 @@ class TestAddingAPair(PlainExchangeTestCase):
         self.assertTrue(await self.connector.add_trading_pair(self.OTHER_PAIR))
         self.assertIsNotNone(entries[0])
         self.assertIsNot(older, entries[0])
-        self.assertTrue(await caller)
+        self.assertFalse(await caller)  # the pair was removed before this one knew that it had been added
         self.assertEqual({}, self.connector._pairs_being_added)
         self.assertEqual(Decimal(6), self.connector.get_price(self.OTHER_PAIR, True))
 

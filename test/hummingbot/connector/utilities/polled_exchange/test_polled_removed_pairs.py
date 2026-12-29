@@ -1,6 +1,7 @@
 """A removed pair stays removed: no addition from before the removal brings it back, not at the next start either."""
 
 import asyncio
+import inspect
 from collections import defaultdict
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import (
@@ -24,13 +25,13 @@ class TestARemovedPair(PlainExchangeTestCase):
         self.stand_in.set_quote(self.THIRD_PAIR, 20, 21)
         self.make_connector()
 
-    def make_connector(self):
+    def make_connector(self, *other_pairs: str):
         """
-        It has the first pair only. The exchange answers each request for the price of a new pair, but each of these answers
-        arrives only after an event of its own: self.held has them for each pair, in the order of the requests. The polls,
-        which ask for the first pair too, go on.
+        It has the first pair, and these. The exchange answers each request for the price of another pair alone, but each of
+        these answers arrives only after an event of its own: self.held has them for each pair, in the order of the requests.
+        The polls, which ask for the first pair too, go on.
         """
-        self.connector = self.new_connector([self.PAIR])
+        self.connector = self.new_connector([self.PAIR, *other_pairs])
         request_quotes = self.connector._request_quotes
         self.held: Dict[str, List[asyncio.Event]] = defaultdict(list)
         self.is_holding = True
@@ -74,7 +75,10 @@ class TestARemovedPair(PlainExchangeTestCase):
         self.assertTrue(await self.result_of(newer))
         self.assertIn(self.OTHER_PAIR, self.connector.order_books)
         self.assertFalse(older.done())
+        book = self.connector.order_books[self.OTHER_PAIR]  # somebody goes on holding it
+        self.assertEqual([False, False], [side.empty for side in book.snapshot])
         self.assertTrue(await self.who(removed_by).remove_trading_pair(self.OTHER_PAIR))
+        self.assertEqual([True, True], [side.empty for side in book.snapshot])
         return older
 
     def assert_these_pairs_are_there(self, *pairs: str):
@@ -175,6 +179,87 @@ class TestARemovedPair(PlainExchangeTestCase):
         self.assertFalse(tracking.done())
         self.assertEqual(Decimal(8), self.connector.get_price(self.OTHER_PAIR, True))
 
+    async def test_a_void_addition_brings_no_old_price_into_the_book_of_a_later_one(self):
+        """The exchange has a price for the first request only. So no newer quote stands in the way of that one."""
+        for removed_by in ("connector", "tracker"):
+            with self.subTest(removed_by=removed_by):
+                self.make_connector()
+                self.stand_in.set_quote(self.OTHER_PAIR, 5, 6)
+                await self.start_until_ready()
+                older = await self.begin_to_add("tracker", self.OTHER_PAIR)
+                del self.stand_in.quotes[self.OTHER_PAIR]
+                newer = await self.begin_to_add("tracker", self.OTHER_PAIR)
+                self.held[self.OTHER_PAIR][1].set()
+                self.assertTrue(await self.result_of(newer))
+                self.assertTrue(await self.who(removed_by).remove_trading_pair(self.OTHER_PAIR))
+                latest = await self.begin_to_add("tracker", self.OTHER_PAIR)
+                self.held[self.OTHER_PAIR][2].set()
+                self.assertTrue(await self.result_of(latest))
+                self.held[self.OTHER_PAIR][0].set()
+                self.assertFalse(await self.result_of(older))
+                self.assertIsNone(self.connector._last_good_quote(self.OTHER_PAIR))
+                self.assertTrue(self.connector.get_price(self.OTHER_PAIR, True).is_nan())
+                # The pair itself is there as usual.
+                self.assert_these_pairs_are_there(self.PAIR, self.OTHER_PAIR)
+                self.stand_in.set_quote(self.OTHER_PAIR, 7, 8)
+                await self.until(lambda: self.connector.get_price(self.OTHER_PAIR, True) == 8, seconds=5)
+                await self.connector.stop_network()
+
+    async def test_a_removal_during_a_new_start_is_not_undone_by_the_start(self):
+        """The book from before the stop is still there, and the start waits for the price to make the next one."""
+        del self.stand_in.quotes[self.OTHER_PAIR]  # so each start has to ask for it
+        for removed_by in ("connector", "tracker"):
+            with self.subTest(removed_by=removed_by):
+                self.make_connector(self.OTHER_PAIR)
+                self.is_holding = False
+                await self.start_until_ready()
+                await self.connector.stop_network()
+                self.is_holding = True
+                await self.connector.start_network()
+                await self.until(lambda: self.held[self.OTHER_PAIR], seconds=5)
+                self.assertIn(self.OTHER_PAIR, self.connector.order_books)
+                removing = asyncio.ensure_future(self.who(removed_by).remove_trading_pair(self.OTHER_PAIR))
+                await asyncio.sleep(0.05)
+                self.held[self.OTHER_PAIR][0].set()
+                self.assertTrue(await self.result_of(removing))
+                await self.until(lambda: self.tracker.ready, seconds=5)
+                await self.assert_only_the_first_pair_is_there()
+                self.is_holding = False
+                self.assertTrue(await self.who(removed_by).add_trading_pair(self.OTHER_PAIR))
+                self.assert_these_pairs_are_there(self.PAIR, self.OTHER_PAIR)
+                await self.connector.stop_network()
+
+    async def test_an_addition_that_was_asked_for_before_the_removal_but_begins_after_it_is_void(self):
+        for asked in ("connector", "tracker"):
+            with self.subTest(asked=asked):
+                self.make_connector(self.OTHER_PAIR)
+                self.is_holding = False
+                await self.start_until_ready()
+                adding = asyncio.ensure_future(self.who(asked).add_trading_pair(self.OTHER_PAIR))
+                self.assertTrue(await self.connector.remove_trading_pair(self.OTHER_PAIR))
+                self.assertEqual(inspect.CORO_CREATED, inspect.getcoroutinestate(adding.get_coro()))  # no step so far
+                self.assertFalse(await self.result_of(adding))
+                await self.assert_only_the_first_pair_is_there()
+                self.assertTrue(await self.who(asked).add_trading_pair(self.OTHER_PAIR))
+                self.assert_these_pairs_are_there(self.PAIR, self.OTHER_PAIR)
+                await self.connector.stop_network()
+
+    async def test_each_further_removal_of_the_same_pair_makes_the_additions_before_it_void(self):
+        for asked in ("connector", "tracker"):
+            with self.subTest(asked=asked):
+                self.make_connector()
+                await self.start_until_ready()
+                for _ in range(3):
+                    self.held.clear()
+                    older = await self.add_twice_and_remove(asked, removed_by="tracker")
+                    self.held[self.OTHER_PAIR][0].set()
+                    self.assertFalse(await self.result_of(older))
+                    await self.assert_only_the_first_pair_is_there()
+                await self.connector.stop_network()
+                await self.start_until_ready()
+                await self.assert_only_the_first_pair_is_there()
+                await self.connector.stop_network()
+
     async def test_the_removal_of_one_pair_does_not_end_the_addition_of_another_one(self):
         for asked in ("connector", "tracker"):
             with self.subTest(asked=asked):
@@ -225,7 +310,7 @@ class TestARemovedPair(PlainExchangeTestCase):
                 sleep, may_look = self.connector._sleep, asyncio.Event()
 
                 async def sleep_until_it_may_look(delay):
-                    if delay == 0.1:  # only who adds or removes a pair waits like this
+                    if delay == 0.1:  # only who adds a pair through the connector waits like this
                         await may_look.wait()
                     else:
                         await sleep(delay)
