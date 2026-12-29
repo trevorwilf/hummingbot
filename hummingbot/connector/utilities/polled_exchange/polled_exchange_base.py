@@ -29,6 +29,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAuthError,
     PolledOrderMissingError,
     PolledRefusalError,
+    raise_if_best_prices_only,
 )
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
     PolledBook,
@@ -39,6 +40,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_sourc
 from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
+from hummingbot.core.data_type.order_book_query_result import ClientOrderBookQueryResult
 from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase, TradeFeeSchema
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.core.utils.estimate_fee import build_trade_fee
@@ -482,6 +484,9 @@ class PolledExchangeBase(ExchangePyBase):
         self._holds: Dict[str, Tuple[str, Decimal]] = {}
         # By client order id: what was saved, as it is. While there is one, no new order is sent. See restore_tracking_states.
         self._damaged_orders: Dict[str, Any] = {}
+        # The client order ids that came back with a start and were not looked up since. While there is one, no new order is
+        # sent. An order is looked up once a report about it was applied, or once the exchange has answered without showing it.
+        self._not_looked_up: Set[str] = set()
         self._available_on_exchange: Dict[str, Decimal] = {}  # as the exchange said it last, without the holds
         self._balances_asked_at = -math.inf  # of time.monotonic()
         self._balance_lock = asyncio.Lock()  # one request for the balances at a time, see _update_balances
@@ -628,6 +633,17 @@ class PolledExchangeBase(ExchangePyBase):
         at once. Everything else raises. Then nobody knows what has become of the cancel, and the next pass asks.
 
         An order whose exchange order id is not known comes here only if CAN_CANCEL_BY_CLIENT_ORDER_ID is True.
+        """
+        raise NotImplementedError
+
+    async def _request_open_orders(self, trading_pair: str) -> List[PolledOrderSnapshot]:
+        """
+        Asks the exchange for all orders of this pair that are open now, whoever has placed them, and reads every page. Each
+        row becomes a snapshot, as in _request_order_snapshot. Rows of other pairs may be among them.
+
+        Raises if a page is missing or cannot be read. So whatever the exchange says about the length of its list has to be
+        compared with what was read. If its pages go by position, an order that ends between two of them moves the others up,
+        and one of these is on no page then: a list that has changed meanwhile has to raise too.
         """
         raise NotImplementedError
 
@@ -982,6 +998,11 @@ class PolledExchangeBase(ExchangePyBase):
         """
         if self._damaged_orders:
             raise OrderNotSentError(self._damage_text)
+        if self._not_looked_up:
+            # Without their ids. The base class searches this text for numbers like 429, which can be in an id by chance.
+            raise OrderNotSentError(
+                f"No new order is accepted before the first status pass has looked up every order that came back with the "
+                f"start. That is still to come for {len(self._not_looked_up)} of them.")
         if order_type not in self.supported_order_types():
             raise OrderNotSentError(f"{order_type} is not in the list of supported order types.")
         if self._is_account_refused:
@@ -1242,6 +1263,10 @@ class PolledExchangeBase(ExchangePyBase):
         One that is not sound is not repaired and not completed: nobody knows what is true of it, and it can be on the
         exchange. It is not tracked, but it is written back with every save as it is, and no new order is sent, for any
         pair. That ends only when the owner starts the bot with a configuration that does not bring this order along.
+
+        The sound ones stop new orders too, but only until each of them was looked up. That is what the first status pass
+        does. It also gives the id UNKNOWN to those that were saved without an exchange order id, see _reconcile_orders:
+        their placing was not answered, or not even sent, when the bot stopped.
         """
         for order_id, saved_order in saved_states.items():
             if not self._bring_back(order_id, saved_order):
@@ -1273,6 +1298,8 @@ class PolledExchangeBase(ExchangePyBase):
             self._holds[order_id] = hold
         if report is not None:
             self._booked_reports[order_id] = report
+        if order_id in self._order_tracker.active_orders:
+            self._not_looked_up.add(order_id)
         return True
 
     def _to_save(self, order_id: str, order: Dict[str, Any], hold: Optional[Tuple[str, Decimal]],
@@ -1477,6 +1504,9 @@ class PolledExchangeBase(ExchangePyBase):
 
         What could not be saved is saved first, also if there is no order left to ask for: the last one can have ended.
 
+        In the first pass after a start each order that came back without an exchange order id gets the id UNKNOWN. From then
+        on it is one of unknown outcome like any other: only a report can give it a real id.
+
         If the task is cancelled in the middle, as by the time limit of cancel_all, nothing that was read is used: the
         connector can be about to stop, and then nobody would record a fill any more. The next pass gets the same running
         totals. If the exchange does not show the order any more by then, _note_shown has kept what counts: that it did.
@@ -1487,6 +1517,9 @@ class PolledExchangeBase(ExchangePyBase):
             orders = self._orders_in_turn()
             if not orders:
                 return
+            for order in orders:
+                if order.client_order_id in self._not_looked_up and order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
+                    order.update_exchange_order_id(CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID)
             if self._has_to_wait:
                 self._note_incomplete_pass()
                 return
@@ -1544,13 +1577,17 @@ class PolledExchangeBase(ExchangePyBase):
         Which orders are asked for one by one after a list of the changed ones: of those that it does not show, the ones
         without an exchange order id or with an end that was dropped, and one further order, the one whose turn it is. The
         others do not go first: if a pass gets no further than its first order, the further one would never be asked for.
+
+        After a start also each one that was not looked up since. These are few: the first list goes back to the oldest order,
+        so it shows all that the exchange has.
         """
         listed = [snapshot for snapshot in listed if not self._is_late(None, snapshot)]
         shown = {snapshot.client_order_id for snapshot in listed}
         shown.update(*(self._owners_of_ids.get(snapshot.exchange_order_id, ()) for snapshot in listed))
         left = {order.client_order_id: order for order in orders if order.client_order_id not in shown}
         due = {order_id for order_id, order in left.items()
-               if order.exchange_order_id in _NO_EXCHANGE_ORDER_ID or order_id in self._dropped_ends}
+               if order.exchange_order_id in _NO_EXCHANGE_ORDER_ID
+               or order_id in self._dropped_ends or order_id in self._not_looked_up}
         due.update([order_id for order_id in left if order_id not in due][:1])
         return [order for order_id, order in left.items() if order_id in due]
 
@@ -1624,6 +1661,7 @@ class PolledExchangeBase(ExchangePyBase):
             elif order is not None:
                 try:
                     self._apply_snapshot(order, snapshot)
+                    self._not_looked_up.discard(order_id)
                     self._has_found_an_order = self._has_found_an_order or order_id in asked_directly
                 except Exception as error:
                     are_all_used = False
@@ -1640,6 +1678,7 @@ class PolledExchangeBase(ExchangePyBase):
         self._sent_at.pop(order_id, None)
         self._misses.pop(order_id, None)
         self._shown_orders.discard(order_id)
+        self._not_looked_up.discard(order_id)
         self._accepted_cancellations.discard(order_id)
         self._refused_orders.discard(order_id)
 
@@ -1749,6 +1788,7 @@ class PolledExchangeBase(ExchangePyBase):
 
         After HTTP 429 nobody asks about orders for as many seconds as Retry-After says, and at least for half of a poll
         interval. Nothing sleeps for that. The wait counts from the arrival of the headers, see _ConnectionWithoutRedirects.
+        The question for all open orders can be asked next to a pass, so no request makes the wait of another one shorter.
         """
         waits: List[float] = []
         context = _WAITS.set(waits)
@@ -1764,7 +1804,8 @@ class PolledExchangeBase(ExchangePyBase):
         finally:
             _WAITS.reset(context)
             if waits:
-                self._no_orders_until = max(time.monotonic() + self.ORDER_POLL_INTERVAL / 2, *waits)
+                self._no_orders_until = max(
+                    self._no_orders_until, time.monotonic() + self.ORDER_POLL_INTERVAL / 2, *waits)
 
     async def _read_order(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
         """
@@ -1792,6 +1833,7 @@ class PolledExchangeBase(ExchangePyBase):
         if snapshot is not None:
             self._note_shown(snapshot, order_id)
         elif self._may_be_read(order):
+            self._not_looked_up.discard(order_id)
             self._warn_of_missing_order(order)
             self._count_miss(order, asked_at)
         return snapshot
@@ -2090,6 +2132,70 @@ class PolledExchangeBase(ExchangePyBase):
 
     async def _update_lost_orders_status(self):
         """Asks for nothing: there are no lost orders here, see PolledOrderTracker."""
+
+    async def open_order_ids_on_exchange(self, trading_pair: str) -> List[str]:
+        """
+        One text for each order that the exchange shows as open for this pair, whoever has placed it: its client order id, or
+        NO_CLIENT_ID_MARKER and its exchange order id if it has none that can be read. An empty list means that there is no
+        open order.
+
+        Raises PolledAnswerIncompleteError if anything stands in the way of a complete list, whatever it is. It never gives a
+        part of the list. All pages together have as much time as any other question about orders, and nothing is asked while
+        the exchange has had too many requests.
+
+        No order changes by this. But one of this connector that is in the list was shown by that, see _note_shown.
+        """
+        try:
+            if self._has_to_wait:
+                raise PolledRefusalError(429, "", "There were too many requests, so nothing is asked about orders for a while.")
+            snapshots = await self._ask_about_orders(self._request_open_orders(trading_pair))
+            for snapshot in snapshots:
+                self._note_shown(snapshot)
+            # By both ids: an exchange can show an order on two pages, if another one was placed in between.
+            texts: Dict[Tuple[Optional[str], Optional[str]], str] = {}
+            for snapshot in snapshots:
+                if not _is_text(snapshot.trading_pair):
+                    raise PolledAnswerIncompleteError("An order in the list does not say its pair.")
+                if snapshot.trading_pair != trading_pair:
+                    continue
+                if not snapshot.client_order_id and not snapshot.exchange_order_id:
+                    raise PolledAnswerIncompleteError("An order in the list has none of the two ids.")
+                texts[snapshot.client_order_id, snapshot.exchange_order_id] = (
+                    snapshot.client_order_id or f"{CONSTANTS.NO_CLIENT_ID_MARKER}{snapshot.exchange_order_id}")
+            return list(texts.values())
+        except Exception as error:
+            raise PolledAnswerIncompleteError(
+                f"The open orders of {trading_pair} could not be read completely ({_safe_text(error)}).") from None
+
+    # === Depth ===
+    # In a class with ORDER_BOOK_IS_BEST_PRICES_ONLY nobody gets an answer that is worked out from placeholders. The best bid,
+    # the best ask and the middle are real there too, and do not come through here. But get_quote_price and get_order_price of
+    # the base class do.
+
+    def get_vwap_for_volume(self, trading_pair: str, is_buy: bool, volume: Decimal) -> ClientOrderBookQueryResult:
+        raise_if_best_prices_only(self)
+        return super().get_vwap_for_volume(trading_pair, is_buy, volume)
+
+    def get_price_for_quote_volume(self, trading_pair: str, is_buy: bool, volume: Decimal) -> ClientOrderBookQueryResult:
+        raise_if_best_prices_only(self)
+        return super().get_price_for_quote_volume(trading_pair, is_buy, volume)
+
+    def get_price_for_volume(self, trading_pair: str, is_buy: bool, volume: Decimal) -> ClientOrderBookQueryResult:
+        raise_if_best_prices_only(self)
+        return super().get_price_for_volume(trading_pair, is_buy, volume)
+
+    def get_quote_volume_for_base_amount(self, trading_pair: str, is_buy: bool,
+                                         base_amount: Decimal) -> ClientOrderBookQueryResult:
+        raise_if_best_prices_only(self)
+        return super().get_quote_volume_for_base_amount(trading_pair, is_buy, base_amount)
+
+    def get_volume_for_price(self, trading_pair: str, is_buy: bool, price: Decimal) -> ClientOrderBookQueryResult:
+        raise_if_best_prices_only(self)
+        return super().get_volume_for_price(trading_pair, is_buy, price)
+
+    def get_quote_volume_for_price(self, trading_pair: str, is_buy: bool, price: Decimal) -> ClientOrderBookQueryResult:
+        raise_if_best_prices_only(self)
+        return super().get_quote_volume_for_price(trading_pair, is_buy, price)
 
     # === Prices ===
 

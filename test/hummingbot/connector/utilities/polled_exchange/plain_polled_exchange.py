@@ -318,6 +318,32 @@ class PlainPolledExchange(PolledExchangeBase):
             raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
         return True
 
+    async def _request_open_orders(self, trading_pair: str) -> List[PolledOrderSnapshot]:
+        """
+        The pages go by position, and each of them says how many open orders there are at its moment. So the list is complete
+        if all pages say the same number, and if so many different orders were read.
+        """
+        symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
+        snapshots, totals, start = [], set(), 0
+        while start is not None:
+            answer = await self._ask_for_account(
+                PlainDialect.OPEN_ORDERS_PATH, params={"pair": symbol, "start": str(start)})
+            snapshots += [self._snapshot_of(row) for row in answer["orders"]]
+            totals.add(answer["total"])
+            start = answer["next"]
+        if totals != {len({snapshot.exchange_order_id for snapshot in snapshots})}:
+            raise PolledAnswerIncompleteError("The pages of the open orders do not make a complete list.")
+        return snapshots
+
+
+class PlainExchangeWithDepth(PlainPolledExchange):
+    """
+    For the tests of the prices and the order books. They are older than the guard that refuses each question about volumes in
+    a class with the best prices only, and one of them asks for a volume. The guard is tested in test_polled_depth_guard.py.
+    """
+
+    ORDER_BOOK_IS_BEST_PRICES_ONLY = False
+
 
 class PlainExchangeThatCannotSayNotFound(PlainPolledExchange):
     """
@@ -343,9 +369,16 @@ class PlainExchangeThatReadsNoOrders(PlainPolledExchange):
     They are older than the cancelling too, and one of them brings its own _place_cancel, whose answer it believes. The
     cancel_all of the connector believes only a pass. So this class keeps the one of Hummingbot. That of the connector is
     tested in test_polled_cancelling.py, also next to a damaged order.
+
+    And they are older than the rule that new orders wait until the orders from before a restart were looked up. Nothing is
+    looked up here, so nothing waits for it. The rule is tested in test_polled_restart.py.
     """
 
     cancel_all = ExchangePyBase.cancel_all
+
+    def restore_tracking_states(self, saved_states: Dict[str, Any]):
+        super().restore_tracking_states(saved_states)
+        self._not_looked_up.clear()
 
     async def _request_order_snapshot(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
         if order.exchange_order_id not in (None, CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID):
@@ -366,7 +399,7 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
     PAIR = "COIN-USD"
     OTHER_PAIR = "OTHER-USD"
     UTILS = "hummingbot.connector.exchange.plain_polled.plain_polled_utils"  # see set_default_fees
-    CONNECTOR = PlainPolledExchange
+    CONNECTOR = PlainExchangeWithDepth
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -644,6 +677,12 @@ class ReadingTestCase(PlacingTestCase):
         self.connector._has_read_failed = False
         await self.connector._update_order_status()
         return not self.connector._has_read_failed
+
+    async def place(self, *args, **kwargs) -> InFlightOrder:
+        """After a restart the first pass comes first, as no new order is accepted before it. See test_polled_restart.py."""
+        if self.connector._not_looked_up:
+            await self.read()
+        return await super().place(*args, **kwargs)
 
     async def place_with_unknown_outcome(self, *args, **kwargs) -> InFlightOrder:
         """The exchange has the order, but the connector does not know that."""
