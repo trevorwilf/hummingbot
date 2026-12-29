@@ -77,6 +77,7 @@ paper_trade:
   paper_trade_exchanges:
   - kraken
   - coinbase_advanced_trade
+  - crypto_com
   paper_trade_account_balance:
     BTC: 1.0
     USD: 100000.0

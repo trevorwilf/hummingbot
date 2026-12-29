@@ -43,7 +43,8 @@ itself. If the line keeps coming, do this:
    order, the client order id. The app can show another one for the same order.
 3. Look for this order id in the log. The line from its placing has the rest:
    `Created LIMIT BUY order … for 0.001 BTC-USD at 60000.` That is the side, the amount, the pair and the price. The order was
-   sent before the time at the beginning of the line, never after it. Mostly it was sent at most about 15 seconds before. But if
+   sent before the time at the beginning of the line, never after it. This is the time of the bot's own clock. The app has the
+   clock of the exchange, so the same order can stand a few seconds later there. Mostly it was sent at most about 15 seconds before. But if
    the bot was started again after it had sent the order, the line can come only when the exchange shows the order to the bot for
    the first time. That can be hours after the sending, and the line looks the same.
 4. Look in the Robinhood app for an order with this pair, side, price and amount. It can be from the time of the line or from any
