@@ -35,6 +35,39 @@ class TestAskingForPrices(WebullConnectorTestCase):
     def symbols_asked_for(self) -> list:
         return [request.parameters["symbols"].split(",") for request in self.stand_in.requests_for(SNAPSHOTS)]
 
+    async def assert_one_snapshot_for_mid_prices(self, count):
+        pairs = self.list_coins(count)
+        self.patch(CONSTANTS, "RATE_LIMITS", BUDGETS)
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", polled_constants.QUOTE_POLL_INTERVAL)
+        self.connector = self.new_connector(pairs, trading_required=False)
+        budget, _ = self.connector._throttler.get_related_limits(SNAPSHOTS)
+        self.assertEqual((1, 2), (budget.limit, budget.time_interval))
+        await self.connector._update_trading_rules()
+        prices = await self.connector.get_fresh_mid_prices(pairs)
+        self.assertEqual([[pair.replace("-", "") for pair in pairs]], self.symbols_asked_for())
+        self.assertEqual(
+            {pair: Decimal(bid) + Decimal("0.5") for bid, pair in enumerate(pairs, start=1)},
+            {pair: mid for pair, (mid, age) in prices.items()})
+
+    async def test_mid_prices_of_six_pairs_with_the_real_budget(self):
+        await self.assert_one_snapshot_for_mid_prices(6)
+
+    async def test_mid_prices_of_twenty_pairs_with_the_real_budget(self):
+        await self.assert_one_snapshot_for_mid_prices(20)
+
+    async def test_mid_prices_ask_again_only_for_the_pair_whose_quote_time_has_expired(self):
+        pairs = [self.PAIR, self.OTHER_PAIR]
+        self.stand_in.set_quote(self.PAIR, 70, 71, age_seconds=50)
+        first = await self.connector.get_fresh_mid_prices(pairs)
+        self.assertEqual(Decimal("70.5"), first[self.PAIR][0])
+        self.patch(CONSTANTS, "WEBULL_QUOTE_MAX_AGE", 40.0)
+        self.patch(WebullExchange, "QUOTE_POLL_INTERVAL", -1.0)
+        self.stand_in.set_quote(self.PAIR, 80, 81)
+        self.stand_in.set_quote(self.OTHER_PAIR, 10, 11)
+        prices = await self.connector.get_fresh_mid_prices(pairs)
+        self.assertEqual([["BTCUSD", "ETHUSD"], ["BTCUSD"]], self.symbols_asked_for())
+        self.assertEqual((Decimal("80.5"), Decimal("5.5")), (prices[self.PAIR][0], prices[self.OTHER_PAIR][0]))
+
     def shorten_the_times(self):
         """
         For the next connector. The real budget gives one request every 2 seconds, and an answer may take 5. Here it is one

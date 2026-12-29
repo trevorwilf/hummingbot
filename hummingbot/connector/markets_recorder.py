@@ -212,6 +212,7 @@ class MarketsRecorder:
         self._market_data_collection_task = self._ev_loop.create_task(self._record_market_data())
 
     async def _record_market_data(self):
+        failed_pairs = set()
         while True:
             try:
                 if all(ex.ready for ex in self._markets):
@@ -220,27 +221,40 @@ class MarketsRecorder:
                             for market in self._markets:
                                 exchange = market.display_name
                                 for trading_pair in market.trading_pairs:
-                                    mid_price = market.get_price_by_type(trading_pair, PriceType.MidPrice)
-                                    best_bid = market.get_price_by_type(trading_pair, PriceType.BestBid)
-                                    best_ask = market.get_price_by_type(trading_pair, PriceType.BestAsk)
-                                    order_book = market.get_order_book(trading_pair)
-                                    depth = self._market_data_collection_config.market_data_collection_depth + 1
-                                    market_data = MarketData(
-                                        timestamp=self.db_timestamp,
-                                        exchange=exchange,
-                                        trading_pair=trading_pair,
-                                        mid_price=mid_price,
-                                        best_bid=best_bid,
-                                        best_ask=best_ask,
-                                        order_book={
-                                            "bid": list(order_book.bid_entries())[:depth],
-                                            "ask": list(order_book.ask_entries())[:depth]}
-                                    )
-                                    session.add(market_data)
+                                    pair = (exchange, trading_pair)
+                                    try:
+                                        mid_price = market.get_price_by_type(trading_pair, PriceType.MidPrice)
+                                        best_bid = market.get_price_by_type(trading_pair, PriceType.BestBid)
+                                        best_ask = market.get_price_by_type(trading_pair, PriceType.BestAsk)
+                                        # A missing price can also be NaN. It would fail only at commit, for every pair.
+                                        if not all(Decimal(p).is_finite() for p in (mid_price, best_bid, best_ask)):
+                                            raise ValueError("Missing market price.")
+                                        order_book = market.get_order_book(trading_pair)
+                                        depth = self._market_data_collection_config.market_data_collection_depth + 1
+                                        market_data = MarketData(
+                                            timestamp=self.db_timestamp,
+                                            exchange=exchange,
+                                            trading_pair=trading_pair,
+                                            mid_price=mid_price,
+                                            best_bid=best_bid,
+                                            best_ask=best_ask,
+                                            order_book={
+                                                "bid": list(order_book.bid_entries())[:depth],
+                                                "ask": list(order_book.ask_entries())[:depth]}
+                                        )
+                                        session.add(market_data)
+                                    except Exception as error:
+                                        if pair not in failed_pairs:
+                                            self.logger().error(
+                                                f"Could not record market data for {exchange} {trading_pair} "
+                                                f"({type(error).__name__}).")
+                                            failed_pairs.add(pair)
+                                    else:
+                                        failed_pairs.discard(pair)
             except asyncio.CancelledError:
                 raise
-            except Exception as e:
-                self.logger().error("Unexpected error while recording market data.", e)
+            except Exception as error:
+                self.logger().error(f"Unexpected error while recording market data ({type(error).__name__}).")
             finally:
                 await self._sleep(self._market_data_collection_config.market_data_collection_interval)
 

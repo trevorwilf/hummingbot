@@ -50,28 +50,28 @@ without any record, and the bot can place a second one in its place. So the new 
 certain what has become of each order that is in doubt. Until the owner begins with this step, the bot can go on under the old
 configuration, which still knows these orders. From point 1 to point 4 it stays stopped.
 
-There can be more than one such order. To start the old configuration once more does not help then: the next stop names the same
-orders again. So all of them are looked up first, and the bot is started once, at the end.
+There can be more than one such order. Look them all up first. Start the bot once, at the end. Section 1 of the
+[notes for the owner](us_connectors_owner_notes.md) gives the same procedure in six steps. It shows how to find the orders
+in the log and what to do if several fit.
 
-1. Stop the bot in the usual way, which cancels its other orders, and not with a stop that leaves them open. The log names each
+1. Stop the bot in the usual way so it tries to cancel its open orders. Do not use a stop that leaves them open. The log names each
    order whose cancel failed or was not confirmed. All of these are in doubt, and those that Robinhood never shows are always
    among them. Do not start the bot again now.
-2. Look in the app for each order that is in doubt, among the open and the past ones, by its pair, side, amount, price and time.
-   If one of them cannot be settled yet, go on with the others, and come back to it.
-   - It is open: cancel it there, and wait until the app shows it as cancelled or filled. That the cancel was asked for is not
-     enough.
-   - It has ended: go on with the next one.
-   - It is not there: that is no proof, see R-11. The app can show it late. Look again on the next day, there and in the list
-     of R-6. If it is in neither, let the support of Robinhood confirm that there is no such order.
+2. Look among the open and past orders in the app for each order in doubt. Match the pair, side, amount and price. The time
+   in the log can be hours later than the order. While you wait for one, check the others.
+   - If it is open, cancel it there. Wait until the app shows it as cancelled or filled. Asking for a cancel is no proof.
+   - If it is missing, that proves nothing (R-11). Look again on the next day, both in the app and in the order list of R-6.
+     If it is still in neither, ask Robinhood support to confirm that the order never existed. If it turns up, check how it
+     ended or cancel it as above.
 
    As long as it is not certain of each of them that it has ended or never existed, stop here, and do not start a new
    configuration.
-3. For each of them that was there, compare what the app shows as filled with the trades of the bot. What is missing in the
+3. Compare each fill in the app with the bot's trades. Include partial fills, even on cancelled orders. What is missing in the
    trades is booked by no later start. Note its amount, its price and its fee from the app, outside of this repository. The
    balance has these fills, but the trades of the bot do not, so the settings of the new configuration have to take them into
    account. If one of the orders that the log called not shown was there, R-6 is wrong.
-4. Only now start the bot, once, under a new configuration that does not go on from the old one. Do not start the old one any
-   more: it would bring these orders back.
+4. Only now start the bot once with a new configuration as in section 1 of the notes. Do not resume or start the old
+   configuration again. Both bring the saved orders back.
 
 ## What is known and stays so
 

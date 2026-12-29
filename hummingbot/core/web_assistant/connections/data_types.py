@@ -38,8 +38,12 @@ class RESTRequest:
     is_auth_required: bool = False
     throttler_limit_id: Optional[str] = None
 
+    def __repr__(self) -> str:
+        url = None if self.url is None else str(self.url).partition("?")[0]
+        return f"{type(self).__name__}(method={self.method}, url={url!r})"
 
-@dataclass
+
+@dataclass(repr=False)
 class EndpointRESTRequest(RESTRequest, ABC):
     """This request class enable the user to provide either a complete URL or simply an endpoint.
 
@@ -91,6 +95,10 @@ class RESTResponse:
     def __init__(self, aiohttp_response: aiohttp.ClientResponse):
         self._aiohttp_response = aiohttp_response
 
+    def __repr__(self) -> str:
+        url = self.url.partition("?")[0]
+        return f"{type(self).__name__}(url={url!r}, method={self.method}, status={self.status})"
+
     @property
     def url(self) -> str:
         url_str = str(self._aiohttp_response.url)
@@ -135,12 +143,15 @@ class RESTResponse:
 
 
 class WSRequest(ABC):
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}()"
+
     @abstractmethod
     async def send_with_connection(self, connection: "WSConnection"):
         return NotImplemented
 
 
-@dataclass
+@dataclass(repr=False)
 class WSJSONRequest(WSRequest):
     payload: Mapping[str, Any]
     throttler_limit_id: Optional[str] = None
@@ -150,7 +161,7 @@ class WSJSONRequest(WSRequest):
         await connection._send_json(payload=self.payload)
 
 
-@dataclass
+@dataclass(repr=False)
 class WSPlainTextRequest(WSRequest):
     payload: str
     throttler_limit_id: Optional[str] = None
@@ -160,7 +171,7 @@ class WSPlainTextRequest(WSRequest):
         await connection._send_plain_text(payload=self.payload)
 
 
-@dataclass
+@dataclass(repr=False)
 class WSBinaryRequest(WSRequest):
     payload: bytes
     throttler_limit_id: Optional[str] = None

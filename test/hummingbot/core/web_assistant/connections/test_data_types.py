@@ -1,11 +1,21 @@
 import json
+import secrets
 import unittest
+from dataclasses import replace
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 
 import aiohttp
 from aioresponses import aioresponses
 
-from hummingbot.core.web_assistant.connections.data_types import EndpointRESTRequest, RESTMethod, RESTResponse
+from hummingbot.core.web_assistant.connections.data_types import (
+    EndpointRESTRequest,
+    RESTMethod,
+    RESTRequest,
+    RESTResponse,
+    WSBinaryRequest,
+    WSJSONRequest,
+    WSPlainTextRequest,
+)
 
 
 class DataTypesTest(IsolatedAsyncioWrapperTestCase):
@@ -18,6 +28,43 @@ class DataTypesTest(IsolatedAsyncioWrapperTestCase):
         method_str = str(method)
 
         self.assertEqual("GET", method_str)
+
+    def test_rest_request_shows_only_the_method_and_address_before_the_query(self):
+        key = f"FAKE-KEY-{secrets.token_hex(8)}"
+        url = "http://127.0.0.1/prices"
+        request = RESTRequest(
+            method=RESTMethod.POST, url=f"{url}?key={key}", endpoint_url=f"/other?key={key}",
+            headers={"X-Key": key}, params={"key": key}, data={"key": key},
+            is_auth_required=True, throttler_limit_id=key)
+        expected = f"RESTRequest(method=POST, url='{url}')"
+        self.assertEqual(expected, repr(request))
+        self.assertEqual(expected, str(request))
+        self.assertEqual(request, replace(request))
+        self.assertNotEqual(request, replace(request, headers={}))
+        self.assertEqual(f"{url}?key={key}", request.url)
+        self.assertEqual({"X-Key": key}, request.headers)
+        self.assertEqual({"key": key}, request.params)
+        self.assertEqual({"key": key}, request.data)
+        self.assertEqual("RESTRequest(method=GET, url=None)", repr(RESTRequest(RESTMethod.GET)))
+
+    def test_endpoint_request_inherits_the_safe_text(self):
+        key = f"FAKE-KEY-{secrets.token_hex(8)}"
+        request = EndpointRESTRequestDummy(
+            method=RESTMethod.GET, endpoint=f"prices?key={key}", headers={"X-Key": key}, params={"key": key})
+        expected = f"EndpointRESTRequestDummy(method=GET, url='{request.base_url}/prices')"
+        self.assertEqual(expected, repr(request))
+        self.assertEqual(expected, str(request))
+
+    def test_websocket_requests_show_only_the_class(self):
+        key = f"FAKE-KEY-{secrets.token_hex(8)}"
+        for cls, payload in ((WSJSONRequest, {"key": key}), (WSPlainTextRequest, key), (WSBinaryRequest, key.encode())):
+            with self.subTest(cls=cls):
+                request = cls(payload=payload, throttler_limit_id=key, is_auth_required=True)
+                self.assertEqual(f"{cls.__name__}()", repr(request))
+                self.assertEqual(f"{cls.__name__}()", str(request))
+                self.assertEqual(payload, request.payload)
+                self.assertEqual(request, replace(request))
+                self.assertNotEqual(request, replace(request, throttler_limit_id=None))
 
     @aioresponses()
     async def test_rest_response_properties(self, mocked_api):
@@ -70,23 +117,21 @@ class DataTypesTest(IsolatedAsyncioWrapperTestCase):
 
     @aioresponses()
     async def test_rest_response_repr(self, mocked_api):
-        url = "https://some.url"
-        body = {"one": 1}
+        key = f"FAKE-KEY-{secrets.token_hex(8)}"
+        address = "http://127.0.0.1/prices"
+        url = f"{address}?key={key}"
+        body = {"key": key}
         body_str = json.dumps(body)
-        headers = {"content-type": "application/json"}
-        mocked_api.get(url=url, body=body_str, headers=headers)
-        aiohttp_client_session = aiohttp.ClientSession()
-        aiohttp_response = await (aiohttp_client_session.get(url))
-
-        response = RESTResponse(aiohttp_response)
-
-        expected = (
-            f"RESTResponse(url='{url}', method={RESTMethod.GET}, status=200, headers={aiohttp_response.headers})"
-        )
-        actual = str(response)
-
-        self.assertEqual(expected, actual)
-        await (aiohttp_client_session.close())
+        headers = {"content-type": "application/json", "X-Key": key}
+        mocked_api.get(url=url, body=body_str, headers=headers, status=202)
+        async with aiohttp.ClientSession() as session:
+            response = RESTResponse(await session.get(url))
+            expected = f"RESTResponse(url='{address}', method=GET, status=202)"
+            self.assertEqual(expected, repr(response))
+            self.assertEqual(expected, str(response))
+            self.assertEqual(url, response.url)
+            self.assertEqual(key, response.headers["X-Key"])
+            self.assertEqual(body, await response.json())
 
     @aioresponses()
     async def test_rest_response_plain_text_returns_as_string(self, mocked_api):
