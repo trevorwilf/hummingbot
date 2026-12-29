@@ -46,15 +46,21 @@ _EXACT = Context(prec=60, traps=[])
 
 _UUID = re.compile("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")  # the documented form of both ids of an order
 
-# What an error can say if there is an order with this id already, in words with one space between them. A request that places an
-# order has one id only, that of the order. So an error about an id is about that one, whatever it says of it, unless it names
-# one of the things in the first line, which have an id or a number of their own. Without an id it has to say that the order, or
-# the request for it, is there. "Already" alone is not enough: a limit can be reached already, and that is a refusal.
+# What an error can say if there is an order with this id already, in words with one space between them.
+#
+# A request that places an order has one id or reference only, that of the order. So an error about one is about that, whatever
+# it says of it, unless it names one of the things in the first line, which have one of their own.
 _NOT_OF_THE_ORDER = "".join(f"(?<!{name} )" for name in ("account", "key", "user", "tax", "pair", "symbol", "asset"))
-_TAKEN_ID = re.compile(
-    r"duplicat|idempoten|\bunique\b|\balready exists?\b"
-    rf"|{_NOT_OF_THE_ORDER}\b(order)?(id|identifier|uuid)s?\b"
-    r"|\b(order|request)( has| was| is)?( been)? (already|previously|exists)\b|\border\b.* exists\b", re.IGNORECASE)
+_ITS_ID = re.compile(
+    rf"duplicat|idempoten|\bunique\b|{_NOT_OF_THE_ORDER}\b(order)?(id|identifier|uuid|reference)s?\b(?! (price|rate)\b)",
+    re.IGNORECASE)
+# Without an id it has to name what was sent, or nothing at all as in "Already exists", and to say that this is there. One about
+# something else that is there already is a refusal, as a restriction, or a limit or another property of an order.
+_WHAT_WAS_SENT = re.compile(
+    r"^((this|that|it|has|is|was|been) )*(already|previously|exists)\b"
+    r"|\b(order|request|transaction|submission|record|entry|object|resource)\b"
+    r"(?! (limit|restriction|type|size|value|amount|quantity|price|count|volume|rate|quota|book)\b)", re.IGNORECASE)
+_IS_THERE = re.compile(r"\b(already|previously|exists)\b", re.IGNORECASE)
 
 
 class OrderErrorAnswers(web_utils.ErrorAnswers):
@@ -63,14 +69,18 @@ class OrderErrorAnswers(web_utils.ErrorAnswers):
     documentation has no text for that. An order with this id can exist then, so nothing is refused: see
     RobinhoodClientOrderIdError.
 
-    This can only go by the words. An error about the id that is a refusal all the same leaves the order open, with its hold.
-    One that means a taken id, but has none of these words, would still count as a refusal.
+    This can only go by the words, and leans to one side. An error that names the order and says "already" of something else
+    leaves the order open, with its hold, and the log names it until the owner has looked. The other way round an order that
+    exists would count as failed. That is still so for an error that means a taken id and has none of these words.
     """
 
     @staticmethod
     def _names_client_order_id(item: Dict[str, Any]) -> bool:
-        words = " ".join(re.findall(r"[^\W_]+", f"{item['attr'] or ''} {item['detail']}"))
-        return web_utils.ErrorAnswers._names_client_order_id(item) or _TAKEN_ID.search(words) is not None
+        attr, detail = (" ".join(re.findall(r"[^\W_]+", text)) for text in (item["attr"] or "", item["detail"]))
+        return (
+            web_utils.ErrorAnswers._names_client_order_id(item)
+            or any(_ITS_ID.search(words) is not None for words in (attr, detail))
+            or (_WHAT_WAS_SENT.search(detail) is not None and _IS_THERE.search(detail) is not None))
 
 
 class RefusedReads(RESTPostProcessorBase):
@@ -91,7 +101,8 @@ class RefusedReads(RESTPostProcessorBase):
 class _ValueByAverage(Decimal):
     """
     What the fills of an order are worth by their average price, because the executions did not say it. It is a number like any
-    other. The base class keeps the one that it was given with the last fill, so what is booked still shows where it comes from.
+    other. The base class keeps the one that it was given with the last fill, so what is booked still shows where it comes from,
+    until a report with all executions has confirmed it: see _apply_snapshot.
     """
 
 
@@ -634,17 +645,25 @@ class RobinhoodExchange(PolledExchangeBase):
         after its executions were missing once. So if one of the two values is by the average, and they differ by no more than a
         double does, the booked one stays. Two values that are both from executions have to be equal.
 
+        So the first value from executions takes the place of one by the average, once its report was used. Each later one is
+        compared with that. The trade that is booked stays as it is, so the trades of an order can differ from its total value
+        by as much as the average did.
+
         A report that is used also shows that the order belongs to this account, for the USD total: see restore_tracking_states.
         One that is not used shows nothing, and changes nothing here.
         """
         order_id, value = order.client_order_id, snapshot.cumulative_quote
-        kept = self._booked_reports.get(order_id)
+        kept, is_exact_now = self._booked_reports.get(order_id), False
         if (kept is not None and kept.base == snapshot.cumulative_base and None not in (value, kept.quote)
                 and any(isinstance(number, _ValueByAverage) for number in (value, kept.quote))
                 and math.isclose(value, kept.quote, rel_tol=1E-12)):
             snapshot = replace(snapshot, cumulative_quote=kept.quote)
+            is_exact_now = not isinstance(value, _ValueByAverage)
         super()._apply_snapshot(order, snapshot)
         self._orders_of_unknown_account.discard(order_id)
+        if is_exact_now and order_id in self._booked_reports:  # it is not in there any more if the order has ended
+            self._booked_reports[order_id] = kept._replace(quote=value)
+            self._commit_tracking_states()  # nothing has filled, so nobody else would save it
 
     def _snapshot_of(self, row: Dict[str, Any]) -> PolledOrderSnapshot:
         """Never raises, whatever a field has in it: the row can be one of somebody else, and must not spoil the others."""

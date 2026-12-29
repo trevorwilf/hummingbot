@@ -165,6 +165,10 @@ class TestRefusals(UnknownOutcomeTestCase):
             ("Order already exists",), ("There is an order with this reference: it exists.",),
             ("This request was previously processed.",), ("Already in use.", "order_id"), ("Already in use.", "id"),
             ("The fields account_number, reference must make a unique set.", "non_field_errors"),
+            ("An order with this client reference has already been placed.",), ("The client reference is in use.",),
+            ("There already is such an order.",), ("The order was refused, because it already exists.",),
+            ("This transaction was already processed.",), ("A record with these values already exists.",),
+            ("ALREADY_EXISTS",), ("This has already been submitted.", "non_field_errors"),
         ):
             with self.subTest(error):
                 say(*error)
@@ -180,6 +184,10 @@ class TestRefusals(UnknownOutcomeTestCase):
             ("Trading for this symbol has already been disabled.",), ("You have already used your daily limit.",),
             ("Your funds are already in use.",), ("The order limit of this account has already been reached.",),
             ("Not a valid value.", "currency_pair_id"), ("The asset ID is not known.",), ("Your tax ID is not confirmed.",),
+            ("A trading restriction already exists for this symbol.", "symbol"),
+            ("A trading restriction already exists for this symbol.",),
+            ("An order restriction already exists for this symbol.",),
+            ("The price is too far from the reference price.", "limit_price"),
             # This one is from the documentation, where it comes with HTTP 422.
             ("Your account is subject to backup withholding. Please confirm your tax status at"
              " https://robinhood.com/tax-certification/ to continue using API trading.",),
@@ -188,7 +196,7 @@ class TestRefusals(UnknownOutcomeTestCase):
                 say(*error)
                 self.stand_in.refuse_next(self.PLACE, 400, "client_error")
                 self.assertEqual(OrderState.FAILED, (await self.new_order(amount="0.1")).current_state)
-        self.assertEqual(16 + 13, len(self.sent_orders()))
+        self.assertEqual(24 + 17, len(self.sent_orders()))
         await self.connector._update_balances()
         self.assertEqual(BUYING_POWER, self.available_usd)  # so none of them holds any money
 

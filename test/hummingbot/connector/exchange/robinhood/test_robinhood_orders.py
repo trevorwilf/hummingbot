@@ -25,6 +25,8 @@ from hummingbot.model.trade_fill import TradeFill
 
 REPORTED, ESTIMATED = "rest_poll", "rest_poll (fee estimated)"
 SECOND_ACCOUNT = "FAKE-ACCOUNT-second"
+# Made up, and with letters for certain. A random id can have none, and then it is the same in capitals.
+IDS_WITH_LETTERS = [f"0d5e0a4c-7b1f-4c3a-9e2d-6f8a1b2c3d{number:02}" for number in range(4)]
 
 
 def iso(seconds: int) -> str:
@@ -287,6 +289,7 @@ class TestLookup(RobinhoodOrdersTestCase):
     async def test_a_window_that_has_the_exchange_order_id_for_another_order_too_is_not_used(self):
         """One of the two rows is wrong, and nobody knows which. So the order must not end by the one that names it."""
         order = await self.order_of_unknown_outcome()
+        self.stand_in.orders[order.client_order_id].exchange_order_id = IDS_WITH_LETTERS[0]
         own, other = self.row(order, state="canceled"), self.row(order, client_order_id=str(uuid.uuid4()))
         in_capitals = {**other, "id": other["id"].upper()}  # the same UUID, only written in another way
         self.assertNotEqual(other["id"], in_capitals["id"])
@@ -312,17 +315,18 @@ class TestLookup(RobinhoodOrdersTestCase):
                 await self.look_up(order)
 
     async def test_an_id_in_capital_letters_is_the_same_id(self):
+        first_id, first_exchange_id, second_id, second_exchange_id = IDS_WITH_LETTERS
+        self.patch(self.connector, "_new_client_order_id", side_effect=[first_id, second_id])
         order = await self.order_of_unknown_outcome()
+        self.stand_in.orders[first_id].exchange_order_id = first_exchange_id
         row = self.row(order)
-        for changes in ({"id": row["id"].upper(), "client_order_id": row["client_order_id"].upper()}, {}):
+        for changes in ({"id": first_exchange_id.upper(), "client_order_id": first_id.upper()}, {}):
             self.show_next({**row, **changes})
             self.assertTrue(await self.read())
-            self.assertEqual((row["id"], OrderState.OPEN), (order.exchange_order_id, order.current_state))
-        order_id = str(uuid.uuid4())
-        self.patch(self.connector, "_new_client_order_id", return_value=order_id)
-        self.stand_in.change_next_answer(self.PLACE, client_order_id=order_id.upper())
+            self.assertEqual((first_exchange_id, OrderState.OPEN), (order.exchange_order_id, order.current_state))
+        self.stand_in.change_next_answer(self.PLACE, client_order_id=second_id.upper(), id=second_exchange_id.upper())
         order = await self.new_order()
-        self.assertEqual((order_id, self.id_on_exchange(order)), (order.client_order_id, order.exchange_order_id))
+        self.assertEqual((second_id, second_exchange_id), (order.client_order_id, order.exchange_order_id))
 
     async def test_an_order_that_is_shown_twice_with_two_contents_is_not_used(self):
         order = await self.new_order()
@@ -607,6 +611,35 @@ class TestFills(RobinhoodOrdersTestCase):
         self.assertEqual(
             (OrderState.CANCELED, [Decimal(20), Decimal(30)]),
             (order.current_state, [fill.fill_quote_amount for fill in self.fills_of(order)]))
+
+    async def test_after_executions_have_confirmed_a_value_by_the_average_price_the_next_ones_have_to_be_equal(self):
+        """Nothing has filled in between. A double does not tell the two prices apart from the average of 100."""
+        execution = {"quantity": "0.5", "timestamp": iso(0)}
+        for confirmed, other in (("100", "99.99999999995"), ("99.99999999995", "100")):
+            for is_restarted in (False, True):
+                with self.subTest(confirmed=confirmed, is_restarted=is_restarted):
+                    self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
+                    order = await self.new_order()
+                    self.fill(order, "0.5", "100", fee="0.4")
+                    for executions in ([], [{**execution, "effective_price": confirmed}]):
+                        self.show_next(self.row(order, executions=executions))
+                        self.assertTrue(await self.read())
+                    if is_restarted:
+                        self.restore()
+                        await self.prepare()
+                        order = self.connector.in_flight_orders[order.client_order_id]
+                    before = order.to_json()
+                    self.show_next(self.row(
+                        order, state="canceled", executions=[{**execution, "effective_price": other}]))
+                    self.assertFalse(await self.read())
+                    self.assertEqual(before, order.to_json())
+                    self.assertIn(order.client_order_id, self.connector.in_flight_orders)
+                    self.show_next(self.row(
+                        order, state="canceled", executions=[{**execution, "effective_price": confirmed}]))
+                    self.assertTrue(await self.read())
+                    self.assertEqual(
+                        (OrderState.CANCELED, [Decimal(50)]),
+                        (order.current_state, [fill.fill_quote_amount for fill in self.fills_of(order)]))
 
     async def test_the_fees_of_two_fills_add_up_to_the_fee_that_was_charged(self):
         order = await self.new_order()
