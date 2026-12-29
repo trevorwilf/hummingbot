@@ -112,10 +112,46 @@ class TestAddresses(unittest.TestCase):
 
 
 class TestCheckAnswer(unittest.TestCase):
+    @staticmethod
+    def check_code(status, answer):
+        """For the checks of the code itself, the answer belongs to the signed request."""
+        return web_utils.check_answer(status, {"id": 1, "method": CREATE, **answer}, request=("1", CREATE))
+
+    def test_the_signed_request_is_matched_before_its_answer_is_used(self):
+        for status, code, method in (
+            (200, 0, CREATE), (400, 213, CREATE), (200, 40401, DETAIL), (200, 40101, DETAIL), (200, 42901, DETAIL),
+        ):
+            request = ("1", method)
+            with self.assertRaises(PolledAnswerIncompleteError):
+                web_utils.check_answer(status, {"id": 1, "method": method, "code": code})
+            for fields in (
+                {"method": method}, {"id": 1}, {}, {"id": 1, "method": None}, {"id": 1, "method": method.upper()},
+                {"id": "1", "method": CONSTANTS.CANCEL_ORDER_METHOD}, {"id": 1, "method": ["wrong"]},
+                *({"id": value, "method": method} for value in (2, "2", -1, "01", True, Decimal("1.0"), None, [], {})),
+            ):
+                with self.subTest(code=code, fields=fields), self.assertRaises(PolledAnswerIncompleteError) as caught:
+                    web_utils.check_answer(status, {"code": code, **fields}, request=request)
+                self.assertEqual("The id or method of the answer does not match the signed request.", str(caught.exception))
+            for value in (1, "1"):
+                answer = {"id": value, "method": method, "code": code}
+                if code == 0:
+                    self.assertIsNone(web_utils.check_answer(status, answer, request=request))
+                else:
+                    with self.assertRaises(PolledRefusalError) as caught:
+                        web_utils.check_answer(status, answer, request=request)
+                    self.assertEqual((status, str(code)), (caught.exception.status, caught.exception.code))
+
+    def test_a_missing_or_unreadable_code_does_not_hide_a_mismatched_answer(self):
+        for status in (200, 400):
+            for fields in ({"id": 2, "method": CREATE}, {"id": 1, "method": DETAIL, "code": None}):
+                with self.subTest(status=status, fields=fields):
+                    with self.assertRaisesRegex(PolledAnswerIncompleteError, "does not match the signed request"):
+                        web_utils.check_answer(status, fields, request=("1", CREATE))
+
     def test_the_code_for_success_can_be_a_number_or_a_text(self):
         for code in (0, "0"):
             with self.subTest(code=code):
-                self.assertIsNone(web_utils.check_answer(200, {"code": code, "result": {}}))
+                self.assertIsNone(self.check_code(200, {"code": code, "result": {}}))
 
     def test_each_other_code_is_a_refusal_with_status_code_and_the_documented_name(self):
         for status, code, name in (
@@ -124,7 +160,7 @@ class TestCheckAnswer(unittest.TestCase):
         ):
             for given in (code, str(code)):
                 with self.subTest(code=given), self.assertRaises(PolledRefusalError) as caught:
-                    web_utils.check_answer(status, {"code": given, "message": "FAKE-KEY", "original": "FAKE-SIGNATURE"})
+                    self.check_code(status, {"code": given, "message": "FAKE-KEY", "original": "FAKE-SIGNATURE"})
                 error = caught.exception
                 self.assertEqual((status, str(code), name), (error.status, error.code, error.message))
                 self.assertEqual(f"HTTP {status}, code {code}: {name}", str(error))
@@ -132,7 +168,7 @@ class TestCheckAnswer(unittest.TestCase):
     def test_a_code_that_nobody_knows_is_a_refusal_too_and_its_message_is_not_repeated(self):
         for code in (99999, "-1", "00"):
             with self.subTest(code=code), self.assertRaises(PolledRefusalError) as caught:
-                web_utils.check_answer(200, {"code": code, "message": "FAKE-KEY"})
+                self.check_code(200, {"code": code, "message": "FAKE-KEY"})
             self.assertEqual(str(code), caught.exception.code)
             self.assertNotIn("FAKE-KEY", str(caught.exception))
 
@@ -140,22 +176,22 @@ class TestCheckAnswer(unittest.TestCase):
         for code in (1000000000, "1000000000", 2147483647, -2147483648):
             for status in (200, 400):
                 with self.subTest(code=code, status=status), self.assertRaises(PolledRefusalError) as caught:
-                    web_utils.check_answer(status, {"code": code})
+                    self.check_code(status, {"code": code})
                 self.assertEqual((status, str(code)), (caught.exception.status, caught.exception.code))
         # A longer one is no int. It can be anything, so no text has it.
         with self.assertRaises(PolledAnswerIncompleteError) as caught:
-            web_utils.check_answer(200, {"code": "12345678901"})
+            self.check_code(200, {"code": "12345678901"})
         self.assertNotIn("12345678901", str(caught.exception))
 
     def test_a_success_with_the_http_status_of_an_error_is_none(self):
         for status in (400, 500):
             for code in (0, "0"):
                 with self.subTest(status=status, code=code), self.assertRaises(PolledAnswerIncompleteError) as caught:
-                    web_utils.check_answer(status, {"code": code, "result": {}})
+                    self.check_code(status, {"code": code, "result": {}})
                 self.assertIn(str(status), str(caught.exception))
 
     def test_an_error_that_can_end_an_order_counts_only_without_a_result(self):
-        """The documentation has a result only with the code for success. Which method the answer names makes no difference."""
+        """Only a matching answer can prove a refusal. Even then the code cannot come with a result."""
         for status, code, method, other in (
             (200, 40401, DETAIL, CONSTANTS.CANCEL_ORDER_METHOD), (400, 213, CREATE, DETAIL), (400, "308", CREATE, DETAIL),
         ):
@@ -164,10 +200,15 @@ class TestCheckAnswer(unittest.TestCase):
                     ({}, True), ({"result": None}, True), ({"result": {"client_oid": "FAKE-ID"}}, False),
                     ({"result": {}}, False), ({"result": []}, False), ({"result": "FAKE-ID"}, False),
                 ):
-                    expected = PolledRefusalError if is_documented else PolledAnswerIncompleteError
+                    matches = named.get("method") == method
+                    expected = PolledRefusalError if matches and is_documented else PolledAnswerIncompleteError
                     with self.subTest(code=code, named=named, more=more), self.assertRaises(expected) as caught:
-                        web_utils.check_answer(status, {"code": code, **named, **more})
-                    self.assertIn(str(code), str(caught.exception))
+                        web_utils.check_answer(status, {"id": 1, "code": code, **named, **more}, request=("1", method))
+                    if matches:
+                        self.assertIn(str(code), str(caught.exception))
+                    else:
+                        self.assertIn("does not match the signed request", str(caught.exception))
+                        self.assertNotIn(str(code), str(caught.exception))
                     self.assertNotIn("FAKE-ID", str(caught.exception))
 
     def test_an_error_that_ends_no_order_keeps_its_meaning_whatever_comes_with_it(self):
@@ -181,7 +222,7 @@ class TestCheckAnswer(unittest.TestCase):
             (400, "40401"), (404, "40401"), (200, "213"), (403, "40401"), (403, "213"), (403, "0"),
         ):
             with self.subTest(status=status, code=code), self.assertRaises(PolledRefusalError) as caught:
-                web_utils.check_answer(status, {"code": code, "method": CREATE, "result": {}})
+                self.check_code(status, {"code": code, "method": CREATE, "result": {}})
             self.assertEqual((status, code), (caught.exception.status, caught.exception.code))
 
     def test_only_a_signed_request_can_have_a_key_that_is_refused(self):
@@ -220,8 +261,11 @@ class TestAnswerThatCannotBeRead(CryptoComStandInTestCase):
             ("GET", 401, True), ("GET", 403, True), ("GET", 500, True),
         ):
             with self.subTest(method=method, status=status):
+                if method == "POST":
+                    web_utils.SIGNED_REQUEST.set(("1", CREATE))
                 answer = SimpleNamespace(
-                    status=status, method=method, text=AsyncMock(return_value='{"code": 40101}'), close=Mock())
+                    status=status, method=method, close=Mock(),
+                    text=AsyncMock(return_value=json.dumps({"id": 1, "method": CREATE, "code": 40101})))
                 with self.assertRaises(PolledRefusalError) as caught:
                     await web_utils.CryptoComAnswerCheck().post_process(RESTResponse(answer))
                 self.assertEqual((status, "40101" if is_read else ""), (caught.exception.status, caught.exception.code))
@@ -257,7 +301,8 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
         available = (await self.ask(CONSTANTS.USER_BALANCE_METHOD))["result"]["available"]
         self.assertEqual((Decimal, Decimal("0.1")), (type(available), available))
         # The stand-in cannot write more digits than a float has, so this text does not come from it.
-        text = '{"code": 0, "result": {"available": 0.99999999999999999}}'
+        web_utils.SIGNED_REQUEST.set(("1", CONSTANTS.USER_BALANCE_METHOD))
+        text = '{"id": 1, "method": "private/user-balance", "code": 0, "result": {"available": 0.99999999999999999}}'
         self.assertEqual(1, json.loads(text)["result"]["available"])  # a float is more than there is
         response = RESTResponse(SimpleNamespace(status=200, method="POST", text=AsyncMock(return_value=text)))
         answer = await (await web_utils.CryptoComAnswerCheck().post_process(response)).json()
@@ -308,6 +353,23 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
                 answer = await self.ask(DETAIL, {"client_oid": "A"})
                 self.assertIs(type(code), type(answer["code"]))
                 self.assertEqual("A", answer["result"]["client_oid"])
+
+    async def test_concurrent_signed_requests_each_have_their_own_answer(self):
+        self.dialect.results[CryptoComDialect.BALANCES_PATH] = {}
+        answers = await asyncio.gather(self.place("A"), self.place("B"), self.ask(CONSTANTS.USER_BALANCE_METHOD))
+        sent = [json.loads(request.body) for request in self.stand_in.requests]
+        self.assertEqual(3, len({request["id"] for request in sent}))
+        self.assertCountEqual(
+            [(request["id"], request["method"], request["params"].get("client_oid")) for request in sent],
+            [(str(answer["id"]), answer["method"], answer["result"].get("client_oid")) for answer in answers])
+
+    async def test_public_answers_are_not_compared_with_a_signed_request(self):
+        self.stand_in.drop_next_request(PLACE_PATH, is_closed=True)
+        with self.assertRaises(aiohttp.ClientError):
+            await self.place("A")
+        self.stand_in.change_next_answer(CryptoComDialect.TICKERS_PATH, id=-1, method=None)
+        self.assertEqual(0, (await self.ask(CONSTANTS.TICKERS_METHOD))["code"])
+        self.assertEqual("B", (await self.place("B"))["result"]["client_oid"])
 
     async def test_an_error_leaves_no_key_and_no_signature_in_any_log_line_or_error_text(self):
         # With HTTP 401 and 403 nobody reads the body, so the error does not have the code.
@@ -361,7 +423,8 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
         self.stand_in.refuse_next(PLACE_PATH, 401, "40101")
         self.stand_in.refuse_next(PLACE_PATH, 200, "40401")
         self.stand_in.change_next_answer(PLACE_PATH, code=None, message=self.dialect.account)
-        for expected in (PolledRefusalError, PolledRefusalError, PolledAnswerIncompleteError):
+        self.stand_in.change_next_answer(PLACE_PATH, id=self.dialect.account, method=self.dialect.key)
+        for expected in (PolledRefusalError, PolledRefusalError, PolledAnswerIncompleteError, PolledAnswerIncompleteError):
             caught = None
             try:
                 await self.place("A")

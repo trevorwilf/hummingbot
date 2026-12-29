@@ -5,6 +5,7 @@ sent again, and the look-up by its client order id says what became of it.
 """
 
 import asyncio
+import json
 import time
 from decimal import Decimal
 from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComDialect, CryptoComOrdersTestCase
@@ -120,6 +121,163 @@ class TestRefusals(UnknownOutcomeTestCase):
         ):
             with self.subTest(error=repr(error)):
                 self.assertIs(is_refusal, self.connector._is_place_refusal(error))
+
+
+class TestAnswersToOtherRequests(UnknownOutcomeTestCase):
+    def assert_mismatch_logged_once(self, logs, order_id):
+        line, = logs.output
+        self.assertIn(order_id, line)
+        self.assertIn("The id or method of the answer does not match the signed request.", line)
+        self.assertNotIn("private/", line)
+        self.assertNotIn("code 213", line)
+        self.assertNotIn("code 40401", line)
+        self.assertEqual([], [secret for secret in self.stand_in.secrets() if secret in line])
+
+    async def test_a_balance_answer_for_an_earlier_request_stops_a_waiting_order(self):
+        path = CryptoComDialect.BALANCES_PATH
+        earlier_id = json.loads(self.stand_in.requests_for(path)[-1].body)["id"]
+        throttler = self.connector.throttler
+        limit, _ = throttler.get_related_limits(CONSTANTS.CREATE_ORDER_METHOD)
+        limit.limit, limit.time_interval = 1, 60
+        async with throttler.execute_task(limit_id=CONSTANTS.CREATE_ORDER_METHOD):
+            pass  # use the budget for placing, leaving the budget for balances available
+        budget = self.patch(throttler, "execute_task", wraps=throttler.execute_task)
+        order_id = self.start_order()
+        await self.until(lambda: budget.called)
+        budget.assert_called_once_with(limit_id=CONSTANTS.CREATE_ORDER_METHOD)
+        self.assertIn(order_id, self.saved_orders())
+        self.stand_in.set_balance("USD", 2000, 1800)
+        self.stand_in.change_next_answer(path, id=earlier_id)
+        with self.assertRaisesRegex(PolledAnswerIncompleteError, "does not match the signed request"):
+            await self.connector._update_balances()
+        self.assertNotEqual(earlier_id, json.loads(self.stand_in.requests_for(path)[-1].body)["id"])
+        self.assertEqual(Decimal(1000), self.connector.get_balance("USD"))
+        throttler._task_logs.clear()  # the budget is available again
+        self.assertIs(OrderState.FAILED, (await self.outcome_of(order_id)).current_state)
+        failure, = self.events
+        self.assertEqual((order_id, "OrderNotSentError"), (failure.order_id, failure.error_type))
+        self.assertIn("last request for the balances has failed", failure.error_message)
+        self.assertNotIn(order_id, self.saved_orders())
+        self.assertEqual([], self.stand_in.requests_for(PLACE_PATH))
+
+    async def test_neither_a_refusal_nor_a_confirmation_for_another_request_decides_the_placing(self):
+        orders = []
+        for change in ({"id": 999999}, {"method": CONSTANTS.ORDER_DETAIL_METHOD}):
+            for refusal in (True, False):
+                with self.subTest(change=change, refusal=refusal):
+                    if refusal:
+                        self.dialect.more_in_refusals = change
+                        self.stand_in.refuse_next(PLACE_PATH, *CryptoComDialect.INVALID_QUANTITY, is_carried_out=True)
+                    else:
+                        self.stand_in.change_next_answer(PLACE_PATH, **change, message=self.dialect.account)
+                    with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                        order = await self.place_order(amount="0.1")
+                    self.assert_mismatch_logged_once(logs, order.client_order_id)
+                    self.assert_nobody_knows(order)
+                    self.assertNotIn(order.client_order_id, self.connector._shown_orders)
+                    orders.append(order)
+        await self.connector._update_balances()
+        self.assertEqual(900 - len(orders) * Decimal("9.9") * (1 + self.TAKER_FEE), self.connector.get_available_balance("USD"))
+        self.assertTrue(await self.read())
+        self.assertCountEqual([{"client_oid": order.client_order_id} for order in orders], self.parameters_of(ORDER_PATH))
+        for order in orders:
+            self.assert_found(order)
+        self.assert_only_these_were_sent(*(order.client_order_id for order in orders))
+
+    async def test_a_refusal_and_a_not_found_without_the_id_or_method_prove_nothing(self):
+        """Made-up omissions. The stand-in carries out the order despite the error and hides it for one look-up."""
+        self.patch(polled_constants, "MISSING_ORDER_MIN_SECONDS", 0.0)
+        first = await self.place_order(amount="0.1")
+        self.stand_in.end_order(first.client_order_id, CryptoComDialect.EXPIRED)
+        self.assertTrue(await self.read())
+        self.assertTrue(self.connector._has_found_an_order)  # a matching not-found answer would count now
+        refusal = self.dialect.refusal
+
+        def incomplete_refusal(status, code):
+            status, answer = refusal(status, code)
+            for name in missing:
+                del answer[name]
+            return status, answer
+
+        self.patch(self.dialect, "refusal", incomplete_refusal)
+        for missing in (("id",), ("method",), ("id", "method")):
+            with self.subTest(missing=missing):
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    order = await self.place_with_error(*CryptoComDialect.INVALID_QUANTITY, is_carried_out=True)
+                order_id = order.client_order_id
+                self.assert_mismatch_logged_once(logs, order_id)
+                self.assert_nobody_knows(order)
+                self.stand_in.hide_order(order_id)
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    self.assertFalse(await self.read())
+                self.assert_mismatch_logged_once(logs, order_id)
+                self.assertNotIn(order_id, self.connector._misses)
+                self.assertIn(order_id, self.connector._holds)
+                self.assert_nobody_knows(order)
+                self.stand_in.hide_order(order_id, seconds=0)
+                self.assertTrue(await self.read())
+                self.assert_found(order)
+                self.assertEqual(2, self.parameters_of(ORDER_PATH).count({"client_oid": order_id}))
+
+    async def test_not_found_for_another_request_breaks_a_run_of_two_misses(self):
+        self.patch(polled_constants, "MISSING_ORDER_MIN_SECONDS", 0.0)
+        self.patch(polled_constants, "MISSING_ORDER_CHECK_INTERVAL", 0.0)
+        first = await self.place_order(amount="0.1")
+        self.stand_in.end_order(first.client_order_id, CryptoComDialect.EXPIRED)
+        self.assertTrue(await self.read())  # the look-up can find an order
+        self.assertIs(OrderState.CANCELED, first.current_state)
+        order = await self.place_with_error(503, "50001", is_carried_out=True)
+        order_id = order.client_order_id
+        self.stand_in.hide_order(order_id)
+        for change in ({"id": 999999}, {"method": CONSTANTS.CANCEL_ORDER_METHOD}):
+            with self.subTest(change=change):
+                for _ in range(2):
+                    self.assertTrue(await self.read())
+                self.assertEqual(2, len(self.connector._misses[order_id]))
+                self.stand_in.change_next_answer(ORDER_PATH, **change)
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    self.assertFalse(await self.read())
+                self.assert_mismatch_logged_once(logs, order_id)
+                self.assertNotIn(order_id, self.connector._misses)
+                self.assertNotIn(order_id, self.connector._refused_orders)
+                self.assert_nobody_knows(order)
+        self.stand_in.hide_order(order_id, seconds=0)
+        self.assertTrue(await self.read())
+        self.assert_found(order)
+        self.assert_only_these_were_sent(first.client_order_id, order_id)
+
+    async def test_a_fill_in_the_wrong_answer_is_booked_only_on_the_next_good_look_up(self):
+        order = await self.place_with_error(503, "50001", is_carried_out=True)
+        order_id = order.client_order_id
+        self.stand_in.fill(order_id, "0.1", 99, "0.01")
+        for change in ({"id": self.dialect.account}, {"method": self.dialect.key}):
+            self.stand_in.change_next_answer(ORDER_PATH, **change)
+            with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                self.assertFalse(await self.read())
+            self.assert_mismatch_logged_once(logs, order_id)
+            self.assert_nobody_knows(order)
+            self.assertNotIn(order_id, self.connector._shown_orders)
+            self.assertEqual([], self.fills)
+        self.assertTrue(await self.read())
+        self.assertEqual([{"client_oid": order_id}] * 3, self.parameters_of(ORDER_PATH))
+        self.assertEqual((OrderState.FILLED, 1), (order.current_state, len(self.fills)))
+        self.assert_found(order)
+
+    async def test_a_confirmation_for_another_request_does_not_confirm_a_cancel(self):
+        for change in ({"id": 999999}, {"method": CONSTANTS.CREATE_ORDER_METHOD}):
+            with self.subTest(change=change):
+                order = await self.place_order(amount="0.1")
+                order_id = order.client_order_id
+                self.stand_in.change_next_answer(CryptoComDialect.CANCEL_PATH, **change)
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    self.assertFalse(await self.cancel(order))
+                self.assert_mismatch_logged_once(logs, order_id)
+                self.assertIs(OrderState.OPEN, order.current_state)
+                self.assertNotIn(order_id, self.connector.accepted_cancellations)
+                self.assertNotIn({"client_oid": order_id}, self.parameters_of(ORDER_PATH))
+                self.assertTrue(await self.read())
+                self.assertIs(OrderState.CANCELED, order.current_state)
+                self.assert_sent_once(order_id)
 
 
 class TestUnknownCodes(UnknownOutcomeTestCase):
