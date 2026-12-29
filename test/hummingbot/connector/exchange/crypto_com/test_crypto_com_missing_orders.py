@@ -14,10 +14,11 @@ from unittest.mock import patch
 
 from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange import polled_constants, polled_exchange_base
-from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledRefusalError
+from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 
 PLACE_PATH, ORDER_PATH = CryptoComDialect.PLACE_PATH, CryptoComDialect.ORDER_PATH
+OPEN_ORDERS_PATH = CryptoComDialect.OPEN_ORDERS_PATH
 UNKNOWN = polled_constants.UNKNOWN_EXCHANGE_ORDER_ID
 CREATED, FAILED = "BuyOrderCreatedEvent", "MarketOrderFailureEvent"
 AN_HOUR = range(750, 3601, 150)  # of passes, from the first one after the end of an order that never arrived
@@ -188,10 +189,38 @@ class TestWhatIsNoMiss(MissingOrdersTestCase):
             ("success without a result", lambda: change(ORDER_PATH, code=0)),
             *((f"success with the result {result!r}", lambda result=result: change(ORDER_PATH, code=0, result=result))
               for result in (None, [], {}, "40401", {"code": 40401}, {"status": "CANCELED"})),
+            # The documentation has a result only with the code for success, and the method is the one that was asked.
+            *((f"not found with the result {result!r}", lambda result=result: change(ORDER_PATH, result=result))
+              for result in ([], {}, "ACTIVE", {"status": "ACTIVE"})),
+            ("not found for another method", lambda: change(ORDER_PATH, method=CONSTANTS.CANCEL_ORDER_METHOD)),
             ("no connection", lambda: self.stand_in.drop_next_request(ORDER_PATH, is_closed=True)),
         ):
             with self.subTest(name):
                 await self.assert_count_starts_over_after(set_up)
+
+    async def test_the_right_code_next_to_the_order_itself_is_no_miss(self):
+        """The third answer has the code for not found, and with it the order as it is. One of the two is wrong."""
+        found = await self.place_and_find()
+        order = await self.place_hidden()
+        order_id = order.client_order_id
+        await self.passes_at(order, 300, 450)
+        self.assertEqual(2, len(self.connector._misses[order_id]))
+
+        def show_with_the_wrong_code():
+            self.stand_in.hide_order(order_id, seconds=0)
+            self.stand_in.change_next_answer(ORDER_PATH, code=int(CONSTANTS.CRYPTO_COM_NOT_FOUND_CODE))
+
+        self.clock = self.sent_at + 600
+        with self.before_asking_for({order_id: show_with_the_wrong_code}):
+            self.assertFalse(await self.read())
+        self.assert_open(order)
+        self.assertNotIn(order_id, self.connector._misses)
+        self.assertEqual(self.hold, self.connector._holds[order_id][1])
+        self.stand_in.fill(order_id, "0.1", 98, "0.01")
+        self.assertTrue(await self.read())
+        self.assertEqual((OrderState.FILLED, 1), (order.current_state, len(self.fills)))
+        self.assertEqual([], self.failed_orders())
+        self.assert_only_these_were_sent(found.client_order_id, order_id)
 
     async def test_only_the_code_that_the_constant_names_means_not_found(self):
         order = await self.place_order()
@@ -270,6 +299,88 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
         self.assertEqual({OrderState.FILLED}, {order.current_state for order in orders})
         self.assertEqual({(Decimal("0.1"), Decimal(98))}, {(fill.amount, fill.price) for fill in self.fills})
         self.assertEqual(len(orders), len(self.fills))
+
+    async def test_the_list_of_the_open_orders_shows_an_order_too_also_if_the_list_cannot_be_used(self):
+        """It comes after two answers that have counted. Nothing of it is booked, and no pass asks for a list by itself."""
+        found = await self.place_and_find()
+        never_arrived = await self.place_without_arriving()
+        orders = [await self.place_hidden() for _ in range(2)]
+        for order in orders:
+            self.stand_in.fill(order.client_order_id, "0.04", 99, "0.01")
+        await self.passes_at(never_arrived, 300, 450)
+        for order, is_usable in zip(orders, (True, False)):
+            order_id = order.client_order_id
+            self.assertEqual(2, len(self.connector._misses[order_id]))
+            self.stand_in.hide_order(order_id, seconds=0)
+            if is_usable:
+                snapshots = await self.connector._request_open_orders(self.PAIR)
+                self.assertEqual([found.client_order_id, order_id], [snapshot.client_order_id for snapshot in snapshots])
+            else:
+                rows = [self.dialect.order_row(self.stand_in.orders[each.client_order_id]) for each in (order, found)]
+                rows[1]["status"] = "a new word"
+                self.stand_in.change_next_answer(OPEN_ORDERS_PATH, result={"data": rows})
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.connector._request_open_orders(self.PAIR)
+            self.stand_in.hide_order(order_id)
+            self.assertNotIn(order_id, self.connector._misses)
+            self.assertEqual((UNKNOWN, Decimal(0)), (order.exchange_order_id, order.executed_amount_base))
+        self.assertEqual([never_arrived.client_order_id], list(self.connector._misses))
+
+        await self.assert_ends_at(never_arrived, 600)
+        for seconds in AN_HOUR:
+            await self.passes_at(found, seconds)
+        for order in orders:
+            self.assert_open(order)
+            self.assertEqual(self.hold, self.connector._holds[order.client_order_id][1])
+        self.assertEqual([never_arrived.client_order_id], self.failed_orders())
+        self.assertEqual(2, len(self.stand_in.requests_for(OPEN_ORDERS_PATH)))
+        self.assert_only_these_were_sent(
+            found.client_order_id, never_arrived.client_order_id, *(order.client_order_id for order in orders))
+        for order in orders:
+            self.stand_in.hide_order(order.client_order_id, seconds=0)
+        self.assertTrue(await self.read())
+        self.assertEqual({OrderState.PARTIALLY_FILLED}, {order.current_state for order in orders})
+        self.assertEqual([Decimal("0.04")] * 2, [fill.amount for fill in self.fills])
+
+    async def test_a_restart_does_not_forget_that_an_order_was_shown(self):
+        """
+        No order here has an exchange order id or a fill that would say so, only a report that could not be used or a list. The
+        second restart gets what the first one has saved again.
+        """
+        found_id = (await self.place_and_find()).client_order_id
+        never_arrived_id = (await self.place_without_arriving()).client_order_id
+        shown_ids = []
+        for report in ({"status": "a new word"}, {"cumulative_quantity": "abc"}, {"order_id": None}, None):
+            order = await self.place_hidden()
+            order_id = order.client_order_id
+            shown_ids.append(order_id)
+            self.stand_in.hide_order(order_id, seconds=0)
+            if report is None:
+                await self.connector._request_open_orders(self.PAIR)
+            else:
+                with self.before_asking_for({order_id: lambda: self.change_next_row(order, **report)}):
+                    self.assertFalse(await self.read())
+            self.stand_in.hide_order(order_id)
+            self.assertEqual((UNKNOWN, OrderState.OPEN), (order.exchange_order_id, order.current_state))
+        await self.restart()
+        self.assertTrue(self.connector._commit_tracking_states())
+        await self.restart()
+
+        self.sent_at = self.clock
+        orders = dict(self.connector.in_flight_orders)
+        self.assertEqual({found_id, never_arrived_id, *shown_ids}, set(orders))
+        self.assertEqual({}, self.connector._misses)
+        await self.passes_at(orders[never_arrived_id], 10, 300, 450, 599.5)
+        await self.assert_ends_at(orders[never_arrived_id], 600)
+        for seconds in AN_HOUR:
+            await self.passes_at(orders[found_id], seconds)
+        for order_id in shown_ids:
+            with self.subTest(order_id=order_id):
+                self.assert_open(orders[order_id])
+                self.assertEqual(UNKNOWN, orders[order_id].exchange_order_id)
+                self.assertEqual(self.hold, self.connector._holds[order_id][1])
+        self.assertEqual([never_arrived_id], self.failed_orders())
+        self.assert_only_these_were_sent(found_id, never_arrived_id, *shown_ids)
 
     async def test_one_that_was_confirmed_with_its_id_and_is_never_shown_stays_open_with_its_hold(self):
         found = await self.place_and_find()

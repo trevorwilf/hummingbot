@@ -203,6 +203,57 @@ class TestRequests(CryptoComExchangeTestCase):
         one, _ = await self.quotes()
         self.assertEqual(Decimal(101), one.book.asks[0][0])
 
+    async def test_neither_does_one_whose_poll_waits_for_another_pair_until_the_old_rules_are_back(self):
+        """
+        Its book and the last prices have arrived, and then its rules change and change back. The poll is over only after that,
+        when the last book is there, and brings a price from before both changes. The other pair has not changed.
+        """
+        source, may_go_on, arrived = self.connector._orderbook_ds, asyncio.Event(), []
+        request_book, request_last_prices = source._request_book, source._request_last_prices
+
+        async def request_book_and_wait(symbol):
+            sides = await request_book(symbol)
+            arrived.append(symbol)
+            if symbol == self.OTHER_SYMBOL:
+                await may_go_on.wait()
+            return sides
+
+        async def request_last_prices_and_say_so(symbols):
+            last_prices = await request_last_prices(symbols)
+            arrived.append("last prices")
+            return last_prices
+
+        self.patch(source, "_request_book", request_book_and_wait)
+        self.patch(source, "_request_last_prices", request_last_prices_and_say_so)
+        for changes in ({"price_tick_size": "0.05"}, {"symbol": "COIN_USD_2"}, {"tradable": False}):
+            with self.subTest(changes=changes):
+                may_go_on.clear()
+                arrived.clear()
+                self.stand_in.set_quote(self.SYMBOL, 100, 101, last="100.25")
+                asking = asyncio.ensure_future(self.connector._update_quotes(self.pairs))
+                await self.until(lambda: len(arrived) == 3)
+                for instrument in (spot_instrument("COIN", **changes), spot_instrument("COIN")):
+                    self.dialect.instruments[0] = instrument
+                    await self.connector._update_trading_rules()
+                self.assertFalse(asking.done())
+                may_go_on.set()
+                await asking
+                self.assertEqual(Decimal(101), self.connector._last_quotes[self.PAIR].book.asks[0][0])  # so it has arrived
+                self.assertIsNone(self.connector._last_good_quote(self.PAIR))
+                self.assertEqual(
+                    self.connector._quote_requests, self.connector._last_good_quote(self.OTHER_PAIR).request)
+                self.stand_in.set_quote(self.SYMBOL, 110, 111, last="110.25")
+                self.assertEqual({self.PAIR: 110.25}, await self.connector.get_last_traded_prices([self.PAIR]))
+
+    async def test_a_list_that_says_the_same_hides_no_price(self):
+        """The rules are read every half an hour. The same step in other words is no change either."""
+        quotes = await self.quotes()
+        for price_step in ("0.01", "0.010"):
+            self.dialect.instruments[0] = spot_instrument("COIN", price_tick_size=price_step)
+            await self.connector._update_trading_rules()
+            for quote, pair in zip(quotes, self.pairs):
+                self.assertIs(quote, self.connector._last_good_quote(pair))
+
     async def test_a_price_does_not_outlive_its_price_step(self):
         """From then on get_price rounds by the new step. This one is above the price, so the result would be zero."""
         await self.connector._update_trading_rules()

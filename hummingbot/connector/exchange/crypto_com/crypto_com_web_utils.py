@@ -31,16 +31,35 @@ def read_code(answer: Any) -> str:
     return str(code) if re.fullmatch(r"-?[0-9]{1,10}", str(code)) else ""
 
 
-def check_answer(status: int, answer: Any):
+def _contradicts_its_error(answer: Any, url: str) -> bool:
+    """
+    Whether an answer with the code of an error has a result, which the documentation has only next to the code for success, or
+    names another method than the private one that was asked. A field that is missing or null says nothing.
+    """
+    _, is_private, asked_for = url.partition("/private/")
+    return answer.get("result") is not None or (
+        is_private != "" and answer.get("method") not in (None, f"private/{asked_for}"))
+
+
+def check_answer(status: int, answer: Any, url: str = ""):
     """
     Returns if the answer says success, and raises otherwise. The error has nothing of the answer but its code: the message can
     say anything, and the field `original` repeats the request with key and signature.
 
+    By some codes the exchange says that it does not have an order: the one for not found, and those that refuse a placing.
+    They can end an order. So an answer with one of them has to be of the documented form, or nothing is concluded from it.
+
     :param status: the HTTP status. It is 200 for some errors, too
     :param answer: the answer as it was parsed, None if it cannot be parsed
+    :param url: what was asked
     """
     code, is_http_error = read_code(answer), status >= 400
+    can_end_an_order = code in (CONSTANTS.CRYPTO_COM_NOT_FOUND_CODE, *CONSTANTS.CRYPTO_COM_PLACE_REFUSAL_CODES)
+    is_contradiction = can_end_an_order and _contradicts_its_error(answer, url)
     del answer  # the traceback of an error leads to what this function still holds
+    if is_contradiction:
+        raise PolledAnswerIncompleteError(
+            f"The exchange answered with HTTP {status} and code {code}, and with something that does not go with this code.")
     if code == CONSTANTS.SUCCESS_CODE:
         if is_http_error:
             raise PolledAnswerIncompleteError(f"The exchange answered with HTTP {status} and with the code for success.")
@@ -81,7 +100,7 @@ class CryptoComAnswerCheck(RESTPostProcessorBase):
             answer = None
         # Not in the except clause: the error for a text that cannot be parsed has the whole text, and would be kept.
         try:
-            check_answer(checked.status, answer)
+            check_answer(checked.status, answer, checked.url)
         except (PolledAnswerIncompleteError, PolledRefusalError):
             # The traceback of the error leads to this function and to the ones that wait for it. All of them have the response,
             # and that has the text with the field `original`. So the response loses it here.

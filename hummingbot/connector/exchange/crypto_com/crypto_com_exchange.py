@@ -29,6 +29,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
 )
 from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import (
     _EXACT,
+    _NO_EXCHANGE_ORDER_ID,
     _PLACING,
     PolledExchangeBase,
     PolledOrderSnapshot,
@@ -87,7 +88,7 @@ class CryptoComExchange(PolledExchangeBase):
         # Three by client order id, until the order ends. The first two are saved with it: the symbol that it was sent for, and
         # of its fees the token, the total that the exchange had named with the last fill, and the sizes of all changes of
         # that total added up. The last one has the orders about which a look-up has given a report that could be used, since
-        # the start. For the shared base an order is shown by any report: see its _shown_orders.
+        # the start. For the shared base an order is shown by any report: see its _shown_orders, which is saved here too.
         self._sent_symbols: Dict[str, str] = {}
         self._fee_totals: Dict[str, Tuple[str, Decimal, Decimal]] = {}
         self._looked_up_orders: Set[str] = set()
@@ -212,15 +213,14 @@ class CryptoComExchange(PolledExchangeBase):
         """
         The same pairs that have a trading rule, so no other instrument is ever asked for.
 
-        A quote goes for good if it does not fit to the old rules or to the new ones. Otherwise it would be back as soon as an
-        earlier rule is, and nobody would ask the exchange for a new one.
+        A pair keeps its SpotMarket only if nothing about it has changed since the last list. After a change it has a new one for
+        good. So no price from before is ever shown again, also if an earlier rule comes back, and also if the request for that
+        price is still under way by then.
         """
-        markets = {
-            rule.trading_pair: SpotMarket(symbol, rule.min_price_increment)
-            for symbol, rule in self._spot_rules(exchange_info).items()}
-        for trading_pair, quote in list(self._last_quotes.items()):
-            if not quote.book.market == self.markets.get(trading_pair) == markets.get(trading_pair):
-                del self._last_quotes[trading_pair]
+        markets = {}
+        for symbol, rule in self._spot_rules(exchange_info).items():
+            known, market = self.markets.get(rule.trading_pair), SpotMarket(symbol, rule.min_price_increment)
+            markets[rule.trading_pair] = known if known == market else market
         self.markets = markets
         self._set_trading_pair_symbol_map(bidict({market.symbol: pair for pair, market in self.markets.items()}))
 
@@ -277,11 +277,12 @@ class CryptoComExchange(PolledExchangeBase):
 
     def _last_good_quote(self, trading_pair: str) -> Optional[PolledQuote]:
         """
-        None, too, if the pair is gone or has another symbol or price step by now: the price is the one of the old symbol, or
-        was checked with the old step. The answer to a request from before the change can still bring such a price after it.
+        None, too, if the pair is gone or its symbol or price step has changed since the price was asked for: it is the one of
+        the old symbol, or was checked with the old step. Not by ==: after a change there and back the two are equal, but not
+        the same one. See _initialize_trading_pair_symbols_from_exchange_info.
         """
         quote = super()._last_good_quote(trading_pair)
-        return quote if quote is not None and quote.book.market == self.markets.get(trading_pair) else None
+        return quote if quote is not None and quote.book.market is self.markets.get(trading_pair) else None
 
     async def _update_quotes(self, trading_pairs: List[str]):
         """
@@ -390,9 +391,13 @@ class CryptoComExchange(PolledExchangeBase):
         The fees go only with a booked report. While the first report with a fill is applied, the order can be saved before
         that fill is booked: at once with its exchange order id, and with its creation. The total of that report counts for
         nothing then, as after a restart the fill is still to come, and by then the exchange can name another total.
+
+        The last part is whether the exchange has shown the order, see _note_shown.
         """
         fees = None if report is None else self._fee_totals.get(order_id)
-        state = [self._sent_symbols.get(order_id), None if fees is None else [fees[0], str(fees[1]), str(fees[2])]]
+        state = [
+            self._sent_symbols.get(order_id), None if fees is None else [fees[0], str(fees[1]), str(fees[2])],
+            order_id in self._shown_orders]
         return super()._to_save(order_id, {**order, self._ORDER_STATE_KEY: state}, hold, report)
 
     def _bring_back(self, order_id: str, saved_order: Any) -> bool:
@@ -401,7 +406,7 @@ class CryptoComExchange(PolledExchangeBase):
         but is not tracked again, so nothing is kept of it here.
         """
         try:
-            symbol, fees = saved_order[self._ORDER_STATE_KEY]
+            symbol, fees, is_shown = saved_order[self._ORDER_STATE_KEY]
             fees = None if fees is None else (fees[0], Decimal(fees[1]), Decimal(fees[2]))
         except Exception:
             return False
@@ -411,7 +416,21 @@ class CryptoComExchange(PolledExchangeBase):
             self._sent_symbols[order_id] = symbol
             if fees is not None:
                 self._fee_totals[order_id] = fees
+            if is_shown:
+                self._shown_orders.add(order_id)
         return True
+
+    def _note_shown(self, snapshot: PolledOrderSnapshot, asked_for: Optional[str] = None):
+        """
+        An order that the exchange has shown never ends as a missing one, and that has to outlast a restart. Its exchange order
+        id says so, and that is saved. But a report that cannot be used gives it none, and neither does the list of the open
+        orders. Then only this is left to say so, and it is saved at once. How often the order was missing is not saved.
+        """
+        before = set(self._shown_orders)
+        super()._note_shown(snapshot, asked_for)
+        orders = self._order_tracker.active_orders
+        if any(orders[order_id].exchange_order_id in _NO_EXCHANGE_ORDER_ID for order_id in self._shown_orders - before):
+            self._commit_tracking_states()
 
     def _note_end(self, order: InFlightOrder):
         """
@@ -630,6 +649,9 @@ class CryptoComExchange(PolledExchangeBase):
         result = answer.get("result")
         if not isinstance(result, dict) or result.get("client_oid") != order.client_order_id:
             raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
+        known = self._ids_of_orders.get(order.client_order_id)
+        if None not in (known, result.get("order_id")) and self._exchange_order_id_in(result) != known:
+            raise PolledAnswerIncompleteError("The answer to the cancel has another exchange order id than the order.")
         return True
 
     async def _request_open_orders(self, trading_pair: str) -> List[PolledOrderSnapshot]:
@@ -638,22 +660,47 @@ class CryptoComExchange(PolledExchangeBase):
         documentation has no pages for this list, and nothing that says how many orders there are.
 
         Raises if any entry cannot be read, or is not about an open order of this instrument. Whoever asks wants to know that
-        nothing is left open, so a list that may lack an order is worse than none. An error is no empty list either.
+        nothing is left open, so a list that may lack an order is worse than none. An error is no empty list either. The same
+        goes if the pair has got another symbol: the list is about one instrument, and an order of the pair that was sent for
+        the other one is not in it.
+
+        Nothing of the list is booked. But it shows that the exchange has these orders, also if it cannot be used otherwise.
         """
         await self.trading_pair_symbol_map()  # somebody can ask before the trading rules were read
         market = self.markets.get(trading_pair)
         if market is None:
             raise PolledAnswerIncompleteError(
                 f"The symbol of {trading_pair} is not known, so nobody can ask for its open orders.")
-        answer = await self._read_account(CONSTANTS.OPEN_ORDERS_METHOD, {"instrument_name": market.symbol})
+        try:
+            answer = await self._read_account(CONSTANTS.OPEN_ORDERS_METHOD, {"instrument_name": market.symbol})
+        except PolledAuthError:
+            self._note_refused_account()  # as the shared base does for the look at one order: no new order is sent then
+            raise
         orders = [self._snapshot_of(trading_pair, market.symbol, row) for row in read_rows(answer)]
         for order in orders:
-            if (order.exchange_order_id is None or not order.trading_pair or order.is_buy is None
-                    or order.state is not OrderState.OPEN or not _is_number(order.cumulative_base)):
-                raise PolledAnswerIncompleteError("An entry in the list of the open orders cannot be read.")
+            self._note_shown(order)
+        if not all(map(self._is_open_order, orders)):
+            raise PolledAnswerIncompleteError("An entry in the list of the open orders cannot be read.")
         if len({order.exchange_order_id for order in orders}) < len(orders):
             raise PolledAnswerIncompleteError("The list of the open orders has the same order twice.")
+        # Now and not before the request: the symbol can have changed since then.
+        symbols = {self._sent_symbols.get(order_id, market.symbol) for order_id, order
+                   in self._order_tracker.active_orders.items() if order.trading_pair == trading_pair}
+        if trading_pair not in self.markets or symbols | {self.markets[trading_pair].symbol} != {market.symbol}:
+            raise PolledAnswerIncompleteError(
+                f"The symbol of {trading_pair} has changed, so the list of its open orders can lack one.")
         return orders
+
+    @staticmethod
+    def _is_open_order(snapshot: PolledOrderSnapshot) -> bool:
+        """
+        Whether an entry in the list of the open orders is about one, and can be read. The filled amount has to be there. The
+        value and the average price can be missing, but if there is one it has to be a number. None of the three is below zero.
+        """
+        totals = snapshot.cumulative_base, snapshot.cumulative_quote, snapshot.average_price
+        return (snapshot.exchange_order_id is not None and snapshot.trading_pair != "" and snapshot.is_buy is not None
+                and snapshot.state is OrderState.OPEN and snapshot.cumulative_base is not None
+                and all(total is None or (_is_number(total) and total >= 0) for total in totals))
 
     # === Fees ===
 

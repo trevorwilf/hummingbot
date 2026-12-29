@@ -132,6 +132,17 @@ class TestUnknownCodes(UnknownOutcomeTestCase):
     async def test_a_listed_code_with_another_http_status_than_the_documented_one(self):
         await self.assert_unknown((200, "213"), (401, "213"), (408, "213"), (429, "213"))
 
+    async def test_a_listed_code_that_comes_with_an_order(self):
+        """Made up. The documentation has a result only with a success, so nobody knows which of the two is right."""
+        refusal = self.dialect.refusal
+
+        def refusal_with_an_order(status, code):
+            status, answer = refusal(status, code)
+            return status, {**answer, "result": {"order_id": "7"}} if code in REFUSALS else answer
+
+        self.patch(self.dialect, "refusal", refusal_with_an_order)
+        await self.assert_unknown((400, "213"), (400, "308"))
+
     async def test_a_duplicate_id_is_unknown_and_the_look_up_resolves_it(self):
         order_id = self.start_order(amount="0.5")
         # The exchange has it already, as if the request had come twice.

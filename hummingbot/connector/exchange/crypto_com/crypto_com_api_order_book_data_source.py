@@ -13,7 +13,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_sourc
 
 
 class SpotMarket(NamedTuple):
-    """What the prices of a pair depend on. A price is good only while the pair has the same two as when it was asked for."""
+    """What the prices of a pair depend on."""
     symbol: str
     price_step: Decimal
 

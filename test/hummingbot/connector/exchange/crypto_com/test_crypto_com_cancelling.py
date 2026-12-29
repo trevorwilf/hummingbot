@@ -5,9 +5,15 @@ and as long as nobody can say it, the order is open.
 """
 
 import math
+import time
 from decimal import Decimal
-from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComDialect, CryptoComOrdersTestCase
+from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import (
+    CryptoComDialect,
+    CryptoComOrdersTestCase,
+    spot_instrument,
+)
 from typing import Any, List
+from unittest.mock import patch
 
 from hummingbot.connector.utilities.polled_exchange import polled_constants
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
@@ -152,6 +158,33 @@ class TestCancelling(CancellingTestCase):
                 self.assertEqual(frozenset(), self.connector.accepted_cancellations)
                 await self.assert_next_pass_ends(order)
 
+    async def test_a_confirmation_with_another_exchange_order_id_is_not_an_accepted_cancel(self):
+        """The order stays active, so only this answer could say that its cancel was accepted."""
+        other = await self.place_order(amount="0.1")
+        for named in (other.exchange_order_id, "7", 7, "abc", "", True, UNKNOWN):
+            with self.subTest(named=named):
+                order = await self.place_order(amount="0.1")
+                order_id = order.client_order_id
+                self.dialect.only_accepts_cancels_of.add(order_id)
+                self.stand_in.change_next_answer(CANCEL_PATH, result={"client_oid": order_id, "order_id": named})
+                self.assertFalse(await self.cancel(order))
+                self.assertEqual(frozenset(), self.connector.accepted_cancellations)
+                self.assertNotIn(order_id, self.ids_in(ORDER_PATH))
+                self.assertTrue(await self.read())
+                self.assert_open(order)
+        self.assertIs(OrderState.OPEN, other.current_state)
+
+    async def test_a_confirmation_can_have_the_exchange_order_id_as_a_number_or_not_at_all(self):
+        for change in (str, int, lambda exchange_order_id: None):
+            order = await self.place_order(amount="0.1")
+            order_id, named = order.client_order_id, change(order.exchange_order_id)
+            with self.subTest(named=named):
+                self.dialect.only_accepts_cancels_of.add(order_id)
+                self.stand_in.change_next_answer(CANCEL_PATH, result={"client_oid": order_id, "order_id": named})
+                self.assertFalse(await self.cancel(order))
+                self.assertIn(order_id, self.connector.accepted_cancellations)
+                self.assert_open(order)
+
     async def test_the_cancel_of_an_order_that_has_filled_meanwhile_books_the_fill(self):
         """What the exchange answers then is not documented. The first two lead to a look at once, the others to the next pass."""
         for answer, is_looked_at_once in (
@@ -242,15 +275,34 @@ class TestCancelling(CancellingTestCase):
         self.assert_only_these_were_sent(order_id)
 
     async def test_a_cancel_is_sent_although_nobody_may_look_at_orders_for_a_while(self):
-        order = await self.place_order()
-        self.stand_in.refuse_next(ORDER_PATH, 400, "42901")
-        self.assertFalse(await self.read())
-        self.assertFalse(await self.cancel(order))
-        self.assertEqual("CANCELED", self.state_on_exchange(order))
-        self.assert_open(order)
-        self.assertEqual(1, len(self.ids_in(ORDER_PATH)))
-        self.connector._no_orders_until = -math.inf  # as if the wait was over
-        await self.assert_next_pass_ends(order)
+        """
+        The exchange can say by the HTTP status or by the code alone that there were too many requests. The two go different
+        ways in the connector. A partly filled order has to be cancelled right then.
+        """
+        self.patch(self.connector, "ORDER_POLL_INTERVAL", 60.0)  # so that no wait is over before the test says so
+        orders = []
+        for status, retry_after, shortest_wait in ((429, None, 20), (429, "200", 150), (400, None, 20)):
+            with self.subTest(status=status, retry_after=retry_after):
+                order = await self.place_order(amount="0.1")
+                order_id = order.client_order_id
+                orders.append(order_id)
+                self.stand_in.fill(order_id, "0.04", 99, "0.01")
+                self.stand_in.refuse_next(ORDER_PATH, status, "42901", retry_after=retry_after)
+                self.assertFalse(await self.read())
+                self.assertGreater(self.connector._no_orders_until - time.monotonic(), shortest_wait)
+                self.assertFalse(await self.cancel(order))
+                self.assertEqual("CANCELED", self.state_on_exchange(order))
+                self.assert_open(order)
+                self.assertEqual({order_id}, self.connector.accepted_cancellations)
+                self.assertFalse(await self.read())
+                self.assertEqual(1, self.ids_in(ORDER_PATH).count(order_id))
+                self.assert_only_these_were_sent(*orders)
+                self.connector._no_orders_until = -math.inf  # as if the wait was over
+                await self.assert_next_pass_ends(order)
+                self.assertEqual([CREATED, FILLED, CANCELLED], self.events_of(order))
+                self.assertEqual(Decimal("0.04"), order.executed_amount_base)
+                self.assertEqual(orders, self.ids_in(CANCEL_PATH))
+                self.assert_only_these_were_sent(*orders)
 
     async def test_the_cancel_of_an_order_that_never_arrived_ends_nothing(self):
         """The exchange says that it does not have the order, to the cancel and to the look. That is no end by itself."""
@@ -365,7 +417,8 @@ class TestOpenOrders(CancellingTestCase):
         for changes in (
             *({"order_id": value} for value in (None, "", "another", 0)), {"instrument_name": self.OTHER_SYMBOL},
             {"instrument_name": None}, *({"status": word} for word in ("FILLED", "CANCELED", "REJECTED", "DONE", None)),
-            {"side": "buy"}, {"side": None}, *({"cumulative_quantity": value} for value in (None, "abc", True)),
+            {"side": "buy"}, {"side": None}, *({"cumulative_quantity": value} for value in (None, "abc", True, "NaN", "-0.1")),
+            *({name: value} for name in ("cumulative_value", "avg_price") for value in ("", "abc", True, "NaN", "-1")),
         ):
             results.append({"data": [row, {**other_row, **changes}]})
         for result in results:
@@ -375,11 +428,73 @@ class TestOpenOrders(CancellingTestCase):
                     lambda: self.stand_in.change_next_answer(OPEN_ORDERS_PATH, result=result))
         await self.refuse_and_ask(PolledAnswerIncompleteError, lambda: self.stand_in.truncate_next_list(OPEN_ORDERS_PATH))
         await self.refuse_and_ask(PolledAnswerIncompleteError, lambda: self.stand_in.cut_next_answer(OPEN_ORDERS_PATH))
-        # Without a change the same two rows can be read.
-        self.stand_in.change_next_answer(OPEN_ORDERS_PATH, result={"data": [row, other_row]})
+        # Without a change the same two rows can be read. So they can if the exchange does not say the value or the average price.
+        for changes in ({}, {"cumulative_value": None, "avg_price": None}):
+            with self.subTest(changes=changes):
+                self.stand_in.change_next_answer(OPEN_ORDERS_PATH, result={"data": [row, {**other_row, **changes}]})
+                self.assertEqual(
+                    [order.exchange_order_id, "7"],
+                    [snapshot.exchange_order_id for snapshot in await self.connector._request_open_orders(self.PAIR)])
+
+    async def test_a_refusal_of_the_key_stops_new_orders_until_the_balances_can_be_read_again(self):
+        sent = []
+        for status, code in ((401, "40101"), (400, "40102"), (401, "40103"), (401, "99999")):
+            with self.subTest(status=status, code=code):
+                self.assertTrue(self.connector.status_dict["account_balance"])
+                await self.refuse_and_ask(PolledAuthError, lambda: self.stand_in.refuse_next(OPEN_ORDERS_PATH, status, code))
+                await self.connector._request_open_orders(self.PAIR)  # one that works does not say that all is well again
+                self.assertFalse(self.connector.status_dict["account_balance"])
+                refused = await self.place_order(amount="0.1")
+                self.assertIs(OrderState.FAILED, refused.current_state)
+                self.assertIn("The exchange refuses the key", self.events[-1].error_message)
+                self.assert_only_these_were_sent(*sent)
+                await self.connector._update_balances()
+                self.assertTrue(self.connector.status_dict["account_balance"])
+                sent.append((await self.place_order(amount="0.1")).client_order_id)
+                self.assert_only_these_were_sent(*sent)
+
+    async def test_a_pair_whose_symbol_has_changed_has_no_list_as_long_as_an_order_is_open_for_the_old_one(self):
+        order_id = (await self.place_order(amount="0.1")).client_order_id
+        self.dialect.instruments[0] = spot_instrument("COIN", symbol="COIN_USD_2")
+        self.stand_in.set_quote("COIN_USD_2", 100, 101)
+        await self.connector._update_trading_rules()
+        for has_restart in (False, True):
+            with self.subTest(has_restart=has_restart):
+                if has_restart:
+                    await self.restart()
+                with self.assertRaises(PolledAnswerIncompleteError) as caught:
+                    await self.connector._request_open_orders(self.PAIR)
+                self.assertIn("The symbol of COIN-USD has changed", str(caught.exception))
+                self.assertEqual([], await self.connector._request_open_orders(self.OTHER_PAIR))
+        self.stand_in.end_order(order_id, CryptoComDialect.CANCELED)
+        self.assertTrue(await self.read())
+        self.assertEqual({}, self.connector.in_flight_orders)
+        self.assertEqual([], await self.connector._request_open_orders(self.PAIR))
+        new = await self.place_order(amount="0.1")
         self.assertEqual(
-            [order.exchange_order_id, "7"],
-            [snapshot.exchange_order_id for snapshot in await self.connector._request_open_orders(self.PAIR)])
+            [new.client_order_id],
+            [snapshot.client_order_id for snapshot in await self.connector._request_open_orders(self.PAIR)])
+
+    async def test_a_list_is_of_no_use_if_the_symbol_changes_while_it_is_asked_for(self):
+        read_account = self.connector._read_account
+        for changes, is_good in (
+            ({"symbol": "COIN_USD_2"}, False), ({"tradable": False}, False), ({"price_tick_size": "0.05"}, True),
+        ):
+            async def read_account_and_change_the_rules(*args, changes=changes):
+                answer = await read_account(*args)
+                self.dialect.instruments[0] = spot_instrument("COIN", **changes)
+                await self.connector._update_trading_rules()
+                return answer
+
+            with self.subTest(changes=changes):
+                self.dialect.instruments[0] = spot_instrument("COIN")
+                await self.connector._update_trading_rules()
+                with patch.object(self.connector, "_read_account", read_account_and_change_the_rules):
+                    if is_good:
+                        self.assertEqual([], await self.connector._request_open_orders(self.PAIR))
+                    else:
+                        with self.assertRaises(PolledAnswerIncompleteError):
+                            await self.connector._request_open_orders(self.PAIR)
 
     async def test_a_pair_whose_symbol_is_not_known_is_an_error_and_is_not_asked_for(self):
         self.stand_in.requests.clear()

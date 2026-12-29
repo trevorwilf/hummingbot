@@ -146,10 +146,36 @@ class TestCheckAnswer(unittest.TestCase):
                     web_utils.check_answer(status, {"code": code, "result": {}})
                 self.assertIn(str(status), str(caught.exception))
 
+    def test_an_error_that_can_end_an_order_counts_only_in_the_documented_form(self):
+        """The documentation has a result only with the code for success, and the method is the one that was asked."""
+        for status, code, method, other in (
+            (200, 40401, DETAIL, CONSTANTS.CANCEL_ORDER_METHOD), (400, 213, CREATE, DETAIL), (400, "308", CREATE, DETAIL),
+        ):
+            for more, is_documented in (
+                ({}, True), ({"result": None}, True), ({"method": method}, True), ({"method": None}, True),
+                ({"method": method, "result": None}, True),
+                ({"result": {"client_oid": "FAKE-ID"}}, False), ({"result": {}}, False), ({"result": []}, False),
+                ({"result": "FAKE-ID"}, False), ({"method": other}, False), ({"method": "FAKE-ID"}, False),
+                ({"method": [method]}, False), ({"method": method, "result": {"client_oid": "FAKE-ID"}}, False),
+            ):
+                expected = PolledRefusalError if is_documented else PolledAnswerIncompleteError
+                with self.subTest(code=code, more=more), self.assertRaises(expected) as caught:
+                    web_utils.check_answer(status, {"code": code, **more}, web_utils.private_rest_url(method))
+                self.assertIn(str(code), str(caught.exception))
+                self.assertNotIn("FAKE-ID", str(caught.exception))
+
+    def test_an_error_that_ends_no_order_keeps_its_meaning_whatever_comes_with_it(self):
+        """Otherwise nobody would wait after too many requests, or stop new orders after a refusal of the key."""
+        for status, code in ((400, "42901"), (401, "40101"), (400, "204"), (500, "50001")):
+            with self.subTest(code=code), self.assertRaises(PolledRefusalError) as caught:
+                web_utils.check_answer(
+                    status, {"code": code, "method": CREATE, "result": {}}, web_utils.private_rest_url(DETAIL))
+            self.assertEqual((status, code), (caught.exception.status, caught.exception.code))
+
 
 class TestAnswerThatCannotBeRead(CryptoComStandInTestCase):
     async def error_of(self, status, **text) -> Exception:
-        response = RESTResponse(SimpleNamespace(status=status, text=AsyncMock(**text)))
+        response = RESTResponse(SimpleNamespace(status=status, text=AsyncMock(**text), url=web_utils.private_rest_url(DETAIL)))
         with self.assertRaises((PolledAnswerIncompleteError, PolledRefusalError)) as caught:
             await web_utils.CryptoComAnswerCheck().post_process(response)
         return caught.exception
@@ -186,7 +212,8 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
         # The stand-in cannot write more digits than a float has, so this text does not come from it.
         text = '{"code": 0, "result": {"available": 0.99999999999999999}}'
         self.assertEqual(1, json.loads(text)["result"]["available"])  # a float is more than there is
-        response = RESTResponse(SimpleNamespace(status=200, text=AsyncMock(return_value=text)))
+        response = RESTResponse(SimpleNamespace(
+            status=200, text=AsyncMock(return_value=text), url=web_utils.private_rest_url(CONSTANTS.USER_BALANCE_METHOD)))
         answer = await (await web_utils.CryptoComAnswerCheck().post_process(response)).json()
         self.assertEqual(Decimal("0.99999999999999999"), answer["result"]["available"])
 

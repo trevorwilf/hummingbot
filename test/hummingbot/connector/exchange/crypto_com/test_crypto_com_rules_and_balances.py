@@ -512,7 +512,9 @@ class TestNumberThatIsTooLarge(CryptoComExchangeTestCase):
         text = f'{{"code": 1e9999999999999999999, "original": "{self.dialect.key}"}}'
         for status, expected in ((200, PolledAnswerIncompleteError), (400, PolledRefusalError)):
             with self.subTest(status=status):
-                response = RESTResponse(SimpleNamespace(status=status, text=AsyncMock(return_value=text)))
+                response = RESTResponse(SimpleNamespace(
+                    status=status, text=AsyncMock(return_value=text),
+                    url=web_utils.private_rest_url(CONSTANTS.ORDER_DETAIL_METHOD)))
                 caught = None
                 try:  # assertRaises would take the traceback away
                     await web_utils.CryptoComAnswerCheck().post_process(response)
