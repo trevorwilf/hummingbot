@@ -28,19 +28,15 @@ A test can change the rows of the accounts and of the pairs. Orders and prices f
 
 import asyncio
 import base64
-import copy
-import importlib.util
+import dataclasses
 import json
 import math
 import re
 import secrets
-import sys
 import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
-from importlib.abc import Loader
-from importlib.machinery import ModuleSpec
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import (
     PolledStandIn,
     StandInOrder,
@@ -49,6 +45,7 @@ from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import 
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from unittest import TestCase
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlencode
 
@@ -58,7 +55,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
-from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
+from hummingbot.client.settings import AllConnectorSettings
 from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_web_utils as web_utils
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
 from hummingbot.connector.markets_recorder import MarketsRecorder
@@ -407,11 +404,24 @@ class RobinhoodDialect:
         return datetime.fromtimestamp(moment, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def give_back_the_fees(test_case: TestCase):
+    """
+    All tests have the real robinhood_utils and the real settings. The settings have the very DEFAULT_FEES of that module, and
+    write what the owner has set over them, for good. So after the test each of these fees is what it is now.
+    """
+    fees = AllConnectorSettings.get_connector_settings()["robinhood"].trade_fee_schema
+    for part in dataclasses.fields(fees):
+        patcher = patch.object(fees, part.name, getattr(fees, part.name))
+        patcher.start()
+        test_case.addCleanup(patcher.stop)
+
+
 class RobinhoodTestCase(IsolatedAsyncioWrapperTestCase):
     """A stand-in that talks as Robinhood, and the way of a request through the signer and the web layer of the connector."""
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        give_back_the_fees(self)
         self.dialect = RobinhoodDialect()
         self.stand_in = PolledStandIn(self.dialect)
         self.stand_in.start()
@@ -537,21 +547,10 @@ class RobinhoodExchangeTestCase(RobinhoodTestCase):
         await self.until(lambda: self.connector.ready)
 
 
-class _Utils(Loader):
-    """
-    Makes a robinhood_utils with nothing but the DEFAULT_FEES of the connector. See enter_into_the_settings. Each run of it makes
-    a new object, as that of a real file does: the settings write what the owner has set over the one that they have.
-    """
-
-    def exec_module(self, module):
-        module.DEFAULT_FEES = copy.deepcopy(CONSTANTS.DEFAULT_FEES)
-
-
 class RobinhoodOrdersTestCase(RobinhoodExchangeTestCase):
     """
     The connector has its rules, prices and balances, and the real recorder saves its orders in a database in memory. The loops
     of the connector do not run: a test says itself when it asks for something. self.events has every event about an order.
-    The settings know the exchange here, as they will from the last phase of the connector on.
 
     The clock of the bot is right here, because the exchange is asked for orders by the time at which they were sent. A list has
     all its rows on one page, unless a test wants more pages.
@@ -574,27 +573,9 @@ class RobinhoodOrdersTestCase(RobinhoodExchangeTestCase):
         self.addCleanup(engine.dispose)
         self.sql = SimpleNamespace(get_new_session=lambda: Session(bind=engine))
         self.now = time.time()
-        self.enter_into_the_settings()
         self.connector = self.new_connector()
         self.start_recorder()
         await self.prepare()
-
-    def enter_into_the_settings(self):
-        """
-        The base class estimates a fee only by the DEFAULT_FEES of an exchange that the settings know, and reads them from its
-        robinhood_utils. That file comes with the last phase of the connector. Until then this module stands in for it.
-        """
-        name = "hummingbot.connector.exchange.robinhood.robinhood_utils"
-        utils = sys.modules[name] = importlib.util.module_from_spec(ModuleSpec(name, _Utils()))
-        self.addCleanup(sys.modules.pop, name, None)
-        utils.__loader__.exec_module(utils)
-        setting = ConnectorSetting(
-            name="robinhood", type=ConnectorType.Exchange, example_pair="BTC-USD", centralised=True, use_ethereum_wallet=False,
-            trade_fee_schema=utils.DEFAULT_FEES, config_keys=None, is_sub_domain=False, parent_name=None,
-            domain_parameter=None, use_eth_gas_lookup=False)
-        patcher = patch.dict(AllConnectorSettings.get_connector_settings(), {"robinhood": setting})
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def start_recorder(self):
         self.recorder = MarketsRecorder(

@@ -17,6 +17,8 @@ DEFAULT_FEES = TradeFeeSchema(
 )
 
 
+# The keys go to the trading connector only. For prices alone MarketDataProvider makes a second connector with a throttler of
+# its own, but the limits of Robinhood count for the account. So nothing here gives that one the keys, and it sends nothing.
 class RobinhoodConfigMap(BaseConnectorConfigMap):
     connector: str = "robinhood"
     robinhood_api_key: SecretStr = Field(
@@ -38,18 +40,6 @@ class RobinhoodConfigMap(BaseConnectorConfigMap):
         }
     )
     model_config = ConfigDict(title="robinhood")
-
-    @property
-    def use_auth_for_public_endpoints(self) -> bool:
-        """
-        MarketDataProvider looks at this when it makes a connector that only reads prices. True: that one gets the keys of the
-        owner, because Robinhood gives no price without them. As long as one of the two is missing it is False. The connector
-        gets empty texts then, can be built all the same, and says at its first request what is missing.
-
-        Not a field: the owner would be asked for it, and the connector would get it as an argument that it does not have.
-        """
-        keys = [getattr(self, name, None) for name in ("robinhood_api_key", "robinhood_private_key")]
-        return all(key is not None and key.get_secret_value() != "" for key in keys)
 
 
 KEYS = RobinhoodConfigMap.model_construct()

@@ -751,6 +751,9 @@ class RobinhoodExchange(PolledExchangeBase):
         pending page, see _merge_copies. Only of one: if two pending pages have it, they have moved, and the base class has to
         see that.
 
+        One page can have two rows for one order, which is the same one by the rule of the base class for two pages. If they are
+        equal in all that is read of them, the order counts once. If not, one of them is wrong, and nobody knows which.
+
         UNPROVEN: the documentation does not say whether the filter "open" also gives orders that are partly filled. So those
         that the bot itself follows as open are added, as a page of their own, if no row of this pair has their id. One of
         another origin can be missing.
@@ -765,6 +768,19 @@ class RobinhoodExchange(PolledExchangeBase):
         if any(row.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
                for page in (*pending, *working) for row in page):
             raise PolledAnswerIncompleteError("An open order at Robinhood has another state.")
+        for page in (*pending, *working):
+            rows: List[PolledOrderSnapshot] = []
+            for row in page:
+                same_order = [
+                    other for other in rows
+                    if (row.exchange_order_id == other.exchange_order_id if row.exchange_order_id and other.exchange_order_id
+                        else row.client_order_id and row.client_order_id == other.client_order_id
+                        and row.trading_pair == other.trading_pair)]
+                if not all(row.says_the_same_as(other) for other in same_order):
+                    raise PolledAnswerIncompleteError("A page of Robinhood says two different things about one order.")
+                if not same_order:
+                    rows.append(row)
+            page[:] = rows
         open_pages = {  # by the exchange order id of each open order
             row.exchange_order_id: page for page in working for row in page
             if row.exchange_order_id and row.trading_pair == trading_pair}

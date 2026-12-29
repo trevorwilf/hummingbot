@@ -1,11 +1,11 @@
 """How the connector is listed: what the settings of the bot find, and what they make of it."""
 
-import importlib
+import copy
 import os
 import sys
 import unittest
 from decimal import Decimal
-from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodTestCase
+from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodTestCase, give_back_the_fees
 from test.stack_files.test_stack_invariants import NO_VPN_STACK, env_map, load_stack
 from test.stack_files.test_us_gate import us_gate
 from types import SimpleNamespace
@@ -15,7 +15,11 @@ from unittest.mock import patch
 import yaml
 from pydantic import SecretStr, ValidationError
 
-from hummingbot.client.config.config_helpers import ClientConfigAdapter, get_connector_class
+from hummingbot.client.config.config_helpers import (
+    ClientConfigAdapter,
+    api_keys_from_connector_config_map,
+    get_connector_class,
+)
 from hummingbot.client.config.fee_overrides_config_map import fee_overrides_config_map, fee_overrides_dict
 from hummingbot.client.config.trade_fee_schema_loader import TradeFeeSchemaLoader
 from hummingbot.client.settings import (
@@ -25,7 +29,7 @@ from hummingbot.client.settings import (
     ConnectorType,
     connectable_exchange_names,
 )
-from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS
+from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_utils
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAuthError
 from hummingbot.core.data_type.trade_fee import TradeFeeSchema
@@ -33,24 +37,16 @@ from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.user.user_balances import UserBalances
 
-UTILS = "hummingbot.connector.exchange.robinhood.robinhood_utils"
 KEY_NAMES = ["robinhood_api_key", "robinhood_private_key"]
 
 
 def find_connectors(test_case: unittest.TestCase, only: Optional[str] = None) -> Dict[str, ConnectorSetting]:
     """
-    Looks for the connectors as a bot does when it starts. The module of this one is run anew for that, because others write
-    into its fees. After the test everything is as it was.
+    Looks for the connectors as a bot does when it starts, with the one robinhood_utils that all tests have. After the test the
+    settings are those from before.
 
     :param only: what HUMMINGBOT_ONLY_EXCHANGES says, None if it is not set
     """
-    package, _, name = UTILS.rpartition(".")
-    # An import can find the module in two places: in the list of all modules, and under its name in the package.
-    for place, key in ((sys.modules, UTILS), (vars(importlib.import_module(package)), name)):
-        if key in place:
-            test_case.addCleanup(place.__setitem__, key, place.pop(key))
-        else:
-            test_case.addCleanup(place.pop, key, None)
     test_case.addCleanup(
         setattr, AllConnectorSettings, "all_connector_settings", AllConnectorSettings.all_connector_settings)
     with patch.dict(os.environ):
@@ -63,7 +59,6 @@ def find_connectors(test_case: unittest.TestCase, only: Optional[str] = None) ->
 class TestTheListing(unittest.TestCase):
     def setUp(self):
         self.settings = find_connectors(self)
-        self.utils = importlib.import_module(UTILS)
 
     def test_the_settings_list_it(self):
         self.assertEqual(["robinhood"], [name for name in self.settings if "robinhood" in name])  # it has no other domain
@@ -85,28 +80,45 @@ class TestTheListing(unittest.TestCase):
         self.assertIn("robinhood", settings["HUMMINGBOT_ONLY_EXCHANGES"].split())
 
     def test_the_search_leaves_nothing_behind(self):
-        """Otherwise a later test could get the module in which another one has changed the fees."""
-        def places():
-            package = importlib.import_module(UTILS.rpartition(".")[0])
-            return sys.modules[UTILS], package.robinhood_utils, AllConnectorSettings.all_connector_settings
-
-        before, other = places(), unittest.TestCase()
-        find_connectors(other)
-        for old, new in zip(before, places()):
-            self.assertIsNot(old, new)
+        """And all the time there is one module only, the one that this file has got when it was read, before any test ran."""
+        before, other = AllConnectorSettings.all_connector_settings, unittest.TestCase()
+        found = find_connectors(other)
+        self.assertIs(found, AllConnectorSettings.all_connector_settings)
+        self.assertIsNot(before, found)
+        for settings in (before, found):
+            self.assertIs(robinhood_utils.DEFAULT_FEES, settings["robinhood"].trade_fee_schema)
+        self.assertIs(robinhood_utils, sys.modules[robinhood_utils.__name__])
         self.assertTrue(other.doCleanups())
-        for old, new in zip(before, places()):
-            self.assertIs(old, new)
+        self.assertIs(before, AllConnectorSettings.all_connector_settings)
+        self.assertIs(robinhood_utils, sys.modules[robinhood_utils.__name__])
+
+    def test_what_the_settings_write_into_the_fees_is_taken_back_after_a_test(self):
+        """Otherwise a later test would find the percentage of an earlier one, because all have the same module."""
+        fees, other = robinhood_utils.DEFAULT_FEES, unittest.TestCase()
+        before = copy.deepcopy(fees)
+        self.addCleanup(other.doCleanups)  # also if this test fails
+        give_back_the_fees(other)
+        overrides = {
+            "robinhood_maker_percent_fee": SimpleNamespace(value=Decimal("0.1")),
+            "robinhood_taker_percent_fee": SimpleNamespace(value=Decimal("0.2")),
+            "robinhood_taker_fixed_fees": SimpleNamespace(value=[("USD", Decimal(1))])}
+        with patch.dict(fee_overrides_config_map, overrides):
+            self.assertIs(fees, TradeFeeSchemaLoader.configured_schema_for_exchange("robinhood"))
+        self.assertEqual(
+            (Decimal("0.001"), Decimal("0.002"), 1),
+            (fees.maker_percent_fee_decimal, fees.taker_percent_fee_decimal, len(fees.taker_fixed_fees)))
+        self.assertTrue(other.doCleanups())
+        self.assertEqual(before, fees)
 
     def test_the_fees_are_the_standard_rate_for_both_sides(self):
         expected = TradeFeeSchema(
             maker_percent_fee_decimal=Decimal("0.0095"), taker_percent_fee_decimal=Decimal("0.0095"))
-        self.assertEqual(expected, self.utils.DEFAULT_FEES)
+        self.assertEqual(expected, robinhood_utils.DEFAULT_FEES)
         self.assertEqual(expected, self.settings["robinhood"].trade_fee_schema)
         self.assertEqual(expected, CONSTANTS.DEFAULT_FEES)  # by which the connector reckons itself
 
     def test_the_two_keys_are_asked_for_as_secrets(self):
-        keys = ClientConfigAdapter(self.utils.KEYS)
+        keys = ClientConfigAdapter(robinhood_utils.KEYS)
         items = {item.attr: item for item in keys.traverse()}
         self.assertEqual(["connector", *KEY_NAMES], list(items))
         self.assertEqual("robinhood", items["connector"].value)
@@ -119,7 +131,7 @@ class TestTheListing(unittest.TestCase):
                 self.assertIn("Robinhood", data.prompt)
 
     def test_a_key_is_not_shown(self):
-        keys = self.utils.RobinhoodConfigMap(robinhood_api_key="FAKE-KEY", robinhood_private_key="FAKE-SEED")
+        keys = robinhood_utils.RobinhoodConfigMap(robinhood_api_key="FAKE-KEY", robinhood_private_key="FAKE-SEED")
         shown = [repr(keys), str(keys), *(item.printable_value for item in ClientConfigAdapter(keys).traverse())]
         self.assertNotIn("FAKE", " ".join(shown))
         self.assertEqual(
@@ -129,7 +141,7 @@ class TestTheListing(unittest.TestCase):
     def test_one_key_alone_is_not_enough(self):
         for name in KEY_NAMES:
             with self.subTest(name), self.assertRaises(ValidationError):
-                self.utils.RobinhoodConfigMap(**{name: "FAKE-KEY"})
+                robinhood_utils.RobinhoodConfigMap(**{name: "FAKE-KEY"})
 
     def test_the_fee_template_has_each_setting_of_the_exchange(self):
         """The bot reads only those keys of the file of the owner that the template has too."""
@@ -181,31 +193,34 @@ class TestWhatTheSettingsBuild(RobinhoodTestCase):
         for secret in (*self.stand_in.secrets(), "FAKE-OTHER-KEY"):
             self.assertNotIn(secret, problem)
 
-    def for_prices_only(self, **keys: str) -> RobinhoodExchange:
-        """What a strategy gets that asks for the order book of an exchange on which it does not trade."""
-        config_map = importlib.import_module(UTILS).RobinhoodConfigMap
-        AllConnectorSettings.update_connector_config_keys(config_map(**keys) if keys else config_map.model_construct())
-        connector = MarketDataProvider({}).get_connector_with_fallback("robinhood")
+    async def test_the_connector_of_the_market_data_provider_sends_nothing_although_keys_are_saved(self):
+        """
+        That is what a strategy gets that needs prices of an exchange on which it does not trade. Here it gets none. The last
+        request is one of a trading connector: the saved keys are good, and the stand-in sees what is sent.
+        """
+        AllConnectorSettings.update_connector_config_keys(robinhood_utils.RobinhoodConfigMap(**self.keys))
+        saved = ClientConfigAdapter(AllConnectorSettings.get_connector_config_keys("robinhood"))
+        self.assertEqual(self.keys, api_keys_from_connector_config_map(saved))
+        self.stand_in.set_quote("BTC-USD", 100, 101)
+        connector = MarketDataProvider({}).get_non_trading_connector("robinhood")
         self.assertIs(RobinhoodExchange, type(connector))
         self.assertFalse(connector.is_trading_required)
-        return connector
-
-    async def test_a_connector_for_prices_only_gets_the_keys_that_are_set(self):
-        self.stand_in.set_quote("BTC-USD", 100, 101)
-        connector = self.for_prices_only(**self.keys)
-        books = await connector._request_quotes(["BTC-USD"])
-        self.assertEqual((100, 101), (books["BTC-USD"].bids[0][0], books["BTC-USD"].asks[0][0]))
-        self.assertIn(f"GET {self.dialect.QUOTES_PATH}", [f"{each.method} {each.path}" for each in self.stand_in.requests])
-        self.assertEqual({True}, {self.dialect.is_signed(request) for request in self.stand_in.requests})
-
-    async def test_a_connector_for_prices_only_can_be_built_without_both_keys(self):
-        for keys in ({}, {name: "" for name in KEY_NAMES}, {**self.keys, "robinhood_private_key": ""}):
-            with self.subTest(set=[name for name in keys if keys[name]]):
-                connector = self.for_prices_only(**keys)
+        for name, *arguments in (
+            ("_make_network_check_request",), ("_make_trading_rules_request",), ("_make_trading_pairs_request",),
+            ("_update_balances",), ("_request_page", CONSTANTS.BEST_BID_ASK_PATH_URL, {"symbol": ["BTC-USD"]}),
+        ):
+            with self.subTest(name):
                 with self.assertRaises(PolledAuthError) as caught:
-                    await connector._make_network_check_request()
-                self.assertIn("robinhood_private_key is empty", str(caught.exception))
+                    await getattr(connector, name)(*arguments)
+                for key_name in KEY_NAMES:
+                    self.assertIn(f"{key_name} is empty", str(caught.exception))
+        self.assertEqual({}, await connector._request_quotes(["BTC-USD"]))
         self.assertEqual([], self.stand_in.requests)
+
+        trading = RobinhoodExchange(**self.setting.conn_init_parameters(
+            trading_pairs=["BTC-USD"], trading_required=True, api_keys=api_keys_from_connector_config_map(saved)))
+        await trading._make_network_check_request()
+        self.assertEqual([True], [self.dialect.is_signed(request) for request in self.stand_in.requests])
 
     async def test_without_keys_the_first_request_fails_and_nothing_is_sent(self):
         for name in ("_make_network_check_request", "_make_trading_rules_request", "_make_trading_pairs_request",
@@ -237,7 +252,7 @@ class TestWhatTheSettingsBuild(RobinhoodTestCase):
         with patch.dict(fee_overrides_config_map, override):
             schema = TradeFeeSchemaLoader.configured_schema_for_exchange("robinhood")
             self.assertEqual(Decimal("0.002"), schema.taker_percent_fee_decimal)
-            self.assertEqual(Decimal("0.002"), importlib.import_module(UTILS).DEFAULT_FEES.taker_percent_fee_decimal)
+            self.assertEqual(Decimal("0.002"), robinhood_utils.DEFAULT_FEES.taker_percent_fee_decimal)
             connector = RobinhoodExchange(**self.keys)
         self.assertEqual(Decimal("0.0095"), CONSTANTS.DEFAULT_FEES.taker_percent_fee_decimal)
         self.assertEqual(Decimal("0.0095"), connector._default_fee_percent)

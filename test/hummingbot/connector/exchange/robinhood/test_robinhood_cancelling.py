@@ -614,6 +614,39 @@ class TestOpenOrders(CancellingTestCase):
                 self.show_next(*({**row, "state": self.OPEN} for row in working))
                 self.assertEqual([order_id], await self.ask())
 
+    async def test_two_rows_of_one_page_about_one_order_count_once_only_if_they_are_equal_in_all_fields(self):
+        """
+        Otherwise one of them is wrong, and nobody knows which. That one order is meant is seen by either of the two ids, and it
+        is no matter which answer has the page, or whether the bot follows the order.
+        """
+        own = await self.new_order(amount="0.5")
+        foreign = self.dialect._order_row(self.stand_in.orders[await self.place_elsewhere()])
+        ids = {own.client_order_id, foreign["client_order_id"]}
+        for name, whole in (("own", self.row(own)), ("foreign", foreign)):
+            for word in (self.PENDING, self.OPEN):
+                row = {**whole, "state": word}
+                empty_answers = [()] if word == self.OPEN else []  # the pending ones are asked for first
+                for changes in (
+                    {"side": "sell"}, {"filled_asset_quantity": 0.1, "average_price": 99.0}, {"fee_charged": 0.5},
+                    {"updated_at": "2026-01-01T00:00:00Z"}, {"symbol": "ETH-USD"}, {"id": None}, {"client_order_id": None},
+                    {"client_order_id": str(uuid.uuid4())},
+                ):
+                    for rows in ((row, {**row, **changes}), ({**row, **changes}, row)):
+                        with self.subTest(name, word=word, changes=changes, is_the_changed_one_first=rows[1] is row):
+                            self.connector._throttler._task_logs.clear()  # without the real limits, or this test would wait
+                            for page in (*empty_answers, rows):
+                                self.show_next(*page)
+                            await self.assert_no_list("says two different things about one order")
+                with self.subTest(name, word=word, are_equal=True):
+                    self.connector._throttler._task_logs.clear()
+                    for page in ((row, row), ()) if word == self.PENDING else ((), (row, row)):
+                        self.show_next(*page)
+                    # The bot follows its own order, so that one is there also if neither answer has it.
+                    self.assertCountEqual({own.client_order_id, whole["client_order_id"]}, await self.ask())
+        self.connector._throttler._task_logs.clear()
+        self.assertCountEqual(ids, await self.ask())
+        self.assertEqual([self.CREATED], self.event_names)
+
     async def test_a_pair_that_robinhood_does_not_have_is_an_error_and_no_empty_list(self):
         await self.new_order(amount="0.1")
         asked = len(self.lists())

@@ -39,7 +39,7 @@ Rules for the checks:
 | R-16 | The list with `state=open` also gives an order that is partly filled. The documentation names no filter for `partially_filled`. The bot reads its open orders with the filters `open` and `pending`, not from the whole history. | An order of another origin that is partly filled can be missing in the list of the open orders of a pair. The bot's own orders are not missing there: they are added from what the bot follows. | Only if it occurs: while an order is partly filled, read the list with `state=open`. |
 | R-17 | The prices of `best_bid_ask` are those of now. The answer has no time. The connector counts their age from its own request. | A price that Robinhood itself repeats for a long time looks fresh, and orders are placed by it. | Read the prices of a busy pair several times in a minute, and compare them with the app. |
 
-## The owner's step for an order that Robinhood never shows
+## The owner's step for orders that Robinhood never shows
 
 The log names such an order every 5 minutes with "The exchange does not show order". It keeps its money in the bot and its place
 in the ladder, also after a restart.
@@ -47,31 +47,37 @@ in the ladder, also after a restart.
 The bot itself does not let go of the order. Only a new configuration does, because the saved orders belong to the
 configuration. But that one knows neither the order nor the money that it holds. If the order is still alive then, it can fill
 without any record, and the bot can place a second one in its place. So the new configuration comes last, and only when it is
-certain what has become of the order. Until then the bot stays stopped, or runs under the old configuration, which still knows
-the order.
+certain what has become of each order that is in doubt. Until the owner begins with this step, the bot can go on under the old
+configuration, which still knows these orders. From point 1 to point 4 it stays stopped.
+
+There can be more than one such order. To start the old configuration once more does not help then: the next stop names the same
+orders again. So all of them are looked up first, and the bot is started once, at the end.
 
 1. Stop the bot in the usual way, which cancels its other orders, and not with a stop that leaves them open. The log names each
-   order whose cancel failed or was not confirmed, and this one is always among them. If it names another one too, start the bot
-   again under the old configuration until that one has ended, and stop it again.
-2. Look in the app for the order, among the open and the past ones, by its pair, side, amount, price and time.
+   order whose cancel failed or was not confirmed. All of these are in doubt, and those that Robinhood never shows are always
+   among them. Do not start the bot again now.
+2. Look in the app for each order that is in doubt, among the open and the past ones, by its pair, side, amount, price and time.
+   If one of them cannot be settled yet, go on with the others, and come back to it.
    - It is open: cancel it there, and wait until the app shows it as cancelled or filled. That the cancel was asked for is not
      enough.
-   - It has ended: go on with step 3.
+   - It has ended: go on with the next one.
    - It is not there: that is no proof, see R-11. The app can show it late. Look again on the next day, there and in the list
      of R-6. If it is in neither, let the support of Robinhood confirm that there is no such order.
 
-   As long as it is not certain that the order has ended or never existed, stop here, and do not start a new configuration.
-3. If the order was there, R-6 is wrong. What it has filled is in no record of the bot, and no later start books it. Note the
-   amount, the price and the fee from the app, outside of this repository. The balance has this fill, but the trades of the bot
-   do not, so the settings of the new configuration have to take it into account.
-4. Only now start the bot under a new configuration that does not go on from the old one. Do not start the old one any more: it
-   would bring the order back.
+   As long as it is not certain of each of them that it has ended or never existed, stop here, and do not start a new
+   configuration.
+3. For each of them that was there, compare what the app shows as filled with the trades of the bot. What is missing in the
+   trades is booked by no later start. Note its amount, its price and its fee from the app, outside of this repository. The
+   balance has these fills, but the trades of the bot do not, so the settings of the new configuration have to take them into
+   account. If one of the orders that the log called not shown was there, R-6 is wrong.
+4. Only now start the bot, once, under a new configuration that does not go on from the old one. Do not start the old one any
+   more: it would bring these orders back.
 
 ## What is known and stays so
 
 - What the text of an error says is never read, only its status, its `type`, its `attr`, and whether there is a text.
-- Robinhood gives no price without a key. So a strategy that only reads prices here uses the keys of the owner too, and its
-  requests count for the same limit of the account.
+- Robinhood gives no price without a key, and the keys go to the trading connector only, so a strategy that needs prices of
+  Robinhood without trading there gets none.
 - What has ended has ended. If Robinhood reports a fill after it has called the order ended, the fill is not booked. One error
   line names the order and both amounts. Compare the records with the app then.
 - The reported USD total is an estimate while buy orders are open. It can be too high while a cancel is under way. After a start
