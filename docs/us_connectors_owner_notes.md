@@ -155,6 +155,9 @@ there. The stack with the VPN never uses these three.
 **What it means.** The gate is the only way out of that stack. A bot cannot reach an exchange that is not allowed. It cannot
 place, cancel or look up anything there.
 
+Once you allow an exchange, it is a way out for any program in the stack that has your key. The gate checks the name
+at the start of the connection. It cannot see what the program sends inside it. It cannot tell who placed an order.
+
 **What to do to switch one on.** The same command with `allow robinhood`, `allow webull` or `allow crypto_com` in place of
 `list`.
 
@@ -172,6 +175,12 @@ If you have switched it off too early, cancel the open orders in the app.
 
 You enter the keys yourself, in the dashboard of the stack without a VPN. Never write them anywhere else: not into a chat, a
 file, a configuration or a document. Nobody and no program needs them from you in another way.
+
+Never give a key the right to withdraw or transfer money or coins. If the exchange lets you, set the key to work only
+from your home's internet address.
+
+It is best to use a separate browser profile for the dashboard and the purse panel. A profile keeps the sign-ins for
+these two pages apart from your everyday browsing. Use it only for these two pages.
 
 **How it shows that a key is refused.** The log says `Failed to update balances.` and, for each order that a strategy wants to
 place, `The exchange refuses the key or the signature, so no new order is accepted.`

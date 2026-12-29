@@ -11,6 +11,7 @@ keeps the passwords, the owner's list and everything of the bots. It never shows
 Which exchange is allowed is none of its business: see us_gate.py.
 """
 import argparse
+import collections
 import contextlib
 import fcntl
 import json
@@ -25,7 +26,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from us_gate import EXCHANGES, NEVER, BadList, is_never, read_list, write_list  # noqa: E402
+from us_gate import EXCHANGES, GATE_STARTED, NEVER, BadList, is_never, read_list, write_list  # noqa: E402
 
 OWN = Path("/mnt/sharedrive/.hummingbot-us")
 APP = Path("/mnt/sharedrive/apps/hummingbot_us2")
@@ -38,6 +39,8 @@ GUARD = OWN / "hummingbot-us-guard.nft"
 WANTED = OWN / "wanted"  # there as long as the owner wants the stack to run
 COMPOSE = ["docker", "compose", "-p", PROJECT, "--env-file", str(OWN / "stack.env"), "-f", str(OWN / "stack.yml")]
 GATE = "hummingbot-us-gate"
+NON_EXCHANGE_HOST = "example.com"
+NEVER_HOSTS = ["api.nonkyc.io", "ws.nonkyc.io", "api.mexc.com", "wbs-api.mexc.com"]
 NOT_CLOSED = 2
 AT_BOOT = (
     ("PREINIT", f"/usr/sbin/nft -f {GUARD}", "hummingbot-us firewall (only the PC in, only the gate out)"),
@@ -312,7 +315,8 @@ def boot(_):
 INSIDE = """
 import json, socket, ssl, sys
 def name(host):
-    try: return sorted({a[4][0] for a in socket.getaddrinfo(host, 443, socket.AF_INET)})
+    # The final dot keeps the resolver from trying the search domains of the NAS too.
+    try: return sorted({a[4][0] for a in socket.getaddrinfo(host + ".", 443, socket.AF_INET)})
     except socket.gaierror as e: return [] if e.errno == socket.EAI_NONAME else ["no clear answer"]
 def tcp(address):
     try: socket.create_connection((address, 443), 5).close(); return "reached"
@@ -322,8 +326,8 @@ def tls(address, host):
         with socket.create_connection((address, 443), 6) as link, ssl.create_default_context().wrap_socket(link, server_hostname=host): return "reached"
     except ssl.SSLCertVerificationError: return "another computer answered"
     except OSError: return "no"
-gate, hosts, never = json.loads(sys.argv[1])
-print(json.dumps({"names": {h: name(h) for h in hosts + never}, "through": {h: tls(gate, h) for h in hosts + never}, "direct": {a: tcp(a) for a in ("1.1.1.1", "192.168.1.1", "172.16.1.1")}}))
+gate, hosts, blocked = json.loads(sys.argv[1])
+print(json.dumps({"names": {h: name(h) for h in hosts + blocked}, "through": {h: tls(gate, h) for h in hosts + blocked}, "direct": {a: tcp(a) for a in ("1.1.1.1", "192.168.1.1", "172.16.1.1")}}))
 """
 
 
@@ -332,6 +336,70 @@ def the_list():
         return read_list(str(OWN / "whitelist/exchanges.json")), None
     except BadList as error:
         return {}, str(error)
+
+
+def sharing_networks():
+    """Who shares another container's network. These containers have no endpoint of their own."""
+    for _attempt in range(2):  # an unrelated container may have gone away between ps and inspect
+        ids = run("docker", "ps", "--quiet", "--no-trunc", check=False).split()
+        if not ids:
+            raise ValueError("no running containers")
+        rows = run("docker", "container", "inspect", "--format", "{{.Id}}|{{.Name}}|{{.HostConfig.NetworkMode}}", *ids, check=False)
+        running = {}
+        for line in rows.splitlines():
+            identifier, name, mode = line.split("|")
+            if not name.lstrip("/") or not mode:
+                raise ValueError("missing container name or network mode")
+            running[identifier] = (name.lstrip("/"), mode)
+        if running.keys() == set(ids):
+            break
+    else:
+        raise ValueError("incomplete container inspection")
+    users = collections.defaultdict(set)
+    names = {name for name, _ in running.values()}
+    for name, mode in running.values():
+        if mode.startswith("container:"):
+            target = mode.removeprefix("container:").lstrip("/")
+            if target in names:
+                users[target].add(name)
+            else:  # Docker also accepts a full or short container id
+                for identifier, (owner, _) in running.items():
+                    if identifier.startswith(target):
+                        users[owner].add(name)
+    return users
+
+
+def show_refusals(hosts, allowed):
+    """A hint from the gate's log. A missing log must not change the result of the check."""
+    try:
+        since = state_of(GATE, "{{.State.StartedAt}}")
+        if not re.match(r"\d{4}-\d\d-\d\dT", since):
+            return
+        log = run("docker", "logs", "--since", since, GATE, check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return
+    counts = collections.Counter()
+    omitted = False
+    for line in log.splitlines():
+        if GATE_STARTED in line:
+            counts.clear()  # the program can restart without the container restarting
+            omitted = False
+        if re.search(r"\bREFUSED [0-9]+ more names? in the last minute$", line):
+            omitted = True
+        match = re.search(r"\bREFUSED (?:name|connection) ([a-zA-Z0-9._?-]{1,100}) \([^()]*\) ([0-9]{1,12})x$", line)
+        if match:
+            host = match[1].lower().rstrip(".")
+            if host and host not in NEVER_HOSTS and (host not in hosts or hosts[host] in allowed):
+                counts[host] += int(match[2])
+    if counts or omitted:
+        print("    Hint from the gate's log since it started (up to 20 refused names). Counts are minimums because the gate groups repeats.")
+        if omitted:
+            print("    The gate left names out of the log when it reached its limit.")
+        for host, count in counts.most_common(20):
+            note = " (this check asks for it)" if host == NON_EXCHANGE_HOST else ""
+            if host in hosts:
+                note = " (allowed now, earlier checks may have asked before approval)"
+            print(f"    {host} {count}x{note}")
 
 
 def check(_):
@@ -348,7 +416,8 @@ def check(_):
     tasks = {(task.get("when"), task.get("command")) for task in json.loads(run("midclt", "call", "initshutdownscript.query")) if task.get("enabled")}
     expect({(when, command) for when, command, _comment in AT_BOOT} <= tasks, "the firewall is loaded at every start of the NAS")
     expect(answers(), "the filter between the API and Docker answers")
-    wanted = json.loads(run(*COMPOSE, "config", "--format", "json"))["services"]
+    config = json.loads(run(*COMPOSE, "config", "--format", "json"))
+    wanted = config["services"]
     for _attempt in range(40):
         states = {}
         for line in run("docker", "ps", "-a", "--filter", f"label=com.docker.compose.project={PROJECT}", "--format", "{{.Names}}|{{.Status}}").splitlines():
@@ -361,11 +430,33 @@ def check(_):
         status = states.get(service["container_name"], "not there")
         once = service.get("restart") == "no" and "healthcheck" not in service
         expect("(healthy)" in status or (once and "Exited (0)" in status) or (name == "autoheal" and status.startswith("Up")), f"{service['container_name']}: {status}")
+    ours = {service["container_name"] for service in wanted.values() if service["container_name"] in states} | set(bots())
+    try:
+        users = sharing_networks()
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        expect(False, "cannot check which containers share networks", leak=True)
+        users = None
+    for side in ("inside", "outside"):
+        network = config["networks"][side].get("name", f"{PROJECT}_{side}")
+        try:
+            attached = json.loads(run("docker", "network", "inspect", network, "--format", "{{json .Containers}}", check=False))
+            members = {container["Name"] for container in attached.values()}
+            pending = list(members) if users else []
+            while pending:
+                for user in users.get(pending.pop(), ()):
+                    if user not in members:
+                        members.add(user)
+                        pending.append(user)
+            others = sorted(members - ours)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):
+            expect(False, f"cannot check the containers on {network}", leak=True)
+            continue
+        if others or users is not None:
+            expect(not others, f"other containers on {network}: {', '.join(others) or 'none'}", leak=True)
     hosts = {host: name for name, found in EXCHANGES.items() for host in found}
-    never = ["api.nonkyc.io", "ws.nonkyc.io", "api.mexc.com", "wbs-api.mexc.com"]
     for _attempt in range(3):
         allowed, broken = the_list()
-        seen = json.loads(run("docker", "exec", API, "python", "-I", "-c", INSIDE, json.dumps(["10.254.20.2", list(hosts), never]), timeout=200))
+        seen = json.loads(run("docker", "exec", API, "python", "-I", "-c", INSIDE, json.dumps(["10.254.20.2", list(hosts), NEVER_HOSTS + [NON_EXCHANGE_HOST]]), timeout=200))
         if (allowed, broken) == the_list():
             break  # else the owner has changed it meanwhile
         time.sleep(2)
@@ -373,8 +464,10 @@ def check(_):
         expect(False, "the owner's list was changed again and again during this check. Run it once more")
     expect(broken is None, f"the owner's list can be read{': it ' + broken if broken else ''}")
     print("    allowed by the owner:", ", ".join(allowed) or "none")
-    for host in never:
+    for host in NEVER_HOSTS:
         expect(seen["names"][host] == [] and seen["through"][host] == "no", f"{host} cannot be reached (never allowed)", leak=True)
+    expect(seen["names"][NON_EXCHANGE_HOST] == [] and seen["through"][NON_EXCHANGE_HOST] == "no",
+           f"{NON_EXCHANGE_HOST} cannot be reached (not an exchange)", leak=True)
     for name in EXCHANGES:
         own = [host for host in hosts if hosts[host] == name]
         if name in allowed:
@@ -386,6 +479,7 @@ def check(_):
     expect(set(known) == set(EXCHANGES) and not any(map(is_never, known)), "the API knows only " + ", ".join(known))
     keys = [path.stem for path in (APP / "api/data/bots").glob("**/connectors/*.yml")]
     expect(not [name for name in keys if name not in EXCHANGES], f"keys of other exchanges: {', '.join(name for name in set(keys) if name not in EXCHANGES) or 'none'}")
+    show_refusals(hosts, allowed)
     print("RESULT", "all right" if not problems + leaks else f"{len(problems + leaks)} wrong")
     return NOT_CLOSED if leaks else 1 if problems else 0
 

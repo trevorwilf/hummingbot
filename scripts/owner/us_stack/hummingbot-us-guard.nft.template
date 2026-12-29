@@ -24,7 +24,7 @@ table inet hummingbot_us_guard {
 		iifname { "br-hbus-in", "br-hbus-out" } ct state established,related ct direction reply return
 		iifname { "br-hbus-in", "br-hbus-out" } counter drop comment "the stack has no business on the NAS"
 		iifname "@UPLINK@" ether saddr @PC_MAC@ ip saddr @PC_IP@ tcp dport @stack_ports counter return comment "hummingbot-trusted-workstation"
-		iifname "@UPLINK@" fib daddr type local tcp dport @stack_ports counter reject with tcp reset
+		iifname != { "lo", "br-hbus-in", "br-hbus-out" } fib daddr type local tcp dport @stack_ports counter reject with tcp reset
 	}
 
 	chain forward {
@@ -34,7 +34,7 @@ table inet hummingbot_us_guard {
 		iifname "br-hbus-out" oifname != "br-hbus-out" goto egress
 		oifname "br-hbus-out" iifname != "br-hbus-out" goto ingress
 		iifname "@UPLINK@" ct direction original ct status dnat meta l4proto tcp ct original proto-dst @stack_ports ether saddr @PC_MAC@ ip saddr @PC_IP@ counter return comment "hummingbot-trusted-workstation"
-		iifname "@UPLINK@" ct direction original ct status dnat meta l4proto tcp ct original proto-dst @stack_ports counter reject with tcp reset
+		iifname != { "lo", "br-hbus-in", "br-hbus-out" } ct direction original ct status dnat meta l4proto tcp ct original proto-dst @stack_ports counter reject with tcp reset
 	}
 
 	# To the gate: answers to what it has begun, and the PC

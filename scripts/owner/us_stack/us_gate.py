@@ -10,7 +10,8 @@ The bots, the API, the database and the pages are in a network of Docker that le
 - It takes the connection, reads for which name it is (TLS sends that name in the open), and passes it on if that name is
   allowed. It cannot read what is inside: the bot and the exchange encrypt it, and the bot checks the certificate as always.
   A connection that hides a second name (Encrypted ClientHello) is refused.
-Everything else is refused and written to the log. The list starts empty. NonKYC and MEXC can never be on it.
+Everything else is refused. The log groups repeated refusals and limits how many names it prints. The list starts empty.
+NonKYC and MEXC can never be on it.
 
 `allow` is the owner's approval. Whoever runs it for the owner gives the owner's own words with --owner-said. No program of the
 stack can write the file.
@@ -53,11 +54,13 @@ EXCHANGES = {
 NEVER = {"nonkyc": ("nonkyc.io",), "mexc": ("mexc.com", "mexc.co", "mexc.io", "mexc.sg", "mexc.fm")}
 RESOLVERS = ("1.1.1.1", "8.8.8.8", "1.0.0.1")  # asked over HTTPS, by address
 HEALTH_NAME = "health.gate"
+GATE_STARTED = "the gate is open for the exchanges on the list, on"
 MOST_CONNECTIONS = 512
 STALE = 3600  # seconds that an address may be used after its time, if no resolver answers
 LAST_WORDS = 30  # seconds for the other side, after one side has ended the connection
 FIRST_WORDS = 20  # seconds for a new connection to say for which name it is
 CHUNK = 65536
+REFUSALS_PER_MINUTE = 30
 
 
 def is_never(name):
@@ -149,8 +152,12 @@ def command(options, ask=input):
         return f"{name} is allowed already. Nothing was changed."
     if options.owner_said is not None:
         said = " ".join(options.owner_said.split())
-        if len(said) < 2:
-            return "Give the owner's own words. Nothing was changed."
+        # Require the whole name in the words kept with the approval. Crypto.com and crypto_com both count.
+        letters = re.sub(r"[ ._-]", "", name)
+        spelling = r"[ ._-]*".join(letters)
+        match = re.search(rf"(?<![a-z0-9]){spelling}(?![a-z0-9])", said.lower())
+        if not match or match.end() > 300:
+            return f"Include the name {name} in the first 300 characters of the owner's own words. Nothing was changed."
         how = f'the owner said: "{said[:300]}"'
     else:
         print(f"This lets the bots of this stack trade on {name}, from your own internet address and without a VPN:\n   " + "\n   ".join(EXCHANGES[name]))
@@ -266,7 +273,7 @@ def name_in_hello(handshake):
         names = []
         while at + 4 <= end:
             kind, length = struct.unpack_from("!HH", handshake, at)
-            if kind == 0xFE0D:  # Encrypted ClientHello: it can name another computer behind the same provider
+            if kind in (0xFE0D, 0xFFCE):  # Encrypted ClientHello or the older encrypted server name
                 raise NotTls
             if kind == 0:
                 value = handshake[at + 4:at + 4 + length]
@@ -305,24 +312,46 @@ class Gate:
         self.open = {}  # the task of each connection that is passed on: its name, and the two ends
         self.coming = 0
         self.cache = {}
-        self.refused = collections.Counter()
-        self.told = {}
+        self.refused = collections.OrderedDict()  # most recent names, including those still waiting for a line
+        self.refusal_times = collections.deque()
+        self.unreported = 0
+        self.report_at = 0
 
     @staticmethod
     def log(*words):
         print(datetime.datetime.now().astimezone().isoformat(timespec="seconds"), *words, flush=True)
 
+    def report_refusals(self, now):
+        if self.unreported and now >= self.report_at:
+            word = "name" if self.unreported == 1 else "names"
+            self.log("REFUSED", self.unreported, f"more {word} in the last minute")
+            self.unreported = 0
+
     def refuse(self, what, name):
-        """Writes the first refusal of a name at once, and then once in ten minutes with the number of them."""
-        name = re.sub(r"[^a-z0-9._-]", "?", name.lower())[:100] or "(no name)"
-        self.refused[what, name] += 1
+        """Group repeats over ten minutes and limit the whole gate to thirty detail lines in any minute."""
+        name = re.sub(r"[^a-z0-9._-]", "?", name.lower())[:100]
+        # A lookup and a connection for the same name share one line. Keep nameless failures apart.
+        key = name or f"({what})"
         now = time.monotonic()
-        if len(self.told) > 1000:
-            self.told.clear()
-            self.refused.clear()
-        if now - self.told.get((what, name), -601) > 600:
-            self.told[what, name] = now
-            self.log("REFUSED", what, name, "(NEVER allowed here)" if is_never(name) else "(not on the owner's list)", f"{self.refused.pop((what, name), 1)}x")
+        self.report_refusals(now)
+        last, count, skipped_in = self.refused.pop(key, (None, 0, None))
+        count += 1
+        if last is None or now - last > 600:
+            while self.refusal_times and now - self.refusal_times[0] >= 60:
+                self.refusal_times.popleft()
+            if len(self.refusal_times) >= REFUSALS_PER_MINUTE:
+                if not self.unreported:
+                    self.report_at = now + 60
+                if skipped_in != self.report_at:  # count this name once in the summary, keep all its attempts
+                    self.unreported += 1
+                    skipped_in = self.report_at
+            else:
+                self.refusal_times.append(now)
+                self.log("REFUSED", what, name or "(no name)", "(NEVER allowed here)" if is_never(name) else "(not on the owner's list)", f"{count}x")
+                last, count = now, 0
+        self.refused[key] = last, count, skipped_in
+        if len(self.refused) > 1000:
+            self.refused.popitem(last=False)
 
     def look_at_the_list(self):
         """Takes over a new list, and ends what is not allowed any more."""
@@ -350,6 +379,7 @@ class Gate:
     async def watch(self):
         while True:
             self.look_at_the_list()
+            self.report_refusals(time.monotonic())
             await asyncio.sleep(0.5)
 
     def address_of(self, name):
@@ -504,7 +534,7 @@ class Gate:
         servers = [await asyncio.start_server(self.dns_over_tcp, self.inside, dns_port), await asyncio.start_server(self.out, self.inside, tls_port)]
         for port, host, inner_port in self.relays:
             servers.append(await asyncio.start_server(self.into(host, inner_port), "0.0.0.0", port))
-        self.log("the gate is open for the exchanges on the list, on", self.inside)
+        self.log(GATE_STARTED, self.inside)
         return datagrams, servers
 
     async def serve(self):
