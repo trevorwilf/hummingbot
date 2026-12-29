@@ -501,7 +501,7 @@ services:
       # The image of the bots that the API starts. Without it the API starts none.
       - DOCKER_BOT_IMAGE=${HUMMINGBOT_BOT_IMAGE:?HUMMINGBOT_BOT_IMAGE is not set}
       # The only exchanges that exist for this API. Which of them can be reached is another question: the list of the owner.
-      - HUMMINGBOT_ONLY_EXCHANGES=kraken coinbase_advanced_trade gemini bitstamp
+      - HUMMINGBOT_ONLY_EXCHANGES=kraken coinbase_advanced_trade gemini bitstamp webull
       - BROKER_HOST=127.0.0.1
       - BROKER_PORT=1883
       - DATABASE_URL=postgresql+asyncpg://hbot:${POSTGRES_PASSWORD}@127.0.0.1:5432/hummingbot_api
