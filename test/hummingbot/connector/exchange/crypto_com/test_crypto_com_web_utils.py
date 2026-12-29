@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
+from setuptools import find_packages
 
 from hummingbot.connector.exchange.crypto_com import (
     crypto_com_constants as CONSTANTS,
@@ -94,6 +95,13 @@ class TestConstants(unittest.TestCase):
                 self.assertNotIn(code, refusals)
         self.assertEqual(set(), refusals & CODES_OF_HTTP_500)
         self.assertEqual(set(), refusals - set(CONSTANTS.CODE_NAMES))
+
+    def test_the_setup_finds_the_connector(self):
+        """From the source everything can be imported without this file too. Only the installed package would lack the connector."""
+        folder = Path(CONSTANTS.__file__).parent
+        self.assertTrue((folder / "__init__.py").is_file())
+        packages = find_packages(str(folder.parents[3]), include=["hummingbot", "hummingbot.*"])  # as in setup.py
+        self.assertIn("hummingbot.connector.exchange.crypto_com", packages)
 
 
 class TestAddresses(unittest.TestCase):

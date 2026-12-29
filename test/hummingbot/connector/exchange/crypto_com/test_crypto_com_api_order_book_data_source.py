@@ -549,6 +549,11 @@ class TestOrderBooks(CryptoComExchangeTestCase):
         checks = asyncio.ensure_future(self.connector._check_network_loop())
         try:
             await self.until(lambda: self.PAIR in self.connector.order_books and self.ask_price() == 101)
+            # A check that began before there was a price asks the exchange, and so do the trading rules. Neither may get the
+            # error below. A check counts when it begins, and they run one after another: with the second one from here on,
+            # the first one is over, and that one began when there was a price.
+            begun = make_network_check_request.await_count
+            await self.until(lambda: self.connector.trading_rules and make_network_check_request.await_count > begun + 1)
             book = self.connector.get_order_book(self.PAIR)
             stops, checked = stop_network.await_count, make_network_check_request.await_count
             self.stand_in.refuse_next(INSTRUMENTS_PATH, 500, "50001")
