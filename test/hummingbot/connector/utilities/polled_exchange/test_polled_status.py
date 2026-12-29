@@ -603,6 +603,23 @@ class TestOrdersOfUnknownOutcome(StatusTestCase):
         self.assertTrue(await self.read())
         self.assertEqual(self.id_on_exchange(order), order.exchange_order_id)
 
+    async def test_an_id_with_blanks_is_none_in_the_answer_to_the_placing_and_in_a_report_so_the_order_is_looked_up(self):
+        for text in (" ", "   ", " E-1", "E-1 ", "\tE-1", "E-1\n"):
+            with self.subTest(repr(text)):
+                self.stand_in.change_next_answer(PLACE_PATH, order_id=text)
+                order = await self.place(amount="0.1")
+                self.assertEqual((UNKNOWN, OrderState.OPEN), (order.exchange_order_id, order.current_state))
+                self.stand_in.change_next_answer(ORDER_PATH, order_id=text)
+                with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                    self.assertFalse(await self.read())
+                self.assertIn("does not say the exchange order id", "\n".join(logs.output))
+                self.assertEqual(UNKNOWN, order.exchange_order_id)
+                self.assertTrue(await self.read())
+                self.assertEqual(self.id_on_exchange(order), order.exchange_order_id)
+                self.assertEqual(1, len(self.sent_orders(order.client_order_id)))
+                self.stand_in.end_order(order.client_order_id, PlainDialect.CANCELED)  # or it would be asked for first
+                self.assertTrue(await self.read())
+
 
 class TestKnownOrders(StatusTestCase):
     async def test_a_second_exchange_order_id_is_not_taken(self):

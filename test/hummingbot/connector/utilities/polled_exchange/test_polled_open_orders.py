@@ -1,10 +1,10 @@
-"""The question for all open orders of a pair: it gives the whole list or an error, and never a part of the list."""
+"""The question for all open orders of a pair: each page is read once, and pages that do not fit together are an error."""
 
 import asyncio
 import time
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import PlainPolledExchange, ReadingTestCase
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError
@@ -59,47 +59,16 @@ class OpenOrdersTestCase(ReadingTestCase):
         whole_row = self.stand_in.dialect._order_row
         return patch.object(self.stand_in.dialect, "_order_row", lambda order: {**whole_row(order), **changes})
 
-    def with_answer(self, *orders):
-        """For a with block. The class has read these orders of the exchange, whatever was asked for."""
-        snapshots = [self.connector._snapshot_of(self.stand_in.dialect._order_row(order)) for order in orders]
-
-        async def give_them(_):
-            for snapshot in snapshots:
-                yield snapshot
-
-        return patch.object(self.connector, "_request_open_orders", give_them)
+    def with_pages(self, *pages):
+        """For a with block. The class has read these pages, whatever was asked for. Each is some orders, and a total or None."""
+        answer = [
+            ([self.connector._snapshot_of(self.stand_in.dialect._order_row(order)) for order in orders], total)
+            for orders, total in pages]
+        return patch.object(self.connector, "_request_open_orders", AsyncMock(return_value=answer))
 
     def pages_asked_for(self):
         """Where each page began that the connector has asked for."""
         return [request.parameters["start"] for request in self.stand_in.requests_for(OPEN_PATH)]
-
-    async def place_filled_in_part(self):
-        """An order of unknown outcome. The exchange has it, with a fill, and only the list of open orders says so."""
-        order = await self.place_with_unknown_outcome(amount="0.1")
-        self.stand_in.fill(order.client_order_id, "0.05", "100", fee="0.05")
-        return order
-
-    async def assert_never_ends(self, order):
-        """
-        The exchange says from now on that it does not have this order. Another one that it has never shown ends by the same
-        answers. This one stays open with its hold, and nothing of it is booked.
-        """
-        self.patch(CONSTANTS, "MISSING_ORDER_MIN_SECONDS", 0.0)
-        self.patch(CONSTANTS, "MISSING_ORDER_CHECK_INTERVAL", 0.0)
-        order_id = order.client_order_id
-        self.stand_in.hide_order(order_id)
-        missing = await self.place_with_unknown_outcome(amount="0.1")
-        self.stand_in.hide_order(missing.client_order_id)
-        await self.place(amount="0.1")  # the pass has to find one, or nothing counts as missing
-        for _ in range(4):
-            self.assertTrue(await self.read())
-        await self.until(lambda: not missing.is_open)
-        self.assertEqual(OrderState.FAILED, missing.current_state)
-        for _ in range(4):
-            self.assertTrue(await self.read())
-        self.assertEqual((UNKNOWN, OrderState.OPEN, {}), (order.exchange_order_id, order.current_state, order.order_fills))
-        self.assertIs(order, self.connector.in_flight_orders.get(order_id))
-        self.assertIn(order_id, self.connector._holds)
 
 
 class TestTheList(OpenOrdersTestCase):
@@ -109,7 +78,7 @@ class TestTheList(OpenOrdersTestCase):
         foreign_ids = [self.put(f"foreign-{number}").client_order_id for number in range(3)]
         self.assertCountEqual([order_id, unknown_id, *foreign_ids], await self.ask())
         self.assertEqual(
-            [{"pair": self.PAIR, "start": start} for start in ("0", "2", "4")] * 2,  # see _request_open_orders
+            [{"pair": self.PAIR, "start": start} for start in ("0", "2", "4")],  # each page once
             [request.parameters for request in self.stand_in.requests_for(OPEN_PATH)])
 
     async def test_a_list_with_one_page_is_read_once(self):
@@ -137,15 +106,16 @@ class TestTheList(OpenOrdersTestCase):
         self.assertEqual(["other"], await self.ask(self.OTHER_PAIR))
 
     async def test_rows_of_another_pair_are_left_out_if_the_exchange_gives_all_of_them(self):
-        with self.with_answer(self.put("mine"), self.put("other", self.OTHER_PAIR)):
+        """They count for the total all the same: that is the one of the whole list."""
+        with self.with_pages(([self.put("mine"), self.put("other", self.OTHER_PAIR)], 2)):
             self.assertEqual(["mine"], await self.ask())
             self.assertEqual(["other"], await self.ask(self.OTHER_PAIR))
 
-    async def test_an_order_that_was_shown_twice_is_there_once_but_two_orders_with_the_same_id_are_there_twice(self):
+    async def test_an_order_that_is_twice_on_one_page_is_there_once_but_two_orders_with_the_same_id_are_there_twice(self):
         first, without_id = self.put("first"), self.put("second", client_order_id=None)
-        with self.with_answer(first, without_id, first, without_id):
+        with self.with_pages(([first, without_id, first, without_id], None)):
             self.assertCountEqual(["first", f"{MARKER}{without_id.exchange_order_id}"], await self.ask())
-        with self.with_answer(first, self.put("third", client_order_id="first")):
+        with self.with_pages(([first], 2), ([self.put("third", client_order_id="first")], 2)):
             self.assertEqual(["first", "first"], await self.ask())
 
     async def test_it_waits_for_no_status_pass(self):
@@ -156,7 +126,7 @@ class TestTheList(OpenOrdersTestCase):
 
 
 class TestNoPartOfAList(OpenOrdersTestCase):
-    PAGES = 6  # of a list with five orders: it has three, and each of them is read twice
+    PAGES = 3  # of a list with five orders
 
     async def test_a_missing_page_is_an_error_whichever_it_is(self):
         order_ids = self.put_five()
@@ -192,6 +162,16 @@ class TestNoPartOfAList(OpenOrdersTestCase):
                     self.assertEqual([], stand_in._faults)
                     self.assertCountEqual(order_ids, await self.ask())
 
+    async def test_a_total_that_is_not_the_number_of_rows_is_an_error_whichever_page_names_it(self):
+        """The rows of all pages count, also those of another pair. An exchange that names no total is taken at its rows."""
+        first, second = self.put("first"), self.put("second", self.OTHER_PAIR)
+        for totals in ((3, 3), (3, 2), (2, 3), (1, 1), (None, 1), (0, None)):
+            with self.subTest(totals=totals), self.with_pages(([first], totals[0]), ([second], totals[1])):
+                self.assertIn("another number of orders than its pages have", await self.assert_no_list())
+        for totals in ((2, 2), (None, 2), (None, None)):
+            with self.subTest(totals=totals), self.with_pages(([first], totals[0]), ([second], totals[1])):
+                self.assertEqual(["first"], await self.ask())
+
     async def test_an_order_that_ends_between_two_pages_moves_the_others_and_so_it_is_an_error(self):
         """The third order would be on no page: it is the second one of the list by then, and the next page begins after it."""
         first, *others = self.put_five()
@@ -199,21 +179,40 @@ class TestNoPartOfAList(OpenOrdersTestCase):
             await self.assert_no_list()
         self.assertCountEqual(others, await self.ask())
 
-    async def test_so_it_is_if_another_order_is_placed_at_the_same_time_although_each_page_says_the_same_length(self):
-        """
-        Before the second page that puts the third order on no page, and it is open all the time. All three pages say five
-        then, and five different orders are on them.
-        """
-        open_ids = self.put_five()
-        for number in range(1, self.PAGES):
-            with self.subTest(page=number):
-                def replace_the_first_one():
-                    self.stand_in.end_order(open_ids.pop(0), PlainDialect.CANCELED)
-                    open_ids.append(self.put(f"later-{number}").client_order_id)
+    async def test_an_order_that_comes_twice_on_different_pages_is_an_error_although_the_numbers_fit(self):
+        """A new order at the front moves the second one onto the next page, and the third one ends. Both pages say three."""
+        for key in ("first", "second", "third"):
+            self.put(key)
 
-                with self.before_page(number, replace_the_first_one):
-                    await self.assert_no_list()
-                self.assertCountEqual(open_ids, await self.ask())
+        def move_the_second_one():
+            self.stand_in.end_order("third", PlainDialect.CANCELED)
+            new = self.put("new")
+            self.stand_in.orders = {"new": new, **self.stand_in.orders}
+
+        with self.before_page(1, move_the_second_one):
+            self.assertIn("An order is on two pages", await self.assert_no_list())
+        self.assertCountEqual(["new", "first", "second"], await self.ask())
+
+    async def test_so_it_is_if_the_exchange_names_no_total_whatever_order_that_is(self):
+        orders = self.put("own"), self.put("key", client_order_id=None), self.put("other", self.OTHER_PAIR)
+        for number, twice in enumerate(orders):
+            with self.subTest(number=number), self.with_pages((orders, None), ([twice], None)):
+                self.assertIn("An order is on two pages", await self.assert_no_list())
+
+    async def test_nothing_is_read_a_second_time_so_a_change_that_keeps_the_numbers_is_not_found(self):
+        """
+        That is a known limit, see open_order_ids_on_exchange. Before the second page the first order ends, and another one is
+        placed. The third order moves up to a place that was read already, so it is on no page.
+        """
+        first, second, _, *others = self.put_five()
+
+        def replace_the_first_one():
+            self.stand_in.end_order(first, PlainDialect.CANCELED)
+            self.put("later")
+
+        with self.before_page(1, replace_the_first_one):
+            self.assertEqual([first, second, *others, "later"], await self.ask())
+        self.assertEqual(["0", "2", "4"], self.pages_asked_for())
 
     async def test_a_row_that_does_not_say_which_order_or_which_pair_it_is_about_is_an_error(self):
         """A pair that is only written badly is not another pair. Without its order the list would be empty here."""
@@ -300,62 +299,21 @@ class TestWhatElseItChanges(OpenOrdersTestCase):
         self.assertEqual(OrderState.FAILED, (await self.place(amount="0.1")).current_state)
         self.assertIn("refuses the key", self.failed.event_log[-1].error_message)
 
-    async def test_an_order_in_the_list_never_ends_as_a_missing_one_and_nothing_else_of_it_changes(self):
-        listed = await self.place_filled_in_part()
-        before, events = listed.to_json(), list(self.events)
-        self.assertEqual([listed.client_order_id], await self.ask())
-        self.assertEqual((before, events), (listed.to_json(), self.events))
-        await self.assert_never_ends(listed)
-
-    async def test_so_it_is_with_one_that_was_read_before_the_list_has_failed(self):
-        """There is no list then. But the exchange has shown the order, on a page before or in a row before."""
-        for name, number, set_up in (
-                ("a later page", 1, lambda: self.stand_in.refuse_next(OPEN_PATH, 500, "INTERNAL")),
-                ("the last page", 5, lambda: self.stand_in.truncate_next_list(OPEN_PATH)),
-                ("the same page", 0, lambda: self.stand_in.change_next_answer(OPEN_PATH, total=None))):
-            with self.subTest(name):
-                for earlier_id in self.stand_in.orders:
-                    self.stand_in.end_order(earlier_id, PlainDialect.CANCELED)
-                listed = await self.place_filled_in_part()  # so it is on the first of three pages
-                for each in range(4):
-                    self.put(f"{name}-{each}")
-                with self.before_page(number, set_up):
-                    await self.assert_no_list()
-                self.assertEqual([], self.stand_in._faults)
-                await self.assert_never_ends(listed)
-
-    async def test_a_row_that_is_no_order_hides_none_of_the_others_of_its_page(self):
-        listed = await self.place_filled_in_part()
-        row = self.stand_in.dialect._order_row(self.stand_in.orders[listed.client_order_id])
-        self.stand_in.change_next_answer(OPEN_PATH, orders=["a text", None, row], total=3)
-        await self.assert_no_list()
-        await self.assert_never_ends(listed)
-
-    async def test_so_it_is_after_a_restart_until_the_exchange_shows_the_order_again(self):
-        """Nothing else that is saved says that the exchange had it: neither a fill nor an exchange order id."""
-        order_id = (await self.place_filled_in_part()).client_order_id
-        self.assertNotIn("polled_shown", self.saved_orders()[order_id])
+    async def test_it_changes_and_saves_nothing_of_an_order_not_even_that_the_exchange_has_shown_it(self):
+        """So the rule for missing orders ends an order that only this list has shown, like any other one."""
+        self.patch(CONSTANTS, "MISSING_ORDER_MIN_SECONDS", 0.0)
+        self.patch(CONSTANTS, "MISSING_ORDER_CHECK_INTERVAL", 0.0)
+        listed = await self.place_with_unknown_outcome(amount="0.1")
+        order_id = listed.client_order_id
+        before = listed.to_json(), list(self.events), self.saved_orders()
         self.assertEqual([order_id], await self.ask())
-        saved = self.saved_orders()[order_id]
-        self.assertEqual((UNKNOWN, "0", {}, True), tuple(
-            saved[name] for name in ("exchange_order_id", "executed_amount_base", "order_fills", "polled_shown")))
-        self.assertNotIn("polled_report", saved)
-        for _ in range(2):  # what it says has to outlast more than one start
-            await self.restart()
-            self.assertEqual({}, self.connector._damaged_orders)
-            order = self.connector.in_flight_orders[order_id]
-            await self.assert_never_ends(order)
-            self.assertIs(True, self.saved_orders()[order_id]["polled_shown"])
-        self.stand_in.hide_order(order_id, seconds=0)
-        self.assertTrue(await self.read())
-        self.assertEqual((OrderState.PARTIALLY_FILLED, 1), (order.current_state, len(order.order_fills)))
-        self.assertNotIn("polled_shown", self.saved_orders()[order_id])  # the exchange order id says the same
-
-    async def test_if_it_could_not_be_saved_that_an_order_was_shown_the_next_pass_saves_it(self):
-        order_id = (await self.place_filled_in_part()).client_order_id
-        with self.without_saves():
-            self.assertEqual([order_id], await self.ask())
-        self.assertNotIn("polled_shown", self.saved_orders()[order_id])
+        self.assertEqual(before, (listed.to_json(), self.events, self.saved_orders()))
         self.stand_in.hide_order(order_id)
+        await self.place(amount="0.1")  # the pass has to find one, or nothing counts as missing
+        for _ in range(3):
+            self.assertTrue(await self.read())
+            self.assertTrue(listed.is_open)
         self.assertTrue(await self.read())
-        self.assertIs(True, self.saved_orders()[order_id]["polled_shown"])
+        await self.until(lambda: not listed.is_open)
+        self.assertEqual((OrderState.FAILED, UNKNOWN), (listed.current_state, listed.exchange_order_id))
+        self.assertEqual("PolledOrderMissingError", self.failed.event_log[-1].error_type)

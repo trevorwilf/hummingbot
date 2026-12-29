@@ -64,7 +64,9 @@ class RestartTestCase(ReadingTestCase):
         self.assertEqual((OrderState.FAILED, []), (order.current_state, self.sent_orders(order_id)))
         failure = self.failed.event_log[-1]
         self.assertEqual((order_id, "OrderNotSentError"), (failure.order_id, failure.error_type))
-        self.assertIn("No new order is accepted before the first status pass", failure.error_message)
+        self.assertIn(
+            "No new order is accepted before each order that came back with the start was looked up once",
+            failure.error_message)
         return failure.error_message
 
     async def assert_accepted(self):
@@ -152,6 +154,30 @@ class TestTheOrdersThatComeBack(RestartTestCase):
         self.assertNotIn(order_id, self.saved_orders())
         self.assertEqual([], self.sent_orders(order_id))
 
+    async def test_a_report_that_was_not_used_before_the_restart_is_not_saved_and_does_not_count_after_it(self):
+        """In the process that has got it the order never ends by absence. After the restart it is one that was never shown."""
+        self.patch(CONSTANTS, "MISSING_ORDER_MIN_SECONDS", 0.0)
+        self.patch(CONSTANTS, "MISSING_ORDER_CHECK_INTERVAL", 0.0)
+        order_id = (await self.place_with_unknown_outcome(amount="0.1")).client_order_id
+        names = set(self.saved_orders()[order_id])
+        self.stand_in.change_next_answer(ORDER_PATH, state="a new word")
+        self.assertFalse(await self.read())
+        self.stand_in.hide_order(order_id)
+        await self.assert_accepted()  # all orders are saved with that
+        for _ in range(6):
+            self.assertTrue(await self.read())
+            self.assertTrue(self.restored(order_id).is_open)
+        self.assertEqual(names, set(self.saved_orders()[order_id]))
+        await self.restart()
+        order = self.restored(order_id)
+        for _ in range(3):
+            self.assertTrue(await self.read())
+            self.assertTrue(order.is_open)
+        self.assertTrue(await self.read())
+        await self.until(lambda: not order.is_open)
+        self.assertEqual((OrderState.FAILED, UNKNOWN), (order.current_state, order.exchange_order_id))
+        self.assertEqual("PolledOrderMissingError", self.failed.event_log[-1].error_type)
+
     async def test_one_whose_placing_was_not_answered_is_unknown_until_the_exchange_shows_it(self):
         may_arrive, stopped = self.hold_the_answers(), self.connector
         order_id = self.start_order(amount="0.1")
@@ -231,6 +257,23 @@ class TestNewOrdersWait(RestartTestCase):
                 self.connector._no_orders_until = -math.inf  # the wait after HTTP 429 has tests of its own
                 self.assertTrue(await self.read())
                 await self.assert_accepted()
+
+    async def test_it_is_enough_that_each_order_was_looked_up_in_some_pass_although_no_pass_was_complete(self):
+        """The first pass cannot read the first order, and the second pass cannot read the second one."""
+        order_ids = [(await self.place(amount="0.1")).client_order_id for _ in range(2)]
+        await self.restart()
+        request = self.connector._request_order_snapshot
+        for spoiled_id in order_ids:
+            async def ask(order):
+                if order.client_order_id == spoiled_id:
+                    self.stand_in.refuse_next(ORDER_PATH, 500, "INTERNAL")
+                return await request(order)
+
+            await self.assert_refused()
+            with patch.object(self.connector, "_request_order_snapshot", ask):
+                self.assertFalse(await self.read())
+        self.assertEqual([2, 2], [self.reads_of(order_id) for order_id in order_ids])
+        await self.assert_accepted()
 
     async def test_the_failure_says_for_how_many_orders_the_look_up_is_still_to_come(self):
         for _ in range(3):

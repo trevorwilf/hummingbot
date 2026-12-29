@@ -17,7 +17,7 @@ from decimal import Decimal, InvalidOperation
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect, PolledStandIn
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
 
@@ -318,34 +318,18 @@ class PlainPolledExchange(PolledExchangeBase):
             raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
         return True
 
-    async def _request_open_orders(self, trading_pair: str) -> AsyncIterator[PolledOrderSnapshot]:
-        """
-        The pages go by position, and each of them says how many open orders there are at its moment. All pages have to say
-        the same number, and so many different orders have to be read. But if one order ends between two pages and another
-        one is placed, both are so, and a third order is on no page. So a list with more than one page is read twice. An order
-        that has ended does not come back, so the two readings differ if any order has moved up during the first one.
-        """
+    async def _request_open_orders(self, trading_pair: str) -> List[Tuple[List[PolledOrderSnapshot], Optional[int]]]:
+        """The pages go by position, and each of them says how many open orders there are at its moment."""
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
-        readings: List[List[Tuple[Optional[str], Optional[str]]]] = []
-        while len(readings) < 2:
-            ids, totals, pages, start = [], set(), 0, 0
-            while start is not None:
-                answer = await self._ask_for_account(
-                    PlainDialect.OPEN_ORDERS_PATH, params={"pair": symbol, "start": str(start)})
-                for row in answer["orders"]:
-                    snapshot = self._snapshot_of(row if isinstance(row, dict) else {})  # no row hides the ones after it
-                    ids.append((snapshot.client_order_id, snapshot.exchange_order_id))
-                    yield snapshot
-                totals.add(answer["total"])
-                pages += 1
-                start = answer["next"]
-            if totals != {len({exchange_order_id for _, exchange_order_id in ids})}:
-                raise PolledAnswerIncompleteError("The pages of the open orders do not make a complete list.")
-            readings.append(ids)
-            if len(readings) == pages == 1:
-                return
-        if readings[0] != readings[1]:
-            raise PolledAnswerIncompleteError("The list of the open orders has changed while it was read.")
+        pages, start = [], 0
+        while start is not None:
+            answer = await self._ask_for_account(
+                PlainDialect.OPEN_ORDERS_PATH, params={"pair": symbol, "start": str(start)})
+            if type(answer["total"]) is not int:
+                raise PolledAnswerIncompleteError("A page of the open orders does not say how many there are.")
+            pages.append(([self._snapshot_of(row) for row in answer["orders"]], answer["total"]))
+            start = answer["next"]
+        return pages
 
 
 class PlainExchangeWithDepth(PlainPolledExchange):
@@ -436,12 +420,18 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
         """
         The settings know this exchange until the end of the test, with these DEFAULT_FEES: 1 percent for a taker, and another
         percentage for a maker, so that a test sees which one was taken. For a connector that is made from now on.
-
-        As for a real one they are in a file of their own, and the settings have the very object of the imported module. Each
-        call writes a new file: Python could take an old compiled one for one that is written in the same second.
         """
         schema = TradeFeeSchema(**{
             "maker_percent_fee_decimal": Decimal("0.002"), "taker_percent_fee_decimal": Decimal("0.01"), **changes})
+        self.write_utils(f"DEFAULT_FEES = {schema!r}\n")
+        self.assertEqual(repr(schema), repr(sys.modules[self.UTILS].DEFAULT_FEES))
+
+    def write_utils(self, text: str):
+        """
+        The utils file of this exchange has this text. As for a real one it is a file of its own, and the settings make of it
+        what they make of any other: they have the very object of the imported module, or 0 percent if there is none. Each
+        call writes a new file: Python could take an old compiled one for one that is written in the same second.
+        """
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         path = os.path.join(folder.name, "plain_polled_utils.py")
@@ -449,15 +439,15 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
             file.write(
                 "from decimal import Decimal\n\n"
                 "from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeSchema\n\n"
-                f"DEFAULT_FEES = {schema!r}\n")
+                f"{text}")
         spec = importlib.util.spec_from_file_location(self.UTILS, path)
         utils = sys.modules[self.UTILS] = importlib.util.module_from_spec(spec)
         self.addCleanup(sys.modules.pop, self.UTILS, None)
         spec.loader.exec_module(utils)
-        self.assertEqual(repr(schema), repr(utils.DEFAULT_FEES))
+        fees = AllConnectorSettings._validate_trade_fee_schema("plain_polled", getattr(utils, "DEFAULT_FEES", None))
         setting = ConnectorSetting(
             name="plain_polled", type=ConnectorType.Exchange, example_pair=self.PAIR, centralised=True,
-            use_ethereum_wallet=False, trade_fee_schema=utils.DEFAULT_FEES, config_keys=None, is_sub_domain=False,
+            use_ethereum_wallet=False, trade_fee_schema=fees, config_keys=None, is_sub_domain=False,
             parent_name=None, domain_parameter=None, use_eth_gas_lookup=False)
         patcher = patch.dict(AllConnectorSettings.get_connector_settings(), {"plain_polled": setting})
         patcher.start()
@@ -691,7 +681,7 @@ class ReadingTestCase(PlacingTestCase):
         return not self.connector._has_read_failed
 
     async def place(self, *args, **kwargs) -> InFlightOrder:
-        """After a restart the first pass comes first, as no new order is accepted before it. See test_polled_restart.py."""
+        """After a restart a pass comes first: no new order is accepted before the old ones were looked up."""
         if self.connector._not_looked_up:
             await self.read()
         return await super().place(*args, **kwargs)
