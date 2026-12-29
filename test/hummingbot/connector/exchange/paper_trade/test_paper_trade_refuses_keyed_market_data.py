@@ -4,10 +4,13 @@ robinhood, webull and crypto_com are made in other phases. A test about one of t
 is there, and a made-up one until then. Nothing in here starts a connector, so nothing asks for anything.
 """
 import importlib.util
+import os
 import sys
+import tempfile
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import PlainExchangeWithDepth
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from types import ModuleType, SimpleNamespace
+from typing import Tuple
 from unittest.mock import patch
 
 from hummingbot.client.config.config_helpers import get_connector_class
@@ -20,19 +23,19 @@ from hummingbot.core.connector_manager import ConnectorManager
 from hummingbot.core.data_type.trade_fee import TradeFeeSchema
 
 
-def has_class(name: str) -> bool:
-    """Whether the file with the connector class of this exchange is there."""
+def has_file(name: str, kind: str) -> bool:
+    """Whether this exchange has the file with its connector class, kind "exchange", or the one with its fees, "utils"."""
     package = f"hummingbot.connector.exchange.{name}"
     return (importlib.util.find_spec(package) is not None
-            and importlib.util.find_spec(f"{package}.{name}_exchange") is not None)
+            and importlib.util.find_spec(f"{package}.{name}_{kind}") is not None)
 
 
-def setting_of(name: str) -> ConnectorSetting:
-    """What the settings have of an exchange. The two empty keys are the ones that the made-up class asks for."""
+def setting_of(name: str, keys: Tuple[str, ...] = ("key", "secret")) -> ConnectorSetting:
+    """What the settings have of an exchange, with empty keys. Without other names they are those of the made-up class."""
     return ConnectorSetting(
         name=name, type=ConnectorType.Exchange, example_pair="COIN-USD", centralised=True, use_ethereum_wallet=False,
         trade_fee_schema=TradeFeeSchema(),
-        config_keys={"key": SimpleNamespace(value=""), "secret": SimpleNamespace(value="")},
+        config_keys={key: SimpleNamespace(value="") for key in keys},
         is_sub_domain=False, parent_name=None, domain_parameter=None, use_eth_gas_lookup=False)
 
 
@@ -40,11 +43,27 @@ class PaperTradeRefusesKeyedMarketDataTests(IsolatedAsyncioWrapperTestCase):
     PAIR = "COIN-USD"
     MADE_UP = "made_up_polled"  # no exchange has this name
 
-    def enter_in_settings(self, name: str):
-        """Until the end of the test."""
-        patcher = patch.dict(AllConnectorSettings.get_connector_settings(), {name: setting_of(name)})
+    def enter_in_settings(self, name: str, **kwargs):
+        """
+        Until the end of the test. A connector on the shared base that is in the settings reads its fees from a file when it
+        is made. So an exchange without that file gets one until then too.
+        """
+        if not has_file(name, "utils"):
+            self.write_fees(name)
+        patcher = patch.dict(AllConnectorSettings.get_connector_settings(), {name: setting_of(name, **kwargs)})
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def write_fees(self, name: str):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = os.path.join(folder.name, f"{name}_utils.py")
+        with open(path, "w") as file:
+            file.write("DEFAULT_FEES = [0.25, 0.5]\n")
+        module_path = f"hummingbot.connector.exchange.{name}.{name}_utils"
+        spec = importlib.util.spec_from_file_location(module_path, path)
+        sys.modules[module_path] = importlib.util.module_from_spec(spec)
+        self.addCleanup(sys.modules.pop, module_path, None)
 
     def make_up(self, name: str, needs_keys: bool) -> type:
         """
@@ -54,7 +73,8 @@ class PaperTradeRefusesKeyedMarketDataTests(IsolatedAsyncioWrapperTestCase):
         about its prices.
         """
         setting = setting_of(name)
-        made_up = type(setting.class_name(), (PlainExchangeWithDepth,), {"MARKET_DATA_NEEDS_KEYS": needs_keys})
+        made_up = type(setting.class_name(), (PlainExchangeWithDepth,), {
+            "MARKET_DATA_NEEDS_KEYS": needs_keys, "name": property(lambda _: name)})
         module = ModuleType(setting.module_path())
         setattr(module, made_up.__name__, made_up)
         # Not by patch.dict: at its end it would also throw out each module that was imported meanwhile.
@@ -81,20 +101,25 @@ class PaperTradeRefusesKeyedMarketDataTests(IsolatedAsyncioWrapperTestCase):
         self.assertIsInstance(data_source, data_source_class)
         self.assertEqual([self.PAIR], data_source._trading_pairs)
         self.assertIs(get_connector_class(name), type(data_source._connector))
+        self.assertEqual(name, data_source._connector.name)
 
-    def assert_exchange_is_refused(self, name: str):
-        """The real class counts from its first phase on, also as long as the settings do not know the exchange."""
-        if not has_class(name):
-            self.make_up(name, needs_keys=True)
+    def provide(self, name: str, needs_keys: bool, **kwargs):
+        """
+        The exchange has this name in any case. Its real class counts from its first phase on, also as long as the settings do
+        not know the exchange. Only without that class a made-up one stands in, which says the same about its prices.
+        """
+        if not has_file(name, "exchange"):
+            self.make_up(name, needs_keys)
         elif name not in AllConnectorSettings.get_connector_settings():
-            self.enter_in_settings(name)
-        self.assert_refused(name)
+            self.enter_in_settings(name, **kwargs)
 
     async def test_robinhood_is_refused(self):
-        self.assert_exchange_is_refused("robinhood")
+        self.provide("robinhood", needs_keys=True)
+        self.assert_refused("robinhood")
 
     async def test_webull_is_refused(self):
-        self.assert_exchange_is_refused("webull")
+        self.provide("webull", needs_keys=True)
+        self.assert_refused("webull")
 
     async def test_a_class_is_refused_only_for_what_it_says_about_its_prices(self):
         made_up = self.make_up(self.MADE_UP, needs_keys=True)
@@ -117,12 +142,6 @@ class PaperTradeRefusesKeyedMarketDataTests(IsolatedAsyncioWrapperTestCase):
         self.assert_built("kraken", KrakenAPIOrderBookDataSource)
 
     async def test_crypto_com_is_built(self):
-        """
-        This exchange shows its prices to everybody. Its last phase enters it in the settings, and before that nobody
-        can make a paper market of it. So until then a made-up class stands in that says the same about its prices.
-        """
-        name = "crypto_com"
-        if name not in AllConnectorSettings.get_connector_settings():
-            name = self.MADE_UP
-            self.make_up(name, needs_keys=False)
-        self.assert_built(name, PolledOrderBookDataSource)
+        """This exchange shows its prices to everybody. Its last phase enters it in the settings, with these two keys."""
+        self.provide("crypto_com", needs_keys=False, keys=("crypto_com_api_key", "crypto_com_secret_key"))
+        self.assert_built("crypto_com", PolledOrderBookDataSource)

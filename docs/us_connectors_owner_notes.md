@@ -28,6 +28,8 @@ means the Exchange of Crypto.com here, and "the app" is the place where you see 
 
 Mostly there is this line before it: `Nobody can say whether the exchange has order … (…). It is kept, and not sent again.`
 
+If the first line says `PENDING_CREATE` in place of `OPEN`, the bot ended before it had an answer, and was started again.
+
 **What it means.** The bot has sent an order and got no clear answer. The order can be on the exchange, or it never arrived.
 The bot does not send it a second time. The order stays open in the bot, and its money stays reserved. The bot asks for it again
 and again, until the exchange says what became of it. A ladder leaves the place of this order empty until then.
@@ -37,29 +39,60 @@ itself. If the line keeps coming, do this:
 
 1. Stop the bot.
 2. Read what the stop says. It names each order that is left, with the exchange and the order id:
-   `Order … on robinhood may still be open.` The stop record has the same two things.
+   `Order … on robinhood may still be open.` The stop record has the same two things. This is the id that the bot has given the
+   order, the client order id. The app can show another one for the same order.
 3. Look for this order id in the log. The line from its placing has the rest:
-   `Created LIMIT BUY order … for 0.001 BTC-USD at 60000.` That is the side, the amount, the pair and the price. The time is at
-   the beginning of the line.
-4. Look in the Robinhood app for an order with this pair, side, price, amount and time.
-5. If it is open there, cancel it there. If it has filled, the app is right: the list of trades of the bot does not have it.
-6. Start the bot with a new configuration. Do not use a resume, and do not start the old configuration again. Both bring the
-   saved order back.
+   `Created LIMIT BUY order … for 0.001 BTC-USD at 60000.` That is the side, the amount, the pair and the price. The time at the
+   beginning of the line is the one at which the bot had an answer or gave up waiting. The order can have been sent up to about
+   15 seconds earlier.
+4. Look in the Robinhood app for an order with this pair, side, price and amount, from about this time. If it is open there,
+   cancel it there. If it has filled, the app is right: the list of trades of the bot does not have it.
+5. Do steps 3 and 4 for each order that the stop has named. After that no order of the bot may be open in the app.
+6. Only then start the bot with a new configuration. Do not use a resume, and do not start the old configuration again. Both
+   bring the saved order back.
 
-If the bot went on from an earlier one, the line from step 3 can be in the log of the earlier bot. If there is no such line at
-all, the bot ended before it had an answer. Then go by the pair and the time.
+**If you cannot tell which order it is.** If the bot went on from an earlier one, the line from step 3 can be in the log of the
+earlier bot. If there is no such line at all, the log has only the order id and the pair. Do not guess then. A ladder places
+several orders of one pair at the same moment. And the time of the line "The exchange does not show order …" is not the time of
+the order.
 
-Give the ladder in the new configuration a new id too. It then starts new books. With the old id it would go on with the profit
-and loss of the old one.
+Go by this instead: the bot is stopped, and no other bot uses this account (section 6). So each order that is open in the app and
+that you have not placed yourself is from the bot. Cancel all of these. At Webull a second bot with an app key of its own can use
+the same account. Its orders are in the app too, so stop that bot first.
 
-**What to do on Webull and Crypto.com.** These two can answer "there is no such order". First wait a quarter of an hour.
+If you do not know of an open order whether it is yours, leave the bot stopped until you know. A new configuration knows nothing
+of the old orders. If one of them is still open then, nobody looks after it, and it can fill.
 
-An order that the exchange has never shown then ends by itself as failed, about ten minutes after it was sent, once the exchange has said clearly three times that it does not have it and the bot has seen at least one other order there since its start, and the log says `Order … of BTC-USD has failed. The exchange does not know the order. It has said so 3 times in a row, over 310 seconds, and has never shown the order.`
+**The new configuration.** Three things in it have to be new:
 
-If the order is still open after that quarter of an hour, do the six steps from above in the app of that exchange.
+- its own name, one that no configuration had before. The saved orders belong to the old name.
+- the id of the ladder. With the old id the ladder would go on with the profit and loss of the old one.
+- `state_file_name` of the ladder, if there is anything in it. Leave it empty, or write a name that no ladder had before. If a
+  ladder with a new id finds the books of the old one under this name, it does not take them over, and places no new order.
 
-**On all three:** an order that the exchange has shown once never ends only because it is not shown any more. If that line
-keeps coming for such an order, do the six steps too.
+The ladder then starts new books. Keep the files of the old one. You need them if you want to compare something later.
+
+**What to do on Webull and Crypto.com.** These two can answer "there is no such order". Wait first, and leave the bot running.
+
+An order that the exchange has never shown ends by itself as failed, at the earliest about ten minutes after it was sent, as soon as all of this is true:
+
+- the exchange has said clearly three times in a row that it does not have the order, where a question that fails in between
+  starts the count over;
+- the first of these three answers came at least five minutes after the order was sent, or after the last start of the bot if
+  that was later;
+- the last of them came at least five minutes after the first;
+- the bot has found at least one other order of its own there since its start, by the same kind of question;
+- the exchange has not shown the order when the bot asked for exactly this one, where a list with the order in it does not count,
+  and an answer that the bot could not use no longer counts after the next start of the bot;
+
+and then the log says `Order … of BTC-USD has failed. The exchange does not know the order. It has said so 3 times in a row, over 310 seconds, and has never shown the order.`, and you look in the app once whether that is right, and cancel the order there if it is open after all.
+
+Wait at least a quarter of an hour, and count it anew from each start of the bot. That is no limit: it can take longer, and the
+bot goes on asking for the order. If you do not want to wait any longer, do the six steps from above in the app of that exchange.
+
+**On all three:** once the bot has saved the id that the exchange has given an order, or has booked a fill of it, the order never
+ends only because the exchange does not show it any more. The line from above then has this id in place of `UNKNOWN`. If it keeps
+coming for such an order, do the six steps too.
 
 ## 2. The bot says that a saved order is damaged
 
@@ -72,7 +105,8 @@ The status display of a running strategy does not show it. Only the log does.
 **What it means.** The database of the bot is damaged at this order. The bot changes nothing about the order and does not ask
 the exchange for it. It sends no new order on this exchange. It still looks after the other orders that it had.
 
-**What to do.** The six steps from section 1. The order id and the pair are in the error line.
+**What to do.** The six steps from section 1. The stop does not name this order. Take its order id and its pair from the error
+line.
 
 ## 3. A fill comes after the end of an order
 
@@ -142,9 +176,16 @@ that.
 **A price older than 15 seconds counts as no price.**
 
 - How it shows: `BTC-USD has no price: the exchange no longer lists a trading rule for it, or gave no good price in the last 15.0 seconds.`
-- What it means: the bot places nothing new for this pair. Orders that are open stay on the exchange.
+- What it means: the bot places nothing new for this pair. This alone cancels nothing. Orders that are open stay on the exchange
+  and can fill.
+- After 15 minutes without a price the range ladder does more. It asks the exchange to cancel all its open orders. The log says
+  `market data has been unavailable for 900.0s. Entering hard-pause mode and winding down active ladder orders.` This is how the
+  ladder is set without a change of yours: `max_market_data_unavailable_seconds` is 900, and
+  `cancel_orders_on_market_data_hard_pause` is on. If the exchange cannot be reached, such a cancel can fail. It has
+  worked only when the log says `Successfully canceled order …`. Until then the order can still be open, and can fill. When the
+  price is back and the old orders are gone, the ladder places new ones.
 - What to do: mostly nothing. `BTC-USD has a price again.` says that it is over. If it does not come, look whether the exchange
-  is allowed at the gate (section 4) and whether its app works.
+  is allowed at the gate (section 4) and whether its app works. If you want to know which orders are still open, look in the app.
 
 **Robinhood and Webull give the best prices only.**
 
@@ -198,11 +239,15 @@ write into `buy_prices` and `sell_prices`, also at a loss. It does not check the
 **When the exchange does not name the fee of a fill.**
 
 - How it shows: `The exchange does not say the fee of fill …. It is booked with an estimate.`
-- What it means: the trade has an estimated fee: 0.95 % at Robinhood, 1 % at Webull, and at Crypto.com 0.25 % for a resting order
-  and 0.50 % for one that is filled at once. If the bot cannot tell which of the two it was, it takes the higher one. The next
-  total that the exchange names for this order puts the sum right. One trade can then show a fee that is too low, or even below
-  zero. The sum counts.
-- What to do: nothing.
+- What it means: the trade has an estimated fee: 0.95 % at Robinhood, 1 % at Webull and 0.50 % at Crypto.com. At Crypto.com that
+  is the fee of an order that was filled at once. The bot takes it for each fill without a named fee, also for one of an order
+  that rested, which should cost only 0.25 % by the table above.
+- What puts it right: only a later fill of the same order, if the exchange then names the total of the fees in the same currency,
+  mostly USD. That later trade gets the difference. So it can show a fee that is too low, or even below zero. The sum counts.
+- What does not put it right: a total that the exchange names without a new fill, and one in another currency. For the second there
+  is a line: `Order … has fees in USD and BTC now. What is booked in one of them stays as it is, also an estimate, because nobody can set one token off against another.`
+- What to do: nothing as long as the order is open. When it has ended, compare its fee with the app if its last fill had an
+  estimate, or if the line about two currencies came. The app is right.
 
 **When the fee of the last fill comes too late.** This can happen at Webull.
 
