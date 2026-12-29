@@ -9,7 +9,7 @@ from datetime import datetime
 from decimal import Decimal
 from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodOrdersTestCase
 from types import SimpleNamespace
-from typing import Optional
+from typing import Optional, Tuple
 
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
 from hummingbot.connector.exchange.robinhood.robinhood_web_utils import RobinhoodClientOrderIdError
@@ -24,6 +24,9 @@ from hummingbot.model.trade_fill import TradeFill
 
 BUYING_POWER = Decimal("900.5")  # what the stand-in shows all the time, whatever is ordered
 REACH_BACK = 60  # seconds that the list of the changes goes back further than the pass before
+REFUSALS = (
+    (400, "validation_error"), (400, "client_error"), (401, "client_error"), (403, "client_error"), (404, "client_error"),
+    (422, "client_error"))
 
 
 class UnknownOutcomeTestCase(RobinhoodOrdersTestCase):
@@ -57,11 +60,14 @@ class UnknownOutcomeTestCase(RobinhoodOrdersTestCase):
 
 
 class TestRefusals(UnknownOutcomeTestCase):
+    def refuse_with(self, status: int, code: str, *errors: Tuple[str, Optional[str]], is_carried_out: bool = False):
+        """The next order gets this error, with a detail and an attr for each of its entries."""
+        body = {"type": code, "errors": [{"detail": detail, "attr": attr} for detail, attr in errors]}
+        self.patch(self.dialect, "refusal", return_value=(status, body))
+        self.stand_in.refuse_next(self.PLACE, status, code, is_carried_out=is_carried_out)
+
     async def test_each_documented_refusal_fails_the_order(self):
-        refusals = (
-            (400, "validation_error"), (400, "client_error"), (401, "client_error"), (403, "client_error"),
-            (404, "client_error"), (422, "client_error"))
-        for number, (status, code) in enumerate(refusals, start=1):
+        for number, (status, code) in enumerate(REFUSALS, start=1):
             with self.subTest(status=status, code=code):
                 self.events.clear()
                 self.stand_in.refuse_next(self.PLACE, status, code)
@@ -150,55 +156,50 @@ class TestRefusals(UnknownOutcomeTestCase):
         self.assertTrue(await self.read())
         self.assert_found(order)
 
-    async def test_an_id_that_is_taken_is_seen_in_other_words_too(self):
-        """MADE UP: the documentation has no text for it. The errors after them have some of the same words, and refuse."""
-        def say(detail: str, attr: Optional[str] = None):
-            self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
-            code = "client_error" if attr is None else "validation_error"
-            self.patch(self.dialect, "refusal", return_value=(400, {"type": code, "errors": [{"detail": detail, "attr": attr}]}))
+    async def test_a_refusal_ends_the_order_whatever_its_message_says(self):
+        """
+        MADE UP: the documentation has no text for an id that is taken. The order was sent once only, so none of these can be
+        about an order of this bot that is on the exchange.
+        """
+        details = (
+            "An order with this client_order_id already exists.", "Duplicate order ID.",
+            "This order has already been placed, see its reference.", "The client reference exists.")
+        for status, code in REFUSALS:
+            for detail in details:
+                with self.subTest(status=status, code=code, detail=detail):
+                    self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
+                    self.events.clear()
+                    self.refuse_with(status, code, (detail, "non_field_errors" if code == "validation_error" else None))
+                    order = await self.new_order(amount="0.1")
+                    self.assertEqual((OrderState.FAILED, [self.FAILURE]), (order.current_state, self.event_names))
+        self.assertEqual(({}, {}), (self.connector.in_flight_orders, self.stand_in.orders))
+        self.assertEqual(len(REFUSALS) * len(details), len(self.sent_orders()))
+        await self.connector._update_balances()
+        self.assertEqual(BUYING_POWER, self.available_usd)  # so none of them holds any money
 
+    async def test_only_an_attr_that_is_exactly_client_order_id_leaves_the_order_unknown(self):
+        """The first text is the one of the documentation. These orders are on the exchange, and the next pass finds them."""
+        about_it, about_the_pair = ("Must be a valid UUID.", "client_order_id"), ("Not a valid value.", "symbol")
         orders = []
-        for error in (
-            ("Duplicate order ID",), ("An order with this ID already exists.",), ("This order has already been placed.",),
-            ("The id has to be unique.",), ("This id is taken.",), ("Idempotency check failed.",), ("Order ID is in use.",),
-            ("That identifier was used before.",), ("The orderId is not a new one.",), ("This order was already received.",),
-            ("Order already exists",), ("There is an order with this reference: it exists.",),
-            ("This request was previously processed.",), ("Already in use.", "order_id"), ("Already in use.", "id"),
-            ("The fields account_number, reference must make a unique set.", "non_field_errors"),
-            ("An order with this client reference has already been placed.",), ("The client reference is in use.",),
-            ("There already is such an order.",), ("The order was refused, because it already exists.",),
-            ("This transaction was already processed.",), ("A record with these values already exists.",),
-            ("ALREADY_EXISTS",), ("This has already been submitted.", "non_field_errors"),
+        for status, code, *errors in (
+            (400, "validation_error", about_it), (400, "validation_error", about_the_pair, about_it),
+            (400, "validation_error", about_it, about_the_pair),
+            # The documentation has no attr for this type, so the form is not the documented one either.
+            *((status, "client_error", about_it) for status in (400, 401, 403, 404, 422)),
         ):
-            with self.subTest(error):
-                say(*error)
-                self.stand_in.refuse_next(self.PLACE, 400, "client_error", is_carried_out=True)
+            with self.subTest(status=status, code=code, errors=errors):
+                self.refuse_with(status, code, *errors, is_carried_out=True)
                 orders.append(await self.new_order(amount="0.1"))
                 self.assert_unknown(orders[-1])
         self.assertTrue(await self.read())
         for order in orders:
             self.assert_found(order)
-        for error in (
-            ("The account id does not exist.",), ("You already have too many open orders.",), ("This pair is not valid.",),
-            ("Not enough buying power.",), ("Trading for this symbol has already been disabled.", "symbol"),
-            ("Trading for this symbol has already been disabled.",), ("You have already used your daily limit.",),
-            ("Your funds are already in use.",), ("The order limit of this account has already been reached.",),
-            ("Not a valid value.", "currency_pair_id"), ("The asset ID is not known.",), ("Your tax ID is not confirmed.",),
-            ("A trading restriction already exists for this symbol.", "symbol"),
-            ("A trading restriction already exists for this symbol.",),
-            ("An order restriction already exists for this symbol.",),
-            ("The price is too far from the reference price.", "limit_price"),
-            # This one is from the documentation, where it comes with HTTP 422.
-            ("Your account is subject to backup withholding. Please confirm your tax status at"
-             " https://robinhood.com/tax-certification/ to continue using API trading.",),
-        ):
-            with self.subTest(error):
-                say(*error)
-                self.stand_in.refuse_next(self.PLACE, 400, "client_error")
+        others = ("clientOrderId", "Client_Order_Id", "client_order_id ", "client_order_ids", "order_id", "id")
+        for attr in others:
+            with self.subTest(attr):
+                self.refuse_with(400, "validation_error", ("This client_order_id already exists.", attr))
                 self.assertEqual(OrderState.FAILED, (await self.new_order(amount="0.1")).current_state)
-        self.assertEqual(24 + 17, len(self.sent_orders()))
-        await self.connector._update_balances()
-        self.assertEqual(BUYING_POWER, self.available_usd)  # so none of them holds any money
+        self.assertEqual(len(orders) + len(others), len(self.sent_orders()))
 
 
 class TestUnknownOutcome(UnknownOutcomeTestCase):

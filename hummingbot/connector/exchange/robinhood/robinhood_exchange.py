@@ -46,49 +46,13 @@ _EXACT = Context(prec=60, traps=[])
 
 _UUID = re.compile("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")  # the documented form of both ids of an order
 
-# What an error can say if there is an order with this id already, in words with one space between them.
-#
-# A request that places an order has one id or reference only, that of the order. So an error about one is about that, whatever
-# it says of it, unless it names one of the things in the first line, which have one of their own.
-_NOT_OF_THE_ORDER = "".join(f"(?<!{name} )" for name in ("account", "key", "user", "tax", "pair", "symbol", "asset"))
-_ITS_ID = re.compile(
-    rf"duplicat|idempoten|\bunique\b|{_NOT_OF_THE_ORDER}\b(order)?(id|identifier|uuid|reference)s?\b(?! (price|rate)\b)",
-    re.IGNORECASE)
-# Without an id it has to name what was sent, or nothing at all as in "Already exists", and to say that this is there. One about
-# something else that is there already is a refusal, as a restriction, or a limit or another property of an order.
-_WHAT_WAS_SENT = re.compile(
-    r"^((this|that|it|has|is|was|been) )*(already|previously|exists)\b"
-    r"|\b(order|request|transaction|submission|record|entry|object|resource)\b"
-    r"(?! (limit|restriction|type|size|value|amount|quantity|price|count|volume|rate|quota|book)\b)", re.IGNORECASE)
-_IS_THERE = re.compile(r"\b(already|previously|exists)\b", re.IGNORECASE)
-
-
-class OrderErrorAnswers(web_utils.ErrorAnswers):
-    """
-    Also knows an error that says in other words than "client order id" that the id is taken, as "Duplicate order ID". The
-    documentation has no text for that. An order with this id can exist then, so nothing is refused: see
-    RobinhoodClientOrderIdError.
-
-    This can only go by the words, and leans to one side. An error that names the order and says "already" of something else
-    leaves the order open, with its hold, and the log names it until the owner has looked. The other way round an order that
-    exists would count as failed. That is still so for an error that means a taken id and has none of these words.
-    """
-
-    @staticmethod
-    def _names_client_order_id(item: Dict[str, Any]) -> bool:
-        attr, detail = (" ".join(re.findall(r"[^\W_]+", text)) for text in (item["attr"] or "", item["detail"]))
-        return (
-            web_utils.ErrorAnswers._names_client_order_id(item)
-            or any(_ITS_ID.search(words) is not None for words in (attr, detail))
-            or (_WHAT_WAS_SENT.search(detail) is not None and _IS_THERE.search(detail) is not None))
-
 
 class RefusedReads(RESTPostProcessorBase):
     """
-    Ends a read whose key or signature was refused as soon as the status is there. The text of the error comes after that. If
+    Ends a read whose key or signature was refused as soon as the status is there. The body of the error comes after that. If
     it is late, the read would be given up while it waits, and look like one that got no answer at all.
 
-    Only for reads: they need nothing but the status. What the refusal of an order proves depends on its text.
+    Only for reads: they need nothing but the status. What the refusal of an order proves depends on the form of its body.
     """
 
     async def post_process(self, response: RESTResponse) -> RESTResponse:
@@ -96,14 +60,6 @@ class RefusedReads(RESTPostProcessorBase):
             return response
         response._aiohttp_response.close()  # if the text is still missing, no other request may get this connection
         raise PolledRefusalError(response.status, "", web_utils.ERROR_STATUS_TEXTS[response.status])
-
-
-class _ValueByAverage(Decimal):
-    """
-    What the fills of an order are worth by their average price, because the executions did not say it. It is a number like any
-    other. The base class keeps the one that it was given with the last fill, so what is booked still shows where it comes from,
-    until a report with all executions has confirmed it: see _apply_snapshot.
-    """
 
 
 class RobinhoodExchange(PolledExchangeBase):
@@ -122,8 +78,6 @@ class RobinhoodExchange(PolledExchangeBase):
     ONLY_NOT_FOUND_LOSES_AN_ORDER = True
     RECOGNIZES_NOT_FOUND_ORDERS = False
     ORDER_POLL_INTERVAL = 10.0
-
-    _VALUE_BY_AVERAGE_STATE_KEY = "robinhood_value_by_average"  # in a saved order, see _ValueByAverage
 
     web_utils = web_utils
 
@@ -150,6 +104,7 @@ class RobinhoodExchange(PolledExchangeBase):
         self._starts = 0  # of the network, how many there were
         self._good_start: Optional[int] = None  # the last one in which the balances were asked for with a good answer
         self._orders_of_unknown_account = set()  # their client order ids: see restore_tracking_states
+        self._orders_with_two_values = set()  # client order ids that the log has named already: see _with_booked_value
         self._network_problem = ""  # what the log says already
         self._has_logged_estimate = False
         self._account_task: Optional[asyncio.Task] = None  # only without trading: see start_network
@@ -212,8 +167,7 @@ class RobinhoodExchange(PolledExchangeBase):
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
         factory = web_utils.build_api_factory(throttler=self._throttler, auth=self._auth)
-        # First the one that does not wait for the text of an error. The second one is that of web_utils, and knows a little more.
-        factory._rest_post_processors = [RefusedReads(), OrderErrorAnswers()]
+        factory._rest_post_processors.insert(0, RefusedReads())  # before the one that waits for the body of an error
         return factory
 
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
@@ -260,23 +214,12 @@ class RobinhoodExchange(PolledExchangeBase):
         """
         known = set(self.in_flight_orders)
         super().restore_tracking_states(saved_states)
-        for order_id in set(self.in_flight_orders) - known:
-            if saved_states.get(order_id, {}).get(self._VALUE_BY_AVERAGE_STATE_KEY):
-                report = self._booked_reports[order_id]
-                self._booked_reports[order_id] = report._replace(quote=_ValueByAverage(report.quote))
         self._orders_of_unknown_account |= set(saved_states) - known
         if any(self._is_open_buy(order) for order_id, order in self.in_flight_orders.items()
                if order_id in self._orders_of_unknown_account):
             self.logger().info(
                 "The USD total of Robinhood leaves out what the open buy orders from before this start hold: nothing shows yet"
                 " that they belong to the account of this key.")
-
-    def _to_save(self, order_id: str, order: Dict[str, Any], *args) -> Dict[str, Any]:
-        """Also whether the booked value of its fills is one by the average price: the text of the number does not show it."""
-        report = self._booked_reports.get(order_id)
-        if report is not None and isinstance(report.quote, _ValueByAverage):
-            order = {**order, self._VALUE_BY_AVERAGE_STATE_KEY: True}
-        return super()._to_save(order_id, order, *args)
 
     # === Requests ===
 
@@ -592,8 +535,11 @@ class RobinhoodExchange(PolledExchangeBase):
 
     def _is_place_refusal(self, error: Exception) -> bool:
         """
-        Only with one of the listed statuses and the documented form of an error, which gives it a code: see ErrorAnswers. An error
-        about the client order id is none, because an order with this id can exist already: see OrderErrorAnswers.
+        Only with one of the listed statuses and the documented form of an error, which gives it a code: see ErrorAnswers.
+
+        What the error says in words does not count. The base class sends each order once and follows no redirect, so also an
+        answer that this order exists already cannot be about one of this bot that is on the exchange. The one exception is an
+        error whose attr is client_order_id: nobody can say then what became of the order, and it is looked up.
         """
         return (
             isinstance(error, PolledRefusalError) and not isinstance(error, web_utils.RobinhoodClientOrderIdError)
@@ -640,30 +586,41 @@ class RobinhoodExchange(PolledExchangeBase):
 
     def _apply_snapshot(self, order: InFlightOrder, snapshot: PolledOrderSnapshot):
         """
-        The average price is documented as a double. So a value by it can differ from the one of the executions in the last
-        digits. The base class does not use a report with another value for the same filled amount, and an order could never end
-        after its executions were missing once. So if one of the two values is by the average, and they differ by no more than a
-        double does, the booked one stays. Two values that are both from executions have to be equal.
-
-        So the first value from executions takes the place of one by the average, once its report was used. Each later one is
-        compared with that. The trade that is booked stays as it is, so the trades of an order can differ from its total value
-        by as much as the average did.
-
         A report that is used also shows that the order belongs to this account, for the USD total: see restore_tracking_states.
-        One that is not used shows nothing, and changes nothing here.
+        One that is not used shows nothing.
         """
-        order_id, value = order.client_order_id, snapshot.cumulative_quote
-        kept, is_exact_now = self._booked_reports.get(order_id), False
-        if (kept is not None and kept.base == snapshot.cumulative_base and None not in (value, kept.quote)
-                and any(isinstance(number, _ValueByAverage) for number in (value, kept.quote))
-                and math.isclose(value, kept.quote, rel_tol=1E-12)):
-            snapshot = replace(snapshot, cumulative_quote=kept.quote)
-            is_exact_now = not isinstance(value, _ValueByAverage)
-        super()._apply_snapshot(order, snapshot)
+        order_id = order.client_order_id
+        super()._apply_snapshot(order, self._with_booked_value(snapshot, self._booked_reports.get(order_id)))
         self._orders_of_unknown_account.discard(order_id)
-        if is_exact_now and order_id in self._booked_reports:  # it is not in there any more if the order has ended
-            self._booked_reports[order_id] = kept._replace(quote=value)
-            self._commit_tracking_states()  # nothing has filled, so nobody else would save it
+
+    def _note_late_report(self, order_id: str, snapshot: PolledOrderSnapshot):
+        """The list of the changes shows an order for a while after its end. What is booked counts then too."""
+        ended = self._ended_orders.get(order_id)
+        super()._note_late_report(order_id, snapshot if ended is None else self._with_booked_value(snapshot, ended.report))
+
+    def _with_booked_value(self, snapshot: PolledOrderSnapshot, kept: Any) -> PolledOrderSnapshot:
+        """
+        The filled amount decides whether there is something new. If it is the one that is booked, the report gets the booked
+        value and no price: the average is a rounded number, and the base class would not use an end with another value. If it is
+        more, the value is never below the booked one. The base class still books no fill that is worth nothing, so a report
+        whose value has not risen is not used, and the order stays open.
+
+        A NaN stays one: the executions have more than the filled amount, so that is too old. See _value_of_executions.
+
+        :param kept: the booked report of the base class, None as long as nothing has filled
+        """
+        value, order_id = snapshot.cumulative_quote, snapshot.client_order_id
+        if kept is None or (value is not None and value.is_nan()):
+            return snapshot
+        if snapshot.cumulative_base != kept.base:
+            return snapshot if value is None else replace(snapshot, cumulative_quote=max(value, kept.quote))
+        is_other_value = value is not None and abs(value - kept.quote) > kept.quote / 10000  # by more than 0.01 percent
+        if is_other_value and order_id not in self._orders_with_two_values:
+            self._orders_with_two_values.add(order_id)
+            self.logger().warning(
+                f"The fills of order {order_id} are booked with a value of {kept.quote} USD. By a later report about the same"
+                f" filled amount it is {value} USD. What is booked stays.")
+        return replace(snapshot, cumulative_quote=kept.quote, average_price=None)
 
     def _snapshot_of(self, row: Dict[str, Any]) -> PolledOrderSnapshot:
         """Never raises, whatever a field has in it: the row can be one of somebody else, and must not spoil the others."""
@@ -693,14 +650,14 @@ class RobinhoodExchange(PolledExchangeBase):
 
     def _value_of_fills(self, row: Dict[str, Any], filled: Decimal, average_price: Decimal) -> Optional[Decimal]:
         """
-        What all fills are worth without the fee: the sum over the executions. If some are missing it is the average price times
-        the filled amount, and None without that.
+        What all fills are worth without the fee: the sum over the executions if they add up to the filled amount exactly. If not,
+        it is the average price times the filled amount, and None without that.
         """
         value = self._value_of_executions(row, filled)
         if value is not None:
             return value
         by_average = self._rounded(_EXACT.multiply(average_price, filled))
-        return None if by_average.is_nan() else _ValueByAverage(by_average)
+        return None if by_average.is_nan() else by_average
 
     def _value_of_executions(self, row: Dict[str, Any], filled: Decimal) -> Optional[Decimal]:
         """

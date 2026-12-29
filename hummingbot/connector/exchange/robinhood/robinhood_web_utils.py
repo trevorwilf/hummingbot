@@ -1,5 +1,4 @@
 import json
-import re
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -38,8 +37,8 @@ ERROR_STATUS_TEXTS = {
 
 class RobinhoodClientOrderIdError(PolledRefusalError):
     """
-    A documented error that names client_order_id, as its field or in its text. An order with this id can exist already, so
-    this never proves that an order was not placed: its outcome stays unknown, and the order is looked up.
+    A documented error with an entry whose attr is client_order_id. It never proves that an order was not placed: the outcome
+    stays unknown, and the order is looked up.
     """
 
 
@@ -75,7 +74,7 @@ class ErrorAnswers(RESTPostProcessorBase):
             return RobinhoodResponse(response._aiohttp_response)
         code, items = await self._documented_error(response)
         message = ERROR_STATUS_TEXTS.get(response.status, "The documentation does not name this status")
-        if any(self._names_client_order_id(item) for item in items):
+        if any(item["attr"] == "client_order_id" for item in items):  # the text of an error is never looked at
             raise RobinhoodClientOrderIdError(response.status, code, f"{message}, the answer names client_order_id")
         raise PolledRefusalError(response.status, code, message)
 
@@ -96,20 +95,10 @@ class ErrorAnswers(RESTPostProcessorBase):
         return code, errors
 
     @staticmethod
-    def _names_client_order_id(item: Dict[str, Any]) -> bool:
-        """
-        In the field, or only in the text: a client_error has no field, and an error about several fields together is one of
-        non_field_errors. The text is looked at here and goes nowhere.
-        """
-        said = f"{item['attr'] or ''} {item['detail']}"
-        return re.search(r"client[\W_]*order[\W_]*id", said, re.IGNORECASE) is not None
-
-    @staticmethod
     def _is_documented_item(code: str, item: Any) -> bool:
         """
-        Both fields have to be there. The detail is a text. The attr of a validation_error names a field or is
-        non_field_errors, and that of each other type is null. An empty text says nothing: nobody could tell then whether the
-        error is about the client order id.
+        Both fields have to be there. The detail is a text that describes the error, so it is not empty. What it says does not
+        count. The attr of a validation_error names a field or is non_field_errors, and that of each other type is null.
         """
         if not isinstance(item, dict) or not {"detail", "attr"} <= set(item):
             return False

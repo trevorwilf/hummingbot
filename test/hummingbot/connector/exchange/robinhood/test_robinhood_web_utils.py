@@ -357,33 +357,25 @@ class TestErrorAnswers(RobinhoodTestCase):
         self.assertIs(PolledRefusalError, type(error))
         self.assertEqual((400, "validation_error"), (error.status, error.code))
 
-    async def test_the_client_order_id_is_seen_among_other_errors_and_in_each_type(self):
-        for status, code, *errors in (
-            (400, "validation_error", ("FAKE-DETAIL", "symbol"), ("FAKE-DETAIL", "client_order_id")),
-            (400, "client_error", ("FAKE-DETAIL", None), ("FAKE-DETAIL client_order_id", None)),
-            (409, "client_error", ("FAKE-DETAIL", None), ("FAKE-DETAIL client_order_id", None)),
-            (500, "server_error", ("FAKE-DETAIL", None), ("FAKE-DETAIL client_order_id", None)),
+    async def test_only_the_attr_says_that_an_error_is_about_the_client_order_id(self):
+        """It is seen among other errors too. The text of an error does not count, whatever it says."""
+        about_it, about_the_pair = ("FAKE-DETAIL", "client_order_id"), ("FAKE-DETAIL", "symbol")
+        in_words = "FAKE-DETAIL: this client_order_id already exists."
+        for status, code, is_about_it, *errors in (
+            (400, "validation_error", True, about_it),
+            (400, "validation_error", True, about_the_pair, about_it),
+            (400, "validation_error", True, about_it, about_the_pair),
+            (400, "validation_error", False, about_the_pair, (in_words, "non_field_errors")),
+            (400, "validation_error", False, (in_words, "clientOrderId"), (in_words, "client_order_id ")),
+            (400, "client_error", False, (in_words, None)),
+            (409, "client_error", False, (in_words, None)),
+            (500, "server_error", False, (in_words, None)),
         ):
-            with self.subTest(status=status, code=code):
+            with self.subTest(status=status, code=code, errors=errors):
                 errors = [{"detail": detail, "attr": attr} for detail, attr in errors]
                 error = await self.refusal_for(status, {"type": code, "errors": errors})
-                self.assertIs(web_utils.RobinhoodClientOrderIdError, type(error))
+                self.assertIs(web_utils.RobinhoodClientOrderIdError if is_about_it else PolledRefusalError, type(error))
                 self.assertEqual((status, code), (error.status, error.code))
-                self.assertNotIn("FAKE-DETAIL", repr(vars(error)))
-
-    async def test_the_client_order_id_is_seen_if_only_the_text_of_the_error_names_it(self):
-        """A client_error has no field by the documentation, and an error about several fields is one of non_field_errors."""
-        for code, attr, detail, is_named in (
-            ("client_error", None, "FAKE-DETAIL: this client_order_id exists.", True),
-            ("client_error", None, "FAKE-DETAIL: Client order ID already used", True),
-            ("validation_error", "non_field_errors", "FAKE-DETAIL: account, clientOrderId must be unique.", True),
-            ("client_error", None, "FAKE-DETAIL: this order of the client has no id.", False),
-            ("validation_error", "non_field_errors", "FAKE-DETAIL: not enough buying power.", False),
-        ):
-            with self.subTest(detail):
-                error = await self.refusal_for(400, {"type": code, "errors": [{"detail": detail, "attr": attr}]})
-                self.assertIs(web_utils.RobinhoodClientOrderIdError if is_named else PolledRefusalError, type(error))
-                self.assertEqual((400, code), (error.status, error.code))
                 self.assertNotIn("FAKE-DETAIL", f"{error} {vars(error)!r}")
 
     async def test_the_status_counts_even_if_the_answer_breaks_off(self):
