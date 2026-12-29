@@ -1,6 +1,7 @@
 """How fills are booked from the running totals of the exchange: each one once, with its price and fee, and before the end."""
 
 import math
+import sys
 import time
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange import (
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from hummingbot.client.config.fee_overrides_config_map import fee_overrides_config_map
+from hummingbot.client.config.trade_fee_schema_loader import TradeFeeSchemaLoader
 from hummingbot.client.settings import AllConnectorSettings
 from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledExchangeBase
 from hummingbot.core.data_type.common import TradeType
@@ -569,25 +571,33 @@ class TestFees(FillsTestCase):
                     [fill.fee.flat_fees for fill in order.order_fills.values()])
                 self.assertEqual((OrderState.FILLED, Decimal("0.5")), (order.current_state, order.cumulative_fee_paid("USD")))
 
-    async def test_a_percentage_that_the_owner_has_set_changes_the_hold_but_no_estimate(self):
+    async def test_a_percentage_that_the_owner_has_set_changes_no_estimate_and_can_only_raise_the_hold(self):
         """
-        The settings write it into the default for good, as soon as somebody asks for the fees. So the second connector of the
-        same process finds it there, and must not take it for the default either.
+        The settings write it over the default for good, as soon as somebody asks for the fees. The second connector of the
+        same process always comes after that, and the first one too if somebody has asked before. None of them may take it for
+        the default. And the hold is never less than what the fill costs with its estimate, which is 10.10 USD.
         """
-        for percent, hold in (("0", "10"), ("5", "10.5")):
-            with self.subTest(percent=percent):
-                self.set_default_fees()
-                with patch.dict(fee_overrides_config_map, {
-                        "plain_polled_taker_percent_fee": SimpleNamespace(value=Decimal(percent))}):
-                    for _ in range(2):
-                        await self.restart()
-                        order = await self.place(amount="0.1")
-                        self.assertEqual(("USD", Decimal(hold)), self.connector._holds[order.client_order_id])
-                        self.stand_in.fill(order.client_order_id, "0.1", "100")
-                        self.assertTrue(await self.read())
-                        [fill] = order.order_fills.values()
-                        self.assert_estimated(fill, order)
-                        self.assertEqual(OrderState.FILLED, order.current_state)
+        for is_asked_before in (False, True):
+            for percent, hold in (("0", "10.1"), ("5", "10.5")):
+                with self.subTest(is_asked_before=is_asked_before, percent=percent):
+                    self.set_default_fees()
+                    with patch.dict(fee_overrides_config_map, {
+                            "plain_polled_taker_percent_fee": SimpleNamespace(value=Decimal(percent))}):
+                        if is_asked_before:
+                            schema = TradeFeeSchemaLoader.configured_schema_for_exchange("plain_polled")
+                            self.assertIs(sys.modules[self.UTILS].DEFAULT_FEES, schema)
+                            self.assertEqual(Decimal(percent) / 100, schema.taker_percent_fee_decimal)
+                        for _ in range(2):
+                            await self.restart()
+                            order = await self.place(amount="0.1")
+                            self.assertEqual(("USD", Decimal(hold)), self.connector._holds[order.client_order_id])
+                            self.stand_in.fill(order.client_order_id, "0.1", "100")
+                            self.assertTrue(await self.read())
+                            [fill] = order.order_fills.values()
+                            self.assert_estimated(fill, order)
+                            self.assertLessEqual(
+                                fill.fill_quote_amount + fill.fee.flat_fees[0].amount, Decimal(hold))
+                            self.assertEqual(OrderState.FILLED, order.current_state)
 
     async def test_no_connector_is_made_if_its_fees_are_more_than_a_percentage_in_the_quote_token(self):
         """Whether DEFAULT_FEES say so or what the owner has set in their place. A percentage that is no number is none."""

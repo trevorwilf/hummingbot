@@ -6,8 +6,11 @@ A test points it at the stand-in by patching REST_URL. The address below leads n
 import asyncio
 import hashlib
 import hmac
+import importlib.util
 import json
+import os
 import sys
+import tempfile
 import time
 from contextlib import asynccontextmanager, contextmanager
 from decimal import Decimal
@@ -324,6 +327,7 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
 
     PAIR = "COIN-USD"
     OTHER_PAIR = "OTHER-USD"
+    UTILS = "hummingbot.connector.exchange.plain_polled.plain_polled_utils"  # see set_default_fees
     CONNECTOR = PlainPolledExchange
 
     async def asyncSetUp(self):
@@ -349,13 +353,29 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
         """
         The settings know this exchange until the end of the test, with these DEFAULT_FEES: 1 percent for a taker, and another
         percentage for a maker, so that a test sees which one was taken. For a connector that is made from now on.
+
+        As for a real one they are in a file of their own, and the settings have the very object of the imported module. Each
+        call writes a new file: Python could take an old compiled one for one that is written in the same second.
         """
         schema = TradeFeeSchema(**{
             "maker_percent_fee_decimal": Decimal("0.002"), "taker_percent_fee_decimal": Decimal("0.01"), **changes})
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = os.path.join(folder.name, "plain_polled_utils.py")
+        with open(path, "w") as file:
+            file.write(
+                "from decimal import Decimal\n\n"
+                "from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeSchema\n\n"
+                f"DEFAULT_FEES = {schema!r}\n")
+        spec = importlib.util.spec_from_file_location(self.UTILS, path)
+        utils = sys.modules[self.UTILS] = importlib.util.module_from_spec(spec)
+        self.addCleanup(sys.modules.pop, self.UTILS, None)
+        spec.loader.exec_module(utils)
+        self.assertEqual(repr(schema), repr(utils.DEFAULT_FEES))
         setting = ConnectorSetting(
             name="plain_polled", type=ConnectorType.Exchange, example_pair=self.PAIR, centralised=True,
-            use_ethereum_wallet=False, trade_fee_schema=schema, config_keys=None, is_sub_domain=False, parent_name=None,
-            domain_parameter=None, use_eth_gas_lookup=False)
+            use_ethereum_wallet=False, trade_fee_schema=utils.DEFAULT_FEES, config_keys=None, is_sub_domain=False,
+            parent_name=None, domain_parameter=None, use_eth_gas_lookup=False)
         patcher = patch.dict(AllConnectorSettings.get_connector_settings(), {"plain_polled": setting})
         patcher.start()
         self.addCleanup(patcher.stop)

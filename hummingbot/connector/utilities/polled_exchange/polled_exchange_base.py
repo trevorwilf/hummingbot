@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import hashlib
+import importlib.util
 import inspect
 import json
 import math
@@ -496,17 +497,19 @@ class PolledExchangeBase(ExchangePyBase):
         self._default_fee_percent: Optional[Decimal] = None
         setting = AllConnectorSettings.get_connector_settings().get(self.name)
         if setting is not None:
-            # Whoever asks for the schema writes what the owner has set in place of a percentage into this very object, for
-            # good. So that of DEFAULT_FEES is noted there before, for each connector that is made later too.
-            default = setting.trade_fee_schema
-            self._default_fee_percent = vars(default).setdefault("default_taker_percent", default.taker_percent_fee_decimal)
-            schema = self.trade_fee_schema()
-            percentages = self._default_fee_percent, schema.maker_percent_fee_decimal, schema.taker_percent_fee_decimal
-            if (schema.percent_fee_token is not None or schema.buy_percent_fee_deducted_from_returns
-                    or schema.maker_fixed_fees or schema.taker_fixed_fees or not all(map(_is_number, percentages))):
-                raise ValueError(
-                    f"The fees of {self.name} have a fixed charge, a token of their own for the percentage, or a percentage "
-                    f"that is no number or is taken from the base. Here an estimate is a percentage in the quote token.")
+            # DEFAULT_FEES come from another run of the file that has them. The settings do not keep them: whoever asks there
+            # for the fees writes what the owner has set over them, for good, and that can be before a connector is made.
+            spec = importlib.util.find_spec(f"{setting.module_path().rpartition('.')[0]}.{setting.base_name()}_utils")
+            utils = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(utils)
+            default = AllConnectorSettings._validate_trade_fee_schema(self.name, utils.DEFAULT_FEES)
+            self._default_fee_percent = default.taker_percent_fee_decimal
+            for fees in (default, self.trade_fee_schema()):
+                percentages = fees.maker_percent_fee_decimal, fees.taker_percent_fee_decimal
+                if not all(map(_is_number, percentages)) or fees != TradeFeeSchema(None, *percentages):
+                    raise ValueError(
+                        f"The fees of {self.name} have a fixed charge, a token of their own for the percentage, or a "
+                        f"percentage that is no number or is taken from the base. Here a fee is a plain percentage.")
         self._set_order_book_tracker(PolledOrderBookTracker(self._orderbook_ds, self.trading_pairs, self.domain))
         # Here and not in the exchange classes, so that none of them can forget it.
         self._web_assistants_factory._connections_factory = _ConnectionsWithoutRedirects(
@@ -1210,16 +1213,11 @@ class PolledExchangeBase(ExchangePyBase):
             return amount
         fee = self.get_fee(
             order.base_asset, order.quote_asset, order.order_type, order.trade_type, amount, order.price, is_maker=False)
-        return order.price * amount * (1 + fee.percent)
+        # The owner can have set less than DEFAULT_FEES say, but a fill without a named fee is booked with those.
+        return order.price * amount * (1 + max(fee.percent, self._default_fee_percent or 0))
 
-    def _get_fee(self,
-                 base_currency: str,
-                 quote_currency: str,
-                 order_type: OrderType,
-                 order_side: TradeType,
-                 amount: Decimal,
-                 price: Decimal = s_decimal_NaN,
-                 is_maker: Optional[bool] = None) -> TradeFeeBase:
+    def _get_fee(self, base_currency: str, quote_currency: str, order_type: OrderType, order_side: TradeType,
+                 amount: Decimal, price: Decimal = s_decimal_NaN, is_maker: Optional[bool] = None) -> TradeFeeBase:
         """The percentage of the settings and nothing else, see __init__. That of a taker, unless somebody knows better."""
         return build_trade_fee(
             self.name, is_maker is True, base_currency, quote_currency, order_type, order_side, amount, price)

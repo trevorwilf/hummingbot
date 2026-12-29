@@ -10,8 +10,9 @@ from test.hummingbot.connector.utilities.polled_exchange.plain_polled_exchange i
 )
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import PlainDialect
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
+from hummingbot.client.config.fee_overrides_config_map import fee_overrides_config_map
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS, polled_exchange_base
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAnswerIncompleteError,
@@ -147,6 +148,25 @@ class TestWhatAnOrderHolds(HoldsTestCase):
         self.assertEqual(OrderState.OPEN, (await self.place(amount="3.9")).current_state)
         self.assertEqual(Decimal("1.1"), self.available)
 
+    async def test_a_lower_fee_that_the_owner_has_set_does_not_make_room_for_an_order_with_the_fee_of_an_estimate(self):
+        """
+        The owner has set 0 percent, and DEFAULT_FEES say 1. A fill without a named fee is booked with those, so each of the
+        two buy orders, which are placed at once, can cost 10.10 USD and not only its value.
+        """
+        with patch.dict(fee_overrides_config_map, {"plain_polled_taker_percent_fee": SimpleNamespace(value=Decimal(0))}):
+            for available, fitting in (("10", 0), ("10.09", 0), ("10.1", 1), ("20.19", 1), ("20.2", 2)):
+                with self.subTest(available=available):
+                    self.stand_in.set_balance("USD", 1000, available)
+                    await self.connector._update_balances()
+                    self.assertEqual({}, self.connector._holds)
+                    orders = [self.start_order(amount="0.1") for _ in range(2)]
+                    states = [(await self.outcome_of(order_id)).current_state for order_id in orders]
+                    self.assertEqual([OrderState.OPEN] * fitting + [OrderState.FAILED] * (2 - fitting), states)
+                    self.assertEqual(fitting, sum(len(self.sent_orders(order_id)) for order_id in orders))
+                    self.assertEqual(
+                        {order_id: ("USD", Decimal("10.1")) for order_id in orders[:fitting]}, self.connector._holds)
+                    self.assertEqual(Decimal(available) - fitting * Decimal("10.1"), self.available)
+
     async def test_the_available_balance_is_never_below_zero_and_no_token_appears(self):
         may_arrive = self.hold_the_answers()
         del self.stand_in.balances["COIN"]
@@ -271,6 +291,23 @@ class TestTheLimitOfTheOwner(HoldsTestCase):
         self.limits["plain_polled"]["USD"] = Decimal(204)
         self.assertEqual(OrderState.OPEN, (await self.place()).current_state)
         self.assertEqual(Decimal(0), self.available)
+
+    async def test_so_it_is_with_the_fee_of_an_estimate_if_the_owner_has_set_a_lower_one(self):
+        """Each buy order for 0.1 COIN at 100 USD can cost 10.10 USD, also when its hold has ended."""
+        with patch.dict(fee_overrides_config_map, {"plain_polled_taker_percent_fee": SimpleNamespace(value=Decimal(0))}):
+            self.limits["plain_polled"]["USD"] = Decimal("20.19")
+            self.assertEqual(OrderState.OPEN, (await self.place(amount="0.1")).current_state)
+            for has_hold in (True, False):
+                with self.subTest(has_hold=has_hold):
+                    self.assertEqual(int(has_hold), len(self.connector._holds))
+                    self.assertEqual(Decimal("10.09"), self.available)
+                    refused = await self.place(amount="0.1")
+                    self.assertEqual(OrderState.FAILED, refused.current_state)
+                    self.assertEqual([], self.sent_orders(refused.client_order_id))
+                    self.assertIn("The limit that is set for USD", self.failed.event_log[-1].error_message)
+                    await self.connector._update_balances()
+            self.limits["plain_polled"]["USD"] = Decimal("20.2")
+            self.assertEqual(OrderState.OPEN, (await self.place(amount="0.1")).current_state)
 
     async def test_an_order_counts_with_its_hold_or_with_the_fee_of_today_whichever_is_more(self):
         """By a fee of 2 percent a buy order for 1 COIN at 100 USD costs 102 USD, and by one of 1 percent 101."""
