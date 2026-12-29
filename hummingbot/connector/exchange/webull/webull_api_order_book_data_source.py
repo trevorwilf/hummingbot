@@ -25,7 +25,10 @@ def has_old_quote_time(book: PolledBook) -> bool:
 
 
 def refuse_depth(*args, **kwargs):
-    """Takes the place of each method that answers a question about a volume, here and in the connector."""
+    """
+    Takes the place of each method of the order book that answers a question about a volume. The base class refuses only
+    those that are asked of the connector.
+    """
     raise PolledDepthNotAvailableError(
         "Webull gives the best bid and the best ask only. What a larger amount would cost is not known.")
 

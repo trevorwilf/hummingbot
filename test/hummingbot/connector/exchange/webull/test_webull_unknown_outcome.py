@@ -264,6 +264,23 @@ class TestTheLookup(UnknownOutcomeTestCase):
             (order.current_state, order.exchange_order_id))
         self.assertEqual(([FILL], 1), (self.names_of(order_id), self.number_of_requests(PLACE)))
 
+    async def test_after_a_restart_no_new_order_is_accepted_before_each_one_was_looked_up_once(self):
+        """
+        Webull has one of the two orders, and never got the other one. The report about the first one is an answer, and so is
+        the documented one that there is no such order. An error is none.
+        """
+        await self.place_with_unknown_outcome()
+        self.stand_in.drop_next_request(PLACE, is_closed=True)
+        self.assert_unknown(await self.place(amount="0.1"), is_on_exchange=False)
+        await self.start_anew()
+        for errors, left in ((2, 2), (1, 1)):
+            for _ in range(errors):
+                self.stand_in.refuse_next(ORDER, 500, "SYSTEM_ERROR")
+            self.assertFalse(await self.read())
+            self.assertIn(f"That is still to come for {left} of them.", await self.refused_locally(amount="0.1"))
+        self.assertTrue(await self.read())
+        self.assert_known(await self.place(amount="0.1"))
+
     async def test_only_the_documented_answer_says_that_there_is_no_such_order(self):
         is_not_found = self.connector._is_order_not_found_during_status_update_error
         code, message = CONSTANTS.WEBULL_NOT_FOUND_CODE, CONSTANTS.WEBULL_NOT_FOUND_MESSAGE
@@ -575,7 +592,7 @@ class TestARestartAndALongOutage(UnknownOutcomeTestCase):
         while passed[0] < 3600:
             passed[0] += 300
             await self.one_pass_without_an_answer(orders)
-        self.assertIn("There is no good price", await self.refused_locally(amount="0.1"))  # the last one is an hour old
+        self.assertIn("looked up once. That is still to come for 2 of them.", await self.refused_locally(amount="0.1"))
 
         for _ in range(3):  # the first one brings everything, and the others nothing more
             await self.one_pass()
@@ -588,6 +605,8 @@ class TestARestartAndALongOutage(UnknownOutcomeTestCase):
                 [self.fills_of(order) for order in orders])
         self.assertEqual(self.stand_in.orders[unknown_id].exchange_order_id, orders[1].exchange_order_id)
         self.assertEqual({}, self.connector._holds)  # its outcome was known before the second pass
+        # Both are looked up by now. But no pass asks for the prices, so the last one is an hour old.
+        self.assertIn("There is no good price", await self.refused_locally(amount="0.1"))
 
         await self.start_anew()
         self.assertEqual([open_id], list(self.connector.in_flight_orders))

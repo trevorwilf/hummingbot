@@ -14,7 +14,6 @@ from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS, 
 from hummingbot.connector.exchange.webull.webull_api_order_book_data_source import (
     WebullAPIOrderBookDataSource,
     has_old_quote_time,
-    refuse_depth,
 )
 from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
 from hummingbot.connector.trading_rule import TradingRule
@@ -141,13 +140,6 @@ class WebullExchange(PolledExchangeBase):
 
     web_utils = webull_web_utils
 
-    get_vwap_for_volume = refuse_depth
-    get_price_for_volume = refuse_depth
-    get_price_for_quote_volume = refuse_depth
-    get_quote_volume_for_base_amount = refuse_depth
-    get_volume_for_price = refuse_depth
-    get_quote_volume_for_price = refuse_depth
-
     def __init__(self,
                  webull_app_key: str,
                  webull_app_secret: str,
@@ -208,10 +200,6 @@ class WebullExchange(PolledExchangeBase):
     @property
     def trading_pairs(self) -> List[str]:
         return self._trading_pairs
-
-    @property
-    def is_cancel_request_in_exchange_synchronous(self) -> bool:
-        return True
 
     @property
     def is_trading_required(self) -> bool:
@@ -646,11 +634,14 @@ class WebullExchange(PolledExchangeBase):
 
     def _usable_id(self, text: Any) -> str:
         """
-        An id of an order goes into events and into the log. So it has to have the form of the documented ones, which are
-        letters and digits, and nothing in it that may not be there. Any other one, and UNKNOWN, becomes the empty text: no id.
+        What is an id at all is decided in the base class. But an id of an order goes into events and into the log. So here it
+        also has to have the form of the documented ones, which are letters and digits, and nothing in it that may not be
+        there. Any other one becomes the empty text: no id.
         """
-        is_usable = isinstance(text, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", text) and not self._auth.has_secret(text)
-        return text if is_usable and text != polled_constants.UNKNOWN_EXCHANGE_ORDER_ID else ""
+        is_usable = (
+            polled_exchange_base._is_exchange_order_id(text) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", text)
+            and not self._auth.has_secret(text))
+        return text if is_usable else ""
 
     async def _send_order(self, order: InFlightOrder) -> str:
         """
@@ -745,9 +736,3 @@ class WebullExchange(PolledExchangeBase):
             and status_update_exception.status == 417
             and status_update_exception.code == CONSTANTS.WEBULL_NOT_FOUND_CODE
             and status_update_exception.message == CONSTANTS.WEBULL_NOT_FOUND_MESSAGE)
-
-    def _is_order_not_found_during_cancelation_error(self, cancelation_exception: Exception) -> bool:
-        return False  # such an answer to a cancel says nothing about the end of the order
-
-    async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
-        raise NotImplementedError("This connector cannot cancel orders yet.")

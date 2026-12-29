@@ -1368,6 +1368,10 @@ class TestBalances(WebullConnectorTestCase):
                         await self.connector._update_balances()
                     with self.assertRaisesRegex(Exception, "webull does not exist"):  # nobody gets a made-up fee
                         self.connector.get_fee("BTC", "USD", OrderType.LIMIT, TradeType.BUY, Decimal(1), Decimal(70))
+                    # No new order is accepted before that. The answer is that Webull does not have it, which ends nothing.
+                    await self.connector._update_order_status()
+                    self.assertEqual([order_id], list(self.connector.in_flight_orders))
+                    self.assertEqual((Decimal(1000), Decimal(0)), self.balance("USD"))
                     events = self.listen_to_orders()
                     refused = self.connector.buy(self.PAIR, Decimal("0.1"), OrderType.LIMIT, Decimal(70))
                     await self.until(lambda: events.event_log)
