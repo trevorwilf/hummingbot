@@ -1,7 +1,7 @@
 import asyncio
 import math
+import re
 import uuid
-from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Context, Decimal, InvalidOperation, localcontext
 from typing import Any, Dict, List, Optional, Tuple
@@ -42,6 +42,26 @@ KEY_REFUSED_STATUSES = (401, 403)  # the key or the signature
 # For products and sums of the numbers of an answer. Decimal counts with 28 digits otherwise, and rounds what has more. Nothing
 # raises in here: what cannot be worked out is no finite number, and the base class uses no report with one.
 _EXACT = Context(prec=60, traps=[])
+
+_UUID = re.compile("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")  # the documented form of both ids of an order
+
+# What an error can say if there is an order with this id already. Not "already" alone: who has too many open orders already gets
+# no other one, and that is a refusal.
+_TAKEN_ID = re.compile(
+    r"duplicat|idempoten|\bunique\b|\balready\s+(been|exists?|in\s+use|placed|received|submitted|taken|used)\b"
+    r"|\bid\b[^.]*\b(exists|taken)\b", re.IGNORECASE)
+
+
+class OrderErrorAnswers(web_utils.ErrorAnswers):
+    """
+    Also knows an error that says in other words than "client order id" that the id is taken, as "Duplicate order ID". The
+    documentation has no text for that. An order with this id can exist then, so nothing is refused: see
+    RobinhoodClientOrderIdError.
+    """
+
+    @staticmethod
+    def _names_client_order_id(item: Dict[str, Any]) -> bool:
+        return web_utils.ErrorAnswers._names_client_order_id(item) or _TAKEN_ID.search(item["detail"]) is not None
 
 
 class RefusedReads(RESTPostProcessorBase):
@@ -163,7 +183,8 @@ class RobinhoodExchange(PolledExchangeBase):
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
         factory = web_utils.build_api_factory(throttler=self._throttler, auth=self._auth)
-        factory._rest_post_processors.insert(0, RefusedReads())  # before the one that waits for the text of an error
+        # First the one that does not wait for the text of an error. The second one is that of web_utils, and knows a little more.
+        factory._rest_post_processors = [RefusedReads(), OrderErrorAnswers()]
         return factory
 
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
@@ -205,8 +226,8 @@ class RobinhoodExchange(PolledExchangeBase):
     def restore_tracking_states(self, saved_states: Dict[str, Any]):
         """
         The number of the account is not saved, so nothing tells whose orders these are: the key can be one of another account
-        by now. They are tracked as always, but the USD total leaves them out until a list of orders of this account shows them:
-        see _request_orders. Until then the total is too low, and never too high.
+        by now. They are tracked as always, but the USD total leaves them out until a list of orders of this account has a report
+        about them that is used: see _apply_snapshot. Until then the total is too low, and never too high.
         """
         known = set(self.in_flight_orders)
         super().restore_tracking_states(saved_states)
@@ -410,8 +431,13 @@ class RobinhoodExchange(PolledExchangeBase):
 
     @staticmethod
     def _is_open_buy(order: InFlightOrder) -> bool:
-        """Not while its placing is under way: its money can still be in the buying power, and would count twice."""
-        return order.trade_type is TradeType.BUY and order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
+        """
+        Only one that Robinhood has named. While its placing is under way, or if nobody can say whether it has arrived, its money
+        can still be in the buying power, and would count twice.
+        """
+        return (
+            order.trade_type is TradeType.BUY and order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
+            and order.exchange_order_id not in (None, "", POLLED_CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID))
 
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
         """
@@ -424,7 +450,7 @@ class RobinhoodExchange(PolledExchangeBase):
 
         All orders that were started in here belong to the account of the first good answer. So another account is refused for as
         long as this connector exists, also after a stop: its money would be added up with the orders of the first one. Orders
-        from before the start of the bot count as soon as a list of this account has shown them: see restore_tracking_states.
+        from before the start of the bot count as soon as a report of this account about them was used: see _apply_snapshot.
         """
         open_buys = [
             order for order_id, order in self.in_flight_orders.items()
@@ -498,31 +524,34 @@ class RobinhoodExchange(PolledExchangeBase):
         """
         The definition calls the two amounts numbers, the sample program sends texts. So they leave as texts, each digit written
         out. If that is wrong, Robinhood refuses the order with HTTP 400 and has not placed it.
+
+        The first exchange order id stays for good. So it is taken only from an answer that says in each part that it is about
+        this order. Otherwise the outcome is unknown, and the order is looked up.
         """
         if self._account_number is None:
             raise OrderNotSentError("The account of this key at Robinhood is not known yet.")
-        query = urlencode({"account_number": self._account_number})
+        account = {"account_number": self._account_number}
+        identity = {
+            "client_order_id": order.client_order_id, "side": order.trade_type.name.lower(), "symbol": order.trading_pair}
         answer = await self._api_post(
-            path_url=f"{CONSTANTS.ORDERS_PATH_URL}?{query}", limit_id=CONSTANTS.PLACE_POOL, is_auth_required=True,
+            path_url=f"{CONSTANTS.ORDERS_PATH_URL}?{urlencode(account)}", limit_id=CONSTANTS.PLACE_POOL, is_auth_required=True,
             data={
-                "client_order_id": order.client_order_id,
-                "side": order.trade_type.name.lower(),
+                **identity,
                 "type": "limit",
-                "symbol": order.trading_pair,
                 "limit_order_config": {
                     "asset_quantity": f"{order.amount:f}",
                     "limit_price": f"{order.price:f}",
                     "time_in_force": "gtc",
                 },
             })
-        if not isinstance(answer, dict) or answer.get("client_order_id") != order.client_order_id:
+        if not isinstance(answer, dict) or any(answer.get(name) != value for name, value in {**account, **identity}.items()):
             raise PolledAnswerIncompleteError("The answer to the placing is not about this order.")
-        return answer.get("id")
+        return self._order_id(answer.get("id"))  # the base class takes None and the empty text for no id
 
     def _is_place_refusal(self, error: Exception) -> bool:
         """
         Only with one of the listed statuses and the documented form of an error, which gives it a code: see ErrorAnswers. An error
-        about the client order id is none, because an order with this id can exist already.
+        about the client order id is none, because an order with this id can exist already: see OrderErrorAnswers.
         """
         return (
             isinstance(error, PolledRefusalError) and not isinstance(error, web_utils.RobinhoodClientOrderIdError)
@@ -534,15 +563,21 @@ class RobinhoodExchange(PolledExchangeBase):
         """
         Reads the list from around the time at which the order was sent, however long ago that is, and looks for its client order
         id. None only if all pages could be read and none has it. That does not prove that there is no such order.
+
+        The base class sees only what is returned here. So this also looks whether another row has the exchange order id of the
+        order: one of the two rows is wrong then, and nobody knows which.
         """
-        sent_at, window = order.creation_timestamp, CONSTANTS.ROBINHOOD_LOOKUP_WINDOW
+        sent_at, window, order_id = order.creation_timestamp, CONSTANTS.ROBINHOOD_LOOKUP_WINDOW, order.client_order_id
         listed = await self._request_orders(
             symbol=order.trading_pair, created_at_start=self._time_text(sent_at - window),
             created_at_end=self._time_text(sent_at + window))
-        shown = [snapshot for snapshot in listed if snapshot.client_order_id == order.client_order_id]
-        if not all(snapshot.says_the_same_as(shown[0]) for snapshot in shown):
-            raise PolledAnswerIncompleteError("A list of Robinhood shows the order twice, and says two different things about it.")
-        return shown[0] if shown else None
+        ids = {order.exchange_order_id, *(row.exchange_order_id for row in listed if row.client_order_id == order_id)}
+        ids -= {None, ""}
+        about = [row for row in listed if row.client_order_id == order_id or row.exchange_order_id in ids]
+        if not all(row.client_order_id == order_id and row.says_the_same_as(about[0]) for row in about):
+            raise PolledAnswerIncompleteError(
+                "A list of Robinhood says two different things about the order, or has its exchange order id for another one too.")
+        return about[0] if about else None
 
     async def _request_changed_snapshots(self, since: float) -> List[PolledOrderSnapshot]:
         """In whatever state they are, so an order that has ended is in the list too."""
@@ -552,8 +587,6 @@ class RobinhoodExchange(PolledExchangeBase):
         """
         All pages of the list of orders. The balances tell which account it is. The first status pass asks for them at the same
         time, so here it mostly waits for that answer only, and sends no request of its own.
-
-        An order from before the start of the bot that is in this list belongs to this account: see restore_tracking_states.
         """
         if self._account_number is None:
             await self._update_balances()
@@ -561,58 +594,85 @@ class RobinhoodExchange(PolledExchangeBase):
         rows = await self._request_all_rows(CONSTANTS.ORDERS_PATH_URL, account_number=account_number, **parameters)
         if any(row.get("account_number") != account_number for row in rows):
             raise PolledAnswerIncompleteError("An order at Robinhood is not one of this account.")
-        snapshots = [self._snapshot_of(row) for row in rows]
-        self._orders_of_unknown_account.difference_update(snapshot.client_order_id for snapshot in snapshots)
-        return snapshots
+        return [self._snapshot_of(row) for row in rows]
+
+    def _apply_snapshot(self, order: InFlightOrder, snapshot: PolledOrderSnapshot):
+        """
+        A report that is used also shows that the order belongs to this account, for the USD total: see restore_tracking_states.
+        One that is not used shows nothing.
+        """
+        super()._apply_snapshot(order, snapshot)
+        self._orders_of_unknown_account.discard(order.client_order_id)
 
     def _snapshot_of(self, row: Dict[str, Any]) -> PolledOrderSnapshot:
-        """
-        Never raises, whatever a field has in it: the row can be one of somebody else, and must not spoil the others.
-
-        The value of the fills can come from two places, see _value_of_fills, and the average price is rounded. The base class
-        does not use a report with another value for the same filled amount. So if the value is the booked one but for such a
-        difference, it is given as it was booked. Otherwise an order could never end after its executions were missing once.
-        """
+        """Never raises, whatever a field has in it: the row can be one of somebody else, and must not spoil the others."""
+        client_order_id = self._order_id(row.get("client_order_id"))
         filled = self._decimal(row.get("filled_asset_quantity"))
-        average_price = self._rounded(self._price(row.get("average_price")))
-        value = self._value_of_fills(row.get("executions"), filled, average_price)
-        snapshot = PolledOrderSnapshot(
-            client_order_id=row.get("client_order_id"), exchange_order_id=row.get("id"), trading_pair=row.get("symbol"),
+        average_price = self._price(row.get("average_price"))
+        return PolledOrderSnapshot(
+            client_order_id=client_order_id, exchange_order_id=self._order_id(row.get("id")), trading_pair=row.get("symbol"),
             is_buy={"buy": True, "sell": False}.get(str(row.get("side"))),
             state=CONSTANTS.ORDER_STATE.get(str(row.get("state"))),
-            cumulative_base=filled, cumulative_quote=value, average_price=average_price,
+            cumulative_base=filled, cumulative_quote=self._value_of_fills(client_order_id, row, filled, average_price),
+            average_price=self._rounded(average_price),
             cumulative_fee=self._rounded(self._decimal(row.get("fee_charged"))), fee_token="USD",
             update_time=self._seconds(row.get("updated_at")))
-        order = self._order_tracker.fetch_order(snapshot.client_order_id)
-        if value is None or order is None or order.executed_amount_base != filled:
-            return snapshot
-        booked_value = order.executed_amount_quote
-        return replace(snapshot, cumulative_quote=booked_value) if math.isclose(value, booked_value, rel_tol=1E-6) else snapshot
 
-    def _value_of_fills(self, executions: Any, filled: Decimal, average_price: Decimal) -> Optional[Decimal]:
+    @staticmethod
+    def _order_id(value: Any) -> Optional[str]:
         """
-        What all fills are worth without the fee: the sum over the executions, each as often as it is in the list. If they do not
-        reach the filled amount, some are missing. Then it is the average price times the filled amount, and None without that.
+        Both ids of an order are documented as UUIDs. Anything else in their place can be the number of the account too. It becomes
+        the empty text, the id of no order, so it gets into no saved order, no event and no log line.
+        """
+        return value if value is None or (isinstance(value, str) and _UUID.fullmatch(value)) else ""
+
+    def _value_of_fills(self, client_order_id: Optional[str], row: Dict[str, Any], filled: Decimal,
+                        average_price: Decimal) -> Optional[Decimal]:
+        """
+        What all fills are worth without the fee: the sum over the executions. If some are missing it is the average price times
+        the filled amount, and None without that.
+
+        The average is documented as a double, so the two can differ in the last digits. The base class does not use a report
+        with another value for the same filled amount, and an order could never end after its executions were missing once. So
+        if only one of the two values is by the average, and they differ by no more than a double does, it is the booked one.
+        Two values that are both from executions have to be equal.
+        """
+        by_average = self._rounded(_EXACT.multiply(average_price, filled))
+        order = self._order_tracker.fetch_order(client_order_id)
+        booked = order.executed_amount_quote if order is not None and order.executed_amount_base == filled else None
+        value, is_one_by_average = self._value_of_executions(row, filled), booked == by_average
+        if value is None and not by_average.is_nan():
+            value, is_one_by_average = by_average, True
+        if is_one_by_average and None not in (value, booked) and math.isclose(value, booked, rel_tol=1E-12):
+            return booked
+        return value
+
+    def _value_of_executions(self, row: Dict[str, Any], filled: Decimal) -> Optional[Decimal]:
+        """
+        Each execution counts as often as it is in the list. None if they do not reach the filled amount, or if one has no price.
 
         If they have more than the filled amount, that one is too old, and the order could end without its last fill. So the
-        value is a NaN then, and the report is not used.
+        value is a NaN then, and the report is not used. An execution without a price has filled all the same, and one whose
+        amount cannot be read has filled something.
 
-        The filled amount is documented as a double, and the executions are texts. So the two are compared as doubles.
+        The filled amount is documented as a double, and the executions are texts. So as a number it can also be the double of
+        their sum. As a text it has to be the sum itself.
         """
-        listed, value = Decimal(0), Decimal(0)
+        executions, said = row.get("executions"), row.get("filled_asset_quantity")
+        listed, value, lacks_amount, lacks_price = Decimal(0), Decimal(0), False, False
         with localcontext(_EXACT):
             for execution in executions if isinstance(executions, list) else ():
-                if isinstance(execution, dict):
-                    price, quantity = (self._decimal(execution.get(name)) for name in ("effective_price", "quantity"))
-                    if price > 0 and quantity > 0:
-                        listed, value = listed + quantity, value + price * quantity
-            if float(listed) > float(filled):
+                parts = execution if isinstance(execution, dict) else {}
+                price, quantity = (self._decimal(parts.get(name)) for name in ("effective_price", "quantity"))
+                if quantity.is_nan() or quantity < 0:
+                    lacks_amount = True
+                elif quantity > 0:
+                    listed, lacks_price = listed + quantity, lacks_price or price.is_nan() or price <= 0
+                    value += price * quantity
+            is_reached = filled == listed or (not isinstance(said, str) and filled == self._decimal(float(listed)))
+            if (lacks_amount if is_reached else listed > filled):
                 return s_decimal_NaN
-            if float(listed) != float(filled):
-                if average_price.is_nan():
-                    return None
-                value = average_price * filled
-            return self._rounded(value)
+            return self._rounded(value) if is_reached and not lacks_price else None
 
     @staticmethod
     def _rounded(number: Decimal) -> Decimal:

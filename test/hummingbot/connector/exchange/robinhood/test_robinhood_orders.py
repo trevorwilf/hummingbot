@@ -243,6 +243,56 @@ class TestLookup(RobinhoodOrdersTestCase):
         self.assertNotIn("does not show order", "\n".join(logs.output))
         self.assertEqual((self.UNKNOWN, OrderState.OPEN), (order.exchange_order_id, order.current_state))
 
+    async def test_a_window_is_read_to_its_end_also_after_the_order_was_seen(self):
+        """The order is on the first of two pages. What the second one says can contradict that, or never arrive."""
+        for _ in range(3):
+            await self.place()
+        order = await self.order_of_unknown_outcome()  # the newest one, so it comes first
+        self.dialect.PAGE_SIZE = 2
+        snapshot, queries = await self.look_up(order)
+        self.assertEqual((self.id_on_exchange(order), 2), (snapshot.exchange_order_id, len(queries)))
+        for name, fault in (
+            ("refused", lambda: self.stand_in.refuse_next(self.LIST, 500, "server_error")),
+            ("cut", lambda: self.stand_in.cut_next_answer(self.LIST)),
+            ("another state of the order", lambda: self.show_next(self.row(order, state="canceled"))),
+        ):
+            with self.subTest(name):
+                self.stand_in.change_next_answer(self.LIST)  # the first page as it is
+                fault()
+                with self.assertRaises((PolledRefusalError, PolledAnswerIncompleteError)):
+                    await self.look_up(order)
+                # The same in a pass, whose list of changes does not show the order.
+                self.stand_in.truncate_next_list(self.LIST)
+                self.stand_in.change_next_answer(self.LIST)
+                fault()
+                self.assertFalse(await self.read())
+                self.assertEqual([], self.stand_in._faults)
+                self.assertEqual(
+                    (self.UNKNOWN, OrderState.OPEN, [self.CREATED]),
+                    (order.exchange_order_id, order.current_state, self.event_names))
+        self.assertTrue(await self.read())
+        self.assertEqual(self.id_on_exchange(order), order.exchange_order_id)
+
+    async def test_a_window_that_has_the_exchange_order_id_for_another_order_too_is_not_used(self):
+        """One of the two rows is wrong, and nobody knows which. So the order must not end by the one that names it."""
+        order = await self.order_of_unknown_outcome()
+        own, other = self.row(order, state="canceled"), self.row(order, client_order_id=str(uuid.uuid4()))
+        for rows in ((own, other), (other, own)):
+            self.show_next(*rows)
+            with self.assertRaises(PolledAnswerIncompleteError):
+                await self.look_up(order)
+            self.stand_in.truncate_next_list(self.LIST)  # the list of the changes
+            self.show_next(*rows)
+            self.assertFalse(await self.read())
+            self.assertEqual(
+                (self.UNKNOWN, OrderState.OPEN, [self.CREATED]),
+                (order.exchange_order_id, order.current_state, self.event_names))
+        self.assertTrue(await self.read())
+        self.assertEqual((self.id_on_exchange(order), OrderState.OPEN), (order.exchange_order_id, order.current_state))
+        self.show_next(other)  # this order is known by its id now, so the other one alone contradicts it
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.look_up(order)
+
     async def test_an_order_that_is_shown_twice_with_two_contents_is_not_used(self):
         order = await self.new_order()
         row = self.row(order)
@@ -268,13 +318,14 @@ class TestLookup(RobinhoodOrdersTestCase):
         order = await self.new_order()
         self.fill(order, "0.5", "100", fee="0.4")
         rows = [
-            self.row(order, **{"id": f"E-{number}", "client_order_id": str(uuid.uuid4()), **changes})
-            for number, changes in enumerate((
-                {}, {"client_order_id": None}, {"client_order_id": ["FAKE"]}, {"state": ["open"], "side": {}, "symbol": None},
+            self.row(order, **{"id": str(uuid.uuid4()), "client_order_id": str(uuid.uuid4()), **changes})
+            for changes in (
+                {}, {"client_order_id": None}, {"client_order_id": ["FAKE"]}, {"client_order_id": "FAKE"},
+                {"state": ["open"], "side": {}, "symbol": None},
                 {"executions": "FAKE", "average_price": {}}, {"executions": [None, {}, 5, {"effective_price": "FAKE"}]},
                 {"filled_asset_quantity": None, "fee_charged": "FAKE"}, {"updated_at": 5},
                 {"executions": [{"effective_price": "1E+999999999", "quantity": "1E+999999999"}]},
-                {"average_price": "1E+999999999", "filled_asset_quantity": "1E+999999999", "fee_charged": "1E+999999999"}))]
+                {"average_price": "1E+999999999", "filled_asset_quantity": "1E+999999999", "fee_charged": "1E+999999999"})]
         self.show_next(*rows, self.row(order))
         self.assertTrue(await self.read())
         self.assertEqual(
@@ -305,6 +356,20 @@ class TestLookup(RobinhoodOrdersTestCase):
         self.restore()
         await self.prepare()
         self.assertEqual(Decimal("900.5"), self.connector.get_balance("USD"))
+        self.assertTrue(await self.read())
+        await self.connector._update_balances()
+        self.assertEqual(Decimal("900.5") + Decimal("201.9"), self.connector.get_balance("USD"))
+
+    async def test_a_report_that_is_not_used_does_not_tell_whose_a_restored_order_is(self):
+        order = await self.new_order(amount="2", price="100")
+        self.restore()
+        await self.prepare()
+        for changes in ({"id": str(uuid.uuid4())}, {"symbol": "ETH-USD"}, {"side": "sell"}):
+            with self.subTest(changes):
+                self.show_next(self.row(order, **changes))
+                self.assertFalse(await self.read())
+                await self.connector._update_balances()
+                self.assertEqual(Decimal("900.5"), self.connector.get_balance("USD"))
         self.assertTrue(await self.read())
         await self.connector._update_balances()
         self.assertEqual(Decimal("900.5") + Decimal("201.9"), self.connector.get_balance("USD"))
@@ -347,7 +412,7 @@ class TestFills(RobinhoodOrdersTestCase):
 
     async def test_without_all_executions_the_average_price_says_the_value(self):
         average = Decimal("100.66666666666667")
-        for executions in (None, "FAKE", [], [{}], "only the first", "no such field"):
+        for executions in (None, "FAKE", [], [{}], [{"quantity": "0.3"}], "only the first", "no such field"):
             with self.subTest(executions):
                 order = await self.order_with_two_fills(amount="0.3")
                 row = self.row(order)
@@ -381,6 +446,45 @@ class TestFills(RobinhoodOrdersTestCase):
         self.assertTrue(await self.read())
         self.assertEqual([self.CREATED, self.FILL, self.CANCELLED], self.event_names)
 
+    async def test_an_execution_that_cannot_be_read_still_shows_that_the_filled_amount_is_too_old(self):
+        """Its price or its amount is missing, but it has filled. An end that says the opposite is not used."""
+        order = await self.new_order()
+        self.fill(order, "0.2", "100", fee="0.1")
+        self.stand_in.end_order(order.client_order_id, "canceled")
+        good = {"effective_price": "100", "quantity": "0.2"}
+        for execution in (
+            {"quantity": "0.2"}, {"effective_price": None, "quantity": "0.2"}, {"effective_price": "FAKE", "quantity": "0.2"},
+            {"effective_price": "0", "quantity": "0.2"}, {"effective_price": "100"}, {"effective_price": "100", "quantity": "FAKE"},
+            {"effective_price": "100", "quantity": "-0.2"}, {}, None,
+        ):
+            for executions, filled, average_price in (([execution], 0.0, None), ([good, execution], 0.2, 100.0)):
+                with self.subTest(execution=execution, filled=filled):
+                    self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
+                    self.show_next(self.row(
+                        order, executions=executions, filled_asset_quantity=filled, average_price=average_price))
+                    self.assertFalse(await self.read())
+                    self.assertEqual((OrderState.OPEN, [self.CREATED]), (order.current_state, self.event_names))
+        # One of nothing is no fill.
+        self.show_next(self.row(order, executions=[good, {"effective_price": "100", "quantity": "0"}]))
+        self.assertTrue(await self.read())
+        self.assertEqual([self.CREATED, self.FILL, self.CANCELLED], self.event_names)
+
+    async def test_a_filled_amount_that_is_too_old_by_its_last_digit_is_seen(self):
+        """As doubles the two amounts are the same. Only the double of the sum itself may stand for it, and only as a number."""
+        self.assertEqual(1.0, float("0.999999999999999999"))
+        order = await self.new_order()
+        self.patch(polled_stand_in, "json", SimpleNamespace(
+            dumps=lambda answer: json.dumps(answer).replace('"FAKE-EXACT"', "0.999999999999999999"), loads=json.loads))
+        for filled, quantity in (
+            ("0.999999999999999999", "1"), ("FAKE-EXACT", "1"), ("0.5", "0.500000000000000001"),
+        ):
+            with self.subTest(filled=filled, quantity=quantity):
+                self.show_next(self.row(
+                    order, state="canceled", filled_asset_quantity=filled, average_price=100.0, fee_charged=0.95,
+                    executions=[{"effective_price": "100", "quantity": quantity, "timestamp": iso(0)}]))
+                self.assertFalse(await self.read())
+                self.assertEqual((OrderState.OPEN, [self.CREATED]), (order.current_state, self.event_names))
+
     async def test_an_order_ends_also_if_its_executions_were_missing_once(self):
         """The two values differ in the last digits then. Nothing new has filled, so the booked one stays."""
         for is_missing_first, value in ((True, "30.200000000000001"), (False, "30.2")):
@@ -396,12 +500,19 @@ class TestFills(RobinhoodOrdersTestCase):
         order = await self.new_order()
         self.fill(order, "0.5", "100", fee="0.4")
         self.assertTrue(await self.read())
-        for price in ("100.01", "99.99"):
-            with self.subTest(price):
-                self.show_next(self.row(
-                    order, state="canceled", executions=[{"effective_price": price, "quantity": "0.5", "timestamp": iso(0)}]))
+        for price, average_price in (
+            ("100.01", 100.0), ("99.99", 100.0), ("99.99996", 100.0), ("100.00000001", 100.0), ("99.99996", None),
+            ("100.0000000000001", None),  # both values are from executions, so not even the last digit may differ
+            (None, 100.01), (None, 99.99996),  # without executions
+        ):
+            with self.subTest(price=price, average_price=average_price):
+                executions = [] if price is None else [{"effective_price": price, "quantity": "0.5", "timestamp": iso(0)}]
+                self.show_next(self.row(order, state="canceled", executions=executions, average_price=average_price))
                 self.assertFalse(await self.read())
                 self.assertEqual((1, OrderState.PARTIALLY_FILLED), (len(order.order_fills), order.current_state))
+        self.show_next(self.row(order, state="canceled"))
+        self.assertTrue(await self.read())
+        self.assertEqual((1, OrderState.CANCELED), (len(order.order_fills), order.current_state))
 
     async def test_the_fees_of_two_fills_add_up_to_the_fee_that_was_charged(self):
         order = await self.new_order()
@@ -456,6 +567,42 @@ class TestFills(RobinhoodOrdersTestCase):
                     self.assertLess(abs(fill.fill_quote_amount - Decimal(price) * Decimal(amount)), Decimal("1E-17"))
                 self.assertEqual([TokenAmount("USD", round(Decimal(repr(noisy_fee)), 18))], fill.fee.flat_fees)
                 self.assertEqual(OrderState.CANCELED, order.current_state)
+
+    async def test_the_average_price_is_rounded_only_after_it_was_multiplied(self):
+        """A price with 21 decimal places, and so much of the coin that the value would show each digit that is cut off."""
+        self.dialect.pair_changes["BTC-USD"] = {
+            "asset_increment": "1", "quote_increment": "0.0000001", "max_order_size": "1000000", "min_order_amount": "0"}
+        await self.connector._update_trading_rules()
+        order = await self.new_order(amount="1000000", price="0.000013")
+        self.fill(order, "1000000", "0.000012345678901234568", fee="0.1")
+        self.show_next(self.row(order, executions=[], average_price="0.000012345678901234568"))
+        self.assertTrue(await self.read())
+        (fill,) = self.fills_of(order)
+        self.assertEqual((Decimal("12.345678901234568"), OrderState.FILLED), (fill.fill_quote_amount, order.current_state))
+
+    async def test_a_fill_below_a_millionth_is_whole_in_the_saved_order_but_not_in_the_row_of_its_trade(self):
+        """
+        The shared recorder keeps six decimal places of the price and the amount of a trade, for every exchange, and cuts off the
+        rest. The connector goes on from the saved order, which has each digit. If the recorder keeps more one day, the row here
+        has to say more too.
+        """
+        self.dialect.pair_changes["BTC-USD"] = {"asset_increment": "0.00000001", "min_order_amount": "0"}
+        await self.connector._update_trading_rules()
+        order = await self.new_order(amount="0.00000024")
+        self.fill(order, "0.00000012", "99.12345678", fee="0.0000001")
+        self.assertTrue(await self.read())
+        with self.sql.get_new_session() as session:
+            (row,) = session.query(TradeFill).filter(TradeFill.order_id == order.client_order_id).all()
+            self.assertEqual((Decimal(0), Decimal("99.123456")), (row.amount, row.price))
+        self.restore()
+        await self.prepare()
+        self.assertTrue(await self.read())
+        self.assertEqual([], self.event_names)  # nothing is booked once more because of the row
+        restored = self.connector.in_flight_orders[order.client_order_id]
+        (fill,) = self.fills_of(restored)
+        self.assertEqual(
+            (Decimal("0.00000012"), Decimal("0.00000012"), Decimal("99.12345678")),
+            (restored.executed_amount_base, fill.fill_base_amount, fill.fill_price))
 
     async def test_an_amount_keeps_each_digit_as_a_text_and_as_a_number(self):
         """The stand-in writes floats, so the long number is put into the text that it sends."""

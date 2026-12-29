@@ -2,13 +2,17 @@
 
 import asyncio
 import json
+import time
 import uuid
+from collections import Counter
+from datetime import datetime
 from decimal import Decimal
 from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodOrdersTestCase
+from types import SimpleNamespace
 
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
 from hummingbot.connector.exchange.robinhood.robinhood_web_utils import RobinhoodClientOrderIdError
-from hummingbot.connector.utilities.polled_exchange import polled_constants as POLLED_CONSTANTS
+from hummingbot.connector.utilities.polled_exchange import polled_constants as POLLED_CONSTANTS, polled_exchange_base
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAnswerIncompleteError,
     PolledAuthError,
@@ -34,6 +38,21 @@ class UnknownOutcomeTestCase(RobinhoodOrdersTestCase):
 
     def assert_found(self, order: InFlightOrder):
         self.assertEqual((self.id_on_exchange(order), OrderState.OPEN), (order.exchange_order_id, order.current_state))
+
+    def saved_trades(self):
+        with self.sql.get_new_session() as session:
+            return sorted((trade.order_id, Decimal(trade.amount)) for trade in session.query(TradeFill).all())
+
+    def control_clocks(self) -> SimpleNamespace:
+        """
+        The connector has two clocks: the time of the bot, and the one by which it counts how long something has lasted. From now
+        on a test moves both of them on, by the seconds in passed.
+        """
+        clock = SimpleNamespace(passed=0)
+        now, moment = int(self.now) + 0.5, time.monotonic()
+        self.patch(self.connector, "_time", side_effect=lambda: now + clock.passed)
+        self.patch(polled_exchange_base, "time", SimpleNamespace(monotonic=lambda: moment + clock.passed))
+        return clock
 
 
 class TestRefusals(UnknownOutcomeTestCase):
@@ -130,6 +149,34 @@ class TestRefusals(UnknownOutcomeTestCase):
         self.assertTrue(await self.read())
         self.assert_found(order)
 
+    async def test_an_id_that_is_taken_is_seen_in_other_words_too(self):
+        """MADE UP: the documentation has no text for it. The errors after them have some of the same words, and refuse."""
+        def say(detail: str):
+            self.patch(self.dialect, "refusal", return_value=(
+                400, {"type": "client_error", "errors": [{"detail": detail, "attr": None}]}))
+
+        orders = []
+        for detail in (
+            "Duplicate order ID", "An order with this ID already exists.", "This order has already been placed.",
+            "The id has to be unique.", "This id is taken.", "Idempotency check failed.",
+        ):
+            with self.subTest(detail):
+                say(detail)
+                self.stand_in.refuse_next(self.PLACE, 400, "client_error", is_carried_out=True)
+                orders.append(await self.new_order(amount="0.1"))
+                self.assert_unknown(orders[-1])
+        self.assertTrue(await self.read())
+        for order in orders:
+            self.assert_found(order)
+        for detail in (
+            "The account id does not exist.", "You already have too many open orders.", "This pair is not valid.",
+            "Not enough buying power.",
+        ):
+            with self.subTest(detail):
+                say(detail)
+                self.stand_in.refuse_next(self.PLACE, 400, "client_error")
+                self.assertEqual(OrderState.FAILED, (await self.new_order(amount="0.1")).current_state)
+
 
 class TestUnknownOutcome(UnknownOutcomeTestCase):
     async def test_a_lost_answer_is_resolved_by_the_window_around_the_sending(self):
@@ -153,16 +200,24 @@ class TestUnknownOutcome(UnknownOutcomeTestCase):
                 self.assertEqual(number, len(self.sent_orders()))
 
     async def test_an_order_that_never_arrived_stays_open_and_is_not_sent_again(self):
-        """Nothing proves that it is not there, so only the owner can end it."""
+        """Nothing proves that it is not there, however long and often it is not shown. So only the owner can end it."""
+        clock = self.control_clocks()
         self.stand_in.drop_next_request(self.PLACE, is_closed=True)
         order = await self.new_order()
         with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
-            for _ in range(4):
-                self.assertTrue(await self.read())
-                await self.connector._update_balances()
-        self.assert_unknown(order)
-        self.assertEqual(BUYING_POWER - Decimal("100.95"), self.available_usd)
-        self.assertEqual(1, sum("does not show order" in line for line in logs.output), logs.output)
+            for passed, warnings in ((0, 1), (10, 1), (301, 2), (650, 3), (3600, 4), (2 * 24 * 60 * 60, 5)):
+                with self.subTest(passed):
+                    clock.passed = passed
+                    self.assertTrue(await self.read())
+                    await self.connector._update_balances()
+                    self.assert_unknown(order)
+                    self.assertEqual(BUYING_POWER - Decimal("100.95"), self.available_usd)
+                    # Its money has never left the buying power, so it is not added to that.
+                    self.assertEqual(BUYING_POWER, self.connector.get_balance("USD"))
+                    self.assertEqual(
+                        warnings, sum("does not show order" in line for line in logs.output), logs.output)
+        windows = [query["created_at_start"] for query in self.lists() if "created_at_start" in query]
+        self.assertEqual((6, 1), (len(windows), len(set(windows))))  # always around the time of the sending
         self.assertEqual(({}, 1), (self.stand_in.orders, len(self.sent_orders())))
         self.assertEqual([self.CREATED], self.event_names)
 
@@ -170,12 +225,14 @@ class TestUnknownOutcome(UnknownOutcomeTestCase):
         order = await self.order_of_unknown_outcome()
         held = BUYING_POWER - Decimal("100.95")
         await self.connector._update_balances()
-        self.assertEqual(held, self.available_usd)
+        self.assertEqual((held, BUYING_POWER), (self.available_usd, self.connector.get_balance("USD")))
         self.assertTrue(await self.read())
         self.assert_found(order)
         self.assertEqual(held, self.available_usd)  # that balance can be from before the exchange had the order
         await self.connector._update_balances()
-        self.assertEqual(BUYING_POWER, self.available_usd)
+        # From now on the buying power is known to lack what the order holds, so the total has it on top.
+        self.assertEqual(
+            (BUYING_POWER, BUYING_POWER + Decimal("100.95")), (self.available_usd, self.connector.get_balance("USD")))
 
     async def test_what_happened_before_the_order_was_found_is_not_lost(self):
         for filled, word, state, events in (
@@ -198,10 +255,14 @@ class TestUnknownOutcome(UnknownOutcomeTestCase):
                 self.assertEqual(Decimal(filled or 0), order.executed_amount_base)
 
     async def test_a_good_status_with_an_answer_that_does_not_name_the_order_is_unknown(self):
-        orders = []
+        """Also if it has a good id, but is about another account, pair or side: the first id that is taken stays for good."""
+        orders, account = [], self.dialect.account
         for changes in (
             {"client_order_id": str(uuid.uuid4())}, {"client_order_id": None}, {"id": None}, {"id": ""},
-            {"id": self.UNKNOWN}, {"id": 5}, "cut",
+            {"id": self.UNKNOWN}, {"id": 5}, {"id": account}, {"id": f"?account_number={account}"},
+            *({"id": str(uuid.uuid4()), name: wrong} for name, wrong in (
+                ("account_number", "FAKE-ACCOUNT-second"), ("symbol", "ETH-USD"), ("side", "sell"), ("side", None))),
+            "cut",
         ):
             with self.subTest(str(changes)):
                 if changes == "cut":
@@ -241,10 +302,6 @@ class TestUnknownOutcome(UnknownOutcomeTestCase):
 
 
 class TestRestart(UnknownOutcomeTestCase):
-    def saved_trades(self):
-        with self.sql.get_new_session() as session:
-            return sorted((trade.order_id, Decimal(trade.amount)) for trade in session.query(TradeFill).all())
-
     async def test_orders_go_on_after_a_restart(self):
         """One that is open, one that is there without the connector knowing it, and one that never arrived."""
         known = await self.new_order(amount="0.5")
@@ -337,6 +394,51 @@ class TestOutage(UnknownOutcomeTestCase):
             [self.CREATED, self.CREATED, self.FAILURE, *[self.FILL, self.COMPLETED] * 2], self.event_names)
         self.assertEqual(2, len(self.sent_orders()))
 
+    async def test_after_an_hour_of_silence_all_that_came_meanwhile_is_booked_once(self):
+        """One order is known, one is there without the connector knowing it, and one has never arrived."""
+        clock = self.control_clocks()
+        known, unknown = await self.new_order(amount="0.5"), await self.order_of_unknown_outcome(amount="0.5")
+        self.stand_in.drop_next_request(self.PLACE, is_closed=True)
+        missing = await self.new_order(amount="0.5")
+        orders, cost = (known, unknown, missing), Decimal("50.475")
+        self.stand_in.hide_order(unknown.client_order_id)
+        clock.passed = 5
+        self.assertTrue(await self.read())  # the last good pass
+        await self.connector._update_balances()
+        self.stand_in.hide_order(unknown.client_order_id, seconds=0)
+
+        before = [order.to_json() for order in orders]
+        for _ in range(100):  # more than there are requests
+            self.stand_in.drop_next_request(self.LIST, is_closed=True)
+        for passed in (15, 1800, 3595):
+            with self.subTest(passed):
+                clock.passed = passed
+                self.assertFalse(await self.read())
+                self.assertEqual(before, [order.to_json() for order in orders])
+                self.assertEqual(BUYING_POWER - 2 * cost, self.available_usd)
+        for order, filled_after in ((known, 1700), (unknown, 3590)):
+            self.fill(order, "0.5", "100", fee="0.47")
+            self.stand_in.orders[order.client_order_id].updated_at = self.now + filled_after
+        self.assertEqual([self.CREATED] * 3, self.event_names)
+
+        self.stand_in._faults.clear()
+        clock.passed, asked = 3605, len(self.lists())
+        self.assertTrue(await self.read())
+        # The list goes back to the last good pass and not to the last one, so it has the whole hour.
+        since = datetime.fromisoformat(self.lists()[asked]["updated_at_start"]).timestamp()
+        self.assertEqual(int(self.now) + 5 - REACH_BACK, since)
+        await self.connector._update_balances()
+        clock.passed = 3615
+        self.assertTrue(await self.read())  # the list goes back a minute, so it shows the later fill once more
+        self.assertEqual([OrderState.FILLED] * 2, [order.current_state for order in (known, unknown)])
+        self.assert_unknown(missing)
+        self.assertEqual(BUYING_POWER - cost, self.available_usd)
+        self.assertEqual([self.CREATED] * 3 + [self.FILL, self.COMPLETED] * 2, self.event_names)
+        self.assertEqual(
+            sorted((order.client_order_id, Decimal("0.5")) for order in (known, unknown)), self.saved_trades())
+        self.assertEqual(
+            {order.client_order_id: 1 for order in orders}, Counter(sent["client_order_id"] for sent in self.sent_orders()))
+
     async def test_a_list_without_an_answer_does_not_hold_up_the_other_reads(self):
         self.patch(RobinhoodExchange, "ORDER_POLL_INTERVAL", 1.5)
         order = await self.order_of_unknown_outcome()
@@ -359,15 +461,20 @@ class TestSecrets(UnknownOutcomeTestCase):
                 await self.new_order(amount="0.1")
             self.stand_in.lose_next_answer(self.PLACE, is_closed=True)
             await self.new_order(amount="0.1")
-            self.stand_in.change_next_answer(self.PLACE, id=None, client_order_id=account)
-            await self.new_order(amount="0.1")
+            for wrong in ({"id": None, "client_order_id": account}, {"id": account}):
+                self.stand_in.change_next_answer(self.PLACE, **wrong)
+                await self.new_order(amount="0.1")
             order = await self.new_order(amount="0.1")
             self.fill(order, "0.05", "100")
 
             for changes in (
                 {"results": [self.row(order, state=account)]}, {"results": [self.row(order, account_number=f"{account}-2")]},
+                # Ids that contradict each other are named in the log.
+                {"results": [self.row(order, id=account)]}, {"results": [self.row(order, client_order_id=account)]},
+                {"results": [self.row(order, id=account, client_order_id=account)]},
                 {"results": account}, {"next": f"https://other.invalid/{account}"},
             ):
+                self.connector._throttler._task_logs.clear()  # without the real limits, which would make this test wait
                 self.stand_in.change_next_answer(self.LIST, **{"next": None, **changes})
                 self.assertFalse(await self.read())
             for status, code in ((500, "server_error"), (403, "client_error")):
