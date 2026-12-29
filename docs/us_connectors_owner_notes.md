@@ -49,12 +49,14 @@ nothing of these orders. An old order can still fill, and the bot can place a se
    clock of the exchange, so the same order can stand a few seconds later there. Mostly it was sent at most about 15 seconds before. But if
    the bot was started again after it had sent the order, the line can come only when the exchange shows the order to the bot for
    the first time. That can be hours after the sending, and the line looks the same.
-4. Look among the open and past orders in the app. Match the pair, side, price and amount. Include older orders too. If more
-   than one fits, see "If you cannot tell which order it is" below.
+4. Look among the open and past orders in the app. Include older orders too. Match the client order id from step 2 wherever
+   it is shown. Check the pair, side, price and amount against what you found in the log. If the app shows only the exchange's
+   id or several orders fit, see "How to check by the client order id" below.
    - If it is open, cancel it in the app. Wait until the app shows it as cancelled or filled. Asking for a cancel is no proof.
-   - If it is missing, look again on the next day, both in the app and in the exchange's order list. For Robinhood this is
-     the list in R-6 of [the Robinhood checks](robinhood_unproven.md). If it is still in neither, ask the exchange's support
-     to confirm that the order never existed. If it turns up, check how it ended or cancel it as above.
+   - If it is missing, look again on the next day. Check both the app and the order list at Robinhood. At Webull and
+     Crypto.com, check the app and ask for this one order. Use the client order id as shown below. If the order is still
+     missing, give the exchange's support that id and the pair. Ask them to confirm that the order never existed.
+     If it turns up, check how it ended or cancel it as above.
 5. Do steps 3 and 4 for every order in doubt, including each one named at the stop. While you wait for one, check the others.
    Compare each fill in the app with the bot's trades. Include partial fills, even on cancelled orders. Note the amount, price
    and fee of any missing fill in your own records. The balance includes it. No later start adds it to the bot's trades.
@@ -62,10 +64,16 @@ nothing of these orders. An old order can still fill, and the bot can place a se
 6. If even one order is still in doubt, leave the bot stopped. Once you know each one has ended or never existed, start
    the bot once with a new configuration. Do not resume or start the old configuration again. Both bring the saved orders back.
 
-**If you cannot tell which order it is.** If the bot went on from an earlier one, the line from step 3 can be in the log of the
-earlier bot. If there is no such line at all, the log has only the order id and the pair. Do not guess then. A ladder places
-several orders of one pair at the same moment. And the time of the line "The exchange does not show order …" is not the time of
-the order.
+**How to check by the client order id.** The line from step 3 can be in the log of an earlier bot. Even if you have only
+the client order id and the pair, you can still look for that exact order.
+
+- At Robinhood, look for the id under `client_order_id` on all pages of the order list in [R-6](robinhood_unproven.md).
+- At Webull, ask for one order by `client_order_id` as in [W-7](webull_unproven.md).
+- At Crypto.com, ask for one order by `client_oid` as in [C-5](crypto_com_unproven.md).
+
+If the answer also gives the exchange's id, use it to find the order in the app. If you cannot make the check or still
+cannot tell which order it is, give support the client order id and the pair. Do not guess. A ladder can place several
+orders of one pair at the same moment. The warning in the log can come hours later.
 
 At Webull another bot with its own app key can use the same account. Stop that bot first. Once all bots are stopped, cancel
 each open order of theirs in the app. Wait for the app to show how each ended. If you cannot tell whether an order is yours,
@@ -99,8 +107,8 @@ An order that the exchange has never shown ends by itself as failed, at the earl
 and then the log says `Order … of BTC-USD has failed. The exchange does not know the order. It has said so 3 times in a row, over 310 seconds, and has never shown the order.` Check the app. If the order is open after all, cancel it there. Wait until the app shows it as cancelled or filled. Note any fills as in step 5.
 
 Wait at least a quarter of an hour, and count it anew from each start of the bot. That is no limit: it can take longer, and the
-bot goes on asking for the order. If you decide to stop waiting, follow the six steps above. Use that exchange's app, order
-list and support. Keep the bot stopped while any order is in doubt.
+bot goes on asking for the order. If you decide to stop waiting, follow the six steps above. In step 4 use the check for
+one order in W-7 or C-5. Keep the bot stopped while any order is in doubt.
 
 **On all three:** once the bot has saved the id that the exchange has given an order, or has booked a fill of it, the order never
 ends only because the exchange does not show it any more. The line from above then has this id in place of `UNKNOWN`. If it keeps
@@ -180,8 +188,12 @@ Use one bot for each account at Robinhood and Crypto.com, and one for each app k
 **What it means.** Each exchange allows only so many requests in a minute. Each bot counts only its own. Two bots together go over
 the limit, and then a cancel can be refused too.
 
-**What to do.** Stop one of the two. The API reads balances every five minutes. It also asks for lists of coins and for
-prices. It has a counter of its own. The exchange counts the requests of the API and the bot together against the same limit.
+**What to do.** Stop one of the two bots. The API may stay on alongside one bot. It reads balances every five minutes.
+It also asks for lists of coins and for prices. It has a counter of its own. The exchange counts the requests of the API
+and the bot together against the same limit.
+
+If the log still speaks of too many requests with one bot, check what else uses that account or app key. Check open orders
+in the app. If you need to cancel one there, wait until the app shows it as cancelled or filled.
 
 **The portfolio in the API.** While the bot has open buys at Robinhood, the portfolio shows too little USD in total. While
 the bot has open sells at Webull, it shows too many coins as available. The API does not know the bot's orders. The bot

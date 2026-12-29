@@ -42,6 +42,12 @@ class RESTRequest:
         url = None if self.url is None else str(self.url).partition("?")[0]
         return f"{type(self).__name__}(method={self.method}, url={url!r})"
 
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # @dataclass generates a repr of every field unless it finds one in the subclass itself.
+        if "__repr__" not in cls.__dict__:
+            cls.__repr__ = RESTRequest.__repr__
+
 
 @dataclass(repr=False)
 class EndpointRESTRequest(RESTRequest, ABC):

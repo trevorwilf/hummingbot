@@ -2288,8 +2288,9 @@ class PolledExchangeBase(ExchangePyBase):
         pair, and its age in seconds, counted from the request that brought it. Not the last trade: that can be old, and not
         every exchange names one.
 
-        All pairs without a good price are asked for together. A pair that has none after that is left out, for whatever
-        reason, and takes nothing from the others.
+        One poll covers the pairs without a good price at the start. A pair without a good price at the end is left out
+        and takes nothing from the others. Even on a healthy exchange a cached quote can expire while we wait for another
+        pair. We leave it out of this result and ask for it on the next call if it still needs a price.
         """
         pairs = dict.fromkeys(trading_pairs)
         missing = [pair for pair in pairs if self._orderbook_ds.quote_to_show(pair) is None]

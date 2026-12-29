@@ -57,12 +57,17 @@ in the log and what to do if several fit.
 1. Stop the bot in the usual way so it tries to cancel its open orders. Do not use a stop that leaves them open. The log names each
    order whose cancel failed or was not confirmed. All of these are in doubt, and those that Robinhood never shows are always
    among them. Do not start the bot again now.
-2. Look among the open and past orders in the app for each order in doubt. Match the pair, side, amount and price. The time
-   in the log can be hours later than the order. While you wait for one, check the others.
-   - If it is open, cancel it there. Wait until the app shows it as cancelled or filled. Asking for a cancel is no proof.
+2. Look among the open and past orders in the app for each order in doubt. Match the client order id from the log wherever
+   it is shown. Check the pair, side, amount and price if you have them. The time in the log can be hours later than the order.
+   While you wait for one, check the others.
+   - If the app shows only Robinhood's id or several orders fit, look for the client order id under `client_order_id`
+     on all pages of the order list in R-6. You can do this even with just the client order id and the pair. Use Robinhood's
+     id from the same row to find the order in the app. If you cannot make the check or still cannot tell which order it is,
+     give Robinhood support the client order id and the pair.
+   - If it is open, cancel it in the app. Wait until the app shows it as cancelled or filled. Asking for a cancel is no proof.
    - If it is missing, that proves nothing (R-11). Look again on the next day, both in the app and in the order list of R-6.
-     If it is still in neither, ask Robinhood support to confirm that the order never existed. If it turns up, check how it
-     ended or cancel it as above.
+     Look for the same client order id. If it is still in neither, give Robinhood support that id and the pair. Ask them to
+     confirm that the order never existed. If it turns up, check how it ended or cancel it as above.
 
    As long as it is not certain of each of them that it has ended or never existed, stop here, and do not start a new
    configuration.

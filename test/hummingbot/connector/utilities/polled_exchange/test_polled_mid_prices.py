@@ -92,3 +92,7 @@ class TestFreshMidPrices(PlainExchangeTestCase):
         self.advance_during_request(2.0)
         self.assertEqual({self.OTHER_PAIR: (Decimal("5.5"), 2.0)}, await self.prices(self.pairs))
         self.assertEqual([[self.PAIR], [self.OTHER_PAIR]], self.requests_for_prices())
+        self.stand_in.set_quote(self.PAIR, 110, 111)
+        self.assertEqual({self.PAIR: (Decimal("110.5"), 2.0), self.OTHER_PAIR: (Decimal("5.5"), 4.0)},
+                         await self.prices(self.pairs))
+        self.assertEqual([[self.PAIR], [self.OTHER_PAIR], [self.PAIR]], self.requests_for_prices())

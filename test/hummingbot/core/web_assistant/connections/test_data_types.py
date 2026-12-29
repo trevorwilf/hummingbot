@@ -1,7 +1,7 @@
 import json
 import secrets
 import unittest
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 
 import aiohttp
@@ -54,6 +54,23 @@ class DataTypesTest(IsolatedAsyncioWrapperTestCase):
         expected = f"EndpointRESTRequestDummy(method=GET, url='{request.base_url}/prices')"
         self.assertEqual(expected, repr(request))
         self.assertEqual(expected, str(request))
+
+    def test_dataclass_endpoint_request_keeps_the_safe_text(self):
+        @dataclass
+        class DecoratedRequest(EndpointRESTRequest):
+            base_url = "http://127.0.0.1"
+
+        key = f"FAKE-KEY-{secrets.token_hex(8)}"
+        for method, fields in ((RESTMethod.GET, {"params": {"key": key}}), (RESTMethod.POST, {"data": {"key": key}})):
+            with self.subTest(method=method):
+                request = DecoratedRequest(
+                    method=method, endpoint=f"prices?key={key}", headers={"X-Key": key}, **fields)
+                expected = f"DecoratedRequest(method={method}, url='http://127.0.0.1/prices')"
+                self.assertEqual(expected, repr(request))
+                self.assertEqual(expected, str(request))
+                self.assertEqual(f"http://127.0.0.1/prices?key={key}", request.url)
+                self.assertEqual({"X-Key": key}, request.headers)
+                self.assertEqual({"key": key}, request.params if method == RESTMethod.GET else json.loads(request.data))
 
     def test_websocket_requests_show_only_the_class(self):
         key = f"FAKE-KEY-{secrets.token_hex(8)}"
