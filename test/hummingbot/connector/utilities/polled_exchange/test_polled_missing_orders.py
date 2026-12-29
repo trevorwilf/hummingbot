@@ -371,7 +371,9 @@ class TestWhatStartsTheCountOver(MissingOrdersTestCase):
         request = self.connector._request_order_snapshot
         for name, named, changes in (
                 ("open", still_open, {}), ("open", still_open, {"client_order_id": None}),
+                ("open", still_open, {"client_order_id": " "}),
                 ("ended", ended, {}), ("ended", ended, {"client_order_id": None}),
+                ("ended", ended, {"client_order_id": " "}),
                 ("of somebody else", foreign, {}), ("of somebody else", foreign, {"exchange_order_id": None})):
             with self.subTest(name, **changes):
                 order = await self.place_without_arriving()
@@ -478,6 +480,26 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
                 self.clock = self.sent_at + 460
                 self.stand_in.hide_order(order_id, seconds=0)
                 with patch.object(self.stand_in.dialect, "_order_row", lambda shown: {name: whole_row(shown)[name]}):
+                    self.assertFalse(await self.read())
+                self.stand_in.hide_order(order_id)
+                self.assertEqual(({}, UNKNOWN), (self.connector._misses, order.exchange_order_id))
+                await self.assert_never_ends(order)
+
+    async def test_one_whose_only_report_has_a_client_order_id_that_is_the_id_of_no_order(self):
+        """
+        It is blank, or the text for an unknown id, or has a blank at one of its ends. That names no other order. The report
+        has the right exchange order id too, but the connector does not know that one yet.
+        """
+        await self.place_others()
+        change = self.stand_in.change_next_answer
+        for text in (" ", "\t\n", "\u00a0", UNKNOWN, " {}", "{}\n"):
+            with self.subTest(repr(text)):
+                order = await self.place_hidden()
+                order_id = order.client_order_id
+                await self.passes_at(order, 300, 450)
+                self.clock = self.sent_at + 460
+                self.stand_in.hide_order(order_id, seconds=0)
+                with self.before_asking_for(order, lambda: change(ORDER_PATH, client_order_id=text.format(order_id))):
                     self.assertFalse(await self.read())
                 self.stand_in.hide_order(order_id)
                 self.assertEqual(({}, UNKNOWN), (self.connector._misses, order.exchange_order_id))

@@ -275,11 +275,13 @@ class PolledOrderSnapshot:
 
     def __post_init__(self):
         """
-        JSON can have a list or a number where an id should be. That is the id of no order. It becomes the empty text, which
-        is not the id of an order either, but can be looked up and compared like any other. So it spoils this report only.
+        JSON can have a list, a number or a blank where an id should be. That is the id of no order, and neither is the text
+        for an unknown id, or one with a blank at one of its ends. It becomes the empty text, which is not the id of an order
+        either, but can be looked up and compared like any other. So it spoils this report only, and names no other order.
         """
         for name in ("client_order_id", "exchange_order_id"):
-            if not isinstance(getattr(self, name), (str, type(None))):
+            value = getattr(self, name)
+            if value is not None and not (_is_exchange_order_id(value) and value == value.strip()):
                 object.__setattr__(self, name, "")
 
     @property
