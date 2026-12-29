@@ -61,7 +61,7 @@ class ErrorAnswers(RESTPostProcessorBase):
     """
 
     def __init__(self, auth: Optional[WebullAuth] = None, on_refused_credentials: Optional[Callable[[], None]] = None):
-        """:param on_refused_credentials: called for each HTTP 401 at once, because its text can come late or never"""
+        """:param on_refused_credentials: raises an error of its own for each HTTP 401"""
         self._auth = auth
         self._on_refused_credentials = on_refused_credentials
 
@@ -69,6 +69,7 @@ class ErrorAnswers(RESTPostProcessorBase):
         if 200 <= response.status < 300:
             return response
         if response.status == 401 and self._on_refused_credentials is not None:
+            response._aiohttp_response.close()  # nobody waits for the text, which can come late or never
             self._on_refused_credentials()
         raise await read_refusal(response, self._auth)
 

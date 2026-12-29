@@ -264,16 +264,25 @@ class TestAskingForPrices(WebullConnectorTestCase):
             await asyncio.wait_for(many, timeout=20)
 
     async def test_after_refused_credentials_nobody_who_waits_asks_again(self):
-        """The first request has the pair of the first one and the last pair of the other one, whose 20 others wait."""
+        """
+        The first request has the pair of the first one and the last pair of the other one, whose 20 others wait. The HTTP
+        status is enough, also if the text of the answer never comes.
+        """
+        self.patch(polled_constants, "QUOTE_REQUEST_TIMEOUT", 60.0)  # so nothing here ends by it
         pairs = self.list_coins(22)
         await self.connector._update_trading_rules()
-        self.stand_in.refuse_next(SNAPSHOTS, 401, "INVALID_TOKEN")
-        results = await asyncio.gather(
-            self.connector._update_quotes(pairs[:1]), self.connector._update_quotes(pairs[1:]), return_exceptions=True)
-        self.assertEqual([PolledAuthError] * 2, [type(result) for result in results])
-        self.assertEqual([["C1USD", "C22USD"]], self.symbols_asked_for())
-        await self.connector._update_quotes(pairs)  # the next ones who ask are not concerned
-        self.assertEqual(22, len(self.connector._last_quotes))
+        for has_body in (True, False):
+            with self.subTest(has_body=has_body):
+                self.connector._last_quotes.clear()
+                asked = self.number_of_requests(SNAPSHOTS)
+                self.stand_in.refuse_next(SNAPSHOTS, 401, "INVALID_TOKEN", has_body=has_body)
+                results = await asyncio.wait_for(asyncio.gather(
+                    self.connector._update_quotes(pairs[:1]), self.connector._update_quotes(pairs[1:]),
+                    return_exceptions=True), timeout=20)
+                self.assertEqual([PolledAuthError] * 2, [type(result) for result in results])
+                self.assertEqual([["C1USD", "C22USD"]], self.symbols_asked_for()[asked:])
+                await self.connector._update_quotes(pairs)  # the next ones who ask are not concerned
+                self.assertEqual(22, len(self.connector._last_quotes))
 
     async def test_what_has_its_answer_is_not_asked_for_by_one_who_comes_at_that_moment(self):
         """The second one gets its turn right after the end of the request, before anybody else hears of it."""

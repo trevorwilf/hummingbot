@@ -124,7 +124,8 @@ class WebullExchange(PolledExchangeBase):
         self._account_id: Optional[str] = None  # in memory only, and in no text
         self._is_account_confirmed = False  # since the last start, or right before it
         self._account_checked_at: Optional[float] = None  # when the network check confirmed it, by time.monotonic()
-        self._is_refused_without_trading = False  # the credentials, see _note_refused_credentials
+        self._refusals = 0  # of the credentials, counted without trading only: see _refuse_credentials
+        self._refusals_over = 0  # how many of them there were when the last good prices or rules were asked for
         self._stops = 0  # of the network. Each start begins with one
         self._stops_before_balances: Optional[int] = None  # how many there were when the last balances were asked for
         self._filled_in_balances: Dict[str, Decimal] = {}  # what the last balances know of each open sell: see _read_balances
@@ -181,15 +182,12 @@ class WebullExchange(PolledExchangeBase):
     @property
     def status_dict(self) -> Dict[str, bool]:
         status = super().status_dict
-        is_account_good = self._is_account_confirmed and not self._is_refused_without_trading
+        is_account_good = self._is_account_confirmed and self._refusals == self._refusals_over
         status["account_balance"] = status["account_balance"] and is_account_good
         return status
 
     def _is_user_stream_initialized(self) -> bool:
-        """
-        Balances that were asked for before the last start do not count here, also if their answer has come since: they can
-        be wrong by now.
-        """
+        """The balances from before the last start do not count here: they can be wrong by now."""
         has_balances = self._stops_before_balances == self._stops or not self.is_trading_required
         return has_balances and super()._is_user_stream_initialized()
 
@@ -197,7 +195,7 @@ class WebullExchange(PolledExchangeBase):
         return [OrderType.LIMIT]
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
-        return webull_web_utils.build_api_factory(self._throttler, self._auth, self._note_refused_credentials)
+        return webull_web_utils.build_api_factory(self._throttler, self._auth, self._refuse_credentials)
 
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
         return WebullAPIOrderBookDataSource(trading_pairs=self._trading_pairs, connector=self)
@@ -235,27 +233,30 @@ class WebullExchange(PolledExchangeBase):
         self._is_account_confirmed, self._account_checked_at = False, None
         self._stops += 1
 
+    def _check_no_stop_since(self, stops: int):
+        """
+        For an answer about the account. If the network has stopped since it was asked for, the answer can be wrong by the next
+        start, and can come after it. So nobody may use it.
+        """
+        if stops != self._stops:
+            raise ConnectionError("The network of the connector has stopped.")
+
     # === Requests ===
 
-    def _note_refused_credentials(self):
+    def _refuse_credentials(self):
         """
         For each HTTP 401, whatever was asked for: the documentation gives it for nothing else. The base class ends the refusal
-        with the next good balances. Without trading nobody asks for them, so there the next good answer ends it.
+        with the next good balances. Without trading nobody asks for them, so there good prices or good rules end it.
         """
         if self.is_trading_required:
             self._note_refused_account()
         else:
-            self._is_refused_without_trading = True
+            self._refusals += 1
+        raise PolledAuthError(CONSTANTS.WEBULL_REFUSED_CREDENTIALS_MESSAGE)
 
-    async def _api_request(self, path_url: str, *args, **kwargs) -> Any:
-        try:
-            answer = await super()._api_request(path_url, *args, **kwargs)
-        except PolledRefusalError as error:
-            if error.status != 401:
-                raise
-            raise PolledAuthError(CONSTANTS.WEBULL_REFUSED_CREDENTIALS_MESSAGE) from None
-        self._is_refused_without_trading = False  # each request is signed
-        return answer
+    def _note_good_credentials(self, refusals: int):
+        """:param refusals: how many there were when the good answer was asked for. It says nothing about a later one"""
+        self._refusals_over = max(self._refusals_over, refusals)
 
     async def _signed_get(self, path_url: str, **params: str) -> Any:
         return await self._api_get(path_url=path_url, params=params, is_auth_required=True)
@@ -284,7 +285,10 @@ class WebullExchange(PolledExchangeBase):
     async def _get_account_id(self) -> str:
         """The network check has confirmed it already, unless nobody has made one right before the start."""
         if not self._is_account_confirmed:
-            self._confirm_account(await self._signed_get(self.check_network_request_path))
+            stops = self._stops
+            accounts = await self._signed_get(self.check_network_request_path)
+            self._check_no_stop_since(stops)
+            self._confirm_account(accounts)
         return self._account_id
 
     def _confirm_account(self, accounts: Any):
@@ -328,12 +332,15 @@ class WebullExchange(PolledExchangeBase):
         """
         rows: List[Dict[str, Any]] = []
         params = {"category": CONSTANTS.WEBULL_CATEGORY}
-        keys = set()
+        keys, refusals = set(), self._refusals
         while True:
             answer = await self._signed_get(self.trading_rules_request_path, **params)
             rows += _rows_in(answer, "data")
             if "pagination_key" not in answer:
-                return self._rules_by_symbol(rows)
+                rules = self._rules_by_symbol(rows)
+                if rules:
+                    self._note_good_credentials(refusals)
+                return rules
             key = answer["pagination_key"]
             if not isinstance(key, str) or not key or key in keys:
                 raise PolledAnswerIncompleteError(
@@ -400,6 +407,7 @@ class WebullExchange(PolledExchangeBase):
         filled = {order_id: order.executed_amount_base for order_id, order in self._order_tracker.active_orders.items()
                   if order.trade_type is TradeType.SELL}
         balances = await super()._read_balances()
+        self._check_no_stop_since(stops)
         self._filled_in_balances, self._stops_before_balances = filled, stops
         return balances
 
@@ -434,11 +442,12 @@ class WebullExchange(PolledExchangeBase):
     def _register_order(self, order: InFlightOrder):
         """
         A sell that comes with its exchange order id, from somebody who tracks it or without a hold from a saved state, gets
-        its hold here. For the base class the balances know such an order already, but those of Webull never do.
+        its hold here. For the base class the balances know such an order already, but those of Webull never do. Nobody has
+        looked at its amount: with one that is no number nothing could be counted any more, so that one gets no hold.
         """
         super()._register_order(order)
         is_known = order.exchange_order_id not in (None, "", polled_constants.UNKNOWN_EXCHANGE_ORDER_ID)
-        if is_known and order.is_open and order.trade_type is TradeType.SELL:
+        if is_known and order.is_open and order.trade_type is TradeType.SELL and order.amount.is_finite():
             self._holds.setdefault(order.client_order_id, self._new_hold(order))
 
     @property
@@ -454,14 +463,13 @@ class WebullExchange(PolledExchangeBase):
     @property
     def _holds_of_today(self) -> Dict[str, Tuple[str, Decimal]]:
         """
-        An open sell holds what the last balances still have of it. And a part of each coin has to stay unsold, which changes
-        with its best bid. So that is in here too, under a name that is the id of no order.
+        An open sell holds what the last balances still have of it. No hold is below zero, whatever the amount of its order is:
+        it would add to what is available. And a part of each coin has to stay unsold, which changes with its best bid. So that
+        is in here too, under a name that is the id of no order.
         """
-        holds = super()._holds_of_today
-        for order_id, filled in self._filled_in_balances.items():
-            if order_id in holds:
-                token, amount = holds[order_id]
-                holds[order_id] = token, max(s_decimal_0, amount - filled)
+        holds = {
+            order_id: (token, max(s_decimal_0, amount - self._filled_in_balances.get(order_id, s_decimal_0)))
+            for order_id, (token, amount) in super()._holds_of_today.items()}
         for token, quantity in self._available_on_exchange.items():
             if token != CONSTANTS.WEBULL_CURRENCY:
                 holds[f"reserve of {token}"] = token, self._reserve(token, quantity)
@@ -558,13 +566,15 @@ class WebullExchange(PolledExchangeBase):
         pairs = {symbols[trading_pair]: trading_pair for trading_pair in trading_pairs if trading_pair in symbols}
         if not pairs:
             return {}
-        names, books = list(pairs), {}
+        names, books, refusals = list(pairs), {}, self._refusals
         answer = await self._signed_get(
             CONSTANTS.SNAPSHOTS_PATH_URL, symbols=",".join(names), category=CONSTANTS.WEBULL_CATEGORY)
         for row in _rows(answer):
             book = self._book(row) if row.get("symbol") in names else None
             if book is not None:
                 books[pairs[row["symbol"]]] = book
+        if any(book.is_good for book in books.values()):
+            self._note_good_credentials(refusals)
         return books
 
     async def get_last_traded_prices(self, trading_pairs: List[str]) -> Dict[str, float]:
