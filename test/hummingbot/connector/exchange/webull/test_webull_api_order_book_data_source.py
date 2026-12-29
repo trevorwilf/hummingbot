@@ -284,6 +284,34 @@ class TestAskingForPrices(WebullConnectorTestCase):
                 await self.connector._update_quotes(pairs)  # the next ones who ask are not concerned
                 self.assertEqual(22, len(self.connector._last_quotes))
 
+    async def test_after_credentials_refused_for_the_symbols_nobody_who_waits_asks_again(self):
+        """Nobody has read the trading rules here. So the first request for prices needs the symbols before."""
+        pairs = self.list_coins(21)
+        for has_body in (True, False):
+            with self.subTest(has_body=has_body):
+                self.connector, asked = self.new_connector(pairs), self.number_of_requests(INSTRUMENTS)
+                self.stand_in.refuse_next(INSTRUMENTS, 401, "INVALID_TOKEN", has_body=has_body)
+                results = await asyncio.wait_for(asyncio.gather(
+                    self.connector._update_quotes(pairs), self.connector._update_quotes(pairs[:1]),
+                    return_exceptions=True), timeout=20)
+                self.assertEqual([PolledAuthError] * 2, [type(result) for result in results])
+                self.assertEqual(asked + 1, self.number_of_requests(INSTRUMENTS))
+                self.assertEqual({}, self.connector._last_quotes)
+                self.stand_in.refuse_next(INSTRUMENTS, 401, "INVALID_TOKEN", has_body=has_body)
+                with self.assertRaises(PolledAuthError):
+                    await self.connector.all_trading_pairs()
+                await self.connector._update_quotes(pairs)  # the next ones who ask are not concerned
+                self.assertEqual(21, len(self.connector._last_quotes))
+        self.assertEqual([20, 1] * 2, [len(symbols) for symbols in self.symbols_asked_for()])
+
+    async def test_another_error_of_the_symbols_is_logged_and_there_are_none(self):
+        """That is what the base class does."""
+        self.stand_in.refuse_next(INSTRUMENTS, 500, "SYSTEM_ERROR")
+        with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+            self.assertEqual([], await self.connector.all_trading_pairs())
+        self.assertIn("There was an error requesting exchange info.", logs.output[0])
+        self.assertEqual([self.PAIR, self.OTHER_PAIR], await self.connector.all_trading_pairs())
+
     async def test_what_has_its_answer_is_not_asked_for_by_one_who_comes_at_that_moment(self):
         """The second one gets its turn right after the end of the request, before anybody else hears of it."""
         await self.connector._update_trading_rules()

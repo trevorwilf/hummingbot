@@ -1,7 +1,7 @@
 import asyncio
 import time
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Dict, List, Optional, Set, Tuple
 
 from bidict import bidict
 
@@ -126,8 +126,8 @@ class WebullExchange(PolledExchangeBase):
         self._account_checked_at: Optional[float] = None  # when the network check confirmed it, by time.monotonic()
         self._refusals = 0  # of the credentials, counted without trading only: see _refuse_credentials
         self._refusals_over = 0  # how many of them there were when the last good prices or rules were asked for
-        self._stops = 0  # of the network. Each start begins with one
-        self._stops_before_balances: Optional[int] = None  # how many there were when the last balances were asked for
+        self._reads: Set[asyncio.Task] = set()  # what the next stop of the network ends: see _read_until_a_stop
+        self._has_balances_of_this_start = False  # whether they could be read since the last stop. Each start begins with one
         self._filled_in_balances: Dict[str, Decimal] = {}  # what the last balances know of each open sell: see _read_balances
         self._is_starting = False
         self._price_lookups: List[_PriceLookup] = []  # of all who wait for prices now, and of nobody else
@@ -188,7 +188,7 @@ class WebullExchange(PolledExchangeBase):
 
     def _is_user_stream_initialized(self) -> bool:
         """The balances from before the last start do not count here: they can be wrong by now."""
-        has_balances = self._stops_before_balances == self._stops or not self.is_trading_required
+        has_balances = self._has_balances_of_this_start or not self.is_trading_required
         return has_balances and super()._is_user_stream_initialized()
 
     def supported_order_types(self) -> List[OrderType]:
@@ -218,9 +218,10 @@ class WebullExchange(PolledExchangeBase):
 
     async def stop_network(self):
         """
-        The next start has to read the account and the balances again: the ones from before can be wrong by then.
+        The next start has to read the account and the balances again: the ones from before can be wrong by then. So whoever
+        still reads one of them gets an error: see _read_until_a_stop.
 
-        Whoever still waits for prices gets an error, and nothing more is sent for them: see _wait_for_prices. That is so
+        Whoever still waits for prices gets one too, and nothing more is sent for them: see _wait_for_prices. That is so
         without a start before too, because prices can be asked for without one. Only the stop that a start begins with ends
         nothing, if the network was not running.
         """
@@ -229,17 +230,29 @@ class WebullExchange(PolledExchangeBase):
                 lookup.end(ConnectionError("The network of the connector has stopped."))
             if self._asking_for_prices is not None:
                 self._asking_for_prices.cancel()  # maybe it has not been sent yet, because it waits for the budget
+        reads, self._reads = self._reads, set()
+        for task in reads:
+            task.cancel()
         await super().stop_network()
         self._is_account_confirmed, self._account_checked_at = False, None
-        self._stops += 1
+        self._has_balances_of_this_start = False
 
-    def _check_no_stop_since(self, stops: int):
+    async def _read_until_a_stop(self, reading: Awaitable[Any]) -> Any:
         """
-        For an answer about the account. If the network has stopped since it was asked for, the answer can be wrong by the next
-        start, and can come after it. So nobody may use it.
+        For the account, the balances and the rules. The next stop of the network ends this, also the one that each start
+        begins with. What has not been sent by then never is, also if it only waits for the budget. An answer that was asked
+        for before counts for nobody: it can be wrong by the next start, and can come after it.
         """
-        if stops != self._stops:
-            raise ConnectionError("The network of the connector has stopped.")
+        task = asyncio.ensure_future(reading)
+        self._reads.add(task)
+        try:
+            await asyncio.wait({task})
+            if task not in self._reads:
+                raise ConnectionError("The network of the connector has stopped.")
+            return task.result()
+        finally:
+            self._reads.discard(task)
+            task.cancel()  # changes nothing if it is over. If it is not, the one who waits here gives up
 
     # === Requests ===
 
@@ -270,10 +283,12 @@ class WebullExchange(PolledExchangeBase):
 
         While the network runs, the list does not matter: a stop would only end the polls for the account in use.
         """
+        asking = self._signed_get(self.check_network_request_path)
         try:
-            accounts = await self._signed_get(self.check_network_request_path)
-            if self.network_status is not NetworkStatus.CONNECTED:  # if this check is good, a start comes next
-                self._confirm_account(accounts)
+            if self.network_status is NetworkStatus.CONNECTED:
+                await asking
+            else:  # if this check is good, a start comes next
+                self._confirm_account(await self._read_until_a_stop(asking))
                 self._account_checked_at = time.monotonic()
         except (PolledAuthError, PolledAnswerIncompleteError) as error:
             if str(error) != self._logged_problem:
@@ -285,10 +300,7 @@ class WebullExchange(PolledExchangeBase):
     async def _get_account_id(self) -> str:
         """The network check has confirmed it already, unless nobody has made one right before the start."""
         if not self._is_account_confirmed:
-            stops = self._stops
-            accounts = await self._signed_get(self.check_network_request_path)
-            self._check_no_stop_since(stops)
-            self._confirm_account(accounts)
+            self._confirm_account(await self._read_until_a_stop(self._signed_get(self.check_network_request_path)))
         return self._account_id
 
     def _confirm_account(self, accounts: Any):
@@ -322,7 +334,7 @@ class WebullExchange(PolledExchangeBase):
         starts a connector without a network check. So it is read here if nobody has confirmed it yet.
         """
         await self._get_account_id()
-        await super()._update_trading_rules()
+        await self._read_until_a_stop(super()._update_trading_rules())
 
     async def _make_trading_rules_request(self) -> Dict[str, WebullTradingRule]:
         """
@@ -353,6 +365,18 @@ class WebullExchange(PolledExchangeBase):
 
     async def _format_trading_rules(self, exchange_info_dict: Dict[str, WebullTradingRule]) -> List[TradingRule]:
         return list(exchange_info_dict.values())
+
+    async def _initialize_trading_pair_symbol_map(self):
+        """
+        For whoever needs the symbols before the rules were read. The base class only logs an error and goes on without them.
+        But refused credentials are the same for all requests. So that error goes on to whoever asked: see _update_quotes.
+        """
+        try:
+            self._initialize_trading_pair_symbols_from_exchange_info(await self._make_trading_pairs_request())
+        except PolledAuthError:
+            raise
+        except Exception:
+            self.logger().exception("There was an error requesting exchange info.")
 
     def _initialize_trading_pair_symbols_from_exchange_info(self, exchange_info: Dict[str, WebullTradingRule]):
         self._set_trading_pair_symbol_map(bidict(
@@ -403,12 +427,10 @@ class WebullExchange(PolledExchangeBase):
         The answer can be from any moment since it was asked for. So only the fills that were known before are in it for sure:
         what an open sell has sold since then is still held. See _holds_of_today.
         """
-        stops = self._stops
         filled = {order_id: order.executed_amount_base for order_id, order in self._order_tracker.active_orders.items()
                   if order.trade_type is TradeType.SELL}
-        balances = await super()._read_balances()
-        self._check_no_stop_since(stops)
-        self._filled_in_balances, self._stops_before_balances = filled, stops
+        balances = await self._read_until_a_stop(super()._read_balances())
+        self._filled_in_balances, self._has_balances_of_this_start = filled, True
         return balances
 
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
@@ -441,14 +463,17 @@ class WebullExchange(PolledExchangeBase):
 
     def _register_order(self, order: InFlightOrder):
         """
-        A sell that comes with its exchange order id, from somebody who tracks it or without a hold from a saved state, gets
-        its hold here. For the base class the balances know such an order already, but those of Webull never do. Nobody has
-        looked at its amount: with one that is no number nothing could be counted any more, so that one gets no hold.
+        An order that was not placed here, from somebody who tracks it or without a hold from a saved state, gets its hold here
+        if the balances need not know it: each sell, because those of Webull never do, and each order whose exchange order id
+        is UNKNOWN. Without any id its placing has not begun, and the base class makes the hold with that. Nobody has looked at
+        its numbers: with a hold that is no number nothing could be counted any more, so such an order gets none.
         """
         super()._register_order(order)
-        is_known = order.exchange_order_id not in (None, "", polled_constants.UNKNOWN_EXCHANGE_ORDER_ID)
-        if is_known and order.is_open and order.trade_type is TradeType.SELL and order.amount.is_finite():
-            self._holds.setdefault(order.client_order_id, self._new_hold(order))
+        is_unknown = order.exchange_order_id == polled_constants.UNKNOWN_EXCHANGE_ORDER_ID
+        if order.exchange_order_id and order.is_open and (is_unknown or order.trade_type is TradeType.SELL):
+            hold = self._new_hold(order)
+            if hold[1].is_finite():
+                self._holds.setdefault(order.client_order_id, hold)
 
     @property
     def _orders_whose_hold_can_end(self) -> List[str]:
