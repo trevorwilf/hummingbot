@@ -55,15 +55,6 @@ class WebullConfigMap(BaseConnectorConfigMap):
     )
     model_config = ConfigDict(title="webull")
 
-    @property
-    def use_auth_for_public_endpoints(self) -> bool:
-        """
-        For MarketDataProvider. If the bot has no connector for Webull, it makes one for the prices, and gives it the saved keys
-        only if this is true. Webull answers no request without a signature, also none for prices. False as long as the key or
-        the secret is not there: the connector is made with empty ones then, and sends nothing.
-        """
-        return {"webull_app_key", "webull_app_secret"} <= self.model_fields_set
-
     @field_validator("webull_app_key", "webull_app_secret")
     @classmethod
     def _is_not_empty(cls, value: SecretStr) -> SecretStr:

@@ -737,8 +737,9 @@ class WebullExchange(PolledExchangeBase):
         False only for the documented answer that there is no such order. The documentation does not say what the cancel of an
         order that has ended is answered, so that is an error like any other one: the next pass shows the end.
 
-        A good answer that names an order is a sign that Webull has it, like the answer to a read. The rule of the base class
-        for such an answer decides which order that is. That one never ends as a missing one then. Nothing else follows.
+        A good answer with a usable exchange order id is a sign that Webull has an order, like the answer to a read. The rule of
+        the base class for such an answer decides which order that is. That one never ends as a missing one then. Nothing else
+        follows. Without such an id the answer notes nothing: an order that never arrived could not end any more otherwise.
         """
         account_id = self._account_id or await self._get_account_id()
         data = {"account_id": account_id, "client_order_id": order.client_order_id}
@@ -752,15 +753,17 @@ class WebullExchange(PolledExchangeBase):
                 return False
             raise
         answer = answer if isinstance(answer, dict) else {}
-        if answer.get("client_order_id") or answer.get("order_id"):
+        its_id, known_id = self._usable_id(answer.get("order_id")), self._usable_id(order.exchange_order_id)
+        if its_id:
             self._note_shown(self._snapshot_of(order.trading_pair, answer), order.client_order_id)
         # The documentation calls neither of the two ids required. So one of them has to be that of this order, and the other
         # one not that of another order. An exchange order id alone says nothing as long as nobody knows the one of the order.
-        its_id, known_id = self._usable_id(answer.get("order_id")), self._usable_id(order.exchange_order_id)
+        # But whether another order has it, open or ended, is known all the same.
         is_named = "client_order_id" in answer or (known_id != "" and its_id == known_id)
         is_another = answer.get("client_order_id", order.client_order_id) != order.client_order_id or (
             known_id != "" and its_id not in ("", known_id))
-        if is_another or not is_named:
+        is_of_another = bool(self._owners_of_ids.get(its_id, set()) - {order.client_order_id})
+        if is_another or is_of_another or not is_named:
             raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
         return True
 

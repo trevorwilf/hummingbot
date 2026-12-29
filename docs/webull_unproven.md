@@ -25,7 +25,7 @@ This file lists what is assumed, what happens if it is wrong, and how the owner 
 - One app key is used by one bot only. Webull counts the requests per key, and each bot counts only its own.
 - In the stack without a VPN, Webull can be reached only after the owner has allowed it at the gate. That is a decision of its own, and nothing here makes it.
 
-`hbot connect webull` asks for the key, the secret and the token. An empty key or secret is refused. The token stays empty without two-factor authentication. With `--keys-stdin` its field has to be there all the same: `"webull_access_token": ""`.
+`hbot connect webull` asks for the key, the secret and the token. An empty key or secret is refused. The token stays empty without two-factor authentication. With `--keys-stdin` its field has to be there all the same: `"webull_access_token": ""`. The keys go to the trading connector only, so a strategy that needs prices of Webull without trading there gets none.
 
 ## The checks
 
@@ -99,7 +99,7 @@ An order ends as failed by it only if all of this is true:
 1. The answer has come three times in a row, with at least 150 seconds between two of them.
 2. The first one came at least 5 minutes after the order was sent, or after the start if the order is from before a restart.
 3. The last one came at least 5 minutes after the first one.
-4. The bot knows of no sign that Webull has the order. A sign is a saved order id of Webull, a booked fill, or, since the start of the bot, a report about this order or an answer to a cancel that names it.
+4. The bot knows of no sign that Webull has the order. A sign is a saved order id of Webull, a booked fill, or, since the start of the bot, a report about this order or an answer to its cancel that has a usable order id of Webull.
 5. The same question has found another order since the start.
 
 So an order that exists can still end as failed here, although Webull has shown it before, in two cases:

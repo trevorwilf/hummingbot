@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from hummingbot.connector.exchange.webull.webull_exchange import WebullExchange
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError
-from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 
 CANCEL, OPEN_ORDERS = WebullDialect.CANCEL_PATH, WebullDialect.OPEN_ORDERS_PATH
 LISTS = OPEN_ORDERS, WebullDialect.PAST_ORDERS_PATH
@@ -195,6 +195,40 @@ class TestTheEndOfAMissingOrder(MissingOrderTestCase):
         await self.connector._update_balances()
         self.assert_unknown(accepted)  # open, and with its hold
         self.assertEqual((self.dialect.OPEN, 0), (self.stand_in.orders[order_id].state, self.misses_of(order_id)))
+
+    async def test_an_answer_to_a_cancel_without_a_usable_exchange_order_id_notes_nothing(self):
+        """
+        It comes with HTTP 200 for an order that never arrived, once with the right client order id and once without any. The two
+        misses from before still count, and the third one ends the order. With a usable id it never ends.
+        """
+        await self.find_an_order()
+        for order_id_in_answer in (
+            {}, *({"order_id": value} for value in (None, "", UNKNOWN, " E-1", "E-1 ", 5, True, ["E-1"], {"id": "E-1"})),
+        ):
+            for names_the_order in (True, False):
+                with self.subTest(answer=order_id_in_answer, names_the_order=names_the_order):
+                    order, sent_at = await self.place_without_arriving(), self.clock
+                    order_id = order.client_order_id
+                    await self.passes_at(sent_at, 300, 450)
+                    await self.cancel_with_answer(
+                        order, {**({"client_order_id": order_id} if names_the_order else {}), **order_id_in_answer})
+                    self.assertEqual(names_the_order, order_id in self.connector.accepted_cancellations)
+                    self.assertEqual((2, set()), (self.misses_of(order_id), self.connector._shown_orders))
+                    self.assert_unknown(order, is_on_exchange=False)
+                    await self.passes_at(sent_at, 600)
+                    await self.assert_failed_as_missing(order)
+        order, sent_at = await self.place_without_arriving(), self.clock
+        await self.passes_at(sent_at, 300, 450)
+        await self.cancel_with_answer(order, {"client_order_id": order.client_order_id, "order_id": "E-1"})
+        await self.passes_at(sent_at, *range(600, 1501, 150))
+        self.assert_unknown(order, is_on_exchange=False)
+
+    async def cancel_with_answer(self, order: InFlightOrder, answer: Dict[str, Any]):
+        """Webull gives this answer with HTTP 200 instead of the one that there is no such order. No read comes after it."""
+        cancels = self.number_of_requests(CANCEL)
+        with patch.object(self.dialect, "refusal", lambda *_: (200, answer)):
+            await self.connector._ask_to_cancel(order)
+        self.assertEqual(cancels + 1, self.number_of_requests(CANCEL))
 
     async def test_an_order_that_only_the_list_of_the_open_orders_has_shown_ends_like_any_other_one(self):
         """The list is no sighting, and it changes nothing about an order. Only the question for this one order counts."""

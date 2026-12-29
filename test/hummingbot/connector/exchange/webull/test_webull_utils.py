@@ -144,14 +144,11 @@ class TestTheKeys(WebullUtilsTestCase):
                     self.assertEqual([(name,)], [error["loc"] for error in caught.exception.errors()])
 
     def test_the_command_connect_can_fill_in_the_settings_one_by_one(self):
-        """It begins with none, as in KEYS. The connector for prices gets them only when the key and the secret are there."""
+        """It begins with none, as in KEYS."""
         config = ClientConfigAdapter(webull_utils.WebullConfigMap.model_construct())
         answers = {**KEYS, "webull_access_token": ""}
-        has_keys = [config.use_auth_for_public_endpoints]
         for name, value in answers.items():
             setattr(config, name, value)
-            has_keys.append(config.use_auth_for_public_endpoints)
-        self.assertEqual([False, False, True, True], has_keys)
         self.assertEqual(answers, api_keys_from_connector_config_map(config))
 
     def test_the_json_schema_can_be_made(self):
@@ -195,7 +192,6 @@ class TestTheKeys(WebullUtilsTestCase):
                 self.assertIn("connector: webull\n", text)
                 for secret in (APP_KEY, APP_SECRET, TOKEN):
                     self.assertNotIn(secret, text)
-                self.assertTrue(loaded.use_auth_for_public_endpoints)
                 api_keys = api_keys_from_connector_config_map(loaded)
                 self.assertEqual({**KEYS, "webull_access_token": token}, api_keys)
                 connector = WebullExchange(**self.setting.conn_init_parameters(
@@ -273,20 +269,31 @@ class TestTheGate(WebullUtilsTestCase):
 
 
 class TestTheMarketDataProvider(WebullUtilsTestCase, WebullConnectorTestCase):
-    """If the bot has no connector for Webull, a controller gets the prices from one that is made here. It asks the stand-in."""
+    """If the bot has no connector for Webull, a controller gets one that is made here. It has no keys, and so no prices."""
 
-    async def test_the_connector_for_prices_signs_with_the_saved_keys(self):
-        self.dialect.access_token = TOKEN  # each request needs all three then
+    async def test_the_connector_for_prices_does_not_get_the_saved_keys_and_sends_nothing(self):
+        """
+        The limits of Webull count for the key, and this connector has a throttler of its own. So only the trading connector has
+        the keys. The other one sends nothing, whether it is asked for a price or its network runs.
+        """
         AllConnectorSettings.update_connector_config_keys(webull_utils.WebullConfigMap(
             webull_app_key=self.dialect.app_key, webull_app_secret=self.dialect.app_secret, webull_access_token=TOKEN))
         provider = MarketDataProvider({})
-        connector = provider.get_connector_with_fallback("webull")
+        connector = provider.get_non_trading_connector("webull")
         self.assertEqual((WebullExchange, False), (type(connector), connector.is_trading_required))
+        self.assertEqual(("", "", ""), (connector._app_key, connector._app_secret, connector._access_token))
+        self.assertEqual({}, await provider._safe_get_last_traded_prices(connector, [self.PAIR]))
+        refusals = connector._account_refusals
+        try:
+            await connector.start_network()
+            await self.until(lambda: connector._account_refusals > refusals)  # it has tried to read something
+        finally:
+            await connector.stop_network()
+        self.assertEqual([], self.stand_in.requests)
+        # The trading connector has the same key and secret, and the same question brings a price there. So they are good ones.
         self.assertEqual(
-            {self.PAIR: Decimal("70.25")}, await provider._safe_get_last_traded_prices(connector, [self.PAIR]))
+            {self.PAIR: Decimal("70.25")}, await provider._safe_get_last_traded_prices(self.connector, [self.PAIR]))
         self.assertEqual([INSTRUMENTS, SNAPSHOTS], [request.path for request in self.stand_in.requests])
-        for request in self.stand_in.requests:
-            self.assertTrue(self.dialect.is_signed(request), request.path)
 
     async def test_without_saved_keys_it_can_be_made_and_sends_nothing(self):
         provider = MarketDataProvider({})

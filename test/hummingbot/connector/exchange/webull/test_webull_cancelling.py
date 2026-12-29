@@ -132,12 +132,18 @@ class TestTheRequest(CancellingTestCase):
     async def test_for_an_order_of_unknown_outcome_only_its_client_order_id_makes_an_answer_good(self):
         """
         Nobody can say whose an exchange order id alone is. But if it is not that of another order, Webull has answered a
-        cancel of this one with it. So the order counts as shown, as after a read with such an answer, and stays open.
+        cancel of this one with it. So the order counts as shown, as after a read with such an answer, and stays open. Without
+        a usable exchange order id no answer shows it, also a good one. With the one of another order no answer is good. If it
+        has the client order id of this one all the same, that counts as shown, as after a read too.
         """
         other = await self.place(amount="0.1")
         for ids, is_good, is_shown in (
-            ({"client_order_id": "{}", "order_id": "E-1"}, True, True), ({"client_order_id": "{}"}, True, True),
-            ({"order_id": "E-1"}, False, True), ({"order_id": ["E-1"]}, False, True), ({"order_id": UNKNOWN}, False, True),
+            ({"client_order_id": "{}", "order_id": "E-1"}, True, True), ({"client_order_id": "{}"}, True, False),
+            ({"client_order_id": "{}", "order_id": None}, True, False),
+            ({"client_order_id": "{}", "order_id": UNKNOWN}, True, False),
+            ({"client_order_id": "{}", "order_id": other.exchange_order_id}, False, True),
+            ({"order_id": "E-1"}, False, True), ({"order_id": ["E-1"]}, False, False), ({"order_id": UNKNOWN}, False, False),
+            ({"order_id": " E-1"}, False, False), ({"order_id": "E-1 "}, False, False), ({"order_id": 5}, False, False),
             ({"order_id": other.exchange_order_id}, False, False), ({"order_id": None}, False, False), ({}, False, False),
             ({"client_order_id": "another", "order_id": "E-1"}, False, False),
         ):
@@ -216,6 +222,29 @@ class TestWhatIsNoSuccess(CancellingTestCase):
                 else:
                     self.assertTrue(await self.read())
                     self.assert_open(order)
+
+    async def test_an_answer_with_the_exchange_order_id_of_another_order_is_not_about_this_one(self):
+        """
+        Nobody knows the exchange order id of this one yet, but the other one has this id: it is open, or has ended. Webull has
+        carried out the cancel, and the next pass finds that out.
+        """
+        for is_ended in (False, True):
+            with self.subTest(is_ended=is_ended):
+                other = await self.place(amount="0.1")
+                if is_ended:
+                    self.stand_in.end_order(other.client_order_id, "CANCELLED")
+                    await self.assert_next_pass_ends(other)
+                order = await self.place_with_unknown_outcome()
+                self.stand_in.change_next_answer(CANCEL, order_id=other.exchange_order_id)
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    self.assertIsNone(await self.cancel(order))
+                self.assertIn("not about this order", "\n".join(logs.output))
+                self.assertEqual((0, frozenset()), (self.reads_of(order), self.connector.accepted_cancellations))
+                self.assert_unknown(order)
+                self.assertEqual("CANCELLED", self.state_on_exchange(order))
+                await self.assert_next_pass_ends(order)
+                self.assertEqual([CREATED, CANCELLED], self.names_of(order.client_order_id))
+                self.assertEqual(is_ended, other.is_done)
 
     async def test_refused_credentials_change_nothing_and_stop_new_orders(self):
         order = await self.place()
