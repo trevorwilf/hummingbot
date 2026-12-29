@@ -1,6 +1,6 @@
 import asyncio
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Iterator, List, Optional, Tuple
 
 import pandas as pd
 
@@ -90,10 +90,6 @@ class RobinhoodAPIOrderBookDataSource(PolledOrderBookDataSource):
     def stop_and_empty_books(self):
         super().stop_and_empty_books()
         self._has_polled = False
-
-    async def get_last_traded_prices(self, trading_pairs: List[str], domain: Optional[str] = None) -> Dict[str, float]:
-        """Robinhood tells no price of a trade, and the middle of bid and ask is none. Each pair gets a row all the same."""
-        return {trading_pair: float("nan") for trading_pair in trading_pairs}
 
     def quote_to_show(self, trading_pair: str) -> Optional[PolledQuote]:
         """

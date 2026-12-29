@@ -397,13 +397,8 @@ class RobinhoodTestCase(IsolatedAsyncioWrapperTestCase):
         self.addAsyncCleanup(self.factory.close)
 
     def forget_connections(self):
-        """
-        Another test can have left its session behind, which belongs to an event loop that no longer runs. Only a class that
-        has the attribute itself gets it anew: to give it to the one of Robinhood here would hide that it is missing there.
-        """
-        for connections in (ConnectionsFactory, web_utils.RobinhoodConnectionsFactory):
-            if "_instance" in vars(connections):
-                self.patch(connections, "_instance", None)
+        """Another test can have left its session behind, which belongs to an event loop that no longer runs."""
+        self.patch(ConnectionsFactory, "_instance", None)
 
     def patch(self, target, attribute: str, *args, **kwargs):
         patcher = patch.object(target, attribute, *args, **kwargs)
@@ -457,6 +452,9 @@ class RobinhoodExchangeTestCase(RobinhoodTestCase):
     """
     The connector itself, and a stand-in with two prices and some money. The real limits count here too: a connector sends no
     more than 40 reads in a minute, and 15 of them for the trading pairs. A test that needs more of them would wait.
+
+    Each status pass and each call asks for the balances here, and not only once in 30 seconds. A test about that time sets
+    the real interval again.
     """
 
     async def asyncSetUp(self):
@@ -466,6 +464,7 @@ class RobinhoodExchangeTestCase(RobinhoodTestCase):
         self.stand_in.set_balance("USD", 0, "900.5")  # Robinhood shows no total, so the first number is seen by nobody
         self.stand_in.set_balance("BTC", 3, 2)
         self.patch(OrderBookTracker, "_sleep", AsyncMock())
+        self.patch(RobinhoodExchange, "BALANCE_POLL_INTERVAL", 0.0)
         self.now = 1_000_000.0
         self.connector = self.new_connector()
 
@@ -475,7 +474,9 @@ class RobinhoodExchangeTestCase(RobinhoodTestCase):
 
     def new_connector(self, *trading_pairs: str, **kwargs) -> RobinhoodExchange:
         keys = {"robinhood_api_key": self.dialect.key, "robinhood_private_key": self.dialect.private_key}
-        return RobinhoodExchange(**{**keys, **kwargs}, trading_pairs=list(trading_pairs or ("BTC-USD", "ETH-USD")))
+        connector = RobinhoodExchange(**{**keys, **kwargs}, trading_pairs=list(trading_pairs or ("BTC-USD", "ETH-USD")))
+        connector._set_current_timestamp(self.now)  # as if the clock of the bot had it: an order needs the time of its start
+        return connector
 
     async def until(self, condition: Callable[[], Any], seconds: float = 20):
         end = time.monotonic() + seconds

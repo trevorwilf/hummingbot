@@ -203,8 +203,11 @@ class TestOrderBooks(PricesTestCase):
         await self.start_until_ready()
         self.assertTrue(await self.connector.add_trading_pair("DOGE-USD"))
         await self.until(lambda: self.public_prices("DOGE-USD") == (Decimal("0.24"), Decimal("0.25")))
-        self.assertEqual(
-            {self.target("BTC-USD", "ETH-USD"), self.target("BTC-USD", "ETH-USD", "DOGE-USD")}, set(self.targets()))
+        # It is in no poll before its first price is there, so one request asks for it alone.
+        together = self.target("BTC-USD", "ETH-USD", "DOGE-USD")
+        await self.until(lambda: together in self.targets())
+        self.assertEqual({self.target("BTC-USD", "ETH-USD"), self.target("DOGE-USD"), together}, set(self.targets()))
+        self.assertEqual(1, self.targets().count(self.target("DOGE-USD")))
 
     async def test_a_pair_that_stops_being_traded_takes_all_prices_until_the_list_is_read_again(self):
         """Robinhood refuses the whole request then. No price is the careful side."""

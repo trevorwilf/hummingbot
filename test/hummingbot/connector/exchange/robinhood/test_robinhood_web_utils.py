@@ -10,7 +10,7 @@ import traceback
 import unittest
 from decimal import Decimal
 from pathlib import Path
-from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodTestCase
+from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodExchangeTestCase, RobinhoodTestCase
 from test.hummingbot.connector.utilities.polled_exchange import polled_stand_in
 from types import SimpleNamespace
 from typing import List
@@ -26,8 +26,8 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledRefusalError,
 )
 from hummingbot.core.api_throttler import async_request_context_base, async_throttler
-from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
-from hummingbot.core.web_assistant.connections.data_types import RESTMethod
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTResponse
+from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.logger.logger import HummingbotLogger
 
 READS = (
@@ -153,69 +153,62 @@ class TestTheFactory(RobinhoodTestCase):
             await self.ask_without_a_word_about_signing(CONSTANTS.BEST_BID_ASK_PATH_URL, params={"symbol": "BTC-USD"})
         self.assertEqual([], self.stand_in.requests)
 
-    async def test_the_session_of_the_other_connectors_is_not_used(self):
-        """They follow redirects, and their answers have floats."""
-        connections = web_utils.RobinhoodConnectionsFactory()
-        self.assertIsNot(self.plain_factory._connections_factory, connections)
-        self.assertIs(self.factory._connections_factory, connections)
-        self.assertNotIsInstance(
-            await self.plain_factory._connections_factory.get_rest_connection(), web_utils.RobinhoodConnection)
+
+class TestBesideOtherConnectors(RobinhoodExchangeTestCase):
+    """All connectors of a bot share one session. The requests of this one leave it in another way all the same."""
+
+    def targets(self) -> List[str]:
+        return [f"{request.method} {request.target}" for request in self.stand_in.requests]
+
+    async def send_order(self):
+        """As the connector sends a request, with all that the base class does to it."""
+        return await self.connector._api_post(
+            path_url=self.orders_path(), data=self.order(), is_auth_required=True, limit_id=CONSTANTS.PLACE_POOL)
 
     async def test_it_does_not_matter_which_connector_of_the_bot_came_first(self):
-        """The class for all connectors keeps its only instance in an attribute that the one of Robinhood could inherit."""
-        for order in (
-            (ConnectionsFactory, web_utils.RobinhoodConnectionsFactory),
-            (web_utils.RobinhoodConnectionsFactory, ConnectionsFactory),
-        ):
-            with self.subTest([connections.__name__ for connections in order]):
+        """The answers of the others still have floats, and those of this one never do."""
+        for comes_first in ("another one", "this one"):
+            with self.subTest(comes_first):
                 self.forget_connections()
-                made = [connections() for connections in order]
-                self.assertEqual(list(order), [type(connections) for connections in made])
-                for connections, instance in zip(order, made):  # each still has one instance only
-                    self.assertIs(instance, connections())
-
-
-class TestRedirects(RobinhoodTestCase):
-    def redirect_next(self, status: int) -> List[str]:
-        """The next request is told to come again to the same address, and is not carried out. Gives the list of such requests."""
-        redirected, handle = [], self.stand_in._handle
-
-        def redirect(handler):
-            handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
-            redirected.append(f"{handler.command} {handler.path}")
-            self.stand_in._handle = handle
-            handler.send_response(status)
-            handler.send_header("Location", handler.path)
-            handler.send_header("Content-Length", "0")
-            handler.end_headers()
-
-        self.stand_in._handle = redirect
-        return redirected
+                if comes_first == "this one":
+                    self.connector = self.new_connector()
+                others = WebAssistantsFactory(throttler=self.throttler, auth=self.auth)
+                self.addAsyncCleanup(others.close)
+                if comes_first == "another one":
+                    self.connector = self.new_connector()
+                path, query = CONSTANTS.BEST_BID_ASK_PATH_URL, "?symbol=BTC-USD"
+                for _ in range(2):
+                    own_answer = await self.connector._signed_get(path, query)
+                    other_answer = await self.ask(path + query, factory=others)
+                    self.assertEqual((Decimal, float), (
+                        type(own_answer["results"][0]["bid"]), type(other_answer["results"][0]["bid"])))
 
     async def test_an_order_is_not_sent_again_to_where_a_redirect_points(self):
         for status in (301, 302, 303, 307, 308):
             with self.subTest(status):
-                redirected = self.redirect_next(status)
-                with self.assertRaises(PolledRefusalError) as caught:
-                    await self.ask(self.orders_path(), data=self.order(), method=RESTMethod.POST)
-                # Without a code it refuses nothing: whether there is an order now is not known.
-                self.assertEqual((status, ""), (caught.exception.status, caught.exception.code))
+                self.stand_in.requests.clear()
+                self.stand_in.redirect_next(CONSTANTS.ORDERS_PATH_URL, status)
+                # It refuses nothing: whether there is an order now is not known.
+                with self.assertRaises(PolledAnswerIncompleteError) as caught:
+                    await self.send_order()
+                self.assertIn(f"HTTP {status}", str(caught.exception))
                 self.assertNotIn(self.dialect.account, str(caught.exception))
-                self.assertEqual([f"POST {self.orders_path()}"], redirected)
-                self.assertEqual(([], {}), (self.stand_in.requests, self.stand_in.orders))
+                self.assertEqual(([f"POST {self.orders_path()}"], {}), (self.targets(), self.stand_in.orders))
+        await self.send_order()  # without a redirect it arrives
+        self.assertEqual(1, len(self.stand_in.orders))
 
     async def test_the_redirect_of_this_test_would_be_followed_by_the_other_connectors(self):
         """Otherwise the test above would show nothing."""
-        redirected = self.redirect_next(307)
+        self.stand_in.redirect_next(CONSTANTS.ORDERS_PATH_URL, 307)
         await self.place()
-        self.assertEqual((1, 1, 1), (len(redirected), len(self.stand_in.requests), len(self.stand_in.orders)))
+        self.assertEqual(([f"POST {self.orders_path()}"] * 2, 1), (self.targets(), len(self.stand_in.orders)))
 
     async def test_a_read_does_not_follow_a_redirect_either(self):
-        redirected = self.redirect_next(302)
-        with self.assertRaises(PolledRefusalError) as caught:
-            await self.ask(CONSTANTS.ACCOUNTS_PATH_URL)
-        self.assertEqual((302, ""), (caught.exception.status, caught.exception.code))
-        self.assertEqual((1, []), (len(redirected), self.stand_in.requests))
+        self.stand_in.redirect_next(CONSTANTS.ACCOUNTS_PATH_URL, 302)
+        with self.assertRaises(PolledAnswerIncompleteError) as caught:
+            await self.connector._signed_get(CONSTANTS.ACCOUNTS_PATH_URL)
+        self.assertIn("HTTP 302", str(caught.exception))
+        self.assertEqual([f"GET {CONSTANTS.ACCOUNTS_PATH_URL}"], self.targets())
 
 
 class TestGoodAnswers(RobinhoodTestCase):
@@ -406,6 +399,10 @@ class TestErrorAnswers(RobinhoodTestCase):
                 self.assertIsNone(error.__context__)
 
     async def test_a_good_answer_is_left_alone(self):
+        """It only gets another reader. What came is the same, and has not been read yet."""
         (processor,) = self.factory._rest_post_processors
-        response = SimpleNamespace(status=201, text=AsyncMock(side_effect=AssertionError("nobody has to read it here")))
-        self.assertIs(response, await processor.post_process(response))
+        came = SimpleNamespace(status=201, text=AsyncMock(return_value='{"price": 0.10}'))
+        response = await processor.post_process(RESTResponse(came))
+        came.text.assert_not_awaited()
+        self.assertEqual((201, '{"price": 0.10}'), (response.status, await response.text()))
+        self.assertEqual("0.10", str((await response.json())["price"]))

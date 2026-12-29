@@ -9,9 +9,7 @@ import hummingbot.connector.exchange.robinhood.robinhood_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
 from hummingbot.core.api_throttler.async_throttler_base import AsyncThrottlerBase
 from hummingbot.core.web_assistant.auth import AuthBase
-from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTRequest, RESTResponse
-from hummingbot.core.web_assistant.connections.rest_connection import RESTConnection
 from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessorBase
 from hummingbot.core.web_assistant.rest_pre_processors import RESTPreProcessorBase
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
@@ -55,29 +53,6 @@ class RobinhoodResponse(RESTResponse):
         raise PolledAnswerIncompleteError("The answer of Robinhood cannot be read.")
 
 
-class RobinhoodConnection(RESTConnection):
-    async def call(self, request: RESTRequest) -> RobinhoodResponse:
-        """
-        Sends the request once. aiohttp would follow a redirect by itself, and send an order a second time with that. The
-        documentation names no redirect.
-        """
-        return RobinhoodResponse(await self._client_session.request(
-            method=request.method.value,
-            url=request.url,
-            params=request.params,
-            data=request.data,
-            headers=request.headers,
-            allow_redirects=False,
-        ))
-
-
-class RobinhoodConnectionsFactory(ConnectionsFactory):
-    _instance = None  # the class above keeps its only instance under this name, and would give out that one here
-
-    async def get_rest_connection(self) -> RobinhoodConnection:
-        return RobinhoodConnection(aiohttp_client_session=await self._get_shared_client())
-
-
 class SignedRequests(RESTPreProcessorBase):
     """Robinhood wants a signature for each request, also for prices. So none leaves without one, whatever the caller says."""
 
@@ -89,7 +64,7 @@ class SignedRequests(RESTPreProcessorBase):
 class ErrorAnswers(RESTPostProcessorBase):
     """
     Turns each answer that is no success into a PolledRefusalError. RESTAssistant would otherwise raise an error with the URL
-    and the whole answer in its text, and take a redirect for a success.
+    and the whole answer in its text. A good answer goes on as a RobinhoodResponse, and nobody reads it here.
 
     The code of the error is the documented type, and empty if the answer does not have the documented form. So an error
     without a code comes from something that does not talk as the documentation says, and refuses nothing.
@@ -97,7 +72,7 @@ class ErrorAnswers(RESTPostProcessorBase):
 
     async def post_process(self, response: RESTResponse) -> RESTResponse:
         if 200 <= response.status < 300:
-            return response
+            return RobinhoodResponse(response._aiohttp_response)
         code, items = await self._documented_error(response)
         message = ERROR_STATUS_TEXTS.get(response.status, "The documentation does not name this status")
         if any(self._names_client_order_id(item) for item in items):
@@ -169,5 +144,4 @@ def build_api_factory(throttler: AsyncThrottlerBase, auth: AuthBase) -> WebAssis
         auth=auth,
         rest_pre_processors=[SignedRequests()],
         rest_post_processors=[ErrorAnswers()],
-        connections_factory=RobinhoodConnectionsFactory(),
     )

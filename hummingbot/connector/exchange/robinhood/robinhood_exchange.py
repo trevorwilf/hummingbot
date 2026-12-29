@@ -1,13 +1,11 @@
-import asyncio
 import math
-import time
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode
 
 from bidict import bidict
 
-from hummingbot.connector.constants import s_decimal_0, s_decimal_NaN
+from hummingbot.connector.constants import s_decimal_NaN
 from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_web_utils as web_utils
 from hummingbot.connector.exchange.robinhood.robinhood_api_order_book_data_source import (
     RobinhoodAPIOrderBookDataSource,
@@ -17,7 +15,6 @@ from hummingbot.connector.exchange.robinhood.robinhood_auth import RobinhoodAuth
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utilities.polled_exchange import polled_constants as POLLED_CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
-    OrderNotSentError,
     PolledAnswerIncompleteError,
     PolledAuthError,
     PolledRefusalError,
@@ -26,7 +23,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import 
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import PolledBook
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.utils.async_utils import safe_ensure_future
@@ -58,7 +55,7 @@ class RobinhoodExchange(PolledExchangeBase):
     The crypto account of Robinhood, over version 2 of its Crypto Trading API. Built from the documentation, nothing was tried
     with an account.
 
-    It has the account, the trading rules, the balances and the prices. Orders are not built yet: each one is refused here.
+    It has the account, the trading rules, the balances and the prices. Orders are not built yet: the base class refuses each.
     """
 
     ORDER_BOOK_IS_BEST_PRICES_ONLY = True
@@ -88,12 +85,9 @@ class RobinhoodExchange(PolledExchangeBase):
         self._trading_required = trading_required
         # The one that the balances are of, and no other one after it. In memory only: no log line, error or event may have it.
         self._account_number: Optional[str] = None
-        self._balances_asked_at = -math.inf  # the last time with a good answer, by time.monotonic()
-        self._balances_lock = asyncio.Lock()
-        self._network_stops = 0  # how many there were. Each start begins with one.
-        # Those that refused the key or the signature, and could not be read since. Each with the number of its last refusal.
-        self._refused_paths: Dict[str, int] = {}
-        self._refusals = 0  # how many there were
+        self._answered_account: Optional[str] = None  # that of the answer that is being read: see _read_balances
+        self._starts = 0  # of the network, how many there were
+        self._good_start: Optional[int] = None  # the last one in which the balances were asked for with a good answer
         self._orders_of_unknown_account = set()  # their client order ids: see restore_tracking_states
         self._network_problem = ""  # what the log says already
         self._has_logged_estimate = False
@@ -164,38 +158,30 @@ class RobinhoodExchange(PolledExchangeBase):
 
     # === Start and stop ===
 
-    @property
-    def status_dict(self) -> Dict[str, bool]:
-        status = super().status_dict
-        status["account_balance"] = status["account_balance"] and not self._refused_paths
-        return status
-
     def _is_user_stream_initialized(self) -> bool:
-        """Also without trading: each start needs one good answer about the account first."""
-        return self._has_read_balances
+        """
+        Each start needs one good answer about the account first, also without trading: what the account was like before says
+        nothing about now, and without a key there are no prices either.
+        """
+        return self._good_start == self._starts and super()._is_user_stream_initialized()
 
     async def start_network(self):
-        """Without trading nothing else reads the account. The stop of the network ends this task as it ends the usual one."""
+        """Without trading there is no status pass. The stop of the network ends this task as it ends the usual one."""
+        self._starts += 1
         await super().start_network()
         if not self.is_trading_required:
-            self._status_polling_task = safe_ensure_future(self._read_the_account_once())
+            self._status_polling_task = safe_ensure_future(self._look_after_the_account())
 
-    async def stop_network(self):
+    async def _look_after_the_account(self):
         """
-        What the account was like before says nothing about the next start. So that has to look at it again. The count is for a
-        read that is under way now: see _update_balances.
+        Asks for the balances until the account is good, and again after a refusal of the key: only the balances take that
+        back. The reason for each failure is logged where they are read.
         """
-        await super().stop_network()
-        self._network_stops += 1
-        self._has_read_balances = False
-        self._balances_asked_at = -math.inf
-
-    async def _read_the_account_once(self):
-        """The reason for each failure is logged where the balances are read."""
-        while not self._has_read_balances:
-            await self._update_all_balances()
-            if not self._has_read_balances:
-                await self._sleep(self.ORDER_POLL_INTERVAL)
+        while True:
+            status = self.status_dict
+            if not (status["account_balance"] and status["user_stream_initialized"]):
+                await self._update_all_balances()
+            await self._sleep(self.ORDER_POLL_INTERVAL)
 
     def restore_tracking_states(self, saved_states: Dict[str, Any]):
         """
@@ -204,9 +190,9 @@ class RobinhoodExchange(PolledExchangeBase):
         such an order can prove that it belongs here. The part that reads orders has to take it out of
         _orders_of_unknown_account then. As long as there is no such part the total stays too low, and never gets too high.
         """
-        started_here = set(self._order_tracker.all_updatable_orders) - self._orders_of_unknown_account
+        known = set(self.in_flight_orders)
         super().restore_tracking_states(saved_states)
-        self._orders_of_unknown_account.update(set(saved_states) - started_here)
+        self._orders_of_unknown_account |= set(saved_states) - known
         if any(self._is_open_buy(order) for order_id, order in self.in_flight_orders.items()
                if order_id in self._orders_of_unknown_account):
             self.logger().info(
@@ -217,9 +203,8 @@ class RobinhoodExchange(PolledExchangeBase):
 
     async def _signed_get(self, path_url: str, query: str = "") -> Any:
         """
-        If Robinhood refuses the key or the signature, the connector is not ready until this path could be read again. That
-        another path still can says nothing about this one. An answer alone is not enough, and one with the documented form
-        neither: only who has found in it what was asked for calls _forget_refusals.
+        If Robinhood refuses the key or the signature of any read, the connector is not ready until the balances could be read
+        again. The base class sees to that, but by itself it hears only of the balances and of the orders.
 
         :param query: with its question mark. It stands in the URL, because it is signed too.
         """
@@ -228,20 +213,8 @@ class RobinhoodExchange(PolledExchangeBase):
         except PolledRefusalError as error:
             if error.status not in KEY_REFUSED_STATUSES:
                 raise
-            self._refusals += 1
-            self._refused_paths[path_url] = self._refusals
+            self._note_refused_account()
             raise PolledAuthError(f"Robinhood refused the key or the signature ({error}).") from None
-
-    def _forget_refusals(self, refused_before: Dict[str, int], *path_urls: str):
-        """
-        For a read that has found what it asked for. Another request can have been refused while it was under way. That is newer
-        than what this read shows, so it stays.
-
-        :param refused_before: a copy of _refused_paths from before the first request of the read
-        """
-        for path_url in path_urls:
-            if self._refused_paths.get(path_url) == refused_before.get(path_url):
-                self._refused_paths.pop(path_url, None)
 
     async def _request_page(self, path_url: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -277,11 +250,12 @@ class RobinhoodExchange(PolledExchangeBase):
 
     @staticmethod
     def _decimal(value: Any) -> Decimal:
-        """NaN for everything that is no number. Whoever uses it has to look for that."""
+        """NaN for everything that is no finite number. Whoever uses it has to look for that."""
         try:
-            return Decimal(str(value))
+            number = Decimal(str(value))
         except InvalidOperation:
             return s_decimal_NaN
+        return number if number.is_finite() else s_decimal_NaN
 
     @classmethod
     def _price(cls, value: Any) -> Decimal:
@@ -290,7 +264,7 @@ class RobinhoodExchange(PolledExchangeBase):
         no price, or if an order book, which has floats, would have zero or infinity for it.
         """
         price = cls._decimal(value)
-        return price if price.is_finite() and 0 < float(price) < math.inf else s_decimal_NaN
+        return price if 0 < float(price) < math.inf else s_decimal_NaN
 
     async def _make_network_check_request(self):
         """
@@ -308,21 +282,10 @@ class RobinhoodExchange(PolledExchangeBase):
         self._network_problem = ""
 
     async def _make_trading_rules_request(self) -> List[Dict[str, Any]]:
-        return await self._request_pairs(self.trading_rules_request_path)
+        return await self._request_all_rows(self.trading_rules_request_path)
 
     async def _make_trading_pairs_request(self) -> List[Dict[str, Any]]:
-        return await self._request_pairs(self.trading_pairs_request_path)
-
-    async def _request_pairs(self, path_url: str) -> List[Dict[str, Any]]:
-        """After a refusal the list has to give a trading rule for a pair of this bot, or any rule if the bot has no pair."""
-        refused_before = dict(self._refused_paths)
-        rows = await self._request_all_rows(path_url)
-        with_rule = {
-            trading_pair for trading_pair, row in self._tradable_rows(rows).items()
-            if self._trading_rule(trading_pair, row) is not None}
-        if with_rule.intersection(self._trading_pairs or with_rule):
-            self._forget_refusals(refused_before, path_url)
-        return rows
+        return await self._request_all_rows(self.trading_pairs_request_path)
 
     # === Trading rules ===
 
@@ -349,17 +312,12 @@ class RobinhoodExchange(PolledExchangeBase):
 
     def _trading_rule(self, trading_pair: str, row: Dict[str, Any]) -> Optional[TradingRule]:
         """None if one of the four numbers cannot be used."""
-        asset_increment, price_step, max_amount, min_value = (
-            self._decimal(row.get(name))
-            for name in ("asset_increment", "quote_increment", "max_order_size", "min_order_amount"))
-        if not all(number.is_finite() for number in (asset_increment, price_step, max_amount, min_value)):
-            return None
-        if min(asset_increment, price_step, max_amount) <= 0 or min_value < 0:
+        amount_step = self._amount_step(self._decimal(row.get("asset_increment")))
+        price_step, max_amount, min_value = numbers = [
+            self._decimal(row.get(name)) for name in ("quote_increment", "max_order_size", "min_order_amount")]
+        if amount_step is None or not all(number.is_finite() for number in numbers) or max_amount <= 0 or min_value < 0:
             return None
         if price_step < Decimal("1E-18"):  # finer than documented, and get_price could fail at the rounding to such a step
-            return None
-        amount_step = self._amount_step(asset_increment)
-        if amount_step is None:
             return None
         return TradingRule(
             trading_pair,
@@ -371,45 +329,17 @@ class RobinhoodExchange(PolledExchangeBase):
             supports_market_orders=False,
         )
 
-    @staticmethod
-    def _amount_step(exchange_step: Decimal) -> Optional[Decimal]:
-        """
-        The step of the exchange, but never a finer one than the order tracker can count in. None if one of the two steps does
-        not divide the other: then an amount can fit one of them and not the other.
-        """
-        finer, coarser = sorted((exchange_step, POLLED_CONSTANTS.MIN_AMOUNT_STEP))
-        try:
-            return coarser if coarser % finer == 0 else None
-        except InvalidOperation:  # so far apart that Decimal cannot tell
-            return None
-
     # === Balances ===
 
-    async def _update_all_balances(self):
+    async def _read_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
         """
-        The base class wants this at each poll of the orders. Here it takes two of the 40 reads of a minute, so it is done every
-        30 seconds, and after an error at the next poll. The polls do not come at the very second, hence the half interval.
+        Only an answer that the base class finds good decides which account this connector belongs to, and counts for a start.
+        That is the start in which it was asked for: a stop of the network does not end the read of somebody else than the poll.
         """
-        age = time.monotonic() - self._balances_asked_at
-        if age > POLLED_CONSTANTS.BALANCE_POLL_INTERVAL - self.ORDER_POLL_INTERVAL / 2:
-            await super()._update_all_balances()
-
-    async def _update_balances(self):
-        """
-        One read at a time, because others than the poll can ask too. Of two reads the earlier one could be over last. Then its
-        older balances would count, and so would an account that the later one has found to be refused.
-
-        A stop of the network does not end the read of such another one. If it is over only after that, its balances are taken,
-        but it does not count for the next start: that has to look at the account itself, and at its first poll.
-        """
-        async with self._balances_lock:
-            asked_at, stops = time.monotonic(), self._network_stops
-            await super()._update_balances()
-            # Nothing is awaited between the good answer and this, so nobody sees the connector ready in between.
-            if self._network_stops == stops:
-                self._balances_asked_at = asked_at
-            else:
-                self._has_read_balances = False
+        start = self._starts
+        balances = await super()._read_balances()
+        self._account_number, self._good_start = self._answered_account, start
+        return balances
 
     async def _request_account(self) -> Dict[str, Any]:
         """
@@ -430,7 +360,10 @@ class RobinhoodExchange(PolledExchangeBase):
         return account
 
     def _coins(self, holdings: List[Dict[str, Any]], account_number: str) -> Dict[str, Tuple[Decimal, Decimal]]:
-        """The total and the available amount of each coin. If one row cannot be right, none of them is taken."""
+        """
+        The total and the available amount of each coin. If one row cannot be right, none of them is taken. The base class
+        looks whether the amounts are numbers, and whether more is available than there is.
+        """
         coins = {}
         for row in holdings:
             token = row.get("asset_code")
@@ -438,13 +371,12 @@ class RobinhoodExchange(PolledExchangeBase):
                 raise PolledAnswerIncompleteError("A holding at Robinhood has no name.")
             if row.get("account_number") != account_number:
                 raise PolledAnswerIncompleteError("A holding at Robinhood is not one of this account.")
-            total, available = (
-                self._decimal(row.get(name)) for name in ("total_quantity", "quantity_available_for_trading"))
-            if not total.is_finite() or not available.is_finite() or not 0 <= available <= total:
-                raise PolledAnswerIncompleteError("The amounts of a holding at Robinhood cannot be right.")
+            amounts = tuple(self._decimal(row.get(name)) for name in ("total_quantity", "quantity_available_for_trading"))
+            if any(amount.is_finite() and amount < 0 for amount in amounts):
+                raise PolledAnswerIncompleteError("An amount of a holding at Robinhood is below zero.")
             if token in coins:
                 raise PolledAnswerIncompleteError("Robinhood shows a holding twice.")
-            coins[token] = total, available
+            coins[token] = amounts
         return coins
 
     @staticmethod
@@ -465,7 +397,6 @@ class RobinhoodExchange(PolledExchangeBase):
         long as this connector exists, also after a stop: its money would be added up with the orders of the first one. Orders
         from before the start of the bot do not count: see restore_tracking_states.
         """
-        refused_before = dict(self._refused_paths)
         open_buys = [
             order for order_id, order in self.in_flight_orders.items()
             if self._is_open_buy(order) and order_id not in self._orders_of_unknown_account]
@@ -480,34 +411,19 @@ class RobinhoodExchange(PolledExchangeBase):
                 " Make sure that none of them is open there before the bot is started again with the other account.")
         balances = self._coins(holdings, account_number)
         buying_power = self._decimal(account.get("buying_power"))
-        if not buying_power.is_finite():
-            raise PolledAnswerIncompleteError("The buying power of the account at Robinhood is not a number.")
         held = sum(
-            (order.price * (order.amount - order.executed_amount_base) for order in open_buys if self._is_open_buy(order)),
-            s_decimal_0) * (1 + CONSTANTS.DEFAULT_FEES.taker_percent_fee_decimal)
+            self._highest_cost(order, order.amount - order.executed_amount_base)
+            for order in open_buys if self._is_open_buy(order))
         if held and not self._has_logged_estimate:
             self._has_logged_estimate = True
             self.logger().info(
                 "The USD total of Robinhood is an estimate while buy orders are open: the buying power, and for each of these"
                 " orders its price times the amount that is not filled, with the fee at the standard rate.")
         balances["USD"] = (buying_power + held, buying_power)
-        # Neither of the two before all of the balances are good.
-        self._account_number = account_number
-        self._forget_refusals(refused_before, CONSTANTS.ACCOUNTS_PATH_URL, CONSTANTS.HOLDINGS_PATH_URL)
+        self._answered_account = account_number
         return balances
 
     # === Prices ===
-
-    async def _update_quotes(self, trading_pairs: List[str]):
-        """
-        After a refusal one of the prices that came now has to be one that the bot can use, as quote_to_show says. While the
-        trading rules are not there yet none is, so then a later poll gives the readiness back.
-        """
-        refused_before, request = dict(self._refused_paths), self._quote_requests + 1  # the base class counts it so
-        await super()._update_quotes(trading_pairs)
-        quotes = [self._orderbook_ds.quote_to_show(trading_pair) for trading_pair in trading_pairs]
-        if any(quote is not None and quote.request == request for quote in quotes):
-            self._forget_refusals(refused_before, CONSTANTS.BEST_BID_ASK_PATH_URL)
 
     async def _request_quotes(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
         """
@@ -551,65 +467,5 @@ class RobinhoodExchange(PolledExchangeBase):
 
     # === Orders: not built yet ===
 
-    async def _create_order(self,
-                            trade_type: TradeType,
-                            order_id: str,
-                            trading_pair: str,
-                            amount: Decimal,
-                            order_type: OrderType,
-                            price: Optional[Decimal] = None,
-                            **kwargs):
-        """
-        The base class starts to track an order before it calculates its value. If that fails, for example because the pair has
-        no price now, nobody would ever end the order, although nothing was sent. So an order whose numbers cannot be used
-        fails here, before that. This never ends an order that could have been sent.
-        """
-        problem = self._problem_of_order(trading_pair, amount, order_type, price)
-        if problem is None:
-            await super()._create_order(
-                trade_type=trade_type, order_id=order_id, trading_pair=trading_pair, amount=amount, order_type=order_type,
-                price=price, **kwargs)
-            return
-        # Never with its amount. The tracker compares that with the fills, of which there are none: this fails if it is no number,
-        # and takes the order for filled if it is so small that a float has zero for it.
-        self.start_tracking_order(
-            order_id=order_id, exchange_order_id=None, trading_pair=trading_pair, trade_type=trade_type, price=price,
-            amount=s_decimal_0, order_type=order_type, **kwargs)
-        self._update_order_after_failure(
-            order_id=order_id, trading_pair=trading_pair, exception=OrderNotSentError(problem))
-
-    def _problem_of_order(
-            self, trading_pair: str, amount: Decimal, order_type: OrderType, price: Optional[Decimal]) -> Optional[str]:
-        """None if the base class can go on with it. That one also refuses what is below the smallest amount or value."""
-        if order_type not in self.supported_order_types():
-            # The words of the base class. The position executor knows them, and does not try again.
-            return f"{order_type} is not in the list of supported order types. Nothing was sent."
-        if trading_pair not in self._trading_rules:
-            return f"{trading_pair} has no trading rule. Nothing was sent."
-        try:
-            price = self.quantize_order_price(trading_pair, s_decimal_NaN if price is None else price)
-            amount = self.quantize_order_amount(trading_pair, amount)
-        except InvalidOperation:  # no number, or so far from its step that Decimal cannot tell
-            price = s_decimal_NaN
-        if price.is_finite() and price > 0 and amount.is_finite() and amount >= 0:
-            return None
-        return "The price or the amount cannot be used, or the price is zero in the steps of the pair. Nothing was sent."
-
-    async def _place_order(self,
-                           order_id: str,
-                           trading_pair: str,
-                           amount: Decimal,
-                           trade_type: TradeType,
-                           order_type: OrderType,
-                           price: Decimal,
-                           **kwargs) -> Tuple[str, float]:
-        raise OrderNotSentError("This connector for Robinhood cannot place orders yet. Nothing was sent.")
-
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
-        raise NotImplementedError
-
-    async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
-        raise NotImplementedError
-
-    async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         raise NotImplementedError
