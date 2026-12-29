@@ -172,7 +172,7 @@ class TestLostAnswers(UnknownOutcomeTestCase):
             [(fill.order_id, fill.amount, fill.price) for fill in self.fills])
 
     async def test_a_request_that_never_arrived_leaves_the_order_open_with_all_that_it_holds(self):
-        """Nothing here proves that it will not come late. What ends such an order is not in this phase."""
+        """Nothing here proves that it will not come late. What ends such an order is in test_crypto_com_missing_orders.py."""
         self.patch(polled_constants, "PLACE_ORDER_TIMEOUT", 1.0)
         self.stand_in.drop_next_request(PLACE_PATH)
         order = await self.place_order()
@@ -288,6 +288,22 @@ class TestHolds(UnknownOutcomeTestCase):
         self.assertEqual(Decimal(400), self.connector.get_available_balance("USD"))
         self.assert_only_these_were_sent(order_id)
 
+    async def test_a_report_that_cannot_be_used_does_not_end_the_hold_of_a_confirmed_order(self):
+        """It shows that the exchange has the order, so the order never ends as a missing one. It says nothing about the money."""
+        order = await self.place_order(amount="5")
+        left = 900 - 5 * 99 * (1 + self.TAKER_FEE)
+        for changes in ({"status": "DONE"}, {"cumulative_quantity": "abc"}, {"instrument_name": self.OTHER_SYMBOL}):
+            with self.subTest(changes=changes):
+                self.change_next_row(order, **changes)
+                self.assertFalse(await self.read())
+                self.assertIn(order.client_order_id, self.connector._shown_orders)
+                await self.connector._update_balances()
+                self.assertEqual(left, self.connector.get_available_balance("USD"))
+        self.assertTrue(await self.read())
+        self.stand_in.set_balance("USD", 1000, 400)
+        await self.connector._update_balances()
+        self.assertEqual(Decimal(400), self.connector.get_available_balance("USD"))
+
     async def test_the_look_up_that_shows_an_order_leads_to_a_new_balance_without_another_pass(self):
         await self.start_until_ready()
         order_id = (await self.place_order(amount="5")).client_order_id
@@ -319,6 +335,10 @@ class TestLongOutage(UnknownOutcomeTestCase):
         return [type(event).__name__ for event in self.events if event.order_id == order.client_order_id]
 
     async def test_after_an_hour_without_an_answer_all_orders_are_brought_up_to_date_at_once(self):
+        """
+        All that the exchange has. The one that never arrived is still open then: an hour without an answer says nothing about
+        it. It ends when the exchange has said three times in a row that it does not have it, and not before.
+        """
         filled, expired, rejected, resting = [await self.place_order(amount="0.5") for _ in range(4)]
         self.stand_in.fill(expired.client_order_id, "0.2", 99, "0.01")
         self.assertEqual([True, True], [await self.one_pass() for _ in range(2)])  # the second balance ends the holds
@@ -356,15 +376,22 @@ class TestLongOutage(UnknownOutcomeTestCase):
         self.assertIn("There is no good price of COIN-USD", self.events[-1].error_message)
 
         self.stand_in.set_balance("USD", 1000, 700)
-        for _ in range(3):  # the first pass does it all, and nothing comes twice
+        created, booked, failed = "BuyOrderCreatedEvent", "OrderFilledEvent", "MarketOrderFailureEvent"
+        still_open, has_failed = (OrderState.OPEN, [created]), (OrderState.FAILED, [created, failed])
+        # The first pass does it all for the orders that the exchange has, and nothing comes twice. What an order holds goes with
+        # the first balance that is asked for after its outcome is known. For the last order the third answer comes in pass 3.
+        for never_arrived_is, held in ((still_open, 2 * hold), (still_open, hold), (has_failed, hold), (has_failed, 0)):
             self.assertTrue(await self.one_pass())
-            created, booked = "BuyOrderCreatedEvent", "OrderFilledEvent"
+            if never_arrived_is is still_open:
+                self.assert_nobody_knows(never_arrived)
+            else:
+                await self.until(lambda: not never_arrived.is_open, seconds=5)  # the tracker reports it a moment later
             self.assertEqual([
                 (OrderState.FILLED, [created, booked, "BuyOrderCompletedEvent"]),
                 (OrderState.CANCELED, [created, booked, booked, "OrderCancelledEvent"]),
-                (OrderState.FAILED, [created, "MarketOrderFailureEvent"]), (OrderState.OPEN, [created]),
-                (OrderState.FILLED, [created, booked, "BuyOrderCompletedEvent"]), (OrderState.OPEN, [created]),
+                has_failed, still_open, (OrderState.FILLED, [created, booked, "BuyOrderCompletedEvent"]), never_arrived_is,
             ], [(order.current_state, self.events_of(order)) for order in orders])
+            self.assertEqual(700 - held, self.connector.get_available_balance("USD"))
         self.assertEqual({
             filled.client_order_id: [(Decimal("0.5"), Decimal("98.6"), Decimal("0.03"))],
             expired.client_order_id: [
@@ -374,9 +401,11 @@ class TestLongOutage(UnknownOutcomeTestCase):
             order.client_order_id: [
                 (fill.fill_base_amount, fill.fill_price, fill.fee.flat_fees[0].amount) for fill in order.order_fills.values()]
             for order in orders if order.order_fills})
-        self.assert_nobody_knows(never_arrived)
-        self.assertEqual({resting.client_order_id, never_arrived.client_order_id}, set(self.connector.in_flight_orders))
-        self.assertEqual(700 - hold, self.connector.get_available_balance("USD"))  # what the last one holds
+        self.assertEqual("PolledOrderMissingError", next(
+            event for event in self.events
+            if type(event).__name__ == failed and event.order_id == never_arrived.client_order_id).error_type)
+        self.assertEqual({resting.client_order_id}, set(self.connector.in_flight_orders))
+        self.assertEqual({resting.client_order_id}, set(self.saved_orders()))
         self.assert_only_these_were_sent(*order_ids)
 
 

@@ -1,0 +1,393 @@
+"""Cancelling, and the list of the open orders.
+
+The answer to a cancel confirms only that the request has arrived. Whether the order is cancelled is what the look at it says,
+and as long as nobody can say it, the order is open.
+"""
+
+import math
+from decimal import Decimal
+from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComDialect, CryptoComOrdersTestCase
+from typing import Any, List
+
+from hummingbot.connector.utilities.polled_exchange import polled_constants
+from hummingbot.connector.utilities.polled_exchange.polled_errors import (
+    PolledAnswerIncompleteError,
+    PolledAuthError,
+    PolledRefusalError,
+)
+from hummingbot.core.data_type.cancellation_result import CancellationResult
+from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+
+PLACE_PATH, ORDER_PATH = CryptoComDialect.PLACE_PATH, CryptoComDialect.ORDER_PATH
+CANCEL_PATH, OPEN_ORDERS_PATH = CryptoComDialect.CANCEL_PATH, CryptoComDialect.OPEN_ORDERS_PATH
+UNKNOWN = polled_constants.UNKNOWN_EXCHANGE_ORDER_ID
+CREATED, FILLED, CANCELLED = "BuyOrderCreatedEvent", "OrderFilledEvent", "OrderCancelledEvent"
+COMPLETED = "BuyOrderCompletedEvent"
+
+
+class CancellingTestCase(CryptoComOrdersTestCase):
+    def ids_in(self, path: str) -> List[str]:
+        """The client order id of each request for this method that came."""
+        return [parameters["client_oid"] for parameters in self.parameters_of(path)]
+
+    def events_of(self, order: InFlightOrder) -> List[str]:
+        return [type(event).__name__ for event in self.events if event.order_id == order.client_order_id]
+
+    def state_on_exchange(self, order: InFlightOrder) -> str:
+        return self.stand_in.orders[order.client_order_id].state
+
+    def assert_open(self, order: InFlightOrder, state: OrderState = OrderState.OPEN):
+        self.assertIs(state, order.current_state)
+        self.assertIs(order, self.connector.in_flight_orders.get(order.client_order_id))
+        self.assertIn(order.client_order_id, self.saved_orders())
+        self.assertNotIn(CANCELLED, self.events_of(order))
+
+    async def assert_next_pass_ends(self, order: InFlightOrder, state: OrderState = OrderState.CANCELED):
+        self.assertTrue(await self.read())
+        self.assertIs(state, order.current_state)
+        self.assertNotIn(order.client_order_id, self.connector.in_flight_orders)
+
+    async def place_with_unknown_outcome(self, **kwargs) -> InFlightOrder:
+        """The exchange has the order, and the connector gets an error."""
+        self.stand_in.refuse_next(PLACE_PATH, 503, "50001", is_carried_out=True)
+        order = await self.place_order(**kwargs)
+        self.assertEqual((UNKNOWN, OrderState.OPEN), (order.exchange_order_id, order.current_state))
+        return order
+
+
+class TestCancelling(CancellingTestCase):
+    async def test_a_cancel_is_one_signed_post_with_the_client_order_id_and_then_a_look_at_the_order(self):
+        order = await self.place_order()
+        self.stand_in.requests.clear()
+        self.assertTrue(await self.cancel(order))
+        self.assertEqual(
+            [("POST", CANCEL_PATH), ("POST", ORDER_PATH)],
+            [(request.method, request.path) for request in self.stand_in.requests])
+        self.assertTrue(self.dialect.is_signed(self.stand_in.requests[0]))
+        self.assertEqual([{"client_oid": order.client_order_id}], self.parameters_of(CANCEL_PATH))
+        self.assertEqual((OrderState.CANCELED, [CREATED, CANCELLED]), (order.current_state, self.event_names))
+        self.assertEqual(({}, frozenset()), (self.connector.in_flight_orders, self.connector.accepted_cancellations))
+
+    async def test_what_has_filled_before_the_cancel_is_booked_before_the_end(self):
+        order = await self.place_order()
+        self.stand_in.fill(order.client_order_id, "0.4", 98, "0.1")
+        self.assertTrue(await self.cancel(order))
+        self.assertEqual((OrderState.CANCELED, [CREATED, FILLED, CANCELLED]), (order.current_state, self.event_names))
+        fill, = self.fills
+        self.assertEqual((Decimal("0.4"), Decimal(98)), (fill.amount, fill.price))
+        self.assertEqual([("USD", Decimal("0.1"))], [(fee.token, fee.amount) for fee in fill.trade_fee.flat_fees])
+
+    async def test_an_order_whose_exchange_order_id_is_unknown_is_cancelled_by_its_client_order_id(self):
+        order = await self.place_with_unknown_outcome()
+        order_id = order.client_order_id
+        self.stand_in.fill(order_id, "0.4", 99, "0.1")
+        self.assertTrue(await self.cancel(order))
+        self.assertEqual([{"client_oid": order_id}], self.parameters_of(CANCEL_PATH))
+        self.assertEqual(
+            (OrderState.CANCELED, Decimal("0.4"), self.stand_in.orders[order_id].exchange_order_id),
+            (order.current_state, order.executed_amount_base, order.exchange_order_id))
+        self.assertEqual([], [request.path for request in self.stand_in.requests if UNKNOWN.encode() in request.body])
+        self.assert_only_these_were_sent(order_id)
+
+    async def test_a_cancel_whose_answer_is_lost_is_no_success_and_the_next_pass_decides(self):
+        self.patch(polled_constants, "CANCEL_REQUEST_TIMEOUT", 0.5)
+        lose, orders = self.stand_in.lose_next_answer, []
+        for name, make_fault in (
+            ("closed", lambda: lose(CANCEL_PATH, is_closed=True)), ("silent", lambda: lose(CANCEL_PATH)),
+            ("headers only", lambda: lose(CANCEL_PATH, has_headers=True)),
+            ("half of it", lambda: self.stand_in.cut_next_answer(CANCEL_PATH)),
+        ):
+            with self.subTest(name):
+                order = await self.place_order(amount="0.1")
+                orders.append(order.client_order_id)
+                make_fault()
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    self.assertFalse(await self.cancel(order))
+                self.assertIn(
+                    f"Nobody can say whether the cancel of order {order.client_order_id} has worked", "\n".join(logs.output))
+                # The exchange has carried it out, but the connector does not know that.
+                self.assertEqual("CANCELED", self.state_on_exchange(order))
+                self.assert_open(order)
+                self.assertNotIn(order.client_order_id, self.ids_in(ORDER_PATH))
+                self.assertEqual(frozenset(), self.connector.accepted_cancellations)
+                await self.assert_next_pass_ends(order)
+                self.assertEqual([CREATED, CANCELLED], self.events_of(order))
+        self.assertEqual(orders, self.ids_in(CANCEL_PATH))  # nobody has sent one of them twice
+        self.assert_only_these_were_sent(*orders)
+
+    async def test_no_error_is_a_success_whatever_it_says(self):
+        for status, code in (
+            (500, "50001"), (503, "50001"), (429, "42901"), (400, "42901"), (401, "40101"), (400, "40102"), (400, "212"),
+            (408, "40801"), (200, "99999"),
+            # These have the code or the status of an answer that says that there is nothing to cancel, but not both.
+            (404, "40401"), (400, "40401"), (500, "40401"), (200, "316"), (400, "316"),
+        ):
+            for is_carried_out in (True, False):
+                with self.subTest(status=status, code=code, is_carried_out=is_carried_out):
+                    order = await self.place_order(amount="0.1")
+                    before = order.to_json(), self.saved_orders()
+                    self.stand_in.refuse_next(CANCEL_PATH, status, code, is_carried_out=is_carried_out)
+                    self.assertFalse(await self.cancel(order))
+                    self.assertEqual(before, (order.to_json(), self.saved_orders()))
+                    self.assert_open(order)
+                    self.assertNotIn(order.client_order_id, self.ids_in(ORDER_PATH))
+                    self.assertEqual(frozenset(), self.connector.accepted_cancellations)
+                    self.assertFalse(self.connector._has_to_wait)  # that is for the looks at the orders only
+                    if is_carried_out:
+                        await self.assert_next_pass_ends(order)
+                    else:
+                        self.assertTrue(await self.read())
+                        self.assert_open(order)
+                        self.assertTrue(await self.cancel(order))
+                    await self.connector._update_balances()  # what the order held is free for the next one
+
+    async def test_a_confirmation_that_is_not_about_the_order_is_no_success(self):
+        for result in (None, [], {}, "CANCELED", {"order_id": "7"}, {"client_oid": None}, {"client_oid": "another"}):
+            with self.subTest(result=result):
+                order = await self.place_order(amount="0.1")
+                self.stand_in.change_next_answer(CANCEL_PATH, result=result)
+                self.assertFalse(await self.cancel(order))
+                self.assert_open(order)
+                self.assertEqual(frozenset(), self.connector.accepted_cancellations)
+                await self.assert_next_pass_ends(order)
+
+    async def test_the_cancel_of_an_order_that_has_filled_meanwhile_books_the_fill(self):
+        """What the exchange answers then is not documented. The first two lead to a look at once, the others to the next pass."""
+        for answer, is_looked_at_once in (
+            (CryptoComDialect.NO_ACTIVE_ORDER, True), (CryptoComDialect.NOT_FOUND, True), ((400, "212"), False),
+            ((500, "50001"), False),
+        ):
+            with self.subTest(answer=answer):
+                order = await self.place_order(amount="0.5")
+                self.stand_in.fill(order.client_order_id, "0.5", 98, "0.1")
+                self.stand_in.refuse_next(CANCEL_PATH, *answer)
+                self.assertFalse(await self.cancel(order))
+                if not is_looked_at_once:
+                    self.assert_open(order)
+                    await self.assert_next_pass_ends(order, OrderState.FILLED)
+                self.assertEqual(
+                    (OrderState.FILLED, [CREATED, FILLED, COMPLETED]), (order.current_state, self.events_of(order)))
+                fill = self.fills[-1]
+                self.assertEqual(
+                    (order.client_order_id, Decimal("0.5"), Decimal(98)), (fill.order_id, fill.amount, fill.price))
+                await self.connector._update_balances()
+
+    async def test_so_does_one_that_was_confirmed_before_the_order_filled(self):
+        order = await self.place_order()
+        order_id, send_cancel = order.client_order_id, self.connector._send_cancel
+        self.dialect.only_accepts_cancels_of.add(order_id)
+
+        async def fill_after_the_answer(asked_for):
+            is_accepted = await send_cancel(asked_for)
+            self.stand_in.fill(order_id, "1", 99, "0.1")
+            return is_accepted
+
+        self.patch(self.connector, "_send_cancel", fill_after_the_answer)
+        self.assertFalse(await self.cancel(order))
+        self.assertEqual((OrderState.FILLED, [CREATED, FILLED, COMPLETED]), (order.current_state, self.event_names))
+        self.assertEqual(frozenset(), self.connector.accepted_cancellations)
+
+    async def test_a_confirmed_cancel_is_no_success_as_long_as_the_order_is_active(self):
+        order = await self.place_order()
+        order_id = order.client_order_id
+        self.dialect.only_accepts_cancels_of.add(order_id)
+        for _ in range(2):
+            self.assertFalse(await self.cancel(order))
+            self.assert_open(order)
+            self.assertEqual({order_id}, self.connector.accepted_cancellations)
+        self.stand_in.fill(order_id, "0.3", 99, "0.1")
+        self.stand_in.end_order(order_id, CryptoComDialect.CANCELED)
+        await self.assert_next_pass_ends(order)
+        self.assertEqual([CREATED, FILLED, CANCELLED], self.event_names)
+        self.assertEqual((Decimal("0.3"), frozenset()), (order.executed_amount_base, self.connector.accepted_cancellations))
+
+    async def test_a_confirmed_cancel_is_no_success_as_long_as_the_order_cannot_be_read(self):
+        for name, make_fault in (
+            ("an error", lambda order: self.stand_in.refuse_next(ORDER_PATH, 500, "50001")),
+            ("not shown", lambda order: self.stand_in.hide_order(order.client_order_id)),
+            ("a word that is not known", lambda order: self.change_next_row(order, status="DONE")),
+            ("no filled amount", lambda order: self.change_next_row(order, cumulative_quantity="abc")),
+            ("too many requests", lambda order: self.stand_in.refuse_next(ORDER_PATH, 400, "42901")),
+        ):
+            with self.subTest(name):
+                order = await self.place_order(amount="0.1")
+                make_fault(order)
+                self.assertFalse(await self.cancel(order))
+                self.assertEqual("CANCELED", self.state_on_exchange(order))
+                self.assert_open(order)
+                self.assertEqual({order.client_order_id}, self.connector.accepted_cancellations)
+                self.stand_in.hide_order(order.client_order_id, seconds=0)
+                self.connector._no_orders_until = -math.inf  # as if the wait after too many requests was over
+                await self.assert_next_pass_ends(order)
+
+    async def test_a_partial_fill_then_a_cancel_that_times_out_and_then_one_that_works(self):
+        order = await self.place_order()
+        order_id = order.client_order_id
+        self.stand_in.fill(order_id, "0.4", 99, "-0.1")
+        self.assertTrue(await self.read())
+        self.patch(polled_constants, "CANCEL_REQUEST_TIMEOUT", 0.5)
+        self.stand_in.drop_next_request(CANCEL_PATH)
+        self.assertFalse(await self.cancel(order))
+        self.assert_open(order, OrderState.PARTIALLY_FILLED)
+        self.stand_in.fill(order_id, "0.2", 98, "-0.05")
+        self.patch(polled_constants, "CANCEL_REQUEST_TIMEOUT", 15.0)
+        self.assertTrue(await self.cancel(order))
+        self.assertTrue(await self.read())
+        self.assertEqual([CREATED, FILLED, FILLED, CANCELLED], self.event_names)
+        self.assertEqual(
+            [(Decimal("0.4"), Decimal(99), Decimal("0.1")), (Decimal("0.2"), Decimal(98), Decimal("0.05"))],
+            [(fill.amount, fill.price, fill.trade_fee.flat_fees[0].amount) for fill in self.fills])
+        self.assertEqual([order_id] * 2, self.ids_in(CANCEL_PATH))
+        self.assert_only_these_were_sent(order_id)
+
+    async def test_a_cancel_is_sent_although_nobody_may_look_at_orders_for_a_while(self):
+        order = await self.place_order()
+        self.stand_in.refuse_next(ORDER_PATH, 400, "42901")
+        self.assertFalse(await self.read())
+        self.assertFalse(await self.cancel(order))
+        self.assertEqual("CANCELED", self.state_on_exchange(order))
+        self.assert_open(order)
+        self.assertEqual(1, len(self.ids_in(ORDER_PATH)))
+        self.connector._no_orders_until = -math.inf  # as if the wait was over
+        await self.assert_next_pass_ends(order)
+
+    async def test_the_cancel_of_an_order_that_never_arrived_ends_nothing(self):
+        """The exchange says that it does not have the order, to the cancel and to the look. That is no end by itself."""
+        self.stand_in.drop_next_request(PLACE_PATH, is_closed=True)
+        order = await self.place_order()
+        for _ in range(5):
+            self.assertFalse(await self.cancel(order))
+            self.assert_open(order)
+        order_id = order.client_order_id
+        self.assertEqual(([order_id] * 5, [order_id] * 5), (self.ids_in(CANCEL_PATH), self.ids_in(ORDER_PATH)))
+        self.assertEqual((frozenset(), {}), (self.connector.accepted_cancellations, self.connector._misses))
+        await self.connector._update_balances()
+        self.assertEqual(900 - 99 * (1 + self.TAKER_FEE), self.connector.get_available_balance("USD"))
+        self.assert_only_these_were_sent(order_id)
+
+    async def test_a_cancel_that_cannot_be_signed_is_not_sent_and_is_no_success(self):
+        order = await self.place_order()
+        secret_key = self.connector._auth._secret_key
+        self.connector._auth._secret_key = ""
+        self.assertFalse(await self.cancel(order))
+        self.assertEqual([], self.parameters_of(CANCEL_PATH))
+        self.assert_open(order)
+        self.connector._auth._secret_key = secret_key
+        self.assertTrue(await self.cancel(order))
+
+    async def test_cancel_all_reports_only_what_the_exchange_calls_cancelled(self):
+        cancelled, unknown = await self.place_order(amount="0.5"), await self.place_with_unknown_outcome(amount="0.5")
+        still_active, filled = [await self.place_order(amount="0.5") for _ in range(2)]
+        self.dialect.only_accepts_cancels_of.add(still_active.client_order_id)
+        self.stand_in.fill(filled.client_order_id, "0.5", 99, "0.1")
+        self.assertEqual([
+            CancellationResult(cancelled.client_order_id, True), CancellationResult(unknown.client_order_id, True),
+            CancellationResult(still_active.client_order_id, False, accepted=True),
+            CancellationResult(filled.client_order_id, False),
+        ], await self.connector.cancel_all(10))
+        self.assertEqual(
+            [OrderState.CANCELED, OrderState.CANCELED, OrderState.OPEN, OrderState.FILLED],
+            [order.current_state for order in (cancelled, unknown, still_active, filled)])
+        self.assertEqual(Decimal("0.5"), filled.executed_amount_base)
+        self.assertEqual({still_active.client_order_id}, set(self.connector.in_flight_orders))
+
+    async def test_no_log_line_about_a_cancel_has_a_key_an_account_or_a_signature(self):
+        order = await self.place_order()
+        with self.assertLogs(level="DEBUG") as logs:
+            for status, code in ((500, "50001"), (401, "40101"), (400, "212"), CryptoComDialect.NO_ACTIVE_ORDER):
+                self.stand_in.refuse_next(CANCEL_PATH, status, code)
+                self.assertFalse(await self.cancel(order))
+            self.stand_in.change_next_answer(CANCEL_PATH, result={"client_oid": self.dialect.account})
+            self.assertFalse(await self.cancel(order))
+        said = "\n".join([*logs.output, *map(repr, self.events)])
+        self.assertIn("HTTP 500, code 50001: ERR_INTERNAL", said)
+        self.assertEqual([], [secret for secret in self.stand_in.secrets() if secret in said])
+
+
+class TestOpenOrders(CancellingTestCase):
+    async def refuse_and_ask(self, error_type: type, make_fault) -> Any:
+        make_fault()
+        with self.assertRaises(error_type) as caught:
+            await self.connector._request_open_orders(self.PAIR)
+        self.assertEqual([], [secret for secret in self.stand_in.secrets() if secret in str(caught.exception)])
+        return caught.exception
+
+    async def test_the_open_orders_of_a_pair_are_all_of_the_account_and_none_of_another_pair(self):
+        order = await self.place_order()
+        self.stand_in.fill(order.client_order_id, "0.4", 99, "0.1")
+        unknown = await self.place_with_unknown_outcome(amount="0.5")
+        ended = await self.place_order(amount="0.1")
+        self.stand_in.end_order(ended.client_order_id, CryptoComDialect.CANCELED)
+        other = await self.place_order(TradeType.BUY, "1", "4", OrderType.LIMIT, self.OTHER_PAIR)
+        foreign = self.stand_in.place_order("of-somebody-else", self.SYMBOL, "SELL", "LIMIT", "105", "0.3")
+        self.stand_in.requests.clear()
+        for pair, expected in (
+            (self.PAIR, [(order.client_order_id, True, Decimal("0.4")), (unknown.client_order_id, True, Decimal(0)),
+                         (foreign.client_order_id, False, Decimal(0))]),
+            (self.OTHER_PAIR, [(other.client_order_id, True, Decimal(0))]),
+        ):
+            with self.subTest(pair=pair):
+                snapshots = await self.connector._request_open_orders(pair)
+                self.assertEqual(expected, [
+                    (snapshot.client_order_id, snapshot.is_buy, snapshot.cumulative_base) for snapshot in snapshots])
+                for snapshot in snapshots:
+                    self.assertEqual((pair, OrderState.OPEN), (snapshot.trading_pair, snapshot.state))
+                    self.assertEqual(
+                        self.stand_in.orders[snapshot.client_order_id].exchange_order_id, snapshot.exchange_order_id)
+        self.assertEqual(
+            [("POST", OPEN_ORDERS_PATH)] * 2, [(request.method, request.path) for request in self.stand_in.requests])
+        self.assertTrue(all(map(self.dialect.is_signed, self.stand_in.requests)))
+        self.assertEqual(
+            [{"instrument_name": self.SYMBOL}, {"instrument_name": self.OTHER_SYMBOL}], self.parameters_of(OPEN_ORDERS_PATH))
+        # It only reads. What becomes of an order is a matter of the look at that order.
+        self.assertEqual((Decimal(0), UNKNOWN), (order.executed_amount_base, unknown.exchange_order_id))
+
+    async def test_a_list_without_an_order_is_empty_and_an_error_is_no_empty_list(self):
+        self.assertEqual([], await self.connector._request_open_orders(self.PAIR))
+        refuse = self.stand_in.refuse_next
+        for status, code, expected in (
+            (*CryptoComDialect.NOT_FOUND, 200), (*CryptoComDialect.NO_ACTIVE_ORDER, 500), (500, "50001", 500),
+            (429, "42901", 429), (400, "42901", 429),
+        ):
+            with self.subTest(status=status, code=code):
+                error = await self.refuse_and_ask(PolledRefusalError, lambda: refuse(OPEN_ORDERS_PATH, status, code))
+                self.assertEqual((expected, code), (error.status, error.code))
+        await self.refuse_and_ask(PolledAuthError, lambda: refuse(OPEN_ORDERS_PATH, *CryptoComDialect.BAD_SIGNATURE))
+        await self.refuse_and_ask(
+            ConnectionError, lambda: self.stand_in.lose_next_answer(OPEN_ORDERS_PATH, is_closed=True))
+
+    async def test_a_list_that_cannot_be_read_as_a_whole_is_an_error(self):
+        order = await self.place_order()
+        row = self.dialect.order_row(self.stand_in.orders[order.client_order_id])
+        other_row = {**row, "client_oid": "of-somebody-else", "order_id": "7"}
+        results = [None, [], {}, {"data": None}, {"data": {}}, {"data": ["a row"]}, {"data": [row, row]}]
+        for changes in (
+            *({"order_id": value} for value in (None, "", "another", 0)), {"instrument_name": self.OTHER_SYMBOL},
+            {"instrument_name": None}, *({"status": word} for word in ("FILLED", "CANCELED", "REJECTED", "DONE", None)),
+            {"side": "buy"}, {"side": None}, *({"cumulative_quantity": value} for value in (None, "abc", True)),
+        ):
+            results.append({"data": [row, {**other_row, **changes}]})
+        for result in results:
+            with self.subTest(result=result):
+                await self.refuse_and_ask(
+                    PolledAnswerIncompleteError,
+                    lambda: self.stand_in.change_next_answer(OPEN_ORDERS_PATH, result=result))
+        await self.refuse_and_ask(PolledAnswerIncompleteError, lambda: self.stand_in.truncate_next_list(OPEN_ORDERS_PATH))
+        await self.refuse_and_ask(PolledAnswerIncompleteError, lambda: self.stand_in.cut_next_answer(OPEN_ORDERS_PATH))
+        # Without a change the same two rows can be read.
+        self.stand_in.change_next_answer(OPEN_ORDERS_PATH, result={"data": [row, other_row]})
+        self.assertEqual(
+            [order.exchange_order_id, "7"],
+            [snapshot.exchange_order_id for snapshot in await self.connector._request_open_orders(self.PAIR)])
+
+    async def test_a_pair_whose_symbol_is_not_known_is_an_error_and_is_not_asked_for(self):
+        self.stand_in.requests.clear()
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.connector._request_open_orders("FAR-USD")
+        self.assertEqual([], self.stand_in.requests)
+        # Before the first look at the rules the connector knows no symbol at all, so it asks for them.
+        self.connector = self.new_connector([self.PAIR])
+        self.assertEqual([], await self.connector._request_open_orders(self.PAIR))
+        self.assertEqual(
+            [CryptoComDialect.INSTRUMENTS_PATH, OPEN_ORDERS_PATH], [request.path for request in self.stand_in.requests])

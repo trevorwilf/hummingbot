@@ -147,6 +147,62 @@ class TestRequests(CryptoComExchangeTestCase):
                 one, _ = await self.quotes()
                 self.assertEqual((ask, last_price), (one.book.asks[0][0], one.book.last_price))
 
+    async def test_a_price_that_a_change_of_the_rules_has_hidden_does_not_come_back_with_the_old_rules(self):
+        """
+        Only the exchange can bring it back, by a new answer. Until then nobody gets the old price, however young it is: not
+        with a request that fails, and not without one.
+        """
+        listed = spot_instrument("COIN")
+        for changes in ({"price_tick_size": "0.05"}, {"symbol": "COIN_USD_2"}, {"tradable": False}):
+            for is_asked_meanwhile in (False, True):
+                with self.subTest(changes=changes, is_asked_meanwhile=is_asked_meanwhile):
+                    self.stand_in.set_quote(self.SYMBOL, 100, 101, last="100.25")
+                    _, other = await self.quotes()
+                    self.assertEqual({self.PAIR: 100.25}, await self.connector.get_last_traded_prices([self.PAIR]))
+                    self.dialect.instruments[0] = spot_instrument("COIN", **changes)
+                    await self.connector._update_trading_rules()
+                    self.assertIsNone(self.connector._last_good_quote(self.PAIR))
+                    if is_asked_meanwhile:
+                        self.stand_in.refuse_next(BOOK_PATH, 500, "50001")
+                        with self.assertRaises((PolledRefusalError, PolledAnswerIncompleteError)):
+                            await self.connector.get_last_traded_prices([self.PAIR])
+                        self.stand_in._faults.clear()  # a pair that is not tradable is not asked for
+                    self.dialect.instruments[0] = listed
+                    await self.connector._update_trading_rules()
+                    self.assertIsNone(self.connector._last_good_quote(self.PAIR))
+                    self.assertIs(other, self.connector._last_good_quote(self.OTHER_PAIR))
+                    self.stand_in.requests.clear()
+                    self.stand_in.refuse_next(BOOK_PATH, 500, "50001")
+                    with self.assertRaises(PolledRefusalError):
+                        await self.connector.get_last_traded_prices([self.PAIR])
+                    self.stand_in.set_quote(self.SYMBOL, 110, 111, last="110.25")
+                    self.assertEqual({self.PAIR: 110.25}, await self.connector.get_last_traded_prices([self.PAIR]))
+                    self.assertEqual(2, len(self.stand_in.requests_for(BOOK_PATH)))
+
+    async def test_neither_does_one_whose_answer_comes_while_it_is_hidden(self):
+        """It was asked for with the old step, arrives while there is another one, and then the old step is back."""
+        source, may_go_on = self.connector._orderbook_ds, asyncio.Event()
+        request_book = source._request_book
+
+        async def request_book_and_wait(symbol):
+            sides = await request_book(symbol)
+            await may_go_on.wait()
+            return sides
+
+        self.patch(source, "_request_book", request_book_and_wait)
+        asking = asyncio.ensure_future(self.connector._update_quotes([self.PAIR]))
+        await self.until(lambda: self.stand_in.requests_for(BOOK_PATH))
+        for price_step, is_answered in (("0.05", True), ("0.01", False)):
+            self.dialect.instruments[0] = spot_instrument("COIN", price_tick_size=price_step)
+            await self.connector._update_trading_rules()
+            if is_answered:
+                may_go_on.set()
+                await asking
+                self.assertIn(self.PAIR, self.connector._last_quotes)  # so it has arrived
+            self.assertIsNone(self.connector._last_good_quote(self.PAIR))
+        one, _ = await self.quotes()
+        self.assertEqual(Decimal(101), one.book.asks[0][0])
+
     async def test_a_price_does_not_outlive_its_price_step(self):
         """From then on get_price rounds by the new step. This one is above the price, so the result would be zero."""
         await self.connector._update_trading_rules()

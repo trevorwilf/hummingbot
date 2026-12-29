@@ -54,6 +54,7 @@ class TestWhatTheConnectorSays(CryptoComExchangeTestCase):
             (False, False, 5.0, 2.0, 30.0),
             (CryptoComExchange.ORDER_BOOK_IS_BEST_PRICES_ONLY, CryptoComExchange.MARKET_DATA_NEEDS_KEYS,
              CryptoComExchange.ORDER_POLL_INTERVAL, CryptoComExchange.QUOTE_POLL_INTERVAL, BALANCE_POLL_INTERVAL))
+        self.assertIs(True, CryptoComExchange.CAN_CANCEL_BY_CLIENT_ORDER_ID)
         self.assertEqual([OrderType.LIMIT, OrderType.LIMIT_MAKER], self.connector.supported_order_types())
         self.assertEqual(
             ("crypto_com", "", 36),

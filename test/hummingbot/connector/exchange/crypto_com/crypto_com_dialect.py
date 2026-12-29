@@ -3,8 +3,8 @@
 From the documentation (docs/crypto_com/common_reference.md): the addresses, the type of a request and its envelope, what is
 signed, the form of an answer and of an error, the codes with their HTTP status, and the 60 seconds that a nonce can be off.
 From docs/crypto_com/rest_*.txt: the fields of the instruments, the books, the tickers, the balances and an order, the
-parameters of an order, and the five examples below whose names begin with DOCUMENTED. Also that the answer to an order only
-confirms the request, and that a look at the order is needed to know what became of it.
+parameters of an order, and the five examples below whose names begin with DOCUMENTED. Also that the answer to an order or to a
+cancel only confirms the request, and that a look at the order is needed to know what became of it.
 
 Made up: the keys, and the text of the error message, which has the key and an account in it, so that a test sees whether
 somebody repeats it. That a private method has to be a POST is not written there either; it only shows a JSON body. Made up
@@ -14,16 +14,24 @@ take liquidity ends as REJECTED, that a spot order has the same fields as a perp
 has no field for it. Which sign the fee of a fill has, and in which token it is, is what a test says. See the list of the
 unproven points.
 
-Of the methods for orders only the placing of an order and the look at one order are carried out. A test can give the result of
-any method itself, see `results`.
+Made up, too, is what a cancel is answered if the order has ended (NO_ACTIVE_ORDER) or never existed (NOT_FOUND): the
+documentation has these codes, but does not say when a cancel gets them. And that a cancel is carried out at once, unless a test
+says otherwise, see `only_accepts_cancels_of`, and that the list of the open orders always has all of them.
+
+Of the methods for orders the placing, the cancel, the look at one order and the list of the open orders are carried out. A test
+can give the result of any method itself, see `results`.
 """
 
 import asyncio
 import hashlib
 import hmac
+import importlib.util
 import json
+import os
 import re
 import secrets
+import sys
+import tempfile
 import time
 from decimal import Decimal
 from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import (
@@ -35,7 +43,7 @@ from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import 
 )
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from unittest.mock import AsyncMock, patch
 
 import aiohttp
@@ -44,6 +52,7 @@ from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
 from hummingbot.client.config.trade_fee_schema_loader import TradeFeeSchemaLoader
+from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
 from hummingbot.connector.exchange.crypto_com import (
     crypto_com_constants as CONSTANTS,
     crypto_com_web_utils as web_utils,
@@ -151,7 +160,9 @@ class CryptoComDialect:
 
     ROOT = "/exchange/v1"
     PLACE_PATH = f"{ROOT}/private/create-order"
+    CANCEL_PATH = f"{ROOT}/private/cancel-order"
     ORDER_PATH = f"{ROOT}/private/get-order-detail"
+    OPEN_ORDERS_PATH = f"{ROOT}/private/get-open-orders"
     BALANCES_PATH = f"{ROOT}/private/user-balance"
     INSTRUMENTS_PATH = f"{ROOT}/public/get-instruments"
     BOOK_PATH = f"{ROOT}/public/get-book"
@@ -167,6 +178,7 @@ class CryptoComDialect:
     INVALID_INSTRUMENT = (400, "209")
     INVALID_QUANTITY = (400, "213")
     INVALID_PRICE = (400, "308")
+    NO_ACTIVE_ORDER = (500, "316")
     METHOD_NOT_FOUND = (400, "40002")
     INVALID_REQUEST = (400, "40003")
     MISSING_ARGUMENT = (400, "40004")
@@ -187,6 +199,7 @@ class CryptoComDialect:
         self.page_size = 1000  # how many instruments one answer has
         self.fee_token = "USD"  # of all orders
         self.sent_parameters: Dict[str, Dict[str, Any]] = {}  # by client order id: with what each order was placed
+        self.only_accepts_cancels_of: Set[str] = set()  # client order ids: the answer is good, but the order stays open
         self.requests: List[StandInRequest] = []
 
     @classmethod
@@ -278,6 +291,13 @@ class CryptoComDialect:
             return self._success(request, self.results[request.path])
         if request.path == self.PLACE_PATH:
             return self._place(stand_in, request, envelope["params"])
+        if request.path == self.CANCEL_PATH:
+            return self._cancel(stand_in, request, envelope["params"])
+        if request.path == self.OPEN_ORDERS_PATH:
+            symbol = envelope["params"].get("instrument_name")  # without it the exchange gives those of all instruments
+            return self._success(request, {
+                "data": [self.order_row(order) for order in stand_in.shown_orders()
+                         if not order.is_ended and symbol in (None, order.pair)]})
         if request.path == self.ORDER_PATH:
             parameters = envelope["params"]
             order = stand_in.find_order(parameters.get("client_oid") or parameters.get("order_id", ""))
@@ -357,6 +377,19 @@ class CryptoComDialect:
         self.sent_parameters[order.client_order_id] = parameters
         if "POST_ONLY" in parameters.get("exec_inst", []) and self._takes_liquidity(order, stand_in.quotes.get(order.pair)):
             stand_in.end_order(order.client_order_id, self.REJECTED)  # the answer to the placing does not say so
+        return self._success(request, {"order_id": order.exchange_order_id, "client_oid": order.client_order_id})
+
+    def _cancel(self, stand_in: PolledStandIn, request: StandInRequest, parameters: Dict[str, Any]) -> Tuple[int, Any]:
+        order_id = parameters.get("client_oid") or parameters.get("order_id")
+        if not order_id:
+            return self.refusal(*self.MISSING_ARGUMENT)
+        order = stand_in.find_order(order_id)
+        if order is None:
+            return self.refusal(*self.NOT_FOUND)
+        if order.is_ended:
+            return self.refusal(*self.NO_ACTIVE_ORDER)
+        if order.client_order_id not in self.only_accepts_cancels_of:
+            stand_in.end_order(order.client_order_id, self.CANCELED)
         return self._success(request, {"order_id": order.exchange_order_id, "client_oid": order.client_order_id})
 
     @staticmethod
@@ -495,23 +528,54 @@ class CryptoComOrdersTestCase(CryptoComExchangeTestCase):
     loops of the connector do not run: a test fills or ends an order at the stand-in, and then asks for a pass with read().
     self.events has each event about an order, in the order in which they came.
 
-    The fees are made up. The connector has none of its own yet: its file for the settings of the bot comes in a later phase.
+    The fees are made up. The first two are the ones that the owner has set in the bot, and the most that an order can cost is
+    worked out with them. The third one stands for DEFAULT_FEES of the connector, with which the shared base estimates a fee that
+    the exchange does not name. All three differ, so that a test sees which one was taken.
     """
 
     CONFIG_FILE = "crypto_com_test.yml"
+    UTILS = "hummingbot.connector.exchange.crypto_com.crypto_com_utils"  # see set_default_fees
     MAKER_FEE, TAKER_FEE = Decimal("0.0025"), Decimal("0.01")
+    DEFAULT_TAKER_FEE = Decimal("0.005")
 
     async def asyncSetUp(self):
+        self.patch(TradeFeeSchemaLoader, "configured_schema_for_exchange", return_value=TradeFeeSchema(
+            maker_percent_fee_decimal=self.MAKER_FEE, taker_percent_fee_decimal=self.TAKER_FEE))
+        self.set_default_fees()  # a connector reads both when it is made, and the next line makes one
         await super().asyncSetUp()
         self.patch(MarketsRecorder, "_shared_instance", None)  # another test can have left one
         self.patch(polled_constants, "PRICE_MAX_AGE", 300.0)  # nobody polls for the prices here
-        self.patch(TradeFeeSchemaLoader, "configured_schema_for_exchange", return_value=TradeFeeSchema(
-            maker_percent_fee_decimal=self.MAKER_FEE, taker_percent_fee_decimal=self.TAKER_FEE))
         engine = create_engine("sqlite:///:memory:")
         HummingbotBase.metadata.create_all(engine)
         self.addCleanup(engine.dispose)
         self.sql = SimpleNamespace(get_new_session=lambda: Session(bind=engine))
         await self.prepare()
+
+    def set_default_fees(self):
+        """
+        The settings of the bot know this exchange until the end of the test. Its own file for them comes in a later phase, so
+        one is written here that has DEFAULT_FEES only. The shared base runs that file for each new connector.
+        """
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = os.path.join(folder.name, "crypto_com_utils.py")
+        with open(path, "w") as file:
+            file.write(
+                "from decimal import Decimal\n\n"
+                "from hummingbot.core.data_type.trade_fee import TradeFeeSchema\n\n"
+                "DEFAULT_FEES = TradeFeeSchema(\n"
+                f"    maker_percent_fee_decimal=Decimal('0.001'), taker_percent_fee_decimal=Decimal('{self.DEFAULT_TAKER_FEE}'))\n")
+        spec = importlib.util.spec_from_file_location(self.UTILS, path)
+        utils = sys.modules[self.UTILS] = importlib.util.module_from_spec(spec)
+        self.addCleanup(sys.modules.pop, self.UTILS, None)
+        spec.loader.exec_module(utils)
+        setting = ConnectorSetting(
+            name=CONSTANTS.EXCHANGE_NAME, type=ConnectorType.Exchange, example_pair=self.PAIR, centralised=True,
+            use_ethereum_wallet=False, trade_fee_schema=utils.DEFAULT_FEES, config_keys=None, is_sub_domain=False,
+            parent_name=None, domain_parameter=None, use_eth_gas_lookup=False)
+        patcher = patch.dict(AllConnectorSettings.get_connector_settings(), {setting.name: setting})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     async def prepare(self):
         """What the bot does at its start, with what was saved last, if there is something."""
@@ -556,6 +620,12 @@ class CryptoComOrdersTestCase(CryptoComExchangeTestCase):
         self.connector._has_read_failed = False
         await self.connector._update_order_status()
         return not self.connector._has_read_failed
+
+    async def cancel(self, order: InFlightOrder) -> bool:
+        """The whole way that a cancel of a strategy takes. Whether it is a success."""
+        order_id = await self.connector._execute_cancel(order.trading_pair, order.client_order_id)
+        self.assertIn(order_id, (order.client_order_id, None))
+        return order_id is not None
 
     def change_next_row(self, order: InFlightOrder, without: Tuple[str, ...] = (), **changes):
         """The next look at an order shows this one as it is, but without some fields or with others."""

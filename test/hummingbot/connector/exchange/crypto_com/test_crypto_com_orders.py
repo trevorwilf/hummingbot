@@ -15,6 +15,7 @@ from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import (
 from typing import List, Set
 
 from hummingbot.client.config.trade_fee_schema_loader import TradeFeeSchemaLoader
+from hummingbot.client.settings import AllConnectorSettings
 from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledOrderSnapshot
 from hummingbot.core.api_throttler.data_types import RateLimit
@@ -135,6 +136,19 @@ class TestPlacing(CryptoComOrdersTestCase):
         self.assertEqual([], self.stand_in.requests_for(PLACE_PATH))
         self.assertEqual(({}, {}), (self.connector.in_flight_orders, self.saved_orders()))
 
+    async def test_without_default_fees_no_order_is_sent(self):
+        """As long as the settings of the bot do not know this exchange. A fill whose fee is not named could not be booked."""
+        AllConnectorSettings.get_connector_settings().pop("crypto_com")  # until the end of the test
+        await self.restart()
+        for trade_type, price in ((BUY, "99"), (SELL, "102")):
+            with self.subTest(trade_type=trade_type):
+                order = await self.place_order(trade_type, "0.5", price)
+                self.assertIs(OrderState.FAILED, order.current_state)
+                self.assertEqual("OrderNotSentError", self.events[-1].error_type)
+                self.assertIn("Without DEFAULT_FEES", self.events[-1].error_message)
+        self.assertEqual([], self.stand_in.requests_for(PLACE_PATH))
+        self.assertEqual(({}, {}), (self.connector.in_flight_orders, self.saved_orders()))
+
     def allow_one_order_per_minute(self):
         """For each connector that is made from now on."""
         self.patch(CONSTANTS, "RATE_LIMITS", [
@@ -142,17 +156,48 @@ class TestPlacing(CryptoComOrdersTestCase):
                 limit_id=limit.limit_id, limit=1 if limit.limit_id == CONSTANTS.CREATE_ORDER_METHOD else 1000, time_interval=60)
             for limit in CONSTANTS.RATE_LIMITS])
 
+    async def assert_nothing_is_left_of_the_other_order(self, sent: str):
+        """
+        Only this one was sent. The other one was saved with its hold before it could be sent, and nobody else saves that it is
+        gone. So a restart would bring it back, and with it a hold for an order that never was.
+        """
+        self.assert_only_these_were_sent(sent)
+        self.assertEqual(({sent}, {sent}), (set(self.connector.in_flight_orders), set(self.saved_orders())))
+        await self.restart()
+        self.assertEqual({sent}, set(self.connector.in_flight_orders))
+        self.assertEqual(
+            900 - 99 * Decimal("0.1") * (1 + self.TAKER_FEE), self.connector.get_available_balance("USD"))
+        self.assertTrue(await self.read())
+        self.assertEqual([{"client_oid": sent}], self.parameters_of(ORDER_PATH))
+        self.assert_only_these_were_sent(sent)
+
     async def test_an_order_that_leaves_the_tracker_while_it_waits_for_the_rate_limit_is_not_sent(self):
         self.allow_one_order_per_minute()
         await self.restart()
         sent = (await self.place_order(amount="0.1")).client_order_id
         order_id = self.start_order(amount="0.1")
         await self.until(lambda: order_id in self.connector._waiting_to_be_sent)
+        self.assertEqual({sent, order_id}, set(self.saved_orders()))
         self.connector.stop_tracking_order(order_id)
         self.connector._throttler._task_logs.clear()  # as if the minute was over
         await self.until(lambda: order_id not in self.connector._placing_in_progress)
-        self.assert_only_these_were_sent(sent)
-        self.assertEqual({sent}, set(self.connector.in_flight_orders))
+        await self.assert_nothing_is_left_of_the_other_order(sent)
+
+    async def test_an_order_that_leaves_the_tracker_right_after_its_refusal_is_not_brought_back(self):
+        """The tracker reports a refusal a moment later. It has nothing to report any more then, and saves nothing."""
+        sent = (await self.place_order(amount="0.1")).client_order_id
+        on_order_failure = self.connector._on_order_failure
+
+        def fail_and_leave(order_id, *args, **kwargs):
+            on_order_failure(order_id, *args, **kwargs)
+            self.connector.stop_tracking_order(order_id)
+
+        self.patch(self.connector, "_on_order_failure", side_effect=fail_and_leave)
+        self.patch(self.connector._auth, "_secret_key", "")  # so it is refused after it was saved, and before it is sent
+        order_id = self.start_order(amount="0.1")
+        await self.until(
+            lambda: order_id in self.connector._order_tracker.all_orders and order_id not in self.connector.in_flight_orders)
+        await self.assert_nothing_is_left_of_the_other_order(sent)
 
     async def test_an_order_whose_symbol_changes_while_it_waits_for_the_rate_limit_is_not_sent(self):
         """Its request has the old symbol. The price and the steps are checked after the wait, and are those of the new one."""
@@ -374,7 +419,7 @@ class TestFills(CryptoComOrdersTestCase):
 
     async def test_the_next_total_after_an_estimate_makes_the_sum_right(self):
         """Whatever sign the exchange gives to a fee: after the last fill the order has cost 0.9 USD."""
-        estimate = 99 * Decimal("0.2") * self.TAKER_FEE
+        estimate = 99 * Decimal("0.2") * self.DEFAULT_TAKER_FEE
         for sign in ("", "-"):
             with self.subTest(sign=sign):
                 order = await self.place_order()
@@ -408,6 +453,8 @@ class TestFills(CryptoComOrdersTestCase):
         self.assertIn(
             f"Order {order_id}: for the 0.4 that have filled so far the exchange reports a fee of -0.4 USD.",
             "\n".join(logs.output))
+        estimate = 99 * Decimal("0.1") * self.DEFAULT_TAKER_FEE
+        self.assertEqual([("USD", estimate)] * 3 + [("USD", Decimal("0.4") - 3 * estimate)], self.fees_of(order))
 
     async def test_a_fee_is_in_the_token_that_the_exchange_names(self):
         self.dialect.fee_token = "COIN"
@@ -415,6 +462,8 @@ class TestFills(CryptoComOrdersTestCase):
         self.assertEqual([TokenAmount("COIN", Decimal("0.0005"))], self.fills[0].trade_fee.flat_fees)
 
     async def test_a_fee_that_is_not_known_is_an_estimate_that_is_marked(self):
+        """By DEFAULT_FEES and not by the fee that the owner has set: so the shared base has it for every exchange."""
+        self.assertNotEqual(self.TAKER_FEE, self.DEFAULT_TAKER_FEE)
         for without, changes in (
             (("cumulative_fee",), {}), (("fee_instrument_name",), {}), ((), {"cumulative_fee": None}),
             ((), {"cumulative_fee": ""}), ((), {"cumulative_fee": "abc"}), ((), {"cumulative_fee": True}),
@@ -425,7 +474,7 @@ class TestFills(CryptoComOrdersTestCase):
                 order = await self.filled_order(98, "0.5", without=without, **changes)
                 fill, = order.order_fills.values()
                 self.assertEqual("rest_poll (fee estimated)", fill.source_channel)
-                self.assertEqual([TokenAmount("USD", 98 * Decimal("0.1") * self.TAKER_FEE)], fill.fee.flat_fees)
+                self.assertEqual([TokenAmount("USD", 98 * Decimal("0.1") * self.DEFAULT_TAKER_FEE)], fill.fee.flat_fees)
 
     async def test_the_fills_of_a_post_only_order_are_the_ones_of_a_maker(self):
         for order_type, role in ((LIMIT_MAKER, "maker"), (LIMIT, "taker")):
@@ -581,8 +630,8 @@ class TestLookUp(CryptoComOrdersTestCase):
 
 class TestEnds(CryptoComOrdersTestCase):
     def known_orders(self) -> List[Set[str]]:
-        """Of which orders the connector has a symbol, a total fee, and that a look-up has shown them."""
-        return [set(self.connector._sent_symbols), set(self.connector._fee_totals), set(self.connector._shown_orders)]
+        """Of which orders the connector has a symbol, a total fee, and that a look-up has given a report that could be used."""
+        return [set(self.connector._sent_symbols), set(self.connector._fee_totals), set(self.connector._looked_up_orders)]
 
     async def test_what_only_this_connector_knows_of_an_order_goes_with_its_end(self):
         resting = (await self.place_order(amount="0.1")).client_order_id

@@ -12,6 +12,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledR
 from hummingbot.core.data_type.in_flight_order import OrderState
 
 CREATE, DETAIL = CONSTANTS.CREATE_ORDER_METHOD, CONSTANTS.ORDER_DETAIL_METHOD
+CANCEL, OPEN_ORDERS = CONSTANTS.CANCEL_ORDER_METHOD, CONSTANTS.OPEN_ORDERS_METHOD
 PLACE_PATH, ORDER_PATH = CryptoComDialect.PLACE_PATH, CryptoComDialect.ORDER_PATH
 
 
@@ -143,6 +144,48 @@ class TestAnswers(DialectTestCase):
                 self.assertEqual(("ACTIVE", "0.5"), (order["status"], order["cumulative_quantity"]))
                 self.assertEqual(placed["order_id"], order["order_id"])
 
+    async def test_a_cancel_ends_an_open_order_by_either_id_unless_it_is_only_accepted(self):
+        for name, only_accepts in (("client_oid", False), ("order_id", False), ("client_oid", True)):
+            with self.subTest(name=name, only_accepts=only_accepts):
+                client_order_id = f"A-{name}-{only_accepts}"
+                ids = (await self.place(client_order_id))["result"]
+                if only_accepts:
+                    self.dialect.only_accepts_cancels_of.add(client_order_id)
+                self.assertEqual(ids, (await self.ask(CANCEL, {name: ids[name]}))["result"])
+                status = (await self.ask(DETAIL, {"client_oid": client_order_id}))["result"]["status"]
+                self.assertEqual("ACTIVE" if only_accepts else "CANCELED", status)
+
+    async def test_a_cancel_of_an_order_that_has_ended_or_never_was_is_refused_and_changes_nothing(self):
+        await self.place("filled")
+        self.stand_in.fill("filled", "2", 100)
+        for parameters, expected in (
+            ({"client_oid": "filled"}, CryptoComDialect.NO_ACTIVE_ORDER), ({"client_oid": "never"}, CryptoComDialect.NOT_FOUND),
+            ({}, CryptoComDialect.MISSING_ARGUMENT),
+        ):
+            with self.subTest(parameters=parameters), self.assertRaises(PolledRefusalError) as caught:
+                await self.ask(CANCEL, parameters)
+            self.assertEqual(expected, (caught.exception.status, caught.exception.code))
+        self.assertEqual("FILLED", self.stand_in.orders["filled"].state)
+
+    async def test_the_list_of_the_open_orders_has_those_that_are_open_and_shown(self):
+        for client_order_id, symbol in (
+            ("A", "COIN_USD"), ("B", "OTHER_USD"), ("filled", "COIN_USD"), ("hidden", "COIN_USD"), ("C", "COIN_USD"),
+        ):
+            await self.place(client_order_id, instrument_name=symbol)
+        self.stand_in.fill("filled", "2", 100)
+        self.stand_in.fill("C", "0.5", 100)
+        self.stand_in.hide_order("hidden")
+        for parameters, expected in (
+            ({"instrument_name": "COIN_USD"}, ["A", "C"]), ({"instrument_name": "OTHER_USD"}, ["B"]),
+            ({"instrument_name": "FAR_USD"}, []), ({}, ["A", "B", "C"]),
+        ):
+            with self.subTest(parameters=parameters):
+                # With a budget of its own, which is for one request per second.
+                rows = (await self.ask(OPEN_ORDERS, parameters, self.new_factory()))["result"]["data"]
+                self.assertEqual(expected, [row["client_oid"] for row in rows])
+        # Each row is what the look at that order shows.
+        self.assertEqual(rows[-1], (await self.ask(DETAIL, {"client_oid": "C"}))["result"])
+
     async def test_a_client_order_id_is_taken_once(self):
         await self.place("A")
         with self.assertRaises(PolledRefusalError) as caught:
@@ -172,7 +215,8 @@ class TestWhatDialectAndConnectorShare(unittest.TestCase):
     def test_the_paths_are_the_ones_of_the_connector(self):
         for path, method in (
             (PLACE_PATH, CREATE), (ORDER_PATH, DETAIL), (CryptoComDialect.BALANCES_PATH, CONSTANTS.USER_BALANCE_METHOD),
-            (CryptoComDialect.TICKERS_PATH, CONSTANTS.TICKERS_METHOD),
+            (CryptoComDialect.TICKERS_PATH, CONSTANTS.TICKERS_METHOD), (CryptoComDialect.CANCEL_PATH, CANCEL),
+            (CryptoComDialect.OPEN_ORDERS_PATH, OPEN_ORDERS),
         ):
             with self.subTest(method=method):
                 self.assertEqual(f"https://api.crypto.com{path}", f"{CONSTANTS.REST_URL}/{method}")

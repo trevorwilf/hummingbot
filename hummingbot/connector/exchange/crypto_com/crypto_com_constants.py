@@ -84,6 +84,11 @@ SUCCESS_CODE = "0"
 CRYPTO_COM_NOT_FOUND_CODE = "40401"
 TOO_MANY_REQUESTS_CODE = "42901"
 
+# HTTP status and code of the two answers whose documented words say that there is nothing to cancel: "Not found" and "No active
+# order". What the exchange really answers to the cancel of an order that has ended is not documented. These two prove nothing
+# about the order either. They only lead to a look at it at once, and after any other error the next pass does that.
+NOTHING_TO_CANCEL = frozenset({(200, CRYPTO_COM_NOT_FOUND_CODE), (500, "316")})
+
 # What the documentation calls the codes that the methods above can answer with. An error text has these words and never the
 # ones of the answer.
 CODE_NAMES = {
