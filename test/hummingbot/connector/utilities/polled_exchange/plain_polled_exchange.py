@@ -25,7 +25,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
-from hummingbot.connector.constants import s_decimal_NaN
+from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
@@ -44,7 +44,7 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
-from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TradeFeeBase
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TradeFeeBase, TradeFeeSchema
 from hummingbot.core.event.event_forwarder import EventForwarder
 from hummingbot.core.event.event_logger import EventLogger
 from hummingbot.core.event.events import MarketEvent
@@ -211,16 +211,6 @@ class PlainPolledExchange(PolledExchangeBase):
     async def _update_trading_fees(self):
         pass
 
-    def _get_fee(self,
-                 base_currency: str,
-                 quote_currency: str,
-                 order_type: OrderType,
-                 order_side: TradeType,
-                 amount: Decimal,
-                 price: Decimal = s_decimal_NaN,
-                 is_maker: Optional[bool] = None) -> TradeFeeBase:
-        return AddedToCostTradeFee(percent=Decimal("0.01"))
-
     async def _request_quotes(self, trading_pairs: List[str]) -> Dict[str, PolledBook]:
         symbols = (await self.trading_pair_symbol_map()).inverse
         known = {symbols[trading_pair]: trading_pair for trading_pair in trading_pairs if trading_pair in symbols}
@@ -352,7 +342,23 @@ class PlainExchangeTestCase(IsolatedAsyncioWrapperTestCase):
         self.patch(PlainPolledExchange, "BALANCE_POLL_INTERVAL", 0.0)  # each status pass asks for the balances
         self.ws_connect = self.patch(aiohttp.ClientSession, "ws_connect", side_effect=AssertionError("a WebSocket"))
         self.now = 1_000_000.0
+        self.set_default_fees()
         self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR])
+
+    def set_default_fees(self, **changes):
+        """
+        The settings know this exchange until the end of the test, with these DEFAULT_FEES: 1 percent for a taker, and another
+        percentage for a maker, so that a test sees which one was taken. For a connector that is made from now on.
+        """
+        schema = TradeFeeSchema(**{
+            "maker_percent_fee_decimal": Decimal("0.002"), "taker_percent_fee_decimal": Decimal("0.01"), **changes})
+        setting = ConnectorSetting(
+            name="plain_polled", type=ConnectorType.Exchange, example_pair=self.PAIR, centralised=True,
+            use_ethereum_wallet=False, trade_fee_schema=schema, config_keys=None, is_sub_domain=False, parent_name=None,
+            domain_parameter=None, use_eth_gas_lookup=False)
+        patcher = patch.dict(AllConnectorSettings.get_connector_settings(), {"plain_polled": setting})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     async def asyncTearDown(self):
         await self.connector.stop_network()

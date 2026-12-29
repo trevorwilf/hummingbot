@@ -37,6 +37,11 @@ class StatusTestCase(ReadingTestCase):
     def id_on_exchange(self, order):
         return self.stand_in.orders[order.client_order_id].exchange_order_id
 
+    def register(self):
+        """A copy of what the connector knows about the exchange order ids, in both directions."""
+        return dict(self.connector._ids_of_orders), {
+            exchange_order_id: set(owners) for exchange_order_id, owners in self.connector._owners_of_ids.items()}
+
     @property
     def is_initialized(self):
         return self.connector.status_dict["user_stream_initialized"]
@@ -399,6 +404,64 @@ class TestOrdersOfUnknownOutcome(StatusTestCase):
                     tuple([fill.fill_price for fill in each.order_fills.values()] for each in (other, order)))
                 self.assertEqual(1, len(self.sent_orders(order.client_order_id)))
 
+    async def test_an_answer_to_the_placing_of_an_order_that_has_left_the_tracker_enters_no_id(self):
+        """Neither its own one nor that of an order that nobody has found yet. That one gets its id and its fill."""
+        for is_own_id in (True, False):
+            with self.subTest(is_own_id=is_own_id):
+                unknown = await self.place_with_unknown_outcome(amount="0.5")
+                self.stand_in.fill(unknown.client_order_id, "0.25", "100", fee="0.1")
+                if not is_own_id:
+                    self.stand_in.change_next_answer(PLACE_PATH, order_id=self.id_on_exchange(unknown))
+                before = self.register()
+                self.answered.clear()
+                may_arrive = self.hold_the_answers()
+                order_id = self.start_order(amount="0.5")
+                await self.until(lambda: self.answered)
+                self.connector.stop_tracking_order(order_id)
+                may_arrive.set()
+                await self.until(lambda: order_id not in self.connector._placing_in_progress)
+                self.assertEqual(before, self.register())
+                self.assertTrue(await self.read())
+                self.assertEqual(
+                    (self.id_on_exchange(unknown), Decimal("0.25")),
+                    (unknown.exchange_order_id, unknown.executed_amount_base))
+                self.assertNotIn(order_id, self.connector._ids_of_orders)
+
+    async def test_neither_does_an_answer_about_one_order_that_leaves_the_tracker_while_it_is_asked_for(self):
+        """The answer gives it the id of an order that is not shown yet. If it has filled there is the one line."""
+        for filled in (None, "0.1"):
+            with self.subTest(filled=filled):
+                leaving = await self.place_with_unknown_outcome(amount="0.5")
+                hidden = await self.place_with_unknown_outcome(amount="0.5")
+                self.stand_in.fill(hidden.client_order_id, "0.25", "100", fee="0.1")
+                self.stand_in.hide_order(hidden.client_order_id)
+                if filled is not None:
+                    self.stand_in.fill(leaving.client_order_id, filled, "100", fee="0.1")
+                before = self.register()
+                with self.another_id_for(leaving, self.id_on_exchange(hidden)):
+                    request = self.connector._request_order_snapshot
+
+                    async def request_while_it_leaves(order):
+                        if order is leaving:
+                            self.connector.stop_tracking_order(leaving.client_order_id)
+                        return await request(order)
+
+                    with patch.object(self.connector, "_request_order_snapshot", request_while_it_leaves):
+                        # The other order is not shown, which is a warning.
+                        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                            self.assertTrue(await self.read())
+                errors = [record.getMessage() for record in logs.records if record.levelname == "ERROR"]
+                self.assertEqual(int(filled is not None), len(errors))
+                for line in errors:
+                    self.assertIn(
+                        f"Order {leaving.client_order_id} has ended with a filled amount of 0, but now the exchange says "
+                        f"{filled}", line)
+                self.assertEqual((before, {}), (self.register(), leaving.order_fills))
+                self.stand_in.hide_order(hidden.client_order_id, seconds=0)
+                self.assertTrue(await self.read())
+                self.assertEqual(
+                    (self.id_on_exchange(hidden), Decimal("0.25")), (hidden.exchange_order_id, hidden.executed_amount_base))
+
     async def test_one_that_the_exchange_does_not_show_is_kept_and_named_once_per_interval(self):
         never_arrived, hidden = await self.place_without_arriving(), await self.place()
         self.stand_in.hide_order(hidden.client_order_id)
@@ -608,28 +671,37 @@ class TestKnownOrders(StatusTestCase):
                 self.assertEqual(OrderState.CANCELED, order.current_state)
                 self.assertEqual(events, self.events)
 
-    async def test_a_late_report_that_does_not_fit_what_was_booked_is_logged_and_changes_nothing(self):
-        """The one after them fits, and names the difference as always."""
-        order = await self.place(amount="0.5")
-        order_id = order.client_order_id
-        self.stand_in.fill(order_id, "0.2", "100", fee="0.1")
-        self.stand_in.end_order(order_id, PlainDialect.CANCELED)
-        self.assertTrue(await self.read())
-        right = self.connector._snapshot_of(self.stand_in.dialect._order_row(self.stand_in.orders[order_id]))
-        before = order.to_json(), self.saved_orders(), list(self.events)
-        for text, base, value in (
-                ("is lower than the 0.2", "0.1", "10"), ("the filled amount is the same", "0.2", "30"),
-                ("the value of the fills has not risen", "0.3", "19"), ("the value of the fills has not risen", "0.3", "20"),
-                ("The price of a new fill cannot be worked out", "0.3", None),
-                ("but now the exchange says 0.3", "0.3", "30")):
-            with self.subTest(text, value=value), self.assertLogs(self.connector.logger(), level="WARNING") as logs:
-                self.assertTrue(self.connector._use_reports([(None, replace(
-                    right, cumulative_base=Decimal(base), cumulative_quote=None if value is None else Decimal(value),
-                    average_price=None))]))
-                [line] = [record.getMessage() for record in logs.records]
-                self.assertIn(order_id, line)
-                self.assertIn(text, line)
-                self.assertEqual(before, (order.to_json(), self.saved_orders(), self.events))
+    async def test_a_late_report_is_only_compared_with_the_amount_that_was_booked_and_changes_nothing(self):
+        """
+        That is 0.2 for 20 USD each time. A report that names more gives one line and no second one, also if it could never be
+        true of the order. Any other one gives none, whatever else it says.
+        """
+        for has_line, base, value in (
+                (False, "0.1", "10"), (False, "0.2", "30"), (False, "0.2", None), (False, "-1", "10"), (False, "NaN", "30"),
+                (False, "sNaN", "30"), (False, "Infinity", "30"), (False, None, "30"), (True, "0.3", "19"),
+                (True, "0.3", "20"), (True, "0.3", "30"), (True, "0.3", None), (True, "0.6", "60"),
+                (True, "1E+999999999", None)):
+            with self.subTest(base=base, value=value):
+                order = await self.place(amount="0.5")
+                order_id = order.client_order_id
+                self.stand_in.fill(order_id, "0.2", "100", fee="0.1")
+                self.stand_in.end_order(order_id, PlainDialect.CANCELED)
+                self.assertTrue(await self.read())
+                late = replace(
+                    self.connector._snapshot_of(self.stand_in.dialect._order_row(self.stand_in.orders[order_id])),
+                    cumulative_base=None if base is None else Decimal(base),
+                    cumulative_quote=None if value is None else Decimal(value), average_price=None)
+                before = order.to_json(), self.saved_orders(), list(self.events), self.register()
+                expect_logs = self.assertLogs if has_line else self.assertNoLogs
+                with expect_logs(self.connector.logger(), level="WARNING") as logs:
+                    for _ in range(2):
+                        self.assertTrue(self.connector._use_reports([(None, late)]))
+                if has_line:
+                    [line] = [record.getMessage() for record in logs.records]
+                    self.assertEqual("ERROR", logs.records[0].levelname)
+                    self.assertIn(
+                        f"Order {order_id} has ended with a filled amount of 0.2, but now the exchange says {base}.", line)
+                self.assertEqual(before, (order.to_json(), self.saved_orders(), self.events, self.register()))
 
     async def test_a_lookup_that_ends_after_the_order_has_left_the_tracker_leaves_nothing_behind(self):
         """
@@ -1499,7 +1571,7 @@ class TestTheListOfChangedOrders(StatusTestCase):
                 self.assertEqual("ERROR", logs.records[0].levelname)
                 self.assertIn(
                     f"Order {order_id} has ended with a filled amount of 0.2, but now the exchange says 0.3", line)
-                self.assertIn("The difference of 0.1 is in no trade", line)
+                self.assertIn("The difference is in no trade", line)
                 self.assertEqual(before, (order.to_json(), self.saved_orders(), self.events))
                 self.assert_recorded(order, "OrderCancelled", "0.2")
                 self.assertEqual([going_on.client_order_id], list(self.connector.in_flight_orders))
@@ -1542,7 +1614,8 @@ class TestTheListOfChangedOrders(StatusTestCase):
     async def test_so_it_is_with_an_order_that_the_exchange_has_refused_and_filled_all_the_same(self):
         """
         As long as nothing of it has filled there is no line. It is never opened again. The list first says both ids of it,
-        and later it can say only the one of the exchange. Then the later report names even more.
+        and nobody remembers the one of the exchange. So if it says only that one later, no line can name the order. If it
+        says both, there is one line, also if a later report names even more.
         """
         going_on, request = await self.place(amount="0.1"), self.connector._request_changed_snapshots
         for has_client_order_id in (True, False):
@@ -1551,6 +1624,7 @@ class TestTheListOfChangedOrders(StatusTestCase):
                 order = await self.place(amount="0.5")
                 order_id = order.client_order_id
                 self.assertEqual((OrderState.FAILED, True), (order.current_state, order_id in self.stand_in.orders))
+                before = self.register()
                 with self.assertNoLogs(self.connector.logger(), level="WARNING"):
                     self.connector._changes_since = 0.0  # so the list has the order
                     self.assertTrue(await self.read())
@@ -1559,34 +1633,43 @@ class TestTheListOfChangedOrders(StatusTestCase):
                     rows = await request(since)
                     return rows if has_client_order_id else [replace(row, client_order_id=None) for row in rows]
 
+                expect_logs = self.assertLogs if has_client_order_id else self.assertNoLogs
                 with patch.object(self.connector, "_request_changed_snapshots", ask_for_the_list):
-                    with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    with expect_logs(self.connector.logger(), level="WARNING") as logs:
                         for later in ("0.2", None, "0.1"):
                             if later is not None:
                                 self.stand_in.fill(order_id, later, "100", fee="0.1")
                             self.connector._changes_since = 0.0
                             self.assertTrue(await self.read())
-                [line] = [record.getMessage() for record in logs.records]
-                self.assertIn(f"Order {order_id} has ended with a filled amount of 0, but now the exchange says 0.2", line)
+                if has_client_order_id:
+                    [line] = [record.getMessage() for record in logs.records]
+                    self.assertIn(
+                        f"Order {order_id} has ended with a filled amount of 0, but now the exchange says 0.2", line)
+                self.assertEqual(before, self.register())
                 self.assertEqual((OrderState.FAILED, {}), (order.current_state, order.order_fills))
                 self.assertEqual([going_on.client_order_id], list(self.connector.in_flight_orders))
                 self.assertNotIn(order_id, self.saved_orders())
 
-    async def test_a_late_report_that_does_not_fit_its_order_takes_no_id_from_an_open_one(self):
+    async def test_a_late_report_takes_no_id_from_an_open_order_whether_it_fits_its_own_one_or_not(self):
         """
         The exchange has refused the first order, so nobody knows an id of it. The list gives it the id of the second one,
         which is of unknown outcome and not shown yet. Later that one is shown, with the same id, and gets its fill.
+
+        The first reports could all be true of the first order. The others could not. There is a line if something has filled.
         """
         request = self.connector._request_changed_snapshots
-        for text, changes in (
-                ("another pair", {"trading_pair": self.OTHER_PAIR}), ("another side", {"is_buy": False}),
-                ("a word for the state", {"state": None}),
-                ("calls the order filled, but says that less", {"state": OrderState.FILLED}),
-                ("The price of a new fill cannot", {"cumulative_quote": None, "average_price": Decimal(-100)}),
-                ("is too large to be recorded", {"cumulative_quote": None, "average_price": Decimal("1E+13")}),
-                ("is lower than the 0 ", {"cumulative_base": Decimal("-0.1")}),
-                ("is higher than the amount", {"cumulative_base": Decimal("0.6"), "cumulative_quote": Decimal(60)})):
-            with self.subTest(text):
+        nothing = {"cumulative_base": Decimal(0), "cumulative_quote": Decimal(0), "average_price": None}
+        for has_line, changes in (
+                (True, {}), (True, {"state": OrderState.CANCELED}),
+                (True, {"state": OrderState.FILLED, "cumulative_base": Decimal("0.5"), "cumulative_quote": Decimal(50)}),
+                (False, {"state": OrderState.OPEN, **nothing}), (False, {"state": OrderState.FAILED, **nothing}),
+                (True, {"trading_pair": self.OTHER_PAIR}), (True, {"is_buy": False}), (True, {"state": None}),
+                (True, {"state": OrderState.FILLED}),
+                (True, {"cumulative_quote": None, "average_price": Decimal(-100)}),
+                (True, {"cumulative_quote": None, "average_price": Decimal("1E+13")}),
+                (False, {"cumulative_base": Decimal("-0.1")}), (False, {"cumulative_base": None}),
+                (True, {"cumulative_base": Decimal("0.6"), "cumulative_quote": Decimal(60)})):
+            with self.subTest(**changes):
                 self.stand_in.refuse_next(PLACE_PATH, 400, "NOT_ENOUGH_FUNDS")
                 refused = await self.place(amount="0.5")
                 self.assertEqual(OrderState.FAILED, refused.current_state)
@@ -1601,12 +1684,16 @@ class TestTheListOfChangedOrders(StatusTestCase):
                 async def add_the_wrong_row(since):
                     return [*await request(since), wrong]
 
+                before, expect_logs = self.register(), self.assertLogs if has_line else self.assertNoLogs
                 with patch.object(self.connector, "_request_changed_snapshots", add_the_wrong_row):
-                    with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+                    with expect_logs(self.connector.logger(), level="ERROR") as logs:
                         self.assertTrue(await self.read())
-                [line] = [record.getMessage() for record in logs.records]
-                self.assertIn(f"A late report of order {refused.client_order_id}, which has ended, is not used", line)
-                self.assertIn(text, line)
+                if has_line:
+                    [line] = [record.getMessage() for record in logs.records]
+                    self.assertIn(
+                        f"Order {refused.client_order_id} has ended with a filled amount of 0, but now the exchange says "
+                        f"{wrong.cumulative_base}.", line)
+                self.assertEqual(before, self.register())
                 self.assertEqual((UNKNOWN, {}), (hidden.exchange_order_id, hidden.order_fills))
                 self.stand_in.hide_order(hidden.client_order_id, seconds=0)
                 self.assertTrue(await self.read())
@@ -1614,6 +1701,7 @@ class TestTheListOfChangedOrders(StatusTestCase):
                     (on_exchange.exchange_order_id, OrderState.PARTIALLY_FILLED, Decimal("0.25")),
                     (hidden.exchange_order_id, hidden.current_state, hidden.executed_amount_base))
                 self.assertEqual((OrderState.FAILED, {}), (refused.current_state, refused.order_fills))
+                await self.connector._update_balances()  # so the next two orders have the funds that these two have held
 
     async def test_a_state_that_could_not_be_applied_leaves_the_pass_incomplete_and_the_next_one_has_it(self):
         """What has filled is booked by then, and is not booked once more."""

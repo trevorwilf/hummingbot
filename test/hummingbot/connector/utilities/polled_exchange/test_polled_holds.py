@@ -218,7 +218,7 @@ class TestTheLimitOfTheOwner(HoldsTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.limits = {"plain_polled": {"COIN": Decimal(1), "USD": Decimal(300)}}
-        # The settings do not know this exchange. So it would be an error to take the fee of the orders from there.
+        # The base class would count the orders with the fee of a maker. That is another one here, so it would show.
         self.connector = self.new_connector([self.PAIR, self.OTHER_PAIR], balance_asset_limit=self.limits)
         self.start_recorder(self.connector)
         await self.prepare()
