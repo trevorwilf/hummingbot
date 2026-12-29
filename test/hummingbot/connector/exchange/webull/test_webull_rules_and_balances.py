@@ -1,7 +1,11 @@
 """What the connector for Webull reads: the account, the trading rules and the balances. It talks to the stand-in exchange."""
 
 import asyncio
+import importlib.util
+import os
 import secrets
+import sys
+import tempfile
 import time
 from decimal import Decimal
 from test.hummingbot.connector.exchange.webull.webull_dialect import WebullDialect
@@ -16,6 +20,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
+from hummingbot.client.config.trade_fee_schema_loader import TradeFeeSchemaLoader
+from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
 from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
 from hummingbot.connector.exchange.webull.webull_exchange import WebullExchange
 from hummingbot.connector.exchange.webull.webull_web_utils import SentOnceConnections
@@ -42,12 +48,21 @@ READS = (ACCOUNTS, BALANCES, POSITIONS, INSTRUMENTS, SNAPSHOTS)
 
 BUDGETS = CONSTANTS.RATE_LIMITS  # the real ones. The tests ask without waiting, but for one
 
+UTILS_TEXT = """from decimal import Decimal
+
+from hummingbot.core.data_type.trade_fee import TradeFeeSchema
+
+DEFAULT_FEES = TradeFeeSchema(
+    maker_percent_fee_decimal=Decimal("0.01"), taker_percent_fee_decimal=Decimal("0.01"))
+"""
+
 
 class WebullConnectorTestCase(IsolatedAsyncioWrapperTestCase):
     """A stand-in for Webull with two coins and some money, and the connector that talks to it."""
 
     PAIR = "BTC-USD"
     OTHER_PAIR = "ETH-USD"
+    UTILS = "hummingbot.connector.exchange.webull.webull_utils"
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -81,6 +96,34 @@ class WebullConnectorTestCase(IsolatedAsyncioWrapperTestCase):
         return WebullExchange(
             self.dialect.app_key, self.dialect.app_secret, self.dialect.access_token,
             trading_pairs=trading_pairs or [self.PAIR, self.OTHER_PAIR], **kwargs)
+
+    def add_to_the_settings(self):
+        """
+        With a fee of 1 percent, as the last phase will add it, until the end of the test. A connector reads DEFAULT_FEES from
+        the file of the module when it is made.
+        """
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = os.path.join(folder.name, "webull_utils.py")
+        with open(path, "w") as file:
+            file.write(UTILS_TEXT)
+        spec = importlib.util.spec_from_file_location(self.UTILS, path)
+        utils = sys.modules[self.UTILS] = importlib.util.module_from_spec(spec)
+        self.addCleanup(sys.modules.pop, self.UTILS, None)
+        spec.loader.exec_module(utils)
+        settings, before = AllConnectorSettings.get_connector_settings(), {}
+        if "webull" in settings:
+            before["webull"] = settings["webull"]
+        settings["webull"] = ConnectorSetting(
+            name="webull", type=ConnectorType.Exchange, example_pair=self.PAIR, centralised=True, use_ethereum_wallet=False,
+            trade_fee_schema=utils.DEFAULT_FEES, config_keys=None, is_sub_domain=False, parent_name=None,
+            domain_parameter=None, use_eth_gas_lookup=False)
+
+        def take_back():
+            del settings["webull"]
+            settings.update(before)
+
+        self.addCleanup(take_back)
 
     def list_coins(self, number: int) -> List[str]:
         """Webull lists this many other coins from now on. The best bid of each one is its place in the list, from 1 on."""
@@ -1010,15 +1053,15 @@ class TestTradingRules(WebullConnectorTestCase):
 
 class TestBalances(WebullConnectorTestCase):
     """
-    The orders are placed by the base class, which saves each one with what it holds. Two things that later phases add are
-    made up here: the request that places an order, which Webull answers at once, and the fee in the settings.
+    The orders are placed by the base class, which saves each one with what it holds. The request that places an order is made
+    up here, and Webull answers it at once. The settings know Webull with a fee of 1 percent.
     """
 
     async def asyncSetUp(self):
+        self.add_to_the_settings()
         await super().asyncSetUp()
         self.dialect.instruments = [self.dialect.instrument(f"{name}USD", lot_size="0.001") for name in ("BTC", "ETH")]
         self.patch(WebullExchange, "_send_order", AsyncMock(side_effect=lambda order: f"E-{order.client_order_id}"))
-        self.patch(WebullExchange, "estimate_fee_pct", return_value=Decimal("0.01"))
         self.patch(MarketsRecorder, "_shared_instance", None)  # another test can have left one
         engine = create_engine("sqlite:///:memory:")
         self.addCleanup(engine.dispose)
@@ -1306,10 +1349,11 @@ class TestBalances(WebullConnectorTestCase):
             order_id="without-a-hold", exchange_order_id=None, trading_pair=self.PAIR, trade_type=TradeType.BUY,
             price=Decimal(80), amount=Decimal(2), order_type=OrderType.LIMIT)
         states["without-a-hold"] = self.connector.tracking_states["without-a-hold"]
+        settings = AllConnectorSettings.get_connector_settings()
         for order_id, saved_order in states.items():
             for limits in (None, {"webull": {"USD": Decimal(500), "BTC": Decimal(2)}}):
-                with self.subTest(order_id=order_id, limits=limits), \
-                        patch.object(WebullExchange, "estimate_fee_pct", side_effect=Exception("no fee in the settings")):
+                with self.subTest(order_id=order_id, limits=limits), patch.dict(settings):
+                    del settings["webull"]
                     self.connector = self.new_connector(balance_asset_limit=limits)
                     self.start_recorder()
                     self.connector.restore_tracking_states({order_id: saved_order})
@@ -1322,7 +1366,7 @@ class TestBalances(WebullConnectorTestCase):
                         self.assertEqual(
                             {"USD": Decimal(0), "BTC": Decimal("2.967")}, self.connector.available_balances)
                         await self.connector._update_balances()
-                    with self.assertRaisesRegex(Exception, "no fee in the settings"):  # nobody gets a made-up one
+                    with self.assertRaisesRegex(Exception, "webull does not exist"):  # nobody gets a made-up fee
                         self.connector.get_fee("BTC", "USD", OrderType.LIMIT, TradeType.BUY, Decimal(1), Decimal(70))
                     events = self.listen_to_orders()
                     refused = self.connector.buy(self.PAIR, Decimal("0.1"), OrderType.LIMIT, Decimal(70))
@@ -1335,6 +1379,29 @@ class TestBalances(WebullConnectorTestCase):
                     self.connector._enter_exchange_order_id(order_id, f"E-{order_id}")
                     await self.connector._update_balances()
                     self.assertEqual({"USD": Decimal(900), "BTC": Decimal("1.967")}, self.connector.available_balances)
+
+    async def test_a_restored_buy_with_a_saved_hold_lets_every_balance_be_asked_for_while_the_fees_cannot_be_loaded(self):
+        """They could be loaded when the connector was made. The error comes later, and goes again."""
+        await self.read_everything()
+        with patch.object(WebullExchange, "_send_order", AsyncMock(side_effect=ConnectionError())):
+            order_id = (await self.place(TradeType.BUY, "2")).client_order_id
+        saved_states = self.connector.tracking_states
+        self.connector = self.new_connector()
+        self.start_recorder()
+        self.connector.restore_tracking_states(saved_states)
+        await self.read_everything()
+        self.assertEqual({order_id: ("USD", Decimal("161.6"))}, self.connector._holds)
+        self.assertEqual({"USD": Decimal("738.4"), "BTC": Decimal("2.967")}, self.connector.available_balances)
+        with patch.object(TradeFeeSchemaLoader, "configured_schema_for_exchange", side_effect=Exception("made up")):
+            with self.assertRaisesRegex(Exception, "made up"):
+                self.connector.get_fee("BTC", "USD", OrderType.LIMIT, TradeType.BUY, Decimal(1), Decimal(70))
+            for _ in range(2):
+                self.assertEqual({"USD": Decimal(0), "BTC": Decimal("2.967")}, self.connector.available_balances)
+                self.assertEqual((Decimal(1000), Decimal(0)), self.balance("USD"))
+                self.assertEqual((Decimal(3), Decimal("2.967")), self.balance("BTC"))
+                await self.connector._update_balances()
+        self.assertEqual({order_id: ("USD", Decimal("161.6"))}, self.connector._holds)
+        self.assertEqual((Decimal(1000), Decimal("738.4")), self.balance("USD"))
 
     async def test_after_a_stop_the_balances_are_asked_for_at_once_and_a_hold_ends_only_by_them(self):
         """The interval is not over at the next start. And an answer from before the stop ends no hold."""
@@ -1621,8 +1688,13 @@ class TestWhatTheConnectorSays(WebullConnectorTestCase):
         self.assertEqual({}, self.connector._pending_order_provenance)
         self.assertEqual(asked, len(self.stand_in.requests))
 
-    async def test_the_fee_is_the_estimate_of_the_settings(self):
-        estimate = self.patch(WebullExchange, "estimate_fee_pct", return_value=Decimal("0.01"))
-        fee = self.connector.get_fee("BTC", "USD", OrderType.LIMIT, TradeType.SELL, Decimal(1), Decimal(70))
-        self.assertEqual(Decimal("0.01"), fee.percent)
-        estimate.assert_called_once_with(False)
+    async def test_the_fee_is_the_percentage_of_the_settings_and_that_of_a_taker_unless_somebody_knows_better(self):
+        self.add_to_the_settings()
+        settings = AllConnectorSettings.get_connector_settings()["webull"]
+        settings.trade_fee_schema.maker_percent_fee_decimal = Decimal("0.005")
+        for trade_type in (TradeType.BUY, TradeType.SELL):
+            for is_maker, percent in ((None, "0.01"), (False, "0.01"), (True, "0.005")):
+                with self.subTest(trade_type=trade_type, is_maker=is_maker):
+                    fee = self.connector.get_fee(
+                        "BTC", "USD", OrderType.LIMIT, trade_type, Decimal(1), Decimal(70), is_maker=is_maker)
+                    self.assertEqual((Decimal(percent), None, []), (fee.percent, fee.percent_token, fee.flat_fees))

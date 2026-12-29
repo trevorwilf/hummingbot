@@ -13,7 +13,6 @@ from test.hummingbot.connector.exchange.webull.test_webull_orders import (
     FILL,
     PLACE,
     REPORTED,
-    Twice,
     WebullOrdersTestCase,
 )
 from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import BALANCES, ORDER
@@ -184,18 +183,6 @@ class TestTheAnswerToThePlacing(UnknownOutcomeTestCase):
         with patch.object(WebullDialect, "_order_row", staticmethod(lambda order: {"order_id": order.exchange_order_id})):
             self.assert_known(await self.place())
 
-    async def test_a_good_status_with_an_id_that_comes_twice_is_unknown(self):
-        """The last one of the two would count. Here that is even the right one, but nobody can know that."""
-        def with_two_ids(order):
-            return {
-                "client_order_id": order.client_order_id, "order_id": "E-another", Twice("order_id"): order.exchange_order_id}
-
-        with patch.object(WebullDialect, "_order_row", staticmethod(with_two_ids)):
-            order = await self.place()
-        self.assert_unknown(order)
-        self.assertTrue(await self.read())
-        self.assert_known(order)
-
     async def test_the_answer_counts_also_after_a_stop(self):
         """The result of a read is dropped then. But this order is there."""
         post, has_come, may_go_on = self.connector._api_post, asyncio.Event(), asyncio.Event()
@@ -309,20 +296,20 @@ class TestTheLookup(UnknownOutcomeTestCase):
         self.assertIsNone(await self.connector._request_order_snapshot(order))
         self.assertEqual(before, self.what_is_known(order))
 
-    async def test_an_answer_that_is_not_used_takes_no_fee_from_the_next_one(self):
-        """All of them name the fee of the fill. If one of them counted, the fee would not be new in the good answer."""
+    async def test_an_answer_that_is_not_used_books_nothing_and_takes_no_fee_from_the_next_one(self):
+        """All of them have the fill and its fee. If one of them counted, neither would be new in the good answer."""
         order = await self.place_with_unknown_outcome(amount="1")
         self.stand_in.fill(order.client_order_id, "1", "100", fee="0.4")
         before = self.what_is_known(order)
         for changes in (
             {"order_id": UNKNOWN}, {"order_id": None}, {"status": "NEW"}, {"side": "SELL"}, {"symbol": "ETHUSD"},
-            {"total_quantity": "2"}, {"order_type": "MARKET"}, {"filled_price": None}, {"filled_quantity": "1.1"},
+            {"client_order_id": "another"}, {"filled_price": None}, {"filled_quantity": "1.1"},
         ):
             with self.subTest(changes=changes):
                 self.change_row(order, **changes)
                 self.assertFalse(await self.read())
                 self.assertEqual(before, self.what_is_known(order))
-        # The connector does not let such an id through. The base class refuses it too, and only after it has seen the fill.
+        # The base class refuses such an id only after it has seen the fill. So once more without the pass around it.
         report = await self.connector._request_order_snapshot(order)
         with self.assertRaises(PolledAnswerIncompleteError):
             self.connector._apply_snapshot(order, replace(report, exchange_order_id=UNKNOWN))
@@ -361,6 +348,75 @@ class TestTheLookup(UnknownOutcomeTestCase):
         self.connector._no_orders_until = -math.inf  # as if the time to wait were over
         self.assertTrue(await self.read())
         self.assertEqual(4, self.number_of_requests(ORDER))
+
+
+class TestAnOrderThatWebullDoesNotHave(UnknownOutcomeTestCase):
+    """The rule for missing orders is one of the base class. Only a test moves its clock, so nobody waits for the 600 seconds."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.clock = float(math.ceil(time.monotonic()))  # whole seconds, so that no difference is rounded
+        self.patch(polled_exchange_base, "time", SimpleNamespace(monotonic=lambda: self.clock))
+
+    async def place_without_arriving(self) -> InFlightOrder:
+        self.stand_in.drop_next_request(PLACE, is_closed=True)
+        order = await self.place(amount="0.1")
+        self.assert_unknown(order, is_on_exchange=False)
+        return order
+
+    async def assert_failed_as_missing(self, order: InFlightOrder):
+        """The tracker reports the end a moment after the pass."""
+        order_id = order.client_order_id
+        await self.until(lambda: order_id not in self.connector.in_flight_orders)
+        self.assertEqual((OrderState.FAILED, [CREATED, FAILURE]), (order.current_state, self.names_of(order_id)))
+        self.assertEqual("PolledOrderMissingError", self.failure_of(order_id)[0])
+        self.assertEqual(1, len(self.sent_orders(order_id)))
+
+    async def test_an_order_that_never_arrived_fails_after_three_clear_answers_and_not_before(self):
+        """The same question has found another order. Without that it would prove nothing, however often it is asked."""
+        order = await self.place_without_arriving()
+        other, sent_at = await self.place(amount="0.1"), self.clock
+        for seconds in (10, 300, 450, 599.5, 600):
+            with self.subTest(seconds=seconds):
+                self.assert_unknown(order, is_on_exchange=False)
+                self.clock, asked = sent_at + seconds, len(self.stand_in.requests)
+                self.assertTrue(await self.read())
+                self.assertEqual([ORDER, ORDER], [request.path for request in self.stand_in.requests[asked:]])
+        await self.assert_failed_as_missing(order)
+        self.assert_known(other)
+        await self.connector._update_balances()
+        self.assertEqual({}, self.connector._holds)
+
+    async def test_an_order_that_webull_has_shown_once_never_ends_like_that_whatever_was_wrong_with_the_answer(self):
+        """The answer could not be used, but Webull has the order. One that never arrived ends by the same questions."""
+        orders = []
+        for changes in (
+            {"status": "NEW"}, {"filled_quantity": None}, {"filled_price": "some"}, {"order_id": None},
+            {"filled_quantity": "1E+50", "filled_price": "1E+50"}, {"client_order_id": None}, {"side": None},
+            {"symbol": None}, {"orders": []}, {"orders": None},
+        ):
+            with self.subTest(changes=changes):
+                order = await self.place_with_unknown_outcome()
+                if "orders" in changes:
+                    self.stand_in.change_next_answer(ORDER, **changes)
+                else:
+                    self.change_row(order, **changes)
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.connector._request_order_status(order)
+                self.assert_unknown(order)
+                self.stand_in.hide_order(order.client_order_id)
+                orders.append((changes, order))
+        never_arrived = await self.place_without_arriving()
+        other, sent_at = await self.place(amount="0.1"), self.clock
+        for seconds in (10, 300, 450, 600, 750, 900):
+            self.clock = sent_at + seconds
+            self.assertTrue(await self.read())
+            if seconds >= 600:
+                await self.assert_failed_as_missing(never_arrived)
+            for changes, order in orders:
+                with self.subTest(seconds=seconds, changes=changes):
+                    self.assert_unknown(order)
+        self.assert_known(other)
 
 
 class TestARestartAndALongOutage(UnknownOutcomeTestCase):
@@ -461,7 +517,7 @@ class TestTheLog(UnknownOutcomeTestCase):
                     self.stand_in.end_order(order.client_order_id, self.dialect.CANCELED)
                     self.assertTrue(await self.read())
         text = "\n".join((*logs.output, *(str(event) for event in self.events)))
-        self.assertIn("no order_id that can be used", text)
+        self.assertIn("The answer does not say the exchange order id", text)
         for value in (*ids, *self.stand_in.secrets()):
             self.assertNotIn(value.strip().lower(), text.lower())
 

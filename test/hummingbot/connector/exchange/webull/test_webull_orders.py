@@ -1,11 +1,7 @@
 """How the connector for Webull places an order, looks it up and books its fills. It talks to the stand-in exchange."""
 
 import asyncio
-import importlib.util
 import json
-import os
-import sys
-import tempfile
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -26,7 +22,6 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
-from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
 from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
 from hummingbot.connector.exchange.webull.webull_exchange import WebullExchange, _plain_text
 from hummingbot.connector.markets_recorder import MarketsRecorder
@@ -45,23 +40,6 @@ CREATED, FILL, COMPLETED = "BuyOrderCreatedEvent", "OrderFilledEvent", "BuyOrder
 CANCELLED, FAILURE = "OrderCancelledEvent", "MarketOrderFailureEvent"
 REPORTED, ESTIMATED = "rest_poll", "rest_poll (fee estimated)"
 
-UTILS_TEXT = """from decimal import Decimal
-
-from hummingbot.core.data_type.trade_fee import TradeFeeSchema
-
-DEFAULT_FEES = TradeFeeSchema(
-    maker_percent_fee_decimal=Decimal("0.01"), taker_percent_fee_decimal=Decimal("0.01"))
-"""
-
-
-class Twice(str):
-    """The name of a field that is in the answer already. A dictionary takes both, and both are written with the same name."""
-
-    __hash__ = object.__hash__
-
-    def __eq__(self, other: Any) -> bool:
-        return self is other
-
 
 class WebullOrdersTestCase(WebullConnectorTestCase):
     """
@@ -69,7 +47,6 @@ class WebullOrdersTestCase(WebullConnectorTestCase):
     know Webull with a fee of 1 percent, as the last phase will add it. No loop runs: a test says itself when to read.
     """
 
-    UTILS = "hummingbot.connector.exchange.webull.webull_utils"
     CONFIG_FILE = "webull.yml"
 
     async def asyncSetUp(self):
@@ -85,31 +62,6 @@ class WebullOrdersTestCase(WebullConnectorTestCase):
         self.sql = SimpleNamespace(get_new_session=lambda: Session(bind=engine))
         self.add_to_the_settings()
         await self.start_anew()
-
-    def add_to_the_settings(self):
-        """Until the end of the test. The base class reads DEFAULT_FEES from the file of the module."""
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        path = os.path.join(folder.name, "webull_utils.py")
-        with open(path, "w") as file:
-            file.write(UTILS_TEXT)
-        spec = importlib.util.spec_from_file_location(self.UTILS, path)
-        utils = sys.modules[self.UTILS] = importlib.util.module_from_spec(spec)
-        self.addCleanup(sys.modules.pop, self.UTILS, None)
-        spec.loader.exec_module(utils)
-        settings, before = AllConnectorSettings.get_connector_settings(), {}
-        if "webull" in settings:
-            before["webull"] = settings["webull"]
-        settings["webull"] = ConnectorSetting(
-            name="webull", type=ConnectorType.Exchange, example_pair=self.PAIR, centralised=True, use_ethereum_wallet=False,
-            trade_fee_schema=utils.DEFAULT_FEES, config_keys=None, is_sub_domain=False, parent_name=None,
-            domain_parameter=None, use_eth_gas_lookup=False)
-
-        def take_back():
-            del settings["webull"]
-            settings.update(before)
-
-        self.addCleanup(take_back)
 
     async def start_anew(self):
         """As after a crash: a new connector gets the orders that were saved last, and reads everything else once."""
@@ -210,8 +162,7 @@ class WebullOrdersTestCase(WebullConnectorTestCase):
         order_id = order.client_order_id
         return (
             order.to_json(), self.names_of(order_id), self.connector._holds.get(order_id),
-            self.connector._booked_reports.get(order_id), self.connector._fee_totals.get(order_id),
-            order_id in self.connector.in_flight_orders)
+            self.connector._booked_reports.get(order_id), order_id in self.connector.in_flight_orders)
 
     def row_of(self, order: InFlightOrder, **changes) -> Dict[str, Any]:
         return self.dialect.order_detail(self.stand_in.orders[order.client_order_id], **changes)["orders"][0]
@@ -565,61 +516,54 @@ class TestReading(WebullOrdersTestCase):
         self.assertTrue(await self.read())
         self.assertEqual([(Decimal("0.4"), Decimal(100))], self.fills_of(order))
 
-    async def test_an_end_does_not_count_if_the_answer_contradicts_the_order(self):
+    async def test_an_end_does_not_count_if_the_answer_does_not_fit_by_its_ids_its_symbol_and_its_side(self):
         """Nothing has filled. So the amounts of the fills cannot show that the answer is about something else."""
         order = await self.place()
         before = self.what_is_known(order)
         for state in (self.dialect.FAILED, self.dialect.CANCELED):
             row = self.row_of(order, status=state)
-            changes = [{"client_order_id": "another"}, {"client_order_id": None}]
-            changes += [{"combo_type": combo_type} for combo_type in ("MASTER", "normal", "", None, ["NORMAL"])]
-            changes += [{"orders": [{**row, "total_quantity": quantity}]} for quantity in (
-                "2", "0.5", "0", "-1", "some", "NaN", None, True, 1.0)]
+            changes = [{"client_order_id": "another"}, {"client_order_id": None}, {"orders": []}, {"orders": [row, row]}]
             changes += [{"orders": [{**row, name: value}]} for name, value in (
-                ("instrument_type", "EQUITY"), ("instrument_type", "crypto"), ("instrument_type", ""),
-                ("instrument_type", ["CRYPTO"]), ("order_type", "MARKET"), ("order_type", "STOP_LOSS_LIMIT"),
-                ("order_type", None), ("time_in_force", "DAY"), ("time_in_force", None), ("entrust_type", "AMOUNT"),
-                ("entrust_type", None))]
+                ("client_order_id", "another"), ("client_order_id", None), ("client_order_id", ["another"]),
+                ("order_id", "E-another"), ("order_id", None), ("symbol", "ETHUSD"), ("symbol", None), ("side", "SELL"),
+                ("side", None))]
             for change in changes:
                 with self.subTest(state=state, change=change):
                     self.stand_in.change_next_answer(ORDER, **{"orders": [row], **change})
                     with self.assertLogs(self.connector.logger(), level="ERROR"):
                         self.assertFalse(await self.read())
                     self.assertEqual(before, self.what_is_known(order))
-        self.change_row(order, status=self.dialect.FAILED, total_quantity="1.00")  # the same amount in other words
+        self.change_row(order, status=self.dialect.FAILED)
         self.assertTrue(await self.read())
         self.assertEqual((OrderState.FAILED, [CREATED, FAILURE]), (
             order.current_state, self.names_of(order.client_order_id)))
 
-    async def test_an_answer_counts_without_the_type_of_the_instrument_and_with_another_limit_price(self):
-        """The documentation does not call the first one required, and the second one can be changed on Webull."""
-        for changes in ({"instrument_type": None}, {"limit_price": "99.5"}, {"limit_price": None}):
+    async def test_an_answer_that_fits_counts_whatever_else_it_says(self):
+        """The price and the amount can be changed on Webull, and the other fields say nothing that this connector uses."""
+        for changes in (
+            {"limit_price": "99.5"}, {"limit_price": None}, {"total_quantity": "2"}, {"total_quantity": None},
+            {"instrument_type": None}, {"instrument_type": "EQUITY"}, {"order_type": "MARKET"}, {"time_in_force": "DAY"},
+            {"entrust_type": "AMOUNT"}, {"combo_type": "MASTER"},
+        ):
             with self.subTest(changes=changes):
                 order = await self.place()
                 self.stand_in.fill(order.client_order_id, "1", "99", fee="0.1")
-                self.change_row(order, **changes)
+                if "combo_type" in changes:
+                    self.stand_in.change_next_answer(ORDER, **changes)  # it is next to the row
+                else:
+                    self.change_row(order, **changes)
                 self.assertTrue(await self.read())
                 self.assertEqual(
                     (OrderState.FILLED, [(Decimal(1), Decimal(99))]), (order.current_state, self.fills_of(order)))
 
-    async def test_an_answer_with_a_field_that_comes_twice_changes_nothing(self):
-        """The last one of the two would count, and the first of these would end the order."""
+    async def test_an_answer_counts_if_only_the_row_has_the_client_order_id(self):
+        """Next to the row the documentation does not call it required."""
         order = await self.place()
-        before, row = self.what_is_known(order), self.row_of(order)
-        ended = {**row, Twice("status"): self.dialect.FAILED}
-        self.assertEqual(("SUBMITTED", "FAILED"), (ended["status"], json.loads(json.dumps(ended))["status"]))
-        for answer in (
-            {"orders": [ended]}, {"orders": [{**row, Twice("status"): "SUBMITTED"}]},
-            {"orders": [{**row, Twice("order_id"): row["order_id"]}]},
-            {"orders": [{**row, "commission": {"actual_commission": "1", Twice("actual_commission"): "2"}}]},
-        ):
-            with self.subTest(answer=json.dumps(answer)):
-                self.stand_in.change_next_answer(ORDER, **answer)
-                with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
-                    self.assertFalse(await self.read())
-                self.assertIn("has a field twice", "\n".join(logs.output))
-                self.assertEqual(before, self.what_is_known(order))
-        self.assertTrue(await self.read())
+        self.stand_in.fill(order.client_order_id, "1", "99", fee="0.1")
+        answer = {"combo_type": "NORMAL", "orders": [self.row_of(order)]}
+        with patch.object(self.dialect, "order_detail", lambda _: answer):
+            self.assertTrue(await self.read())
+        self.assertEqual((OrderState.FILLED, [(Decimal(1), Decimal(99))]), (order.current_state, self.fills_of(order)))
 
     async def test_an_order_is_followed_to_its_end_while_the_network_runs(self):
         self.stand_in.set_quote(self.PAIR, 70, 71)  # what start_until_ready waits for
@@ -724,34 +668,41 @@ class TestFees(WebullOrdersTestCase):
     def fee(actual: Any) -> Dict[str, Any]:
         return {"type": "MADE_UP", "actual_value": actual, "receivable_value": "9"}
 
-    async def test_a_reported_fee_is_the_increase_of_all_actual_amounts_and_is_logged_as_reported(self):
+    async def test_a_reported_fee_is_the_increase_of_all_actual_amounts(self):
         order = await self.place(amount="4", price="120")
         for changes, fee in (
             ({"commission": self.commission("0.5"), "fees": []}, "0.5"),
             ({"commission": self.commission("0.6"), "fees": [self.fee("0.25"), self.fee("0.05")]}, "0.4"),
-            ({"commission": None, "fees": [self.fee("1.5")]}, "0.6"),
-            ({"commission": self.commission("2"), "fees": None}, "0.5"),
+            ({"commission": self.commission("0"), "fees": [self.fee("1.5")]}, "0.6"),
+            ({"commission": self.commission("2"), "fees": [self.fee("0")]}, "0.5"),
         ):
             with self.subTest(changes=changes):
                 self.stand_in.fill(order.client_order_id, "1", "100")
                 self.change_row(order, **changes)
-                with self.assertLogs(self.connector.logger(), level="INFO") as logs:
-                    self.assertTrue(await self.read())
-                text = "\n".join(logs.output)
-                self.assertIn("has the fee that Webull reports", text)
-                self.assertNotIn("estimate", text)
+                self.assertTrue(await self.read())
                 self.assertEqual((Decimal(fee), REPORTED), self.fees_of(order)[-1])
         self.assertEqual((OrderState.FILLED, Decimal(2)), (order.current_state, order.cumulative_fee_paid("USD")))
 
+    async def test_a_total_that_webull_says_is_taken_as_it_is_also_if_it_is_not_above_zero(self):
+        for total, fee in (("0", "0"), ("0.00", "0"), ("-0.1", "-0.1"), ("1E-19", "0")):
+            with self.subTest(total=total):
+                order = await self.place()
+                self.stand_in.fill(order.client_order_id, "1", "100")
+                self.change_row(order, commission=self.commission(total), fees=[])
+                self.assertTrue(await self.read())
+                self.assertEqual((OrderState.FILLED, [(Decimal(fee), REPORTED)]), (order.current_state, self.fees_of(order)))
+
     async def test_a_fee_that_is_not_reported_is_estimated_and_logged_as_that(self):
-        """1 percent of the 50 USD of the fill, never zero. What is wrong with the fee does not touch the fill and the state."""
+        """
+        1 percent of the 50 USD of the fill, never zero. So it is if the commission or the fees are missing, or one number in
+        them. A part of the total would be too low. What is wrong with the fee does not touch the fill and the state.
+        """
         for changes in (
-            {"commission": None, "fees": None}, {"commission": None, "fees": []}, {"commission": self.commission("0")},
-            {"commission": self.commission("0.00"), "fees": [self.fee("0")]}, {"commission": self.commission(None)},
-            {"commission": {"receivable_commission": "0.4"}}, {"commission": self.commission("some")},
-            {"commission": self.commission(0.4)}, {"commission": self.commission("-0.1")}, {"commission": "0.4"},
+            {"commission": None, "fees": None}, {"commission": None}, {"commission": None, "fees": [self.fee("0.1")]},
+            {"fees": None}, {"commission": self.commission(None)}, {"commission": {"receivable_commission": "0.4"}},
+            {"commission": self.commission("some")}, {"commission": self.commission(0.4)}, {"commission": "0.4"},
             {"commission": []}, {"fees": "0.4"}, {"fees": [self.fee(None)]}, {"fees": [self.fee("0.1"), None]},
-            {"commission": self.commission("1E-19")},  # nothing is left of it after the rounding
+            {"commission": self.commission("1E+50")},  # too large for any number that this connector writes
         ):
             with self.subTest(changes=changes):
                 order = await self.place()
@@ -759,9 +710,7 @@ class TestFees(WebullOrdersTestCase):
                 self.change_row(order, **changes)
                 with self.assertLogs(self.connector.logger(), level="INFO") as logs:
                     self.assertTrue(await self.read())
-                text = "\n".join(logs.output)
-                self.assertIn("It is booked with an estimate.", text)
-                self.assertNotIn("Webull reports", text)
+                self.assertIn("It is booked with an estimate.", "\n".join(logs.output))
                 self.assertEqual([(Decimal("0.5"), ESTIMATED)], self.fees_of(order))
                 self.assertEqual(OrderState.PARTIALLY_FILLED, order.current_state)
                 self.stand_in.end_order(order.client_order_id, self.dialect.CANCELED)
@@ -781,17 +730,6 @@ class TestFees(WebullOrdersTestCase):
                 self.assertEqual((Decimal(fee), REPORTED), self.fees_of(order)[-1])
         self.assertEqual((OrderState.FILLED, 2), (order.current_state, len(order.order_fills)))
 
-    async def test_a_total_that_has_not_risen_with_a_fill_is_no_fee_of_zero(self):
-        """The fill gets the estimate of 1 USD. The next total has everything, and the fee of its fill is what is missing."""
-        order = await self.place(amount="3", price="120")
-        for total, fee, source in (("0.5", "0.5", REPORTED), ("0.5", "1", ESTIMATED), ("2.25", "0.75", REPORTED)):
-            with self.subTest(total=total, fee=fee):
-                self.stand_in.fill(order.client_order_id, "1", "100")
-                self.change_row(order, commission=self.commission(total), fees=[])
-                self.assertTrue(await self.read())
-                self.assertEqual((Decimal(fee), source), self.fees_of(order)[-1])
-        self.assertEqual(Decimal("2.25"), order.cumulative_fee_paid("USD"))
-
     async def book_fills(self, order: InFlightOrder, *fills: tuple):
         """Each fill has a value of 100 USD. With it come the total that Webull says, and the fee and its source to expect."""
         for total, fee, source in fills:
@@ -801,20 +739,19 @@ class TestFees(WebullOrdersTestCase):
                 self.assertTrue(await self.read())
                 self.assertEqual((Decimal(fee), source), self.fees_of(order)[-1])
 
-    async def test_a_total_that_stays_the_same_or_falls_takes_no_estimate_back(self):
-        """Only one that is higher than each one before does. Then the fees of the order are what Webull says again."""
+    async def test_the_fee_of_a_fill_is_the_total_less_what_is_booked_whatever_the_total_was_before(self):
+        """
+        A total that Webull has not brought up to date yet gives a fee of zero, and one that is lower than the estimates gives
+        some of them back. After each total the fees of the order are what Webull says.
+        """
         order = await self.place(amount="7", price="120")
         await self.book_fills(
-            order, ("0.5", "0.5", REPORTED), ("0.5", "1", ESTIMATED), ("0.5", "1", ESTIMATED), ("0.4", "1", ESTIMATED),
-            (None, "1", ESTIMATED), ("0.5", "1", ESTIMATED), ("3", "-2.5", REPORTED))
+            order, ("0.5", "0.5", REPORTED), ("0.5", "0", REPORTED), ("0.4", "-0.1", REPORTED), (None, "1", ESTIMATED),
+            (None, "1", ESTIMATED), ("0.5", "-1.9", REPORTED), ("3", "2.5", REPORTED))
         self.assertEqual((OrderState.FILLED, Decimal(3)), (order.current_state, order.cumulative_fee_paid("USD")))
-        self.assertEqual({}, self.connector._fee_totals)
 
-    async def test_a_total_that_has_risen_before_the_next_fill_is_not_the_fee_of_that_fill(self):
-        """
-        Webull says the fee of the first fill only later. The second fill comes with the same total. It is the same if there
-        is a restart between the two: no fill has saved the total then.
-        """
+    async def test_a_total_that_changes_without_a_fill_counts_with_the_next_fill(self):
+        """Webull says the fee of the first fill only later. It is the same if there is a restart between the two."""
         for is_restarted in (False, True):
             with self.subTest(is_restarted=is_restarted):
                 order = await self.place(amount="4", price="120")
@@ -824,7 +761,8 @@ class TestFees(WebullOrdersTestCase):
                 self.assertEqual(1, len(order.order_fills))
                 if is_restarted:
                     order = await self.after_a_restart(order)
-                await self.book_fills(order, ("0.4", "1", ESTIMATED), ("1.2", "-0.8", REPORTED))
+                self.assertEqual([(Decimal(1), ESTIMATED)], self.fees_of(order))
+                await self.book_fills(order, ("0.4", "-0.6", REPORTED), ("1.2", "0.8", REPORTED))
                 self.assertEqual(Decimal("1.2"), order.cumulative_fee_paid("USD"))
                 self.stand_in.end_order(order.client_order_id, self.dialect.CANCELED)
                 self.assertTrue(await self.read())
@@ -834,38 +772,22 @@ class TestFees(WebullOrdersTestCase):
         return self.connector.in_flight_orders[order.client_order_id]
 
     async def test_the_total_corrects_an_estimate_also_right_after_a_restart(self):
-        """The first answer after it has the next fill already. The total is lower than what is booked, but it has risen."""
+        """The first answer after it has the next fill already."""
         order = await self.place(amount="3", price="120")
         await self.book_fills(order, ("0.5", "0.5", REPORTED), (None, "1", ESTIMATED))
         order = await self.after_a_restart(order)
         await self.book_fills(order, ("1.25", "-0.25", REPORTED))
         self.assertEqual((OrderState.FILLED, Decimal("1.25")), (order.current_state, order.cumulative_fee_paid("USD")))
-        self.assertEqual({}, self.connector._fee_totals)
 
-    async def test_a_lower_total_after_a_restart_gives_nothing_back(self):
-        """Also if the first answers after it say nothing of a fee and have no new fill. There was no estimate before."""
-        for answers_without_a_fee in (0, 1, 2):
-            with self.subTest(answers_without_a_fee=answers_without_a_fee):
-                order = await self.place(amount="3", price="120")
-                await self.book_fills(order, ("0.5", "0.5", REPORTED))
-                order = await self.after_a_restart(order)
-                for _ in range(answers_without_a_fee):
-                    self.change_row(order, commission=None, fees=None)
-                    self.assertTrue(await self.read())
-                self.assertEqual(1, len(order.order_fills))
-                await self.book_fills(order, ("0.4", "1", ESTIMATED))
-                order = await self.after_a_restart(order)
-                await self.book_fills(order, ("1.75", "0.25", REPORTED))
-                self.assertEqual(
-                    (OrderState.FILLED, Decimal("1.75")), (order.current_state, order.cumulative_fee_paid("USD")))
-
-    async def test_the_same_total_takes_no_estimate_back_after_a_restart_either(self):
-        order = await self.place(amount="5", price="120")
-        await self.book_fills(order, ("0.5", "0.5", REPORTED), ("0.5", "1", ESTIMATED))
-        await self.start_anew()
-        order = self.connector.in_flight_orders[order.client_order_id]
-        await self.book_fills(order, ("0.5", "1", ESTIMATED), ("1", "-1.5", REPORTED), ("1.25", "0.25", REPORTED))
-        self.assertEqual((OrderState.FILLED, Decimal("1.25")), (order.current_state, order.cumulative_fee_paid("USD")))
+    async def test_no_total_of_the_fees_is_saved_with_an_order(self):
+        """Only what the base class saves: the hold, the booked report and the fingerprint."""
+        order = await self.place(amount="3", price="120")
+        await self.book_fills(order, ("0.5", "0.5", REPORTED))
+        [saved] = self.connector.tracking_states.values()
+        self.assertEqual({"polled_hold", "polled_report", "polled_fingerprint"}, set(saved) - set(order.to_json()))
+        amount, value, fees = saved["polled_report"]
+        self.assertEqual((Decimal(1), Decimal(100)), (Decimal(amount), Decimal(value)))
+        self.assertEqual({"USD": Decimal("0.5")}, {token: Decimal(fee) for token, fee in fees.items()})
 
     async def test_the_events_of_the_fills_have_the_fees(self):
         """They are what the recorder and the executors get."""

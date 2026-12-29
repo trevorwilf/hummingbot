@@ -1,14 +1,11 @@
 import asyncio
-import json
 import math
 import re
 import time
 from contextvars import ContextVar
-from dataclasses import replace
 from datetime import datetime
 from decimal import ROUND_CEILING, Context, Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlsplit
 
 from bidict import bidict
 
@@ -33,17 +30,16 @@ from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_sourc
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
-from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TradeFeeBase
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.web_assistant.auth import AuthBase
-from hummingbot.core.web_assistant.connections.data_types import RESTRequest, RESTResponse
-from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessorBase
+from hummingbot.core.web_assistant.connections.data_types import RESTRequest
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
-# Decimal counts with 28 digits otherwise. An amount and a price of Webull can have more than that together.
-_EXACT = Context(prec=60)
+# Decimal counts with 28 digits otherwise. An amount and a price of Webull can have more than that together. What does not fit
+# into this either becomes a NaN and no error: see _snapshot_of.
+_EXACT = Context(prec=60, traps=[])
 _LAST_DECIMAL_PLACE = Decimal("1E-18")  # the base class uses no report about an order that has more of them
 
 # How often the network had stopped when the order was placed that this task sends. None in every other task.
@@ -60,17 +56,21 @@ def _rows_in(answer: Any, name: str) -> List[Dict[str, Any]]:
     return _rows(answer.get(name) if isinstance(answer, dict) else None)
 
 
-def _number(row: Dict[str, Any], name: str) -> Decimal:
+def _number_or_nan(row: Dict[str, Any], name: str) -> Decimal:
     """The numbers come as texts. One with decimals that is none was rounded by the web layer before, so it is not taken."""
     value = row.get(name)
-    if isinstance(value, (str, int)) and not isinstance(value, bool):
-        try:
-            number = Decimal(value)
-        except InvalidOperation:
-            number = s_decimal_NaN
-        if number.is_finite():
-            return number
-    raise PolledAnswerIncompleteError(f"The field {name} in the answer of Webull is missing or is not a number.")
+    try:
+        number = Decimal(value) if isinstance(value, (str, int)) and not isinstance(value, bool) else s_decimal_NaN
+    except InvalidOperation:
+        return s_decimal_NaN
+    return number if number.is_finite() else s_decimal_NaN
+
+
+def _number(row: Dict[str, Any], name: str) -> Decimal:
+    number = _number_or_nan(row, name)
+    if number.is_nan():
+        raise PolledAnswerIncompleteError(f"The field {name} in the answer of Webull is missing or is not a number.")
+    return number
 
 
 def _base_token(row: Dict[str, Any]) -> str:
@@ -106,35 +106,17 @@ def _seconds(text: Any) -> Optional[float]:
 
 def _reported_fee(row: Dict[str, Any]) -> Optional[Decimal]:
     """
-    The commission and all fees that Webull calls actual, for everything that has filled. None if one of them is there without
-    such a number, or if all of them together are not above zero: that is no fee that anybody knows, and never one of zero.
-
-    Rounded like the value of the fills. Otherwise a small fee with many digits would keep the fill from ever being booked.
+    The commission and the fees that Webull calls actual, for everything that has filled. None if one of them is missing or
+    cannot be read. Rounded like the value of the fills: one with more digits would keep the fill from ever being booked.
     """
-    commission, fees = row.get("commission"), row.get("fees")
     try:
-        parts = [_number(part, "actual_commission") for part in _rows([] if commission is None else [commission])]
-        parts += [_number(part, "actual_value") for part in _rows([] if fees is None else fees)]
+        [commission] = _rows([row.get("commission")])
+        total = _number(commission, "actual_commission")
+        for fee in _rows_in(row, "fees"):
+            total = _EXACT.add(total, _number(fee, "actual_value"))
     except PolledAnswerIncompleteError:
         return None  # only the fee is missing. The amounts and the state in the same answer count all the same
-    total = _rounded(sum(parts, s_decimal_0))
-    return total if total > 0 else None
-
-
-class OrderAnswersWithoutDoubles(RESTPostProcessorBase):
-    """
-    Of two fields with the same name the last one would count, and nobody would see the other one: an answer that calls an
-    order SUBMITTED and FAILED would end it. So a good answer about an order that has one twice is not used at all.
-    """
-
-    async def post_process(self, response: RESTResponse) -> RESTResponse:
-        if urlsplit(response.url).path in (CONSTANTS.PLACE_ORDER_PATH_URL, CONSTANTS.ORDER_PATH_URL):
-            try:
-                json.loads(await response.text(), object_pairs_hook=webull_web_utils._fields_that_come_once)
-            except ValueError:
-                raise PolledAnswerIncompleteError(
-                    "An answer of Webull about an order cannot be read, or has a field twice.") from None
-        return response
+    return _rounded(total)
 
 
 class WebullTradingRule(TradingRule):
@@ -156,8 +138,6 @@ class WebullExchange(PolledExchangeBase):
     MARKET_DATA_NEEDS_KEYS = True
     ONLY_NOT_FOUND_LOSES_AN_ORDER = True
     RECOGNIZES_NOT_FOUND_ORDERS = True
-    # The highest total of the fees that Webull has said of an open order is saved with the order, under this key.
-    _FEE_TOTAL_STATE_KEY = "webull_fee_total"
 
     web_utils = webull_web_utils
 
@@ -190,7 +170,6 @@ class WebullExchange(PolledExchangeBase):
         self._balances_turn, self._symbols_turn = asyncio.Lock(), asyncio.Lock()  # see _update_balances
         self._filled_in_balances: Dict[str, Decimal] = {}  # what the last balances know of each sell: see _request_balances
         self._filled_before_request: Dict[str, Decimal] = {}  # the same for the last request, whatever comes of it
-        self._fee_totals: Dict[str, Decimal] = {}  # the highest one that Webull has said of each open order: see _new_fill
         self._logged_problem = ""  # of the network check
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -248,9 +227,7 @@ class WebullExchange(PolledExchangeBase):
         return [OrderType.LIMIT]
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
-        factory = webull_web_utils.build_api_factory(self._throttler, self._auth, self._refuse_credentials)
-        factory._rest_post_processors.append(OrderAnswersWithoutDoubles())  # after the one that raises for each error
-        return factory
+        return webull_web_utils.build_api_factory(self._throttler, self._auth, self._refuse_credentials)
 
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
         return WebullAPIOrderBookDataSource(trading_pairs=self._trading_pairs, connector=self)
@@ -626,62 +603,12 @@ class WebullExchange(PolledExchangeBase):
     async def _update_trading_fees(self):
         """Webull has no request for them."""
 
-    def _get_fee(self, base_currency: str, quote_currency: str, order_type: OrderType, order_side: TradeType,
-                 amount: Decimal, price: Decimal = s_decimal_NaN, is_maker: Optional[bool] = None) -> TradeFeeBase:
-        """
-        An estimate, because Webull publishes no figure. It comes from the settings of the exchange, which the last phase
-        adds. Until then this raises: a fee that is not known is not zero.
-        """
-        return AddedToCostTradeFee(percent=self.estimate_fee_pct(bool(is_maker)))
-
     def _highest_cost(self, order: InFlightOrder, amount: Decimal) -> Decimal:
         """A buy takes all the money while nobody knows the fee. An error in here would take every available balance away."""
         try:
             return super()._highest_cost(order, amount)
         except Exception:  # the settings have no error of their own for that
             return CONSTANTS.WEBULL_COST_WITHOUT_FEE
-
-    def _new_fill(self, order: InFlightOrder, snapshot: PolledOrderSnapshot, kept: Any) -> Optional[TradeUpdate]:
-        """
-        This looks at each report about an open order, also at one without a new fill. A fill costs something. So if the
-        total of the fees is not higher than Webull has said before, this fill is not in it yet, and gets the estimate. If
-        it is higher, the fee of the fill is what the total has more than what is booked. That is below zero if an estimate
-        before was too high by more than that: then the fees of the order are what Webull says again.
-
-        What Webull has said is noted apart from what is booked, which has the estimates in it too. Only a report that is
-        used may change it. The last thing for which the base class can refuse one is its exchange order id, right after
-        this. So the id is entered here already, and only then the total is noted.
-
-        The base class says so in the log for an estimate only.
-        """
-        order_id = order.client_order_id
-        has_risen = snapshot.names_fee and snapshot.cumulative_fee > self._fee_totals.get(order_id, s_decimal_0)
-        fill = super()._new_fill(order, snapshot if has_risen else replace(snapshot, cumulative_fee=None), kept)
-        self._enter_exchange_order_id(order_id, snapshot.exchange_order_id)
-        if has_risen:
-            self._fee_totals[order_id] = snapshot.cumulative_fee
-            if fill is None:
-                self._commit_tracking_states()  # with a fill the recorder saves the order when it hears of the fill
-        if fill is not None and fill.source_channel == self._FILL_SOURCE:
-            self.logger().info(f"Fill {fill.trade_id} has the fee that Webull reports.")
-        return fill
-
-    def _note_end(self, order: InFlightOrder):
-        super()._note_end(order)
-        self._fee_totals.pop(order.client_order_id, None)
-
-    def _to_save(self, order_id: str, order: Dict[str, Any], *args, **kwargs) -> Dict[str, Any]:
-        """With what Webull has said of its fees. The fingerprint covers that too."""
-        if order_id in self._fee_totals:
-            order = {**order, self._FEE_TOTAL_STATE_KEY: str(self._fee_totals[order_id])}
-        return super()._to_save(order_id, order, *args, **kwargs)
-
-    def _bring_back(self, order_id: str, saved_order: Any) -> bool:
-        """The fingerprint of a sound order matches. So the text of the total is the one that was written here."""
-        is_sound = super()._bring_back(order_id, saved_order)
-        if is_sound and order_id in self._order_tracker.active_orders and self._FEE_TOTAL_STATE_KEY in saved_order:
-            self._fee_totals[order_id] = Decimal(saved_order[self._FEE_TOTAL_STATE_KEY])
-        return is_sound
 
     # === Orders. Cancelling is a later phase ===
 
@@ -716,17 +643,13 @@ class WebullExchange(PolledExchangeBase):
         """The rules make the pair from it, see _base_token. So it is known here also for a coin without a rule."""
         return f"{order.base_asset}{order.quote_asset}"
 
-    def _order_id(self, answer: Dict[str, Any]) -> str:
+    def _usable_id(self, text: Any) -> str:
         """
-        The one that Webull has given the order. It goes into events and into the log. So it has to have the form of the
-        documented ones, which are letters and digits, and nothing in it that may not be there. Nor may it be the text that
-        stands for an unknown one. The error does not name it.
+        An id of an order goes into events and into the log. So it has to have the form of the documented ones, which are
+        letters and digits, and nothing in it that may not be there. Any other one becomes the empty text, which is no id.
         """
-        order_id = answer.get("order_id")
-        if (not isinstance(order_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", order_id)
-                or order_id == polled_constants.UNKNOWN_EXCHANGE_ORDER_ID or self._auth.has_secret(order_id)):
-            raise PolledAnswerIncompleteError("The answer of Webull has no order_id that can be used.")
-        return order_id
+        is_usable = isinstance(text, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", text) and not self._auth.has_secret(text)
+        return text if is_usable else ""
 
     async def _send_order(self, order: InFlightOrder) -> str:
         """
@@ -762,7 +685,7 @@ class WebullExchange(PolledExchangeBase):
             _STOPS_AT_PLACING.reset(context)
         if not isinstance(answer, dict) or answer.get("client_order_id", order.client_order_id) != order.client_order_id:
             raise PolledAnswerIncompleteError("The answer to the placing is not about this order.")
-        return self._order_id(answer)
+        return self._usable_id(answer.get("order_id"))  # without one the base class takes the outcome for unknown
 
     def _is_place_refusal(self, error: Exception) -> bool:
         """
@@ -776,40 +699,33 @@ class WebullExchange(PolledExchangeBase):
         """Always by the client order id: Webull does not find an order by its own one."""
         account_id = await self._get_account_id()
         try:
-            answer = await self._signed_get(
-                CONSTANTS.ORDER_PATH_URL, account_id=account_id, client_order_id=order.client_order_id)
+            return self._snapshot_of(order, await self._signed_get(
+                CONSTANTS.ORDER_PATH_URL, account_id=account_id, client_order_id=order.client_order_id))
         except PolledRefusalError as error:
             if self._is_order_not_found_during_status_update_error(error):
                 return None
             raise
-        rows = _rows_in(answer, "orders")
-        if len(rows) != 1:
-            raise PolledAnswerIncompleteError(f"The answer about one order has {len(rows)} of them.")
-        if (answer.get("client_order_id", order.client_order_id) != order.client_order_id
-                or answer.get("combo_type") != "NORMAL"):
-            raise PolledAnswerIncompleteError("The answer is not about this order, or not about a single one.")
-        return self._snapshot_of(order, rows[0])
 
-    def _snapshot_of(self, order: InFlightOrder, row: Dict[str, Any]) -> PolledOrderSnapshot:
+    def _snapshot_of(self, order: InFlightOrder, answer: Any) -> PolledOrderSnapshot:
         """
-        Webull says the average price of all fills, and not their value. Without a fill it can be missing. If it is missing
-        with one, or if anything else in here does not fit the order, the base class uses nothing of the answer.
+        The base class uses it if it fits the order by its ids, its symbol and its side. What the answer lacks, or says in a
+        way that cannot be read, is missing in here too. That is never an error: Webull has shown the order, and an error
+        would hide that. The order could end later as one that Webull never had.
 
-        What it has no place for is compared here with what _send_order has sent: without a fill nothing else would show that
-        the answer is about another order. So is the client order id, which the base class would name in the log as it came.
-        Of these fields only the instrument_type can be missing by the documentation. The limit_price is not compared: it can
-        be changed on Webull (docs/webull/trade-api_faq.md, question 15), and the fills of the order count all the same.
+        Webull says the average price of all fills, and not their value. Without a fill it can be missing.
         """
-        if row.get("client_order_id") != order.client_order_id or _number(row, "total_quantity") != order.amount:
-            raise PolledAnswerIncompleteError("The answer has another client order id or another amount than the order.")
-        kind = row.get("order_type"), row.get("time_in_force"), row.get("entrust_type")
-        if row.get("instrument_type") not in (None, "CRYPTO") or kind != ("LIMIT", "GTC", "QTY"):
-            raise PolledAnswerIncompleteError("The answer has another type of instrument or of order than the order.")
-        filled = _number(row, "filled_quantity")
-        price = None if row.get("filled_price") is None else _number(row, "filled_price")
+        try:
+            [row] = _rows_in(answer, "orders")
+        except (PolledAnswerIncompleteError, ValueError):  # it does not have the documented shape with one order
+            answer, row = {}, {}
+        client_order_id = self._usable_id(row.get("client_order_id"))
+        if answer.get("client_order_id", client_order_id) != client_order_id:
+            client_order_id = ""  # there are two different ones
+        filled = _number_or_nan(row, "filled_quantity")
+        price = None if row.get("filled_price") is None else _number_or_nan(row, "filled_price")
         return PolledOrderSnapshot(
-            client_order_id=order.client_order_id,
-            exchange_order_id=self._order_id(row),
+            client_order_id=client_order_id,
+            exchange_order_id=self._usable_id(row.get("order_id")),
             trading_pair=order.trading_pair if row.get("symbol") == self._symbol(order) else "",
             is_buy={"BUY": True, "SELL": False}.get(str(row.get("side"))),
             state=CONSTANTS.ORDER_STATE.get(str(row.get("status"))),
