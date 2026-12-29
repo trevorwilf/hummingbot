@@ -15,7 +15,7 @@ means the Exchange of Crypto.com here, and "the app" is the place where you see 
 | Switching an exchange on or off | 4 |
 | Keys, and a key that is refused | 5 |
 | More than one bot | 6 |
-| No price, and questions about depth | 7 |
+| No price, no connection, and questions about depth | 7 |
 | Paper trading | 8 |
 | Fees, and what to set in the ladder | 9 |
 | The rate source in `conf_client.yml` | 10 |
@@ -42,11 +42,14 @@ itself. If the line keeps coming, do this:
    `Order … on robinhood may still be open.` The stop record has the same two things. This is the id that the bot has given the
    order, the client order id. The app can show another one for the same order.
 3. Look for this order id in the log. The line from its placing has the rest:
-   `Created LIMIT BUY order … for 0.001 BTC-USD at 60000.` That is the side, the amount, the pair and the price. The time at the
-   beginning of the line is the one at which the bot had an answer or gave up waiting. The order can have been sent up to about
-   15 seconds earlier.
-4. Look in the Robinhood app for an order with this pair, side, price and amount, from about this time. If it is open there,
-   cancel it there. If it has filled, the app is right: the list of trades of the bot does not have it.
+   `Created LIMIT BUY order … for 0.001 BTC-USD at 60000.` That is the side, the amount, the pair and the price. The order was
+   sent before the time at the beginning of the line, never after it. Mostly it was sent at most about 15 seconds before. But if
+   the bot was started again after it had sent the order, the line can come only when the exchange shows the order to the bot for
+   the first time. That can be hours after the sending, and the line looks the same.
+4. Look in the Robinhood app for an order with this pair, side, price and amount. It can be from the time of the line or from any
+   time before it, so do not leave out an order because it is older. If it is open there, cancel it there. If more than one open
+   order fits, do not choose by the time, but go on with "If you cannot tell which order it is" below. If it has filled, the app
+   is right: the list of trades of the bot does not have it.
 5. Do steps 3 and 4 for each order that the stop has named. After that no order of the bot may be open in the app.
 6. Only then start the bot with a new configuration. Do not use a resume, and do not start the old configuration again. Both
    bring the saved order back.
@@ -63,27 +66,30 @@ the same account. Its orders are in the app too, so stop that bot first.
 If you do not know of an open order whether it is yours, leave the bot stopped until you know. A new configuration knows nothing
 of the old orders. If one of them is still open then, nobody looks after it, and it can fill.
 
-**The new configuration.** Three things in it have to be new:
+**The new configuration.** Three things in it count:
 
-- its own name, one that no configuration had before. The saved orders belong to the old name.
-- the id of the ladder. With the old id the ladder would go on with the profit and loss of the old one.
-- `state_file_name` of the ladder, if there is anything in it. Leave it empty, or write a name that no ladder had before. If a
-  ladder with a new id finds the books of the old one under this name, it does not take them over, and places no new order.
+- Its own name has to be new, one that no configuration had before. The saved orders belong to the old name.
+- The id of the ladder has to be new, one that no ladder had before. With the old id the ladder would go on with the profit and
+  loss of the old one.
+- `state_file_name` of the ladder has to be empty. If there is anything in it, take it out. The ladder then names its files after
+  its new id. A name of your own can lead to the old books although it looks new: with `ladder` and with `ladder.json` the
+  ladder uses the same file for its money, `ladder.purse.json`. If a ladder with a new id finds the books of the old one, it does
+  not take them over, and places no new order.
 
 The ladder then starts new books. Keep the files of the old one. You need them if you want to compare something later.
 
 **What to do on Webull and Crypto.com.** These two can answer "there is no such order". Wait first, and leave the bot running.
 
-An order that the exchange has never shown ends by itself as failed, at the earliest about ten minutes after it was sent, as soon as all of this is true:
+An order that the exchange has never shown ends by itself as failed, at the earliest about ten minutes after it was sent or after the last start of the bot, once the exchange has said clearly three times in a row that it does not have the order, where the bot asks more often than that and not every such answer counts:
 
-- the exchange has said clearly three times in a row that it does not have the order, where a question that fails in between
-  starts the count over;
-- the first of these three answers came at least five minutes after the order was sent, or after the last start of the bot if
-  that was later;
-- the last of them came at least five minutes after the first;
-- the bot has found at least one other order of its own there since its start, by the same kind of question;
-- the exchange has not shown the order when the bot asked for exactly this one, where a list with the order in it does not count,
-  and an answer that the bot could not use no longer counts after the next start of the bot;
+- the first one counts only if the bot asked at least five minutes after the order was sent, or after the last start of the bot
+  if that was later;
+- each further one counts only if the bot asked at least two and a half minutes after the last answer that counted, so the third
+  comes at least five minutes after the first;
+- none counts before the bot has found another order of its own there since its start, by the same kind of question;
+- a question that fails in between starts the count over;
+- none counts any more once the exchange has shown the order when the bot asked for exactly this one, where a list with the order
+  in it is no such sign, and an answer that the bot could not use is none any more after the next start of the bot;
 
 and then the log says `Order … of BTC-USD has failed. The exchange does not know the order. It has said so 3 times in a row, over 310 seconds, and has never shown the order.`, and you look in the app once whether that is right, and cancel the order there if it is open after all.
 
@@ -171,21 +177,37 @@ the limit, and then a cancel can be refused too.
 **What to do.** Stop one of the two. The API may stay on: it only reads the balances every five minutes, and there is room for
 that.
 
-## 7. No price, and questions about depth
+## 7. No price, no connection, and questions about depth
 
 **A price older than 15 seconds counts as no price.**
 
 - How it shows: `BTC-USD has no price: the exchange no longer lists a trading rule for it, or gave no good price in the last 15.0 seconds.`
 - What it means: the bot places nothing new for this pair. This alone cancels nothing. Orders that are open stay on the exchange
   and can fill.
-- After 15 minutes without a price the range ladder does more. It asks the exchange to cancel all its open orders. The log says
+- If only the price is missing and the bot still has its connection to the exchange, the range ladder does more after 15 minutes.
+  It asks the exchange to cancel all its open orders. The log says
   `market data has been unavailable for 900.0s. Entering hard-pause mode and winding down active ladder orders.` This is how the
   ladder is set without a change of yours: `max_market_data_unavailable_seconds` is 900, and
-  `cancel_orders_on_market_data_hard_pause` is on. If the exchange cannot be reached, such a cancel can fail. It has
-  worked only when the log says `Successfully canceled order …`. Until then the order can still be open, and can fill. When the
-  price is back and the old orders are gone, the ladder places new ones.
+  `cancel_orders_on_market_data_hard_pause` is on. Such a cancel can fail. It has worked only when the log says
+  `Successfully canceled order …`. Until then the order can still be open, and can fill. When the price is back and the old
+  orders are gone, the ladder places new ones.
 - What to do: mostly nothing. `BTC-USD has a price again.` says that it is over. If it does not come, look whether the exchange
   is allowed at the gate (section 4) and whether its app works. If you want to know which orders are still open, look in the app.
+
+**The bot has no connection to the exchange at all.**
+
+- How it shows: mostly by `Network status has changed to NetworkStatus.NOT_CONNECTED. Stopping networking...` The line about the
+  missing price does not always come then. `Network status has changed to NetworkStatus.CONNECTED. Starting networking...` says
+  that the connection is back.
+- What it means: do not count on the ladder to cancel anything. Mostly it stands still until the connection is back, and asks for
+  no cancel in that time, however long it lasts. If there is a price as soon as the connection is back, it goes on with the
+  orders that are still there, and cancels none because of the interruption. Sometimes the ladder does not stand still, and asks
+  for the cancels after 15 minutes. Then too a cancel has worked only when the log says `Successfully canceled order …`. So your
+  orders can stay on the exchange the whole time, and can fill.
+- What to do: if an order has to go, cancel it in the app. A stop of the bot cannot cancel it either as long as there is no
+  connection. Look whether the exchange is allowed at the gate (section 4) and whether its app works. When the connection is
+  back, the bot asks for its orders by itself and books what has filled. The ladder can then place new orders. If you do not want
+  that, stop the bot.
 
 **Robinhood and Webull give the best prices only.**
 
