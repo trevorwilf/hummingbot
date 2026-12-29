@@ -224,6 +224,16 @@ class TestLastTradedPrices(CryptoComExchangeTestCase):
         self.assertEqual(
             {self.PAIR: 100.25, self.OTHER_PAIR: 5.25}, await self.connector.get_last_traded_prices(self.pairs))
 
+    async def test_a_fresh_price_of_a_pair_that_nobody_polls_shows_that_the_exchange_answers(self):
+        await self.connector.get_last_traded_prices([self.PAIR])
+        self.stand_in.requests.clear()
+        self.stand_in.refuse_next(INSTRUMENTS_PATH, 500, "50001")
+        self.assertEqual(NetworkStatus.CONNECTED, await self.connector.check_network())
+        self.assertEqual([], self.stand_in.requests)
+        self.patch(POLLED_CONSTANTS, "PRICE_MAX_AGE", -1)  # now it is too old, so the check asks and gets the error
+        self.assertEqual(NetworkStatus.NOT_CONNECTED, await self.connector.check_network())
+        self.assertEqual([INSTRUMENTS_PATH], [request.path for request in self.stand_in.requests])
+
 
 class TestAnswers(CryptoComExchangeTestCase):
     def book(self, bids=(("100", "1", "1"),), asks=(("101", "1", "1"),), **changes):

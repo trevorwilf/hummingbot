@@ -37,12 +37,12 @@ from hummingbot.connector.exchange.crypto_com import (
     crypto_com_constants as CONSTANTS,
     crypto_com_web_utils as web_utils,
 )
-from hummingbot.connector.exchange.crypto_com.crypto_com_auth import CryptoComAuth
 from hummingbot.connector.exchange.crypto_com.crypto_com_exchange import CryptoComExchange
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
+from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 # The example of docs/crypto_com/rest_public-get-instruments.txt, and the only one: a perpetual.
 DOCUMENTED_INSTRUMENT = {
@@ -322,10 +322,7 @@ class CryptoComDialect:
 
 
 class CryptoComStandInTestCase(IsolatedAsyncioWrapperTestCase):
-    """
-    A stand-in exchange, and requests to it through the web layer of the connector. Only the connections are not the ones of the
-    shared base: a test that needs those takes the factory of a connector.
-    """
+    """A stand-in exchange, and requests to it through the web layer that a connector has, with all that the shared base adds."""
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -336,11 +333,19 @@ class CryptoComStandInTestCase(IsolatedAsyncioWrapperTestCase):
         self.patch(CONSTANTS, "REST_URL", self.stand_in.base_url + CryptoComDialect.ROOT)
         # Another test can have left its session behind, which belongs to an event loop that no longer runs.
         self.patch(ConnectionsFactory, "_instance", None)
-        self.factory = web_utils.build_api_factory(auth=CryptoComAuth(self.dialect.key, self.dialect.secret))
+        self.factory = self.new_factory()
 
     async def asyncTearDown(self):
         await self.factory.close()  # all factories of a test have the same session
         await super().asyncTearDown()
+
+    def new_connector(self, trading_pairs: List[str], **kwargs) -> CryptoComExchange:
+        keys = {"crypto_com_api_key": self.dialect.key, "crypto_com_secret_key": self.dialect.secret}
+        return CryptoComExchange(**{**keys, "trading_pairs": trading_pairs, **kwargs})
+
+    def new_factory(self, **keys) -> WebAssistantsFactory:
+        """The one of a new connector, so it has budgets of its own."""
+        return self.new_connector([], **keys)._web_assistants_factory
 
     def patch(self, target, attribute: str, *args, **kwargs):
         patcher = patch.object(target, attribute, *args, **kwargs)
@@ -396,10 +401,6 @@ class CryptoComExchangeTestCase(CryptoComStandInTestCase):
     async def asyncTearDown(self):
         await self.connector.stop_network()
         await super().asyncTearDown()
-
-    def new_connector(self, trading_pairs: List[str], **kwargs) -> CryptoComExchange:
-        keys = {"crypto_com_api_key": self.dialect.key, "crypto_com_secret_key": self.dialect.secret}
-        return CryptoComExchange(**{**keys, "trading_pairs": trading_pairs, **kwargs})
 
     async def until(self, condition: Callable[[], Any], seconds: float = 20):
         end = time.monotonic() + seconds

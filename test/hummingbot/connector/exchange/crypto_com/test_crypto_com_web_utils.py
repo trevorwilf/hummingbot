@@ -10,11 +10,7 @@ import unittest
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
-from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import (
-    CryptoComDialect,
-    CryptoComExchangeTestCase,
-    CryptoComStandInTestCase,
-)
+from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComDialect, CryptoComStandInTestCase
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -31,6 +27,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledRefusalError,
 )
 from hummingbot.core.api_throttler import async_request_context_base, async_throttler
+from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.web_assistant.connections.data_types import RESTResponse
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
@@ -180,7 +177,7 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
     def factory_without_this_connector(self) -> WebAssistantsFactory:
         """What the web layer does by itself. A test needs it to show that it can fail."""
         return WebAssistantsFactory(
-            throttler=web_utils.create_throttler(), auth=CryptoComAuth(self.dialect.key, self.dialect.secret))
+            throttler=AsyncThrottler(CONSTANTS.RATE_LIMITS), auth=CryptoComAuth(self.dialect.key, self.dialect.secret))
 
     async def test_a_fraction_is_not_rounded_on_its_way(self):
         self.dialect.results[CryptoComDialect.BALANCES_PATH] = {"available": 0.1}
@@ -194,11 +191,30 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
         self.assertEqual(Decimal("0.99999999999999999"), answer["result"]["available"])
 
     async def test_without_this_connector_a_redirect_would_place_the_order_with_a_second_request(self):
-        """So TestRedirects looks at one that somebody can follow."""
+        """So the two tests below look at one that somebody can follow."""
         self.stand_in.redirect_next(PLACE_PATH, 307)
         await self.place("A", factory=self.factory_without_this_connector())
         self.assertEqual(["POST", "POST"], [request.method for request in self.stand_in.requests_for(PLACE_PATH)])
         self.assertEqual(["A"], list(self.stand_in.orders))
+
+    async def place_and_learn_nothing(self):
+        asked = len(self.stand_in.requests)
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.place("A")
+        self.assertEqual(asked + 1, len(self.stand_in.requests))
+        self.assertEqual({}, self.stand_in.orders)
+
+    async def test_a_redirect_is_not_followed(self):
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status):
+                self.stand_in.redirect_next(PLACE_PATH, status)
+                await self.place_and_learn_nothing()
+
+    async def test_a_redirect_says_nothing_whatever_its_code_is(self):
+        for code in ("0", "213"):  # a success, and a refusal that would prove that there is no order
+            with self.subTest(code=code):
+                self.stand_in.refuse_next(PLACE_PATH, 307, code)
+                await self.place_and_learn_nothing()
 
     async def test_an_http_500_is_never_a_refusal_because_the_order_can_exist(self):
         for code in ("306", "309", "312", "313", "321", "415", "43005"):
@@ -206,7 +222,7 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
                 self.stand_in.refuse_next(PLACE_PATH, 500, code, is_carried_out=True)
                 with self.assertRaises(PolledRefusalError) as caught:
                     # Each with a budget of its own, so that none has to wait.
-                    await self.place(f"A{code}", factory=web_utils.build_api_factory(auth=self.factory.auth))
+                    await self.place(f"A{code}", factory=self.new_factory())
                 self.assertEqual((500, code), (caught.exception.status, caught.exception.code))
                 self.assertIn(f"A{code}", self.stand_in.orders)
                 self.assertNotIn(caught.exception.code, CONSTANTS.CRYPTO_COM_PLACE_REFUSAL_CODES)
@@ -284,35 +300,11 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
         self.assertEqual(1, len(self.stand_in.requests_for(PLACE_PATH)))
 
 
-class TestRedirects(CryptoComExchangeTestCase):
-    """The shared base makes connections that follow none. So these requests go out through the connector itself."""
-
-    async def place_and_learn_nothing(self):
-        asked = len(self.stand_in.requests)
-        with self.assertRaises(PolledAnswerIncompleteError):
-            await self.place("A", factory=self.connector._web_assistants_factory)
-        self.assertEqual(asked + 1, len(self.stand_in.requests))
-        self.assertEqual({}, self.stand_in.orders)
-
-    async def test_a_redirect_is_not_followed(self):
-        for status in (301, 302, 303, 307, 308):
-            with self.subTest(status=status):
-                self.stand_in.redirect_next(PLACE_PATH, status)
-                await self.place_and_learn_nothing()
-
-    async def test_a_redirect_says_nothing_whatever_its_code_is(self):
-        for code in ("0", "213"):  # a success, and a refusal that would prove that there is no order
-            with self.subTest(code=code):
-                self.stand_in.refuse_next(PLACE_PATH, 307, code)
-                await self.place_and_learn_nothing()
-
-
 class TestRequestsOnTheWire(CryptoComStandInTestCase):
     async def test_a_public_method_needs_no_keys_and_sends_none(self):
         self.dialect.results[CryptoComDialect.TICKERS_PATH] = {"made up": "by this test"}
-        for auth in (CryptoComAuth("", ""), CryptoComAuth(self.dialect.key, self.dialect.secret)):
-            answer = await self.ask(
-                CONSTANTS.TICKERS_METHOD, {"instrument_name": "COIN_USD"}, factory=web_utils.build_api_factory(auth=auth))
+        for factory in (self.new_factory(crypto_com_api_key="", crypto_com_secret_key=""), self.factory):
+            answer = await self.ask(CONSTANTS.TICKERS_METHOD, {"instrument_name": "COIN_USD"}, factory=factory)
             self.assertEqual({"made up": "by this test"}, answer["result"])
             request = self.stand_in.requests[-1]
             self.assertEqual(("GET", "instrument_name=COIN_USD", b""), (request.method, request.query, request.body))
@@ -325,12 +317,9 @@ class TestRequestsOnTheWire(CryptoComStandInTestCase):
         self.assertEqual(["application/json"] * 2, [request.headers["Content-Type"] for request in self.stand_in.requests])
 
     async def test_without_keys_no_private_request_leaves(self):
-        for name, factory in (
-            ("empty keys", web_utils.build_api_factory(auth=CryptoComAuth("", ""))),
-            ("no authenticator", web_utils.build_api_factory()),
-        ):
-            with self.subTest(name), self.assertRaises(PolledAuthError):
-                await self.ask(CONSTANTS.USER_BALANCE_METHOD, factory=factory)
+        for empty in (("crypto_com_api_key", "crypto_com_secret_key"), ("crypto_com_api_key",), ("crypto_com_secret_key",)):
+            with self.subTest(empty=empty), self.assertRaises(PolledAuthError):
+                await self.ask(CONSTANTS.USER_BALANCE_METHOD, factory=self.new_factory(**dict.fromkeys(empty, "")))
         self.assertEqual([], self.stand_in.requests)
 
     async def test_a_method_that_this_connector_does_not_call_does_not_leave_either(self):
@@ -376,16 +365,16 @@ class TestBudgetsOnTheWire(CryptoComStandInTestCase):
         await asyncio.wait_for(asyncio.gather(*held_back), timeout=5)
         self.assertEqual({**{method: number + 1 for method, number in others.items()}, cancel: 5}, self.sent())
 
-    async def test_factories_with_the_same_throttler_share_its_budgets(self):
-        balance = CONSTANTS.USER_BALANCE_METHOD
-        throttler = web_utils.create_throttler()
-        one, other = (web_utils.build_api_factory(throttler=throttler, auth=self.factory.auth) for _ in range(2))
-        await self.ask(balance, factory=one)
-        held_back = asyncio.ensure_future(self.ask(balance, factory=other))
+    async def test_the_budgets_are_the_ones_of_the_throttler_that_the_connector_shows(self):
+        """Others can share it. So what they use up counts for the requests of this connector, and for no other one."""
+        balance, connector = CONSTANTS.USER_BALANCE_METHOD, self.new_connector([])
+        async with connector.throttler.execute_task(limit_id=balance):
+            pass
+        held_back = asyncio.ensure_future(self.ask(balance, factory=connector._web_assistants_factory))
         await self.assert_held_back([held_back])
+        self.assertEqual({}, self.sent())
+        await asyncio.wait_for(self.ask(balance), timeout=5)  # through another connector
         self.assertEqual({balance: 1}, self.sent())
-        await asyncio.wait_for(self.ask(balance), timeout=5)  # with a throttler of its own, and so with a budget of its own
-        self.assertEqual({balance: 2}, self.sent())
         self.now += 3
         await asyncio.wait_for(held_back, timeout=5)
-        self.assertEqual({balance: 3}, self.sent())
+        self.assertEqual({balance: 2}, self.sent())

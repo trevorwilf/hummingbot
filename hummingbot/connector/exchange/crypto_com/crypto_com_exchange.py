@@ -123,7 +123,10 @@ class CryptoComExchange(PolledExchangeBase):
         return False  # whatever a cancel is answered, only a look at the order says how it ended
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
-        return web_utils.build_api_factory(throttler=self._throttler, auth=self._auth)
+        """Nothing else makes one: the shared base puts its connections into this one, and only those follow no redirect."""
+        return WebAssistantsFactory(
+            throttler=self._throttler, auth=self._auth, rest_pre_processors=[web_utils.CryptoComContentType()],
+            rest_post_processors=[web_utils.CryptoComAnswerCheck()])
 
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
         return CryptoComAPIOrderBookDataSource(trading_pairs=self._trading_pairs, connector=self)
@@ -133,7 +136,7 @@ class CryptoComExchange(PolledExchangeBase):
         A fresh order book shows that the exchange answers, so nothing is asked then. A check that fails stops the network and
         empties all books: one method that fails alone must not do that while the books still come.
         """
-        quotes = [self._last_good_quote(trading_pair) for trading_pair in self.trading_pairs]
+        quotes = [self._last_good_quote(trading_pair) for trading_pair in self.markets]  # also of a pair that nobody polls
         if all(quote is None or quote.is_old for quote in quotes):  # also if there is no pair
             await super()._make_network_check_request()
 
@@ -299,7 +302,8 @@ class CryptoComExchange(PolledExchangeBase):
             for position in positions:
                 token = position.get("instrument_name")
                 total, reserved = read_number(position.get("quantity")), read_number(position.get("reserved_qty"))
-                if not isinstance(token, str) or not token or token in balances:
+                # A reserved amount below zero is looked for here: the rounding below can hide it from the shared base.
+                if not isinstance(token, str) or not token or token in balances or reserved < 0:
                     raise PolledAnswerIncompleteError("An entry in the answer about the balances is not clear.")
                 # More digits than a Decimal keeps are cut off, so that it is never more than there is.
                 balances[token] = total, Context(rounding=ROUND_FLOOR).subtract(total, reserved)

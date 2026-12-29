@@ -4,14 +4,10 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 from hummingbot.connector.exchange.crypto_com import crypto_com_constants as CONSTANTS
-from hummingbot.connector.exchange.crypto_com.crypto_com_auth import CryptoComAuth
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
-from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
-from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.connections.data_types import RESTRequest, RESTResponse
 from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessorBase
 from hummingbot.core.web_assistant.rest_pre_processors import RESTPreProcessorBase
-from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 
 def public_rest_url(path_url: str, domain: Optional[str] = None) -> str:
@@ -92,19 +88,3 @@ class CryptoComAnswerCheck(RESTPostProcessorBase):
             answer = checked._aiohttp_response = response._aiohttp_response = None
             raise
         return checked
-
-
-def create_throttler() -> AsyncThrottler:
-    return AsyncThrottler(CONSTANTS.RATE_LIMITS)
-
-
-def build_api_factory(throttler: Optional[AsyncThrottler] = None, auth: Optional[AuthBase] = None) -> WebAssistantsFactory:
-    """
-    Without `auth` a private method fails here, as with empty keys. RESTAssistant alone would send it without a signature. That
-    no redirect is followed is the matter of the shared base, which puts its own connections into the factory.
-    """
-    return WebAssistantsFactory(
-        throttler=throttler or create_throttler(),
-        auth=auth or CryptoComAuth("", ""),
-        rest_pre_processors=[CryptoComContentType()],
-        rest_post_processors=[CryptoComAnswerCheck()])

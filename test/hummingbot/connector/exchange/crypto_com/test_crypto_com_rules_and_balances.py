@@ -21,7 +21,7 @@ from hummingbot.connector.exchange.crypto_com import (
     crypto_com_web_utils as web_utils,
 )
 from hummingbot.connector.exchange.crypto_com.crypto_com_exchange import CryptoComExchange
-from hummingbot.connector.utilities.polled_exchange import polled_constants as POLLED_CONSTANTS, polled_exchange_base
+from hummingbot.connector.utilities.polled_exchange import polled_exchange_base
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledAnswerIncompleteError,
     PolledAuthError,
@@ -33,6 +33,9 @@ from hummingbot.core.event.events import MarketEvent
 from hummingbot.core.web_assistant.connections.data_types import RESTResponse
 
 INSTRUMENTS_PATH, BALANCES_PATH = CryptoComDialect.INSTRUMENTS_PATH, CryptoComDialect.BALANCES_PATH
+
+# The one that the connector really has. CryptoComExchangeTestCase replaces it for each test.
+BALANCE_POLL_INTERVAL = CryptoComExchange.BALANCE_POLL_INTERVAL
 
 # None of these is a number that somebody can calculate with. The long one is too large for a Decimal.
 UNREADABLE_NUMBERS = (None, "", "abc", "NaN", "Infinity", "1e9999999999999999999", True, [], {})
@@ -48,9 +51,9 @@ class TestPaths(unittest.TestCase):
 class TestWhatTheConnectorSays(CryptoComExchangeTestCase):
     async def test_its_attributes_are_the_ones_of_the_specification(self):
         self.assertEqual(
-            (False, False, 5.0, 2.0),
+            (False, False, 5.0, 2.0, 30.0),
             (CryptoComExchange.ORDER_BOOK_IS_BEST_PRICES_ONLY, CryptoComExchange.MARKET_DATA_NEEDS_KEYS,
-             CryptoComExchange.ORDER_POLL_INTERVAL, CryptoComExchange.QUOTE_POLL_INTERVAL))
+             CryptoComExchange.ORDER_POLL_INTERVAL, CryptoComExchange.QUOTE_POLL_INTERVAL, BALANCE_POLL_INTERVAL))
         self.assertEqual([OrderType.LIMIT, OrderType.LIMIT_MAKER], self.connector.supported_order_types())
         self.assertEqual(
             ("crypto_com", "", 36),
@@ -378,6 +381,7 @@ class TestBalances(CryptoComExchangeTestCase):
             *([good, self.entry(quantity=value)] for value in UNREADABLE_NUMBERS),
             *([good, self.entry(reserved=value)] for value in UNREADABLE_NUMBERS),
             [good, lacks_reserved], [good, self.entry(reserved="-1")], [good, self.entry(token="")], [good, self.entry(token=None)],
+            [good, self.entry(quantity="1", reserved="-1E-28")],  # with 28 digits the available amount is 1, as if all were well
             [good, good], ["USD"],
         ):
             with self.subTest(entries=entries), self.assertRaises(PolledAnswerIncompleteError):
@@ -425,7 +429,7 @@ class TestBalances(CryptoComExchangeTestCase):
                 self.assertEqual(Decimal(900), self.connector.get_available_balance("USD"))
 
     async def test_the_status_loop_reads_the_balances_at_most_every_30_seconds_also_after_a_failure(self):
-        self.patch(CryptoComExchange, "BALANCE_POLL_INTERVAL", POLLED_CONSTANTS.BALANCE_POLL_INTERVAL)
+        self.patch(CryptoComExchange, "BALANCE_POLL_INTERVAL", BALANCE_POLL_INTERVAL)
         self.moment = time.monotonic()  # it stands still from here on, unless this test moves it
         self.patch(polled_exchange_base, "time", SimpleNamespace(monotonic=lambda: self.moment))
 
