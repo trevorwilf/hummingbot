@@ -49,6 +49,10 @@ from hummingbot.core.web_assistant.connections.data_types import RESTRequest
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 
+class _PendingOrderSnapshot(PolledOrderSnapshot):
+    """Submitted, still awaiting the matching engine. The balance may still include the money for it."""
+
+
 class CryptoComExchange(PolledExchangeBase):
     """
     The Exchange of Crypto.com, spot against USD only. Built from its documentation; nobody has called this interface yet.
@@ -81,7 +85,7 @@ class CryptoComExchange(PolledExchangeBase):
         # One read at a time. The last one that was sent is then the last one that is taken, whatever takes how long.
         self._instruments_lock = asyncio.Lock()
         # Two by client order id, until the order ends. The first one is saved with it: the symbol that it was sent for. The
-        # second one has the orders about which a look-up has given a report that could be used, since the start. For the
+        # second one has the orders about which a look-up has reported NEW or ACTIVE since the start. For the
         # shared base an order is shown by any report: see its _shown_orders.
         self._sent_symbols: Dict[str, str] = {}
         self._looked_up_orders: Set[str] = set()
@@ -326,19 +330,6 @@ class CryptoComExchange(PolledExchangeBase):
                 balances[token] = total, Context(rounding=ROUND_FLOOR).subtract(total, reserved)
         return balances
 
-    async def _api_post(self, *args, **kwargs):
-        """
-        Every signed request comes through here, and nothing else does. HTTP 401 and 403 say by themselves that the exchange
-        refuses the key, so from then on no new order is sent until the balances can be read again. The error stays as it is:
-        it says nothing about an order that was being placed or cancelled.
-        """
-        try:
-            return await super()._api_post(*args, **kwargs)
-        except PolledRefusalError as error:
-            if error.status in CONSTANTS.AUTH_REFUSAL_STATUSES:
-                self._note_refused_account()
-            raise
-
     async def _read_account(self, method: str, parameters: Dict[str, str]) -> Dict[str, Any]:
         """
         For the methods that only read. The placing and the cancel of an order do not go through here: their errors have
@@ -347,6 +338,8 @@ class CryptoComExchange(PolledExchangeBase):
         try:
             return await self._api_post(path_url=method, data=parameters, is_auth_required=True)
         except PolledRefusalError as error:
+            if error.status in CONSTANTS.AUTH_REFUSAL_STATUSES:
+                self._note_refused_account()
             if error.status in CONSTANTS.AUTH_REFUSAL_STATUSES or error.code in CONSTANTS.AUTH_REFUSAL_CODES:
                 raise PolledAuthError(f"The exchange does not let this key read the account ({error}).") from None
             if error.code == CONSTANTS.TOO_MANY_REQUESTS_CODE:  # the shared base knows it by the HTTP status only
@@ -516,7 +509,8 @@ class CryptoComExchange(PolledExchangeBase):
             average_price = None
         is_its_instrument = text("instrument_name") == symbol
         fee_token = text("fee_instrument_name")
-        return PolledOrderSnapshot(
+        snapshot = _PendingOrderSnapshot if text("status") == "PENDING" else PolledOrderSnapshot
+        return snapshot(
             client_order_id=row.get("client_oid"),
             exchange_order_id=self._exchange_order_id_in(row),
             trading_pair=trading_pair if is_its_instrument else "",
@@ -543,7 +537,7 @@ class CryptoComExchange(PolledExchangeBase):
         order_id, fills = order.client_order_id, len(order.order_fills)
         try:
             super()._apply_snapshot(order, snapshot)
-            if order_id in self._order_tracker.active_orders:
+            if order_id in self._order_tracker.active_orders and not isinstance(snapshot, _PendingOrderSnapshot):
                 self._looked_up_orders.add(order_id)
         finally:
             if len(order.order_fills) > fills and snapshot.names_fee:
@@ -557,7 +551,7 @@ class CryptoComExchange(PolledExchangeBase):
         """
         The answer to the placing has the exchange order id, but says only that the request has arrived. A balance from right
         after it can still lack what the exchange reserves for the order. So the order keeps its hold until a look-up has shown
-        it with a report that can be used, or until it has ended.
+        it as NEW or ACTIVE, or until it has ended. PENDING alone says nothing about the reserve.
         """
         is_looked_up = order_id in self._looked_up_orders or order_id not in self._order_tracker.active_orders
         return is_looked_up and super()._is_outcome_known(order_id)

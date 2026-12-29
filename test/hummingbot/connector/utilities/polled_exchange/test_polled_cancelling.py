@@ -67,6 +67,85 @@ class CancellingTestCase(ReadingTestCase):
 
 
 class TestCancelsOfOneOrder(CancellingTestCase):
+    async def test_giving_up_an_order_at_the_rate_limit_sends_neither_request(self):
+        waiting, release = self.hold_the_rate_limit()
+        for number, how in enumerate(("cancel", "cancel_all", "stop"), 1):
+            with self.subTest(how=how):
+                order_id = self.start_order(amount="0.5")
+                await self.until(lambda: len(waiting) == number)
+                self.assertIn(order_id, self.saved_orders())
+                if how == "cancel":
+                    self.assertEqual(order_id, self.connector.cancel(self.PAIR, order_id))
+                elif how == "cancel_all":
+                    self.assertEqual([CancellationResult(order_id, False)], await self.connector.cancel_all(5))
+                else:
+                    await self.connector.stop_network()
+                self.assertNotIn(order_id, self.saved_orders())  # a restart need not wait for the failure event
+                order = await asyncio.wait_for(self.outcome_of(order_id), timeout=5)
+                self.assertIs(OrderState.FAILED, order.current_state)
+                self.assertEqual("OrderNotSentError", self.events[-1].error_type)
+                self.assertNotIn(order_id, self.saved_orders())
+                self.assertNotIn(order_id, self.connector.in_flight_orders)
+        release.set()
+        await self.connector._update_balances()
+        self.assertEqual(([], [], {}, {}), (self.cancels(), self.sent_orders(), self.stand_in.orders, self.connector._holds))
+        self.assertEqual(["MarketOrderFailureEvent"] * 3, self.event_names)
+
+    async def test_a_stop_saves_only_the_order_already_at_the_exchange(self):
+        may_arrive = self.hold_the_answers()
+        sent = self.start_order()
+        await self.until(lambda: sent in self.answered)
+        waiting, release = self.hold_the_rate_limit()
+        queued = [self.start_order() for _ in range(2)]
+        await self.until(lambda: len(waiting) == len(queued))
+        self.assertEqual({sent, *queued}, set(self.saved_orders()))
+        await self.connector.stop_network()
+        saved = self.saved_orders()
+        self.assertEqual({sent}, set(saved))
+        self.assertIn("polled_hold", saved[sent])
+        release.set()
+        may_arrive.set()
+        for order_id in queued:
+            self.assertIs(OrderState.FAILED, (await self.outcome_of(order_id)).current_state)
+        self.assertIs(OrderState.OPEN, (await self.outcome_of(sent)).current_state)
+        await self.restart_with(saved)
+        self.assertTrue(await self.read())
+        self.assertEqual({sent}, set(self.connector.in_flight_orders))
+        self.assertEqual(self.stand_in.orders[sent].exchange_order_id, self.connector.in_flight_orders[sent].exchange_order_id)
+        self.assertEqual([sent], [body["client_order_id"] for body in self.sent_orders()])
+        self.assertEqual([], self.cancels())
+
+    async def test_cancel_before_the_first_step_of_placing_and_as_the_limit_opens(self):
+        first = self.start_order()
+        self.connector.cancel(self.PAIR, first)
+        self.assertIs(OrderState.FAILED, (await self.outcome_of(first)).current_state)
+        second = self.start_order()
+        await self.connector.cancel_all(5)
+        self.assertIs(OrderState.FAILED, (await self.outcome_of(second)).current_state)
+        waiting, release = self.hold_the_rate_limit()
+        third = self.start_order()
+        await self.until(lambda: waiting)
+        release.set()  # the placing task gets to run before a newly scheduled task
+        self.connector.cancel(self.PAIR, third)
+        self.assertIs(OrderState.FAILED, (await self.outcome_of(third)).current_state)
+        self.assertEqual(([], [], {}), (self.cancels(), self.sent_orders(), self.saved_orders()))
+
+    async def test_after_sending_a_cancel_does_not_turn_a_lost_placing_answer_into_a_failure(self):
+        self.patch(CONSTANTS, "PLACE_ORDER_TIMEOUT", 1.0)
+        self.stand_in.lose_next_answer(PlainDialect.PLACE_PATH)
+        order_id = self.start_order()
+        await self.until(lambda: order_id in self.stand_in.orders)
+        order = self.connector.in_flight_orders[order_id]
+        self.assertIsNone(await self.cancel(order))
+        self.assertEqual((OrderState.PENDING_CREATE, [order_id]), (order.current_state, self.cancels()))
+        self.assertIs(order, await self.outcome_of(order_id))
+        self.assert_open(order)
+        self.assertEqual(UNKNOWN, order.exchange_order_id)
+        self.assertIn("polled_hold", self.saved_orders()[order_id])
+        self.assertEqual(1, len(self.sent_orders(order_id)))
+        await self.assert_next_pass_ends(order)
+        self.assertEqual([CREATED, CANCELLED], self.event_names)
+
     async def test_the_order_ends_once_the_exchange_calls_it_cancelled(self):
         order = await self.place()
         order_id = order.client_order_id
@@ -187,6 +266,8 @@ class TestCancelsOfOneOrder(CancellingTestCase):
                 else:
                     self.assertTrue(await self.read())
                     self.assert_open(order)
+                    if name == "key refused":
+                        self.assertEqual(order_id, await self.cancel(order))
 
     async def test_four_timeouts_in_a_row_leave_the_order_tracked(self):
         """The base class would call the order lost after the fourth one."""
@@ -345,6 +426,116 @@ class TestCancelsOfOneOrder(CancellingTestCase):
             self.assertIs(False, self.connector._is_order_not_found_during_cancelation_error(error))
 
 
+class TestRefusedOrderRequests(CancellingTestCase):
+    async def test_a_placing_status_blocks_sends_before_the_body_arrives_even_if_a_cancel_succeeds(self):
+        existing = await self.place()
+        self.stand_in.refuse_next(CANCEL_PATH, 401, "DENIED")
+        self.patch(CONSTANTS, "PLACE_ORDER_TIMEOUT", 1.5)
+        self.stand_in.refuse_next(PlainDialect.PLACE_PATH, 403, "DENIED", is_carried_out=True, has_body=False)
+        with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+            placing = self.start_order()
+            await self.until(lambda: not self.connector.status_dict["account_balance"], seconds=5)
+            self.assertIs(OrderState.PENDING_CREATE, self.connector.in_flight_orders[placing].current_state)
+        [line] = logs.output
+        for part in ("HTTP 403", "key", "permission", "No new order", "balances"):
+            self.assertIn(part, line)
+        for secret in self.stand_in.secrets():
+            self.assertNotIn(secret, line)
+        self.assertIs(OrderState.FAILED, (await self.place()).current_state)
+        self.assertIsNone(await self.cancel(existing))
+        self.assertEqual(existing.client_order_id, await self.cancel(existing))
+        self.assertIs(OrderState.FAILED, (await self.place()).current_state)
+        order = await self.outcome_of(placing)
+        self.assert_open(order)
+        self.assertEqual(UNKNOWN, order.exchange_order_id)
+        self.assertEqual(2, len(self.sent_orders()))
+        await self.connector._update_balances()
+        self.assertIs(OrderState.OPEN, (await self.place()).current_state)
+        self.assertTrue(await self.read())
+        self.assertEqual(self.stand_in.orders[placing].exchange_order_id, order.exchange_order_id)
+        self.assertEqual(1, len(self.sent_orders(placing)))
+
+    async def test_refusal_headers_stop_placing_even_if_the_error_body_breaks_off(self):
+        self.stand_in.refuse_next(PlainDialect.PLACE_PATH, 403, "DENIED", is_broken_off=True, is_carried_out=True)
+        order = await self.place()
+        self.assert_open(order)
+        self.assertEqual(UNKNOWN, order.exchange_order_id)
+        self.assertIs(OrderState.FAILED, (await self.place()).current_state)
+        self.assertTrue(await self.read())
+        self.stand_in.refuse_next(CANCEL_PATH, 401, "DENIED", is_broken_off=True)
+        self.assertIsNone(await self.cancel(order))
+        await self.connector._update_balances()
+        self.assertIs(OrderState.FAILED, (await self.place()).current_state)
+        self.assert_open(order)
+        self.assertEqual(1, len(self.sent_orders()))
+        self.assertEqual(order.client_order_id, await self.cancel(order))
+        self.assertIs(OrderState.OPEN, (await self.place()).current_state)
+        self.assertEqual(2, len(self.sent_orders()))
+
+    async def test_only_an_accepted_cancel_or_restart_allows_placing_after_a_refused_cancel(self):
+        order = await self.place()
+        order_id = order.client_order_id
+        self.stand_in.dialect.only_accepts_cancels_of.add(order_id)
+        waiting, release = self.hold_the_rate_limit()
+        queued = self.start_order()
+        await self.until(lambda: waiting)
+        with self.assertLogs(self.connector.logger(), level="ERROR") as logs:
+            for status in (401, 403):
+                self.stand_in.refuse_next(CANCEL_PATH, status, "DENIED")
+                self.assertIsNone(await self.cancel(order))
+                self.assert_open(order)
+        [line] = logs.output
+        for part in ("HTTP 401", "No new order", "key", "permission", "cancel"):
+            self.assertIn(part, line)
+        for secret in self.stand_in.secrets():
+            self.assertNotIn(secret, line)
+        await self.connector._update_balances()
+        self.assertTrue(await self.read())
+        self.stand_in.refuse_next(CANCEL_PATH, *PlainDialect.NOT_FOUND)
+        self.assertIsNone(await self.cancel(order))
+        self.assert_open(order)
+        release.set()
+        self.assertIs(OrderState.FAILED, (await self.outcome_of(queued)).current_state)
+        self.assertEqual("OrderNotSentError", self.events[-1].error_type)
+        self.assertIs(OrderState.FAILED, (await self.place()).current_state)
+        self.assertEqual(1, len(self.sent_orders()))
+        self.assertIsNone(await self.cancel(order))
+        self.assertEqual({order_id}, self.connector.accepted_cancellations)
+        self.assert_open(order)
+        self.assertIs(OrderState.OPEN, (await self.place()).current_state)
+        self.stand_in.refuse_next(CANCEL_PATH, 403, "DENIED")
+        self.assertIsNone(await self.cancel(order))
+        self.assertIs(OrderState.FAILED, (await self.place()).current_state)
+        await self.connector.start_network()
+        await self.one_status_pass()
+        await self.until(lambda: self.connector._last_good_quote(self.PAIR) is not None)
+        self.assertIs(OrderState.OPEN, (await self.place()).current_state)
+        self.assertEqual((3, [order_id] * 5), (len(self.sent_orders()), self.cancels()))
+
+    async def test_a_placing_refusal_blocks_even_an_order_waiting_for_its_turn_until_a_new_balance(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                first_wait, allow_first = self.hold_the_rate_limit()
+                self.stand_in.refuse_next(PlainDialect.PLACE_PATH, status, "DENIED", is_carried_out=True)
+                first = self.start_order(amount="0.1")
+                await self.until(lambda: first_wait)
+                waiting, release = self.hold_the_rate_limit()
+                queued = self.start_order(amount="0.1")
+                await self.until(lambda: waiting)
+                allow_first.set()
+                order = await self.outcome_of(first)
+                self.assertEqual(UNKNOWN, order.exchange_order_id)
+                self.assert_open(order)
+                release.set()
+                self.assertIs(OrderState.FAILED, (await self.outcome_of(queued)).current_state)
+                self.assertEqual("OrderNotSentError", self.events[-1].error_type)
+                self.assertEqual([], self.sent_orders(queued))
+                self.assertIs(OrderState.FAILED, (await self.place(amount="0.1")).current_state)
+                self.assertEqual(1, len(self.sent_orders(first)))
+                await self.connector._update_balances()
+                self.assertIs(OrderState.OPEN, (await self.place(amount="0.1")).current_state)
+
+
 class TestAnExchangeThatNeedsItsOwnId(CancellingTestCase):
     CONNECTOR = PlainExchangeThatCannotSayNotFound
 
@@ -367,14 +558,42 @@ class TestAnExchangeThatNeedsItsOwnId(CancellingTestCase):
             self.assertEqual(order.client_order_id, await self.cancel(order))
         self.assertEqual([unknown.client_order_id, pending_id], self.cancels())
 
-    async def test_the_pass_of_cancel_all_finds_the_id_and_the_next_one_can_cancel(self):
+    async def test_the_pass_of_cancel_all_finds_each_id_and_uses_it_in_the_same_call(self):
+        first, second, ended, hidden = [await self.place_with_unknown_outcome(amount="0.5") for _ in range(4)]
+        self.stand_in.fill(ended.client_order_id, "0.5", "99", fee="0.1")
+        self.stand_in.hide_order(hidden.client_order_id)
+        self.stand_in.dialect.only_accepts_cancels_of.add(second.client_order_id)
+        waiting, release = self.hold_the_rate_limit(CANCEL_PATH)
+        cancelling = asyncio.create_task(self.connector.cancel_all(10))
+        await self.until(lambda: len(waiting) == 2)
+        self.assertEqual(([], 4), (self.cancels(), self.reads_of()))
+        for order in (first, second):
+            self.assertEqual(self.stand_in.orders[order.client_order_id].exchange_order_id, order.exchange_order_id)
+            self.assert_open(order)
+        release.set()
+        self.assertEqual([
+            CancellationResult(first.client_order_id, True),
+            CancellationResult(second.client_order_id, False, accepted=True),
+            CancellationResult(ended.client_order_id, False),
+            CancellationResult(hidden.client_order_id, False)], await cancelling)
+        self.assertCountEqual([first.client_order_id, second.client_order_id], self.cancels())
+        self.assertIs(OrderState.FILLED, ended.current_state)
+        self.assert_open(second)
+        self.assert_open(hidden)
+        self.assertEqual(UNKNOWN, hidden.exchange_order_id)
+        self.assertEqual(4, len(self.sent_orders()))
+
+    async def test_a_cancel_with_the_new_id_shares_the_original_deadline(self):
         order = await self.place_with_unknown_outcome()
-        order_id = order.client_order_id
-        self.assertEqual([CancellationResult(order_id, False)], await self.connector.cancel_all(10))
-        self.assertEqual([], self.cancels())
-        self.assertEqual(self.stand_in.orders[order_id].exchange_order_id, order.exchange_order_id)
+        waiting, release = self.hold_the_rate_limit(CANCEL_PATH)
+        results = await asyncio.wait_for(self.connector.cancel_all(0.5), timeout=5)
+        self.assertEqual([CancellationResult(order.client_order_id, False)], results)
+        self.assertEqual([CANCEL_PATH], waiting)
+        self.assertTrue(self.connector._poll_notifier.is_set())
         self.assert_open(order)
-        self.assertEqual([CancellationResult(order_id, True)], await self.connector.cancel_all(10))
+        release.set()
+        self.assertEqual([CancellationResult(order.client_order_id, True)], await self.connector.cancel_all(10))
+        self.assertEqual([order.client_order_id], self.cancels())
 
 
 class TestCancelAll(CancellingTestCase):

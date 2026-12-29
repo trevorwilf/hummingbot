@@ -677,6 +677,9 @@ class TestTheOutcome(PlacingTestCase):
                 self.assertEqual(1, len(self.sent_orders(order.client_order_id)))
                 self.assertNotIn(order.client_order_id, self.connector.in_flight_orders)
                 self.assertNotIn(order.client_order_id, self.saved_orders())
+                if status == 401:
+                    self.assertFalse(self.connector.status_dict["account_balance"])
+                    await self.connector._update_balances()
         self.assertEqual(4, len(self.failed.event_log))
         self.assertEqual([], self.created.event_log)
 
@@ -688,6 +691,9 @@ class TestTheOutcome(PlacingTestCase):
                 with self.subTest(status=status, code=code, is_carried_out=is_carried_out):
                     self.stand_in.refuse_next(PLACE_PATH, status, code, is_carried_out=is_carried_out)
                     self.assert_unknown(await self.place(amount="0.1"), is_on_exchange=is_carried_out)
+                    if status == 401:
+                        self.assertFalse(self.connector.status_dict["account_balance"])
+                        await self.connector._update_balances()
 
     async def test_an_error_of_the_server_is_unknown_even_if_the_list_has_it(self):
         self.patch(PlainDialect, "PLACE_REFUSALS", ((503, "BUSY"),))
@@ -701,6 +707,9 @@ class TestTheOutcome(PlacingTestCase):
                 self.assertIn(f'"code": "{code}"', text[:len(text) // 2])
                 self.stand_in.refuse_next(PLACE_PATH, status, code, is_carried_out=True, is_cut=True)
                 self.assert_unknown(await self.place(amount="0.1"))
+                if status == 401:
+                    self.assertFalse(self.connector.status_dict["account_balance"])
+                    await self.connector._update_balances()
 
     async def test_a_redirect_is_unknown_and_does_not_send_the_order_once_more(self):
         for status in (301, 302, 303, 307, 308):

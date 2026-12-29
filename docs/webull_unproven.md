@@ -33,7 +33,7 @@ This file lists what is assumed, what happens if it is wrong, and how the owner 
 
 **Assumed:** Without two-factor authentication no token is needed. With it, the owner makes a token outside the bot, confirms it in the app and enters it as `webull_access_token`. It becomes invalid after 15 days without a call. The connector never makes or renews one.
 
-**If it is wrong:** Webull answers with HTTP 401. The connector is not ready, and it accepts no new order until it can read the balances again. The error names both possible causes, because the answer does not tell them apart: the token, or the key, the secret or the clock of the computer.
+**If it is wrong:** Webull answers with HTTP 401. The connector waits for a successful balance read before sending new orders. HTTP 401 or 403 on a cancel blocks new orders until Webull accepts a cancel or the connector restarts. Check the token, key, secret, permissions and computer clock.
 
 **How to check:** Start the bot without an order and let it read `/trading/accounts/list`. A good answer proves the signature too.
 
@@ -123,7 +123,7 @@ If the log says that an order has failed because the exchange does not know it, 
 
 ### W-10 Fills and fees
 
-**Assumed:** `filled_quantity` is the running total of an order and `filled_price` the average price of all its fills. The fee so far is `actual_commission` together with the `actual_value` of all fees. The connector rounds these numbers only behind the 18th decimal place.
+**Assumed:** `filled_quantity` is the running total of an order and `filled_price` the average price of all its fills. If Webull omits `filled_quantity`, only `FILLED` with a valid `filled_price` and a `total_quantity` equal to the order amount proves a full fill. The fee so far is `actual_commission` together with the `actual_value` of all fees. The connector rounds these numbers only behind the 18th decimal place.
 
 **If it is wrong:** Amounts, prices or fees are booked wrongly. If one part of the fee is missing, the fill is booked with the estimate of W-5. If Webull shows a fee of zero first and the real one later, the fill is booked with zero. The next fill of the same order makes up for it. After the last one nothing does, and mostly nothing says so: an order that has filled completely ends with the report of its last fill, and the bot does not ask for it again. There is a warning with the missing amount only if the end comes in a later report than the last fill and that report has the higher fee, for example after a cancel. So a log without a warning does not prove that the fees are right. A fill that is reported after the end of its order is not booked. If such a report still arrives, one error names it.
 
@@ -164,7 +164,7 @@ These two are not in the plan. The code relies on them all the same.
 
 ### W-14 The available money
 
-**Assumed:** `frozen_amount` and `buying_power` both take open buys into account. Available is the lower one of `cash_balance` less `frozen_amount`, and `buying_power`.
+**Assumed:** `frozen_amount` and `buying_power` both take open buys into account. Available is the lower of `cash_balance` less `frozen_amount` and `buying_power`. If Webull omits `frozen_amount`, the connector infers it from cash less buying power. If Webull omits cash or buying power, the connector updates positions, keeps the previous USD amounts and holds, and blocks buys until a complete read.
 
 **If it is wrong:** The available money is too high while a buy is open, and Webull refuses the next one: see W-6.
 

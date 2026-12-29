@@ -136,6 +136,8 @@ class TestCancelling(CancellingTestCase):
             for is_carried_out in (True, False):
                 with self.subTest(status=status, code=code, is_carried_out=is_carried_out):
                     order = await self.place_order(amount="0.1")
+                    if status == 401 and is_carried_out:
+                        other = await self.place_order(amount="0.1")
                     before = order.to_json(), self.saved_orders()
                     self.stand_in.refuse_next(CANCEL_PATH, status, code, is_carried_out=is_carried_out)
                     self.assertFalse(await self.cancel(order))
@@ -146,6 +148,8 @@ class TestCancelling(CancellingTestCase):
                     self.assertFalse(self.connector._has_to_wait)  # that is for the looks at the orders only
                     if is_carried_out:
                         await self.assert_next_pass_ends(order)
+                        if status == 401:
+                            self.assertTrue(await self.cancel(other))
                     else:
                         self.assertTrue(await self.read())
                         self.assert_open(order)
@@ -407,6 +411,13 @@ class TestRefusedCredentials(CancellingTestCase):
         self.assertFalse(await self.cancel(self.order))
         self.assertEqual(frozenset(), self.connector.accepted_cancellations)
 
+    async def restore_cancel_permission(self):
+        self.assertFalse(self.connector.status_dict["account_balance"])
+        self.assertTrue(await self.cancel(self.order))
+        self.assertTrue(self.connector.status_dict["account_balance"])
+        self.order = await self.place_order(amount="0.1")
+        self.sent.append(self.order.client_order_id)
+
     async def place_another_order(self):
         """That the key is refused says nothing about the order. So it is kept like each one of unknown outcome."""
         order = await self.place_order(amount="0.1")
@@ -431,6 +442,8 @@ class TestRefusedCredentials(CancellingTestCase):
                 self.assertIn("The exchange refuses the key", self.events[-1].error_message)
                 self.assert_only_these_were_sent(*self.sent)
                 await self.connector._update_balances()
+                if path == CANCEL_PATH:
+                    await self.restore_cancel_permission()
         self.assertTrue(self.connector.status_dict["account_balance"])
 
     async def test_the_status_says_it_whatever_else_the_answer_has(self):
@@ -480,7 +493,7 @@ class TestRefusedCredentials(CancellingTestCase):
             try:
                 await asyncio.wait_for(has_answered.wait(), timeout=10)
                 await ask_for_it()
-                self.assertEqual((False, True), (asking.done(), self.connector._is_account_refused))
+                self.assertEqual((False, False), (asking.done(), self.connector.status_dict["account_balance"]))
             finally:  # otherwise nobody else could ask for the balances any more
                 may_arrive.set()
                 await asking
@@ -502,6 +515,8 @@ class TestRefusedCredentials(CancellingTestCase):
                     self.assertIn("The exchange refuses the key", self.events[-1].error_message)
                     self.assert_only_these_were_sent(*self.sent)
                     await self.connector._update_balances()
+                    if path == CANCEL_PATH:
+                        await self.restore_cancel_permission()
                     self.assertTrue(self.connector.status_dict["account_balance"])
                     self.sent.append((await self.place_order(amount="0.1")).client_order_id)
                     self.assert_only_these_were_sent(*self.sent)

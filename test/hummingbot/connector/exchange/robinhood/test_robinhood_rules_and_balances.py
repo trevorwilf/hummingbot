@@ -40,9 +40,38 @@ class TestStart(RobinhoodExchangeTestCase):
         self.assertEqual(
             {("GET", path) for path in (
                 CONSTANTS.ACCOUNTS_PATH_URL, CONSTANTS.TRADING_PAIRS_PATH_URL, CONSTANTS.HOLDINGS_PATH_URL,
-                CONSTANTS.BEST_BID_ASK_PATH_URL)},
+                CONSTANTS.BEST_BID_ASK_PATH_URL, CONSTANTS.ORDERS_PATH_URL)},
             {(request.method, request.path) for request in self.stand_in.requests})
         self.assertEqual({True}, {self.dialect.is_signed(request) for request in self.stand_in.requests})
+
+    async def test_each_start_without_saved_orders_needs_a_complete_list_once(self):
+        path = CONSTANTS.ORDERS_PATH_URL
+        now = self.now
+        self.patch(self.connector, "_time", return_value=now)
+        for start, status in enumerate((403, 500)):
+            with self.subTest(status=status):
+                self.stand_in.refuse_next(path, status, "client_error" if status == 403 else "server_error")
+                await self.connector.start_network()
+                await self.one_status_pass()
+                self.assertFalse(self.connector.ready)
+                self.assertIn("user_stream_initialized", self.not_ready())
+                self.assertTrue(self.connector.is_balance_settling)
+                self.assertEqual(status != 403, self.connector.status_dict["account_balance"])
+                await self.connector._update_balances()
+                self.assertFalse(self.connector.ready)
+                self.stand_in.change_next_answer(path, next="")
+                await self.one_status_pass()
+                self.assertFalse(self.connector.ready)
+                await self.one_status_pass()
+                await self.until(lambda: self.connector.ready)
+                await self.one_status_pass()
+                requests = self.stand_in.requests_for(path)
+                self.assertEqual(3 * (start + 1), len(requests))
+                for request in requests:
+                    self.assertEqual("GET", request.method)
+                    self.assertEqual({"account_number": self.dialect.account,
+                                      "updated_at_start": RobinhoodExchange._time_text(now - 60)}, request.parameters)
+                await self.connector.stop_network()
 
     async def test_the_start_up_requests_ask_for_a_signature_themselves(self):
         """The web layer of Robinhood signs each request, whatever it is told. This one signs only what it is told to."""
@@ -167,6 +196,7 @@ class TestStart(RobinhoodExchangeTestCase):
         self.dialect.account_changes = [{}]
         await self.until(lambda: self.connector.ready)
         await self.until(lambda: self.connector.get_price("BTC-USD", True) == 101)
+        self.assertEqual(1, len(self.stand_in.requests_for(CONSTANTS.ORDERS_PATH_URL)))
         asked = reads_of_the_account()
         await asyncio.sleep(1.2)  # the task looks twice in this time
         self.assertEqual(asked, reads_of_the_account())

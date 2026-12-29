@@ -86,6 +86,9 @@ class TestRefusals(UnknownOutcomeTestCase):
                 order = await self.new_order(amount="0.1")
                 self.assertEqual((OrderState.FAILED, [self.FAILURE]), (order.current_state, self.event_names))
                 self.assertEqual(({}, number), (self.connector.in_flight_orders, len(self.sent_orders())))
+                if status in (401, 403):
+                    self.assertFalse(self.connector.status_dict["account_balance"])
+                    await self.connector._update_balances()
         await self.connector._update_balances()
         self.assertEqual(({}, BUYING_POWER), (self.stand_in.orders, self.available_usd))
 
@@ -184,6 +187,9 @@ class TestRefusals(UnknownOutcomeTestCase):
                     self.refuse_with(status, code, (detail, "non_field_errors" if code == "validation_error" else None))
                     order = await self.new_order(amount="0.1")
                     self.assertEqual((OrderState.FAILED, [self.FAILURE]), (order.current_state, self.event_names))
+                    if status in (401, 403):
+                        self.assertFalse(self.connector.status_dict["account_balance"])
+                        await self.connector._update_balances()
         self.assertEqual(({}, {}), (self.connector.in_flight_orders, self.stand_in.orders))
         self.assertEqual(len(REFUSALS) * len(details), len(self.sent_orders()))
         await self.connector._update_balances()
@@ -203,6 +209,9 @@ class TestRefusals(UnknownOutcomeTestCase):
                 self.refuse_with(status, code, *errors, is_carried_out=True)
                 orders.append(await self.new_order(amount="0.1"))
                 self.assert_unknown(orders[-1])
+                if status in (401, 403):
+                    self.assertFalse(self.connector.status_dict["account_balance"])
+                    await self.connector._update_balances()
         self.assertTrue(await self.read())
         for order in orders:
             self.assert_found(order)
@@ -535,6 +544,8 @@ class TestSecrets(UnknownOutcomeTestCase):
             ):
                 self.stand_in.refuse_next(self.PLACE, status, code, **options)
                 await self.new_order(amount="0.1")
+                if status == 401:
+                    await self.connector._update_balances()
             self.stand_in.lose_next_answer(self.PLACE, is_closed=True)
             await self.new_order(amount="0.1")
             for wrong in ({"id": None, "client_order_id": account}, {"id": account}):

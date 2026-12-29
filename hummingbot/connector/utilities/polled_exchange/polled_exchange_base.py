@@ -193,6 +193,10 @@ class _Placing:
 # None in every task that does not place an order. See _check_before_sending.
 _PLACING: ContextVar[Optional[_Placing]] = ContextVar("placing", default=None)
 
+# An HTTP refusal of an order request counts as soon as its status arrives. Its body can still be needed to decide
+# what happened to the order itself, or it may never arrive.
+_ORDER_REFUSAL: ContextVar[Optional[Callable[[int], None]]] = ContextVar("order_refusal", default=None)
+
 # None in every task that does not ask about orders. Otherwise each HTTP 429 leaves in this list until when, by
 # time.monotonic(), the exchange wants to have no request. See _ask_about_orders.
 _WAITS: ContextVar[Optional[List[float]]] = ContextVar("waits", default=None)
@@ -240,6 +244,9 @@ class _ConnectionWithoutRedirects(RESTConnection):
         aiohttp_resp = await self._client_session.request(
             method=request.method.value, url=request.url, params=request.params, data=request.data,
             headers=request.headers, allow_redirects=False)
+        refused = _ORDER_REFUSAL.get()
+        if refused is not None and request.method is RESTMethod.POST and aiohttp_resp.status in (401, 403):
+            refused(aiohttp_resp.status)
         if 300 <= aiohttp_resp.status < 400:
             aiohttp_resp.release()
             raise PolledAnswerIncompleteError(
@@ -501,8 +508,10 @@ class PolledExchangeBase(ExchangePyBase):
             self._stops = 0
         self._placing_in_progress: Set[str] = set()  # the client order ids whose placing is not answered yet
         self._waiting_to_be_sent: Set[str] = set()  # those of them whose request has not left yet
-        # The client order ids that the exchange does not have, because it has refused them for certain or by the rule for
-        # missing orders, until the tracker has reported their failure.
+        # None between buy or sell and the first step of the placing task. After saving, only the task that can send it.
+        self._pending_sends: Dict[str, Optional[asyncio.Task]] = {}
+        # Orders given up before sending, refused for certain or ended by the rule for missing orders, until the
+        # tracker has reported their failure.
         self._refused_orders: Set[str] = set()
         # By client order id: the token, and how much of it, as it was saved. See _holds_of_today.
         self._holds: Dict[str, Tuple[str, Decimal]] = {}
@@ -520,6 +529,7 @@ class PolledExchangeBase(ExchangePyBase):
         # True from a refusal of the key or the signature until a request for the balances that was made after it has worked.
         # Any other error says nothing about the key.
         self._is_account_refused = False
+        self._is_cancel_refused = False  # a balance read says nothing about permission to cancel
         self._account_refusals = 0  # how many there were
         self._balance_task: Optional[asyncio.Task] = None  # see _ask_for_balances_if_a_hold_can_end
         self._pass_lock = asyncio.Lock()  # one status pass at a time, so each one knows its own failures
@@ -529,6 +539,8 @@ class PolledExchangeBase(ExchangePyBase):
         self._reconcile_lock = asyncio.Lock()  # one at a time asks for orders and applies the answers
         self._no_orders_until = -math.inf  # of time.monotonic(), see _ask_about_orders
         self._is_list_put_off = False  # whether the next pass leaves out the list of the changed orders, see _read_list
+        self._has_more_changes = False  # a page of the current list has named a next one
+        self._retry_single_orders = False  # the unfinished list also used up the time of a single lookup
         # By client order id, until the order ends: whether the tracker has dropped an end of it that nobody has asked for
         # since; its place in the row of those that are asked for, the first one is next; when it was last named as missing,
         # by time.monotonic(); and its last report that was booked, saved with the order.
@@ -690,7 +702,7 @@ class PolledExchangeBase(ExchangePyBase):
     @property
     def status_dict(self) -> Dict[str, bool]:
         status = super().status_dict
-        status["account_balance"] = status["account_balance"] and not self._is_account_refused
+        status["account_balance"] = status["account_balance"] and not (self._is_account_refused or self._is_cancel_refused)
         # Also without trading: get_price rounds to the price step of the pair, and fails without the rules.
         status["trading_rule_initialized"] = len(self._trading_rules) > 0
         if self._damaged_orders:
@@ -707,6 +719,7 @@ class PolledExchangeBase(ExchangePyBase):
 
     async def start_network(self):
         self._is_settled = False
+        self._is_cancel_refused = False
         self._balances_asked_at = -math.inf  # the first pass after a start asks for them
         await super().start_network()
         if not self.is_trading_required:
@@ -715,6 +728,7 @@ class PolledExchangeBase(ExchangePyBase):
     async def stop_network(self):
         if self._count_stops_in_base:
             self._stops += 1
+        self._give_up_before_sending(*self._waiting_to_be_sent)
         for trading_pair, adding in self._pairs_being_added.items():
             if inspect.getcoroutinestate(adding.get_coro()) == inspect.CORO_SUSPENDED:  # it has begun, and is not done
                 self._orderbook_ds.add_trading_pair(trading_pair)  # the next start makes its book
@@ -855,6 +869,7 @@ class PolledExchangeBase(ExchangePyBase):
         # A stop can come before the first step of the task, while the tracker still has no order to show.
         kwargs["_at_order_start"] = self._stops, self._balance_failures
         order_id = self._new_client_order_id()
+        self._pending_sends[order_id] = None
         safe_ensure_future(self._create_order(
             trade_type=trade_type,
             order_id=order_id,
@@ -892,7 +907,10 @@ class PolledExchangeBase(ExchangePyBase):
         Refuses first what can be refused here. Without a trading rule the base class fails before it tracks the order, and
         without a usable price in the middle: nobody would hear that the order has ended.
         """
+        self._pending_sends.pop(order_id, None)
         try:
+            if order_id in self._refused_orders:
+                raise OrderNotSentError("The order was cancelled before its request had left.")
             self._price_and_amount_to_send(trading_pair, order_type, price, amount)
         except Exception as error:
             refusal = error if isinstance(error, OrderNotSentError) else OrderNotSentError(
@@ -922,6 +940,7 @@ class PolledExchangeBase(ExchangePyBase):
                 raise
             # The tracker cannot report this refusal any more. A failure by id could end a replacement instead.
             self.logger().warning(f"Order {order.client_order_id} left the tracker before sending. It was not sent.")
+            self._refused_orders.discard(order.client_order_id)
             self._commit_tracking_states()
             return None
 
@@ -966,6 +985,8 @@ class PolledExchangeBase(ExchangePyBase):
                 raise OrderNotSentError("The network of the connector has stopped before the order was sent.")
             if order_id not in self._placing_in_progress or self._order_tracker.active_orders.get(order_id) is not order:
                 raise OrderNotSentError("The order has ended before it was sent.")
+            if order_id in self._refused_orders:
+                raise OrderNotSentError("The order was cancelled before its request had left.")
             if (order.price, order.amount) != self._price_and_amount_to_send(
                     order.trading_pair, order.order_type, order.price, order.amount):
                 raise OrderNotSentError(f"Price and amount no longer fit the steps of {order.trading_pair}.")
@@ -983,6 +1004,7 @@ class PolledExchangeBase(ExchangePyBase):
                 f"The order could not be checked once more before it was sent ({type(error).__name__}).") from None
         if request.method is not RESTMethod.GET:
             self._waiting_to_be_sent.discard(order_id)
+            self._pending_sends.pop(order_id, None)
             placing.has_left = True
             if order_id in self._sent_at:  # it can have left the tracker meanwhile
                 self._sent_at[order_id] = time.monotonic()
@@ -1056,7 +1078,7 @@ class PolledExchangeBase(ExchangePyBase):
                 f"to come for {len(self._not_looked_up)} of them.")
         if order_type not in self.supported_order_types():
             raise OrderNotSentError(f"{order_type} is not in the list of supported order types.")
-        if self._is_account_refused:
+        if self._is_account_refused or self._is_cancel_refused:
             raise OrderNotSentError("The exchange refuses the key or the signature, so no new order is accepted.")
         self._check_price(trading_pair)
         rule = self._trading_rules.get(trading_pair)
@@ -1118,14 +1140,20 @@ class PolledExchangeBase(ExchangePyBase):
         self._waiting_to_be_sent.add(order_id)
         placing = _Placing(order, *kwargs.get("_at_order_start", (self._stops, self._balance_failures)))
         context = _PLACING.set(placing)
+        refusal = _ORDER_REFUSAL.set(self._note_refused_placing)
         try:
-            # The time includes the wait for the rate limit and the reading of the answer.
+            # Keep the send in the placing task. Saving and starting the request must share one turn of the loop.
+            self._pending_sends[order_id] = asyncio.current_task()
             exchange_order_id = await asyncio.wait_for(self._send_order(order), timeout=CONSTANTS.PLACE_ORDER_TIMEOUT)
             # At once, and not only with the update of the tracker, which comes a moment later. A report can come in between.
             self._enter_exchange_order_id(order_id, exchange_order_id)
         except (Exception, asyncio.CancelledError) as error:
             # Also if this task is cancelled: the request can have left. Nothing is awaited any more after this, so the
             # task ends all the same.
+            if not placing.has_left and order_id in self._refused_orders:
+                if placing.stops != self._stops:
+                    raise OrderNotSentError("The network of the connector has stopped before the order was sent.") from None
+                raise OrderNotSentError("The order was cancelled before its request had left.") from None
             if not self._is_creation_outcome_unknown(error, placing):
                 if isinstance(error, (asyncio.TimeoutError, asyncio.CancelledError)):
                     # The base class reports no end of the order if the task is cancelled.
@@ -1140,8 +1168,18 @@ class PolledExchangeBase(ExchangePyBase):
         finally:
             self._placing_in_progress.discard(order_id)
             self._waiting_to_be_sent.discard(order_id)
+            self._pending_sends.pop(order_id, None)
+            _ORDER_REFUSAL.reset(refusal)
             _PLACING.reset(context)
         return exchange_order_id, self._time()
+
+    def _note_refused_placing(self, status: int):
+        was_refused = self._is_account_refused
+        self._note_refused_account()  # even a repeated refusal invalidates an earlier balance request
+        if not was_refused:
+            self.logger().error(
+                f"HTTP {status} while placing an order. Check the key, its permission to place orders and the computer "
+                "clock. No new order will be sent until the balances have been read successfully.")
 
     def _is_creation_outcome_unknown(self, error: BaseException, placing: Optional[_Placing] = None) -> bool:
         """
@@ -1196,20 +1234,54 @@ class PolledExchangeBase(ExchangePyBase):
         """
         return frozenset(self._accepted_cancellations)
 
+    def _give_up_before_sending(self, *order_ids: str):
+        """The last check before sending removes the task. From then on even a lost answer leaves the order tracked."""
+        was_saved = False
+        for order_id in order_ids:
+            if order_id not in self._pending_sends or order_id in self._refused_orders:
+                continue
+            self._refused_orders.add(order_id)
+            sending = self._pending_sends[order_id]
+            if sending is not None:
+                sending.cancel()
+                was_saved = True
+        # A stop or cancel_all can return before the tracker reports the failures. A restart in between must
+        # not bring these orders back with an unknown outcome. Save the whole batch once.
+        if was_saved:
+            self._commit_tracking_states()
+
+    def cancel(self, trading_pair: str, client_order_id: str):
+        # Do this before scheduling anything. The request could get its turn before the cancel task does.
+        self._give_up_before_sending(client_order_id)
+        if client_order_id in self._refused_orders:
+            return client_order_id
+        return super().cancel(trading_pair, client_order_id)
+
+    def _note_refused_cancel(self, status: int):
+        if not self._is_cancel_refused:
+            self._is_cancel_refused = True
+            self.logger().error(
+                f"The exchange refused a cancel (HTTP {status}). Check the key, its permission to cancel orders and the "
+                "computer clock. No new order will be sent until a cancel is accepted or the connector is restarted.")
+
     async def _ask_to_cancel(self, order: InFlightOrder) -> bool:
         """
         Sends the cancel of this order. True if the exchange has answered it, whether it has accepted it or not: then the
         order can have ended, so it is asked for at once. False if nothing was sent, or if nobody knows what has become of
         the cancel.
 
-        No error gets out. Nothing in here ends the order or changes anything about it. Every cancel comes through here. The
-        same order can have more than one under way, so they are counted, see _was_shown.
+        An order still waiting to be sent fails locally. For one that has left, the same order can have more than one
+        cancel under way, so they are counted, see _was_shown.
         """
         order_id = order.client_order_id
+        self._give_up_before_sending(order_id)
+        if order_id in self._refused_orders:
+            return False
         if order.exchange_order_id in _NO_EXCHANGE_ORDER_ID and not self.CAN_CANCEL_BY_CLIENT_ORDER_ID:
             self.logger().info(f"No cancel is sent for order {order_id}, because its exchange order id is not known yet.")
             return False
         self._cancels_under_way[order_id] += 1
+        refusal = _ORDER_REFUSAL.set(self._note_refused_cancel)
         try:
             is_accepted = await self._answer_within(CONSTANTS.CANCEL_REQUEST_TIMEOUT, self._send_cancel(order))
         except Exception as error:
@@ -1218,7 +1290,10 @@ class PolledExchangeBase(ExchangePyBase):
                 f"it is until a status pass shows its end.")
             return False
         finally:
+            _ORDER_REFUSAL.reset(refusal)
             self._cancels_under_way -= Counter([order_id])  # this also takes out what has come down to zero
+        if is_accepted:
+            self._is_cancel_refused = False
         if is_accepted and order_id in self._order_tracker.active_orders:  # it can have ended meanwhile
             self._accepted_cancellations.add(order_id)
         return True
@@ -1243,19 +1318,33 @@ class PolledExchangeBase(ExchangePyBase):
 
     async def cancel_all(self, timeout_seconds: float) -> List[CancellationResult]:
         """
-        Sends the cancels of all open orders at the same time, and then asks for the orders in one pass. A result is a
-        success only if the exchange calls the order cancelled by then. Whatever could not be asked for in this time is none,
-        and the next pass is asked for at once.
+        Give up unsent orders, send the cancels that can leave now and ask for the orders in one pass. Cancels that
+        need an id from that pass share the same deadline. Only an order the exchange calls cancelled is a success.
         """
+        deadline = asyncio.get_running_loop().time() + timeout_seconds
         orders = [order for order in self.in_flight_orders.values() if order.is_open]
+        self._give_up_before_sending(*self._pending_sends)
+        to_cancel, need_id = [], []
+        for order in orders:
+            if order.client_order_id in self._refused_orders:
+                continue
+            if not self.CAN_CANCEL_BY_CLIENT_ORDER_ID and order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
+                need_id.append(order)
+            else:
+                to_cancel.append(order)
 
         async def cancel_and_read():
-            await asyncio.gather(*(self._ask_to_cancel(order) for order in orders))
+            await asyncio.gather(*(self._ask_to_cancel(order) for order in to_cancel))
             await self._reconcile_orders()
+            # Only the ones we could not ask to cancel before the pass. Each gets its own confirming read, still
+            # inside the original deadline. A report in the pass may already have ended it.
+            await asyncio.gather(*(self._place_cancel(order.client_order_id, order) for order in need_id
+                                   if order.exchange_order_id not in _NO_EXCHANGE_ORDER_ID
+                                   and self.in_flight_orders.get(order.client_order_id) is order and order.is_open))
 
-        if orders:
+        if to_cancel or need_id:
             try:
-                await asyncio.wait_for(cancel_and_read(), timeout=timeout_seconds)
+                await asyncio.wait_for(cancel_and_read(), timeout=deadline - asyncio.get_running_loop().time())
             except asyncio.TimeoutError:
                 self.logger().warning(
                     f"{timeout_seconds} seconds were not enough to cancel {len(orders)} orders and to ask for them.")
@@ -1587,6 +1676,8 @@ class PolledExchangeBase(ExchangePyBase):
                     try:
                         snapshot = await self._read_order(order)
                     except Exception as error:
+                        if listed is None and asked_at is not None and isinstance(error, asyncio.TimeoutError):
+                            self._retry_single_orders = True
                         if self._may_be_read(order):
                             self._note_failed_read(f"Order {order.client_order_id}", error)
                         else:  # it has left the tracker meanwhile, so it is not asked for again
@@ -1597,6 +1688,11 @@ class PolledExchangeBase(ExchangePyBase):
             except asyncio.CancelledError:
                 self._note_incomplete_pass()
                 raise
+            # A timed out list can be replaced only by usable answers about every order. A window without the order
+            # proves nothing, and a failed or skipped lookup must not move the next list past an unseen change.
+            if listed is None and asked_at is not None and len(reports) != len(orders):
+                self._note_incomplete_pass()
+                asked_at = None
             if self._use_reports(reports) and asked_at is not None:
                 self._changes_since = asked_at
             self._end_missing_orders()
@@ -1660,7 +1756,8 @@ class PolledExchangeBase(ExchangePyBase):
     async def _read_list(self) -> Tuple[Optional[List[PolledOrderSnapshot]], Optional[float]]:
         """
         Asks for what has changed of the orders. Gives the reports, and when they were asked for. None and None if the
-        exchange has no such list. A request that fails counts as a list that shows no order, without a time.
+        exchange has no such list. None with a time asks for every order separately instead of an unfinished list.
+        Other failures count as a list that shows no order, without a time.
 
         After HTTP 429 for the list, the next pass that may ask again leaves it out once, and begins with the single orders.
         Otherwise an exchange that refuses the list each time would keep all orders from being read. That pass is not
@@ -1671,13 +1768,21 @@ class PolledExchangeBase(ExchangePyBase):
             self._note_incomplete_pass()
             return [], None
         asked_at = self._time()
+        if self._retry_single_orders:
+            # A long history can consume the entire read pool again whenever it refills. Give the orders the first turn.
+            self._retry_single_orders = False
+            return None, asked_at
         # An order whose creation time is not known can be from any time.
         oldest = min(order.creation_timestamp if _is_time(order.creation_timestamp) else 0.0
                      for order in self._order_tracker.active_orders.values())
+        self._has_more_changes = False
         try:
             snapshots = await self._ask_about_orders(
                 self._request_changed_snapshots(max(self._changes_since, oldest)))
         except Exception as error:
+            if isinstance(error, asyncio.TimeoutError) and self._has_more_changes:
+                self.logger().warning("The list of changed orders ran out of time. Each open order is asked for separately.")
+                return None, asked_at
             self._note_failed_read("The list of the changed orders", error)
             self._is_list_put_off = self._has_to_wait
             return [], None
@@ -2382,6 +2487,7 @@ class PolledExchangeBase(ExchangePyBase):
             refusals = self._account_refusals
             try:
                 balances = await self._read_balances()
+                self._apply_balances(balances, ending)
             except Exception as error:
                 self._are_balances_good = False
                 self._balance_failures += 1
@@ -2389,19 +2495,22 @@ class PolledExchangeBase(ExchangePyBase):
                 if isinstance(error, PolledAuthError):
                     self._note_refused_account()
                 raise
-            for order_id in ending:
-                self._holds.pop(order_id, None)
-            self._account_balances = {token: total for token, (total, _) in balances.items()}
-            self._available_on_exchange = {token: available for token, (_, available) in balances.items()}
             self._has_read_balances = True
             if not self._order_tracker.active_orders and not self._has_read_failed:
                 self._has_read_orders = True  # there is none to read
             self._are_balances_good = True
             if refusals == self._account_refusals:
                 self._is_account_refused = False
-            if ending:
-                self._commit_tracking_states()  # without the holds that have ended
         self._ask_for_balances_if_a_hold_can_end()
+
+    def _apply_balances(self, balances: Dict[str, Tuple[Decimal, Decimal]], ending: List[str]):
+        """Only release holds covered by the new balances, in the same step as publishing them."""
+        for order_id in ending:
+            self._holds.pop(order_id, None)
+        self._account_balances = {token: total for token, (total, _) in balances.items()}
+        self._available_on_exchange = {token: available for token, (_, available) in balances.items()}
+        if ending:
+            self._commit_tracking_states()  # without the holds that have ended
 
     def _note_refused_account(self):
         """Until a request for the balances that is made from now on has worked. See _update_balances."""
