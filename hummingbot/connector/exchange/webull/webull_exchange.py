@@ -161,6 +161,7 @@ class WebullExchange(PolledExchangeBase):
         self._account_id: Optional[str] = None  # in memory only, and in no text
         self._is_account_confirmed = False  # since the last start, or right before it
         self._account_checked_at = -math.inf  # when the network check confirmed it, by time.monotonic()
+        self._account_turn = asyncio.Lock()  # one asks for it at a time, see _get_account_id
         self._stops = 0  # of the network. Each start begins with one too. See _drop_after_a_stop
         self._price_lock = asyncio.Lock()  # one request for prices at a time, see _update_quotes
         self._price_answers = asyncio.Event()  # set for a moment at the end of each of them, for those who wait
@@ -323,9 +324,17 @@ class WebullExchange(PolledExchangeBase):
         self._logged_problem = ""
 
     async def _get_account_id(self) -> str:
-        """The network check has confirmed it already, unless nobody has made one right before the start."""
+        """
+        The network check has confirmed it already, unless nobody has made one right before the start. Then one asks, and all
+        others who need it wait for that answer: the budget has one request in 10 seconds. The bot cancels all orders that
+        came back with a start before its clock runs, and no cancel can wait that long. After an error the next one asks.
+        """
+        stops = self._stops
         if not self._is_account_confirmed:
-            self._confirm_account(await self._signed_get(self.check_network_request_path))
+            async with self._account_turn:
+                self._drop_after_a_stop(stops)
+                if not self._is_account_confirmed:
+                    self._confirm_account(await self._signed_get(self.check_network_request_path))
         return self._account_id
 
     def _confirm_account(self, accounts: Any):
@@ -727,6 +736,9 @@ class WebullExchange(PolledExchangeBase):
 
         False only for the documented answer that there is no such order. The documentation does not say what the cancel of an
         order that has ended is answered, so that is an error like any other one: the next pass shows the end.
+
+        A good answer that names an order is a sign that Webull has it, like the answer to a read. The rule of the base class
+        for such an answer decides which order that is. That one never ends as a missing one then. Nothing else follows.
         """
         account_id = self._account_id or await self._get_account_id()
         data = {"account_id": account_id, "client_order_id": order.client_order_id}
@@ -739,9 +751,16 @@ class WebullExchange(PolledExchangeBase):
             if self._is_order_not_found_during_status_update_error(error):
                 return False
             raise
-        # The documentation calls neither of the two ids required. An answer without any is about no order.
-        client_order_id = answer.get("client_order_id", order.client_order_id) if isinstance(answer, dict) else None
-        if client_order_id != order.client_order_id or not (answer.get("client_order_id") or answer.get("order_id")):
+        answer = answer if isinstance(answer, dict) else {}
+        if answer.get("client_order_id") or answer.get("order_id"):
+            self._note_shown(self._snapshot_of(order.trading_pair, answer), order.client_order_id)
+        # The documentation calls neither of the two ids required. So one of them has to be that of this order, and the other
+        # one not that of another order. An exchange order id alone says nothing as long as nobody knows the one of the order.
+        its_id, known_id = self._usable_id(answer.get("order_id")), self._usable_id(order.exchange_order_id)
+        is_named = "client_order_id" in answer or (known_id != "" and its_id == known_id)
+        is_another = answer.get("client_order_id", order.client_order_id) != order.client_order_id or (
+            known_id != "" and its_id not in ("", known_id))
+        if is_another or not is_named:
             raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
         return True
 
@@ -787,7 +806,8 @@ class WebullExchange(PolledExchangeBase):
         """
         The list has the open orders of all pairs, and Webull says neither how many there are nor how many are on a page. The
         base class gives all pages together as long as one poll interval, and each page after the first one waits for the
-        budget. So a list with more pages than fit into that is an error, never a part of it.
+        budget. So a list with more pages than fit into that is an error, never a part of it. So is one with a page without
+        orders before the last page: its orders can be missing. Of the last page nothing would tell that.
         """
         if not re.fullmatch(rf"[^\s-]+-{CONSTANTS.WEBULL_CURRENCY}", trading_pair):
             raise PolledAnswerIncompleteError(f"Webull has only pairs with {CONSTANTS.WEBULL_CURRENCY}.")
@@ -799,6 +819,8 @@ class WebullExchange(PolledExchangeBase):
         except Exception as error:
             raise PolledAnswerIncompleteError(
                 f"A request for the open orders has failed: {polled_exchange_base._safe_text(error)}") from None
+        if not all(pages[:-1]):
+            raise PolledAnswerIncompleteError("A page of the open orders of Webull before the last one is empty.")
         return [([order for group in page for order in self._orders_in(group, trading_pair)], None) for page in pages]
 
     def _orders_in(self, group: Dict[str, Any], trading_pair: str) -> List[PolledOrderSnapshot]:

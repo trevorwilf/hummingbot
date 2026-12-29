@@ -1,5 +1,6 @@
 """How the connector for Webull cancels. Only an order that Webull itself calls cancelled is one. It talks to the stand-in."""
 
+import asyncio
 import json
 import math
 from decimal import Decimal
@@ -11,15 +12,17 @@ from test.hummingbot.connector.exchange.webull.test_webull_orders import (
     PLACE,
     REPORTED,
 )
-from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import ACCOUNTS, ORDER
+from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import ACCOUNTS, BUDGETS, ORDER
 from test.hummingbot.connector.exchange.webull.test_webull_unknown_outcome import UNKNOWN, UnknownOutcomeTestCase
 from test.hummingbot.connector.exchange.webull.webull_dialect import WebullDialect
 from typing import List
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
+from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange import polled_constants
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError
 from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledOrderTracker
+from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 
@@ -113,6 +116,9 @@ class TestTheRequest(CancellingTestCase):
             ({"order_id": its_id}, True), ({}, False), ({"order_id": None}, False), ({"client_order_id": None}, False),
             ({"client_order_id": "another", "order_id": its_id}, False), ({"client_combo_order_id": "MADE-UP"}, False),
             ({"error_code": "SYSTEM_ERROR", "message": "made up"}, False), ([], False), (None, False), ("done", False),
+            ({"order_id": "E-another"}, False), ({"client_order_id": order_id, "order_id": "E-another"}, False),
+            ({"order_id": [its_id]}, False), ({"order_id": {"id": its_id}}, False), ({"order_id": 5}, False),
+            ({"order_id": True}, False), ({"order_id": f" {its_id}"}, False), ({"order_id": UNKNOWN}, False),
         ):
             with self.subTest(answer=answer):
                 post = self.patch(self.connector, "_api_post", AsyncMock(return_value=answer))
@@ -122,6 +128,28 @@ class TestTheRequest(CancellingTestCase):
                     with self.assertRaises(PolledAnswerIncompleteError):
                         await self.connector._send_cancel(order)
                 post.assert_awaited_once()
+
+    async def test_for_an_order_of_unknown_outcome_only_its_client_order_id_makes_an_answer_good(self):
+        """
+        Nobody can say whose an exchange order id alone is. But if it is not that of another order, Webull has answered a
+        cancel of this one with it. So the order counts as shown, as after a read with such an answer, and stays open.
+        """
+        other = await self.place(amount="0.1")
+        for ids, is_good, is_shown in (
+            ({"client_order_id": "{}", "order_id": "E-1"}, True, True), ({"client_order_id": "{}"}, True, True),
+            ({"order_id": "E-1"}, False, True), ({"order_id": ["E-1"]}, False, True), ({"order_id": UNKNOWN}, False, True),
+            ({"order_id": other.exchange_order_id}, False, False), ({"order_id": None}, False, False), ({}, False, False),
+            ({"client_order_id": "another", "order_id": "E-1"}, False, False),
+        ):
+            with self.subTest(ids=ids):
+                order = await self.place_with_unknown_outcome()
+                order_id = order.client_order_id
+                answer = {name: order_id if value == "{}" else value for name, value in ids.items()}
+                with patch.object(self.connector, "_api_post", AsyncMock(return_value=answer)):
+                    self.assertIs(is_good, await self.connector._ask_to_cancel(order))
+                self.assertEqual(is_good, order_id in self.connector.accepted_cancellations)
+                self.assertEqual(is_shown, order_id in self.connector._shown_orders)
+                self.assert_unknown(order)
 
 
 class TestWhatIsNoSuccess(CancellingTestCase):
@@ -169,6 +197,7 @@ class TestWhatIsNoSuccess(CancellingTestCase):
             ("cannot be read", lambda: self.stand_in.cut_next_answer(CANCEL), True),
             ("not about this order", lambda: refuse(CANCEL, 200, "OK"), False),
             ("not about this order", lambda: change(CANCEL, client_order_id="another"), True),
+            ("not about this order", lambda: change(CANCEL, order_id="E-another"), True),
         ):
             with self.subTest(text=text, is_carried_out=is_carried_out):
                 order = await self.place(amount="0.1")
@@ -261,20 +290,30 @@ class TestFillsAroundACancel(CancellingTestCase):
         self.assertEqual(frozenset(), self.connector.accepted_cancellations)
 
     async def test_what_fills_between_a_cancel_that_got_lost_and_the_next_one_is_booked_once(self):
-        order = await self.place()
-        order_id = order.client_order_id
-        self.stand_in.fill(order_id, "0.4", "100", fee="0.1")
-        self.assertTrue(await self.read())
-        self.stand_in.drop_next_request(CANCEL, is_closed=True)
-        self.assertIsNone(await self.cancel(order))
-        self.assert_open(order, OrderState.PARTIALLY_FILLED)
-        self.stand_in.fill(order_id, "0.2", "100", fee="0.05")
-        self.assertEqual(order_id, await self.cancel(order))
-        self.assertTrue(await self.read())
-        self.assertEqual([CREATED, FILL, FILL, CANCELLED], self.names_of(order_id))
-        self.assertEqual([(Decimal("0.4"), Decimal(100)), (Decimal("0.2"), Decimal(100))], self.fills_of(order))
-        self.assertEqual([(Decimal("0.1"), REPORTED), (Decimal("0.05"), REPORTED)], self.fees_of(order))
-        self.assertEqual((OrderState.CANCELED, 1), (order.current_state, len(self.sent_orders(order_id))))
+        """The connection of the first cancel ends at once, or it stays open without an answer until the time is over."""
+        for is_closed in (True, False):
+            with self.subTest(is_closed=is_closed):
+                order = await self.place()
+                order_id = order.client_order_id
+                self.stand_in.fill(order_id, "0.4", "100", fee="0.1")
+                self.assertTrue(await self.read())
+                self.stand_in.drop_next_request(CANCEL, is_closed=is_closed)
+                with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                    with patch.object(polled_constants, "CANCEL_REQUEST_TIMEOUT", 0.5):
+                        self.assertIsNone(await self.cancel(order))
+                self.assertEqual(not is_closed, "has worked (TimeoutError)" in "\n".join(logs.output))
+                self.assert_open(order, OrderState.PARTIALLY_FILLED)
+                self.assertEqual(
+                    ("PARTIAL_FILLED", 1), (self.state_on_exchange(order), self.cancels().count(order_id)))
+                self.stand_in.fill(order_id, "0.2", "100", fee="0.05")
+                self.assertEqual(order_id, await self.cancel(order))
+                self.assertTrue(await self.read())
+                self.assertEqual([CREATED, FILL, FILL, CANCELLED], self.names_of(order_id))
+                self.assertEqual(
+                    [(Decimal("0.4"), Decimal(100)), (Decimal("0.2"), Decimal(100))], self.fills_of(order))
+                self.assertEqual([(Decimal("0.1"), REPORTED), (Decimal("0.05"), REPORTED)], self.fees_of(order))
+                self.assertEqual((OrderState.CANCELED, 2), (order.current_state, self.cancels().count(order_id)))
+                self.assertEqual(1, len(self.sent_orders(order_id)))
 
 
 class TestSeveralOrders(CancellingTestCase):
@@ -324,6 +363,64 @@ class TestSeveralOrders(CancellingTestCase):
         self.assertEqual("CANCELLED", self.state_on_exchange(order))
         self.assert_open(order)
         await self.assert_next_pass_ends(order)
+        self.assertEqual([order.client_order_id], [sent["client_order_id"] for sent in self.sent_orders()])
+
+
+class TestTheStartOfTheBot(CancellingTestCase):
+    """It cancels all orders that came back before its clock runs. So nobody has read the account or anything else yet."""
+
+    async def start_anew_without_reading(self, number: int) -> List[InFlightOrder]:
+        """Gives this many orders as they come back. Each request that comes after this is one of the new connector."""
+        for _ in range(number):
+            await self.place(amount="0.5")
+        with patch.object(self, "read_everything", AsyncMock()):
+            await self.start_anew()
+        self.stand_in.requests.clear()
+        orders = list(self.connector.in_flight_orders.values())
+        self.assertEqual((number, None), (len(orders), self.connector._account_id))
+        return orders
+
+    def paths(self) -> List[str]:
+        return [request.path for request in self.stand_in.requests]
+
+    async def test_all_cancels_share_one_question_for_the_account(self):
+        """It has its real budget here. A second question would wait for 10 seconds, and its cancel would not leave."""
+        self.patch(CONSTANTS, "RATE_LIMITS", [
+            budget if budget.limit_id == ACCOUNTS else RateLimit(limit_id=budget.limit_id, limit=1000, time_interval=1)
+            for budget in BUDGETS])
+        self.patch(polled_constants, "CANCEL_REQUEST_TIMEOUT", 5.0)
+        orders = await self.start_anew_without_reading(4)
+        self.assertEqual(
+            [CancellationResult(order.client_order_id, True) for order in orders], await self.connector.cancel_all(20))
+        self.assertEqual([ACCOUNTS] + [CANCEL] * 4 + [ORDER] * 4, self.paths())
+        self.assertCountEqual([order.client_order_id for order in orders], self.cancels())
+        self.assertEqual({}, self.connector.in_flight_orders)
+
+    async def test_after_an_error_the_next_cancel_asks_for_the_account_again(self):
+        """Only the one that got the error does not leave."""
+        orders = await self.start_anew_without_reading(3)
+        self.stand_in.refuse_next(ACCOUNTS, 500, "SYSTEM_ERROR")
+        results = await self.connector.cancel_all(20)
+        self.assertCountEqual([False, True, True], [result.success for result in results])
+        self.assertEqual([ACCOUNTS] * 2 + [CANCEL] * 2 + [ORDER] * 3, self.paths())
+        [left] = [order for order in orders if order.client_order_id not in self.cancels()]
+        self.assert_open(left)
+        self.assertEqual("SUBMITTED", self.state_on_exchange(left))
+        self.assertEqual(left.client_order_id, await self.cancel(left))
+
+    async def test_a_cancel_that_waits_for_the_account_over_a_stop_asks_for_nothing_after_it(self):
+        orders = await self.start_anew_without_reading(2)
+        has_come, may_go_on = self.hold_back(ACCOUNTS, is_first_only=True)
+        cancelling = [asyncio.ensure_future(self.connector._ask_to_cancel(order)) for order in orders]
+        await asyncio.wait_for(has_come.wait(), timeout=20)
+        await self.connector.stop_network()
+        may_go_on.set()
+        self.assertEqual([False] * 2, await asyncio.wait_for(asyncio.gather(*cancelling), timeout=20))
+        self.assertEqual([ACCOUNTS], self.paths())
+        for order in orders:
+            self.assert_open(order)
+        results = await self.connector.cancel_all(20)  # the next ones are not concerned
+        self.assertEqual([True] * 2, [result.success for result in results])
 
 
 class TestTheLog(CancellingTestCase):

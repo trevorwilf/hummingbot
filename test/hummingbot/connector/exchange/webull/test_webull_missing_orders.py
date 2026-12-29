@@ -174,6 +174,28 @@ class TestTheEndOfAMissingOrder(MissingOrderTestCase):
         await self.passes_at(sent_at, 601)
         await self.assert_failed_as_missing(order)
 
+    async def test_an_order_whose_cancel_webull_has_accepted_never_ends_by_absence(self):
+        """
+        No read shows it, but the answer to the cancel names it. So Webull has it, and it is still open there. The misses from
+        before do not count any more. One that never arrived ends by the same passes.
+        """
+        await self.find_an_order()
+        accepted = await self.place_with_unknown_outcome()
+        never_arrived, sent_at = await self.place_without_arriving(), self.clock
+        order_id = accepted.client_order_id
+        self.stand_in.hide_order(order_id)
+        self.dialect.only_accepts_cancels_of.add(order_id)
+        await self.passes_at(sent_at, 300, 450)
+        self.assertEqual([2, 2], [self.misses_of(order.client_order_id) for order in (accepted, never_arrived)])
+        self.assertIsNone(await self.connector._execute_cancel(accepted.trading_pair, order_id))
+        self.assertEqual(({order_id}, 0), (self.connector.accepted_cancellations, self.misses_of(order_id)))
+        await self.passes_at(sent_at, 600)
+        await self.assert_failed_as_missing(never_arrived)
+        await self.passes_at(sent_at, *range(750, 2251, 150))
+        await self.connector._update_balances()
+        self.assert_unknown(accepted)  # open, and with its hold
+        self.assertEqual((self.dialect.OPEN, 0), (self.stand_in.orders[order_id].state, self.misses_of(order_id)))
+
     async def test_an_order_that_only_the_list_of_the_open_orders_has_shown_ends_like_any_other_one(self):
         """The list is no sighting, and it changes nothing about an order. Only the question for this one order counts."""
         await self.find_an_order()
@@ -322,6 +344,22 @@ class TestTheOpenOrders(OpenOrdersTestCase):
                     self.assertIn(text, str(caught.exception))
                     self.assertEqual([], stand_in._faults)
         self.assertEqual(order_ids, await self.ask())
+
+    async def test_a_page_without_orders_before_the_last_one_is_an_error(self):
+        """
+        The first page has the orders of this pair, and the later ones those of another pair. Without its rows the list would
+        look as if this pair had no open order. An empty last page is none: a list can end like that.
+        """
+        for number in range(6):
+            self.put(f"key-{number}", self.PAIR if number < 2 else self.OTHER_PAIR)
+        for number in (0, 1):
+            with self.subTest(page=number):
+                with self.before_page(number, lambda: self.stand_in.truncate_next_list(OPEN_ORDERS)):
+                    self.assertIn("before the last one is empty", await self.assert_no_list())
+                self.assertEqual([], self.stand_in._faults)
+        with self.before_page(2, lambda: self.stand_in.truncate_next_list(OPEN_ORDERS)):
+            self.assertEqual(["key-0", "key-1"], await self.ask())
+        self.assertEqual(["key-0", "key-1"], await self.ask())
 
     async def test_a_page_that_was_read_already_is_not_asked_for_again(self):
         self.put_five()
