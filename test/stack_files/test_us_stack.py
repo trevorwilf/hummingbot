@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -171,6 +172,28 @@ class TestTheToolForTheNas(unittest.TestCase):
                 self.tool.guard_text(template, wrong)
             self.assertNotIn("77.20", str(stopped.exception))
 
+    def test_both_paths_to_the_pages_reject_on_every_other_card_for_both_ip_versions(self):
+        template = read_text(US / "hummingbot-us-guard.nft.template")
+        card = 'iifname "up0"'
+        identity = "ether saddr 02:00:00:00:00:01 ip saddr 192.168.77.20"
+        pc = f"{card} {identity}"
+        guard = self.tool.guard_text(template, pc)
+        self.assertIn("table inet hummingbot_us_guard {", guard)
+        chains = dict(re.findall(r"chain (\w+) \{(.*?)\n\s*\}", guard, re.S))
+        # In an inet table these two rejects have no address-family or uplink restriction.
+        cards = 'iifname != { "lo", "br-hbus-in", "br-hbus-out" }'
+        forwarded = "ct direction original ct status dnat meta l4proto tcp ct original proto-dst @stack_ports"
+        for chain, trusted, refused in (
+            ("input", f"{pc} tcp dport @stack_ports", f"{cards} fib daddr type local tcp dport @stack_ports"),
+            ("forward", f"{card} {forwarded} {identity}", f"{cards} {forwarded}"),
+        ):
+            with self.subTest(chain=chain):
+                rules = [line.strip().split(" comment ")[0] for line in chains[chain].splitlines() if "@stack_ports" in line]
+                self.assertEqual([trusted + " counter return", refused + " counter reject with tcp reset"], rules)
+        self.assertIn('oifname "br-hbus-out" iifname != "br-hbus-out" goto ingress', chains["forward"])
+        self.assertIn(f"{pc} meta l4proto tcp ct original proto-dst @stack_ports counter return", chains["ingress"])
+        self.assertTrue(chains["ingress"].strip().endswith("counter drop"))
+
     def test_every_file_that_it_installs_is_there_and_every_one_of_the_stack_is_installed(self):
         for name in self.tool.FILES:
             self.assertTrue((REPO_ROOT / name).is_file(), name)
@@ -218,6 +241,131 @@ class TestTheToolForTheNas(unittest.TestCase):
                                          (1, "", "Cannot connect to the Docker daemon", "unknown")):
             with patch.object(self.tool.subprocess, "run", return_value=MagicMock(returncode=code, stdout=out, stderr=err)):
                 self.assertEqual(expected, self.tool.state_of("x"))
+
+    def inside(self, script, arguments, answer):
+        """Run the very program sent to the API with no sockets or lookups outside this test."""
+        gate, _, _ = json.loads(arguments)
+        self.assertEqual("10.254.20.2", gate)
+        probe = self.tool.NON_EXCHANGE_HOST
+
+        def lookup(host, port, family):
+            if host == "api.crypto.com" or (host == probe and answer == "dns"):
+                return [(family, 0, 0, "", (gate, port))]
+            return []
+
+        def connect(destination, timeout):
+            if destination != (gate, 443):
+                raise OSError
+            return contextlib.nullcontext()
+
+        def handshake(link, server_hostname):
+            if server_hostname == probe and answer == "wrong certificate":
+                raise ssl.SSLCertVerificationError
+            if server_hostname == "api.crypto.com" or (server_hostname == probe and answer == "tls"):
+                return contextlib.nullcontext()
+            raise OSError
+
+        with patch.object(sys, "argv", ["-c", arguments]), patch("socket.getaddrinfo", side_effect=lookup), \
+                patch("socket.create_connection", side_effect=connect), patch("ssl.create_default_context") as context, \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            context.return_value.wrap_socket.side_effect = handshake
+            exec(script, {})
+        return printed.getvalue()
+
+    def check(self, *, answer=None, extra_on=None, unreadable=None, log=""):
+        tool = self.tool
+        services = load_stack(NO_VPN_STACK)["services"]
+        config = {"services": {name: {"container_name": service["container_name"]} for name, service in services.items()},
+                  "networks": {"inside": {"name": "inner"}, "outside": {"name": "outer"}}}
+        started = "2026-12-01T12:00:00.000000000Z"
+        other = "hummingbot-us-bot-impostor"
+
+        def run(*command, **options):
+            if command[0] == "/usr/sbin/nft":
+                return "loaded"
+            if command[0] == "midclt":
+                return json.dumps([{"enabled": True, "when": when, "command": task} for when, task, _ in tool.AT_BOOT])
+            if command[:2] == ("docker", "compose"):
+                return json.dumps(config)
+            if command[:2] == ("docker", "ps"):
+                self.assertIn("label=com.docker.compose.project=hummingbot-us", command)
+                if "-a" in command:
+                    return "\n".join(f"{service['container_name']}|Up (healthy)" for service in services.values()) + f"\n{other}|Up"
+                return f"worker hummingbot-us-bot-worker\n{other} unrelated"
+            if command[:3] == ("docker", "network", "inspect"):
+                self.assertEqual(("--format", "{{json .Containers}}"), command[4:])
+                if command[3] == unreadable:
+                    return ""
+                names = {"inner": [tool.GATE, tool.NET, "worker"], "outer": [tool.GATE]}[command[3]]
+                if command[3] == extra_on:
+                    names.append(other)
+                return json.dumps({str(i): {"Name": name} for i, name in enumerate(names)})
+            if command[:3] == ("docker", "exec", tool.API):
+                if command[3] == "printenv":
+                    return " ".join(us_gate.EXCHANGES)
+                return self.inside(command[-2], command[-1], answer)
+            if command[:2] == ("docker", "logs"):
+                self.assertEqual(("docker", "logs", "--since", started, tool.GATE), command)
+                if log is None:
+                    raise subprocess.TimeoutExpired(command, 30)
+                return log
+            self.fail(command)
+
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as printed:
+            root = Path(folder)
+            (root / "firewall.loaded").write_text("loaded")
+            with patch.multiple(tool, OWN=root, APP=root, run=run, answers=lambda: True, the_list=lambda: ({"crypto_com": {}}, None)), \
+                    patch.object(tool, "state_of", return_value=started) as state:
+                result = tool.check(None)
+            state.assert_called_once_with(tool.GATE, "{{.State.StartedAt}}")
+        return result, printed.getvalue()
+
+    def test_check_requires_both_a_refused_lookup_and_a_refused_connection_to_a_non_exchange(self):
+        self.assertEqual("example.com", self.tool.NON_EXCHANGE_HOST)
+        with patch.object(self.tool, "NON_EXCHANGE_HOST", "another.test"):
+            self.assertEqual(0, self.check()[0])
+            for answer in ("dns", "tls", "wrong certificate"):
+                with self.subTest(answer=answer):
+                    result, output = self.check(answer=answer)
+                    self.assertEqual(self.tool.NOT_CLOSED, result)
+                    self.assertIn("BAD another.test", output)
+
+    def test_check_names_an_outsider_on_either_network_but_accepts_services_and_our_bot(self):
+        self.assertEqual(0, self.check()[0])
+        for network in ("inner", "outer"):
+            with self.subTest(network=network):
+                result, output = self.check(extra_on=network)
+                self.assertEqual(self.tool.NOT_CLOSED, result)
+                self.assertIn(f"BAD other containers on {network}: hummingbot-us-bot-impostor", output)
+        result, output = self.check(unreadable="outer")
+        self.assertEqual(self.tool.NOT_CLOSED, result)
+        self.assertIn("BAD cannot check the containers on outer", output)
+
+    def test_logged_refusals_are_a_hint_since_the_last_start_and_do_not_change_the_result(self):
+        gate = us_gate.Gate("127.0.0.1", "")
+        with contextlib.redirect_stdout(io.StringIO()) as log, patch.object(us_gate, "time") as clock:
+            clock.monotonic.return_value = 0
+            gate.refuse("name", "before.test")
+            gate.log("the gate is open for the exchanges on the list, on", gate.inside)
+            for name in ("api.nonkyc.io", "api.mexc.com", "trading.robinhood.com", "api.crypto.com"):
+                gate.refuse("name", name)
+            for _ in range(4):
+                gate.refuse("name", "Repeated.test")
+            gate.refuse("connection", "repeated.test")
+            for i in range(21):
+                gate.refuse("name", f"host{i}.test")
+            clock.monotonic.return_value = 601
+            gate.refuse("name", "repeated.test")
+            gate.refuse("connection without TLS or with a hidden name", "")
+        result, output = self.check(log=log.getvalue())
+        self.assertEqual(0, result)
+        hint = output.split("Hint from the gate", 1)[1].split("RESULT")[0].splitlines()[1:]
+        self.assertEqual(20, len(hint))
+        self.assertEqual(["repeated.test 6x"], [line.strip() for line in hint if "repeated.test" in line])
+        self.assertIn("api.crypto.com 1x", output)  # now allowed
+        for omitted in ("before.test", "nonkyc", "mexc", "trading.robinhood.com", "(no name)"):
+            self.assertNotIn(omitted, "\n".join(hint))
+        self.assertEqual(0, self.check(log=None)[0])
 
     def test_the_containers_of_the_stack_before_are_never_replaced_unasked(self):
         old, own = ["/mnt/sharedrive/apps/hummingbot_us/api"], ["/mnt/sharedrive/apps/hummingbot_us2/api"]

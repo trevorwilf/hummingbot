@@ -102,6 +102,22 @@ class TestTheCommandOfTheOwner(WithAList):
         self.assertIn('"yes, allow kraken"', us_gate.read_list(self.path)["kraken"]["how"])
         self.assertIn("ALLOWED since", self.run_it("list")[1])
 
+    def test_the_words_must_name_this_exchange_before_any_change(self):
+        self.allow("kraken")
+        before = Path(self.path).read_bytes()
+        for words in ("yes", "Allow Webull", "Crypto Company", "Allow Crypto/com", "a " * 150 + "Crypto.com"):
+            with self.subTest(words=words):
+                problem, _ = self.run_it("allow", "crypto_com", owner_said=words)
+                self.assertIn("crypto_com", problem)
+                self.assertIn("Nothing was changed", problem)
+                self.assertEqual(before, Path(self.path).read_bytes())
+        for spelling in ("Crypto.com", "crypto_com", "CRYPTO-Com", "Crypto Com", "cRyPtOcOm"):
+            with self.subTest(spelling=spelling):
+                words = f"Please allow {spelling}."
+                self.assertIsNone(self.run_it("allow", "crypto_com", owner_said=words)[0])
+                self.assertEqual(f'the owner said: "{words}"', us_gate.read_list(self.path)["crypto_com"]["how"])
+                self.assertIsNone(self.run_it("remove", "crypto_com")[0])
+
     def test_nonkyc_and_mexc_are_refused_whoever_asks(self):
         for name in ("nonkyc", "mexc", "MEXC", "mexc_perpetual"):
             for how in ({"typed": name}, {"owner_said": "yes, allow it"}):
@@ -354,6 +370,27 @@ class TestTheGate(WithAList, unittest.IsolatedAsyncioTestCase):
         reader.feed_data(pieces)
         self.assertEqual((pieces, "api.kraken.com"), await us_gate.read_hello(reader))
 
+    async def test_an_encrypted_server_name_is_refused_even_with_an_allowed_plain_name(self):
+        gate = await self.gate("kraken")
+        host = b"api.kraken.com"
+        name = struct.pack("!HBH", len(host) + 3, 0, len(host)) + host
+        plain = struct.pack("!HH", 0, len(name)) + name
+        for kind in (0xFFCE, 0xFE0D, 21):  # the last one just adds padding
+            extensions = plain + struct.pack("!HHB", kind, 1, 0)
+            hello = b"\x03\x03" + bytes(32) + b"\0\0\x02\x13\x01\x01\0" + struct.pack("!H", len(extensions)) + extensions
+            message = b"\x01" + len(hello).to_bytes(3, "big") + hello
+            if kind == 21:
+                self.assertEqual("api.kraken.com", us_gate.name_in_hello(message))
+                continue
+            with self.subTest(kind=kind), self.assertRaises(us_gate.NotTls):
+                us_gate.name_in_hello(message)
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+            writer.write(b"\x16\x03\x01" + struct.pack("!H", len(message)) + message)
+            with contextlib.suppress(OSError):
+                self.assertEqual(b"", await asyncio.wait_for(reader.read(), 5))
+            writer.close()
+        gate.connect.assert_not_awaited()
+
     async def test_an_address_at_home_is_never_called(self):
         gate = us_gate.Gate("127.0.0.1", self.path)
         gate.log = lambda *_: None
@@ -387,6 +424,30 @@ class TestTheGate(WithAList, unittest.IsolatedAsyncioTestCase):
         for _ in range(500):
             gate.answer(question("pypi.org"))
         self.assertEqual(1, sum("pypi.org" in line for line in self.log))
+
+    async def test_different_names_share_one_limit_and_a_quiet_minute_still_gets_a_summary(self):
+        gate = await self.gate()
+        self.log.clear()
+        with patch.object(us_gate, "time") as clock:
+            clock.monotonic.return_value = 59
+            for number in range(15):
+                gate.answer(question(f"host{number}.test"))
+            clock.monotonic.return_value = 61
+            for number in range(15, 1040):  # more than the memory for individual names
+                gate.refuse("connection", f"host{number}.test")
+            self.assertEqual(30, len(self.log))
+            self.assertIn("host29.test", self.log[-1])
+            clock.monotonic.return_value = 119
+            gate.answer(question("new.test"))
+            self.assertIn("new.test", self.log[-1])
+            clock.monotonic.return_value = 121
+            with patch.object(asyncio, "sleep", side_effect=[None, asyncio.CancelledError]), self.assertRaises(asyncio.CancelledError):
+                await gate.watch()
+            self.assertEqual(32, len(self.log))
+            self.assertEqual("REFUSED 1010 more names in the last minute", self.log[-1])
+            for number in range(30):
+                gate.answer(question(f"later{number}.test"))
+            self.assertEqual(29, sum("later" in line for line in self.log))
 
 
 if __name__ == "__main__":
