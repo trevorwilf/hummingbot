@@ -133,12 +133,13 @@ class WebullTradingRule(TradingRule):
 class WebullExchange(PolledExchangeBase):
     """
     Crypto on the spot market of Webull. It reads the account, the trading rules, the balances and the prices, places limit
-    orders and looks them up. It has no request that cancels one yet.
+    orders, looks them up and cancels them.
     """
 
     ORDER_POLL_INTERVAL = 5.0
     ORDER_BOOK_IS_BEST_PRICES_ONLY = True
     MARKET_DATA_NEEDS_KEYS = True
+    CAN_CANCEL_BY_CLIENT_ORDER_ID = True
     ONLY_NOT_FOUND_LOSES_AN_ORDER = True
     RECOGNIZES_NOT_FOUND_ORDERS = True
 
@@ -219,7 +220,13 @@ class WebullExchange(PolledExchangeBase):
         return [OrderType.LIMIT]
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
-        return webull_web_utils.build_api_factory(self._throttler, self._auth, self._refuse_credentials)
+        """
+        The only one that signs requests. The base class takes its connections over, so that they follow no redirect: another
+        one would send an order twice at an HTTP 307 or 308.
+        """
+        return WebAssistantsFactory(
+            throttler=self._throttler, auth=self._auth, connections_factory=webull_web_utils.SentOnceConnections(),
+            rest_post_processors=[webull_web_utils.ErrorAnswers(self._auth, self._refuse_credentials)])
 
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
         return WebullAPIOrderBookDataSource(trading_pairs=self._trading_pairs, connector=self)
@@ -276,6 +283,25 @@ class WebullExchange(PolledExchangeBase):
         self._drop_after_a_stop(stops)
         return answer
 
+    async def _read_pages(self, path_url: str, **params: str) -> List[List[Dict[str, Any]]]:
+        """
+        Asks for all pages of a list, for each one once. If one is missing it raises, so nobody gets a part of the list. By the
+        documentation only an answer without the key is the last page. A key that is there and says nothing, also a null, can be
+        a mistake in the middle.
+        """
+        pages, keys = [], set()
+        while True:
+            answer = await self._signed_get(path_url, **params)
+            pages.append(_rows_in(answer, "data"))
+            if "pagination_key" not in answer:
+                return pages
+            key = answer["pagination_key"]
+            if not isinstance(key, str) or not key or key in keys:
+                raise PolledAnswerIncompleteError(
+                    "The pagination_key in a list of Webull is no text, is empty or came before.")
+            keys.add(key)
+            params["pagination_key"] = key
+
     # === The account ===
 
     async def _make_network_check_request(self):
@@ -328,23 +354,9 @@ class WebullExchange(PolledExchangeBase):
         await super()._update_trading_rules()
 
     async def _make_trading_rules_request(self) -> Dict[str, WebullTradingRule]:
-        """
-        Asks for all pages. If one is missing it raises, so the rules from before stay. By the documentation only an answer
-        without the key is the last page. A key that is there and says nothing, also a null, can be a mistake in the middle.
-        """
-        rows: List[Dict[str, Any]] = []
-        params, keys = {"category": CONSTANTS.WEBULL_CATEGORY}, set()
-        while True:
-            answer = await self._signed_get(self.trading_rules_request_path, **params)
-            rows += _rows_in(answer, "data")
-            if "pagination_key" not in answer:
-                return self._rules_by_symbol(rows)
-            key = answer["pagination_key"]
-            if not isinstance(key, str) or not key or key in keys:
-                raise PolledAnswerIncompleteError(
-                    "The pagination_key in the instruments of Webull is no text, is empty or came before.")
-            keys.add(key)
-            params["pagination_key"] = key
+        """If a page is missing it raises, so the rules from before stay."""
+        pages = await self._read_pages(self.trading_rules_request_path, category=CONSTANTS.WEBULL_CATEGORY)
+        return self._rules_by_symbol([row for page in pages for row in page])
 
     _make_trading_pairs_request = _make_trading_rules_request
 
@@ -609,7 +621,7 @@ class WebullExchange(PolledExchangeBase):
         except Exception:  # the settings have no error of their own for that
             return CONSTANTS.WEBULL_COST_WITHOUT_FEE
 
-    # === Orders. Cancelling is a later phase ===
+    # === Orders ===
 
     def _check_price(self, trading_pair: str):
         """The quote_time can be too long ago before the quote itself is too old. The order book shows no price then either."""
@@ -638,9 +650,20 @@ class WebullExchange(PolledExchangeBase):
         return price, amount
 
     @staticmethod
-    def _symbol(order: InFlightOrder) -> str:
+    def _symbol(trading_pair: str) -> str:
         """The rules make the pair from it, see _base_token. So it is known here also for a coin without a rule."""
-        return f"{order.base_asset}{order.quote_asset}"
+        return trading_pair.replace("-", "")
+
+    def _pair_of(self, symbol: Any, trading_pair: str) -> str:
+        """
+        This pair if the symbol is exactly its own. Another pair only if the symbol is written as in the documentation, in
+        capital letters and digits. The empty text for any other one, because it can be this pair, only written badly.
+        """
+        if symbol == self._symbol(trading_pair):
+            return trading_pair
+        ending = CONSTANTS.WEBULL_CURRENCY
+        is_another = isinstance(symbol, str) and re.fullmatch(rf"[A-Z0-9]+{ending}", symbol)
+        return combine_to_hb_trading_pair(symbol[:-len(ending)], ending) if is_another else ""
 
     def _usable_id(self, text: Any) -> str:
         """
@@ -667,7 +690,7 @@ class WebullExchange(PolledExchangeBase):
         data = {"account_id": self._account_id, "new_orders": [{
             "combo_type": "NORMAL",
             "client_order_id": order.client_order_id,
-            "symbol": self._symbol(order),
+            "symbol": self._symbol(order.trading_pair),
             "instrument_type": "CRYPTO",
             "market": "US",
             "order_type": "LIMIT",
@@ -696,6 +719,31 @@ class WebullExchange(PolledExchangeBase):
         """
         return isinstance(error, PolledRefusalError) and (
             error.status == 429 or (error.status == 417 and error.code in CONSTANTS.WEBULL_PLACE_REFUSAL_CODES))
+
+    async def _send_cancel(self, order: InFlightOrder) -> bool:
+        """
+        Always by the client order id, so an order of unknown outcome can be cancelled too. The account never changes for this
+        connector. So the one from before a stop is good enough, and a cancel can leave without another request.
+
+        False only for the documented answer that there is no such order. The documentation does not say what the cancel of an
+        order that has ended is answered, so that is an error like any other one: the next pass shows the end.
+        """
+        account_id = self._account_id or await self._get_account_id()
+        data = {"account_id": account_id, "client_order_id": order.client_order_id}
+        try:
+            answer = await self._api_post(path_url=CONSTANTS.CANCEL_ORDER_PATH_URL, data=data, is_auth_required=True)
+        except PolledAuthError:
+            self._note_refused_account()  # the base class does that for a read only
+            raise
+        except PolledRefusalError as error:
+            if self._is_order_not_found_during_status_update_error(error):
+                return False
+            raise
+        # The documentation calls neither of the two ids required. An answer without any is about no order.
+        client_order_id = answer.get("client_order_id", order.client_order_id) if isinstance(answer, dict) else None
+        if client_order_id != order.client_order_id or not (answer.get("client_order_id") or answer.get("order_id")):
+            raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
+        return True
 
     async def _ask_until_a_stop(self, question: Awaitable[None]):
         """
@@ -728,14 +776,44 @@ class WebullExchange(PolledExchangeBase):
         self._drop_after_a_stop(_STOPS_AT_QUESTION.get())
         account_id = await self._get_account_id()
         try:
-            return self._snapshot_of(order, await self._signed_get(
+            return self._snapshot_of(order.trading_pair, await self._signed_get(
                 CONSTANTS.ORDER_PATH_URL, account_id=account_id, client_order_id=order.client_order_id))
         except PolledRefusalError as error:
             if self._is_order_not_found_during_status_update_error(error):
                 return None
             raise
 
-    def _snapshot_of(self, order: InFlightOrder, answer: Any) -> PolledOrderSnapshot:
+    async def _request_open_orders(self, trading_pair: str) -> List[Tuple[List[PolledOrderSnapshot], Optional[int]]]:
+        """
+        The list has the open orders of all pairs, and Webull says neither how many there are nor how many are on a page. The
+        base class gives all pages together as long as one poll interval, and each page after the first one waits for the
+        budget. So a list with more pages than fit into that is an error, never a part of it.
+        """
+        if not re.fullmatch(rf"[^\s-]+-{CONSTANTS.WEBULL_CURRENCY}", trading_pair):
+            raise PolledAnswerIncompleteError(f"Webull has only pairs with {CONSTANTS.WEBULL_CURRENCY}.")
+        try:
+            account_id = await self._get_account_id()
+            pages = await self._read_pages(CONSTANTS.OPEN_ORDERS_PATH_URL, account_id=account_id)
+        except PolledAnswerIncompleteError:
+            raise
+        except Exception as error:
+            raise PolledAnswerIncompleteError(
+                f"A request for the open orders has failed: {polled_exchange_base._safe_text(error)}") from None
+        return [([order for group in page for order in self._orders_in(group, trading_pair)], None) for page in pages]
+
+    def _orders_in(self, group: Dict[str, Any], trading_pair: str) -> List[PolledOrderSnapshot]:
+        """
+        Of one entry in the list of the open orders. An order that was placed alone is the only one in it. An entry without any
+        would be an order that is open and that nobody sees, so it is an error.
+        """
+        rows = _rows_in(group, "orders")
+        if not rows:
+            raise PolledAnswerIncompleteError("An entry in the open orders of Webull has no order.")
+        if len(rows) > 1:  # an id next to them says nothing about one of them
+            group = {name: value for name, value in group.items() if name not in ("client_order_id", "order_id")}
+        return [self._snapshot_of(trading_pair, {**group, "orders": [row]}) for row in rows]
+
+    def _snapshot_of(self, trading_pair: str, answer: Any) -> PolledOrderSnapshot:
         """
         The base class uses it if it fits the order by its ids, its symbol and its side. One without the documented shape has no
         state, so it changes nothing. But it names the order that Webull has shown: an error would hide that, and the order could
@@ -757,7 +835,7 @@ class WebullExchange(PolledExchangeBase):
         return PolledOrderSnapshot(
             client_order_id=client_order_id,
             exchange_order_id=self._usable_id(row.get("order_id", answer.get("order_id"))),
-            trading_pair=order.trading_pair if row.get("symbol") == self._symbol(order) else "",
+            trading_pair=self._pair_of(row.get("symbol"), trading_pair),
             is_buy={"BUY": True, "SELL": False}.get(str(row.get("side"))),
             state=CONSTANTS.ORDER_STATE.get(row["status"]) if is_as_documented else None,
             cumulative_base=filled,

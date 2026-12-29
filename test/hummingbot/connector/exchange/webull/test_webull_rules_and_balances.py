@@ -1614,10 +1614,10 @@ class TestBalances(WebullConnectorTestCase):
 class TestWhatTheConnectorSays(WebullConnectorTestCase):
     async def test_the_attributes_are_the_ones_of_the_plan(self):
         self.assertEqual(
-            ("webull", 5.0, True, True, True, True),
+            ("webull", 5.0, True, True, True, True, True),
             (self.connector.name, WebullExchange.ORDER_POLL_INTERVAL, WebullExchange.ORDER_BOOK_IS_BEST_PRICES_ONLY,
-             WebullExchange.MARKET_DATA_NEEDS_KEYS, WebullExchange.ONLY_NOT_FOUND_LOSES_AN_ORDER,
-             WebullExchange.RECOGNIZES_NOT_FOUND_ORDERS))
+             WebullExchange.MARKET_DATA_NEEDS_KEYS, WebullExchange.CAN_CANCEL_BY_CLIENT_ORDER_ID,
+             WebullExchange.ONLY_NOT_FOUND_LOSES_AN_ORDER, WebullExchange.RECOGNIZES_NOT_FOUND_ORDERS))
         self.assertEqual([OrderType.LIMIT], self.connector.supported_order_types())
         self.assertEqual(
             tuple(Decimal(text) for text in ("2", "2", "0.25", "60")),

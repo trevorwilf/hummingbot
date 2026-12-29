@@ -18,10 +18,11 @@ from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS, 
 from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
 from hummingbot.connector.exchange.webull.webull_exchange import WebullExchange
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledRefusalError
+from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 
-ORDER, CANCEL = WebullDialect.ORDER_PATH, WebullDialect.CANCEL_PATH
+ORDER, CANCEL, PLACE = WebullDialect.ORDER_PATH, WebullDialect.CANCEL_PATH, WebullDialect.PLACE_PATH
 OWN_TEXT = "The exchange answered with an error."
 
 
@@ -83,7 +84,7 @@ class TestTheConstants(unittest.TestCase):
     def test_the_exchange_counts_each_path_for_itself(self):
         self.assertEqual([[]] * 10, [limit.linked_limits for limit in CONSTANTS.RATE_LIMITS])
         self.assertEqual([1] * 10, [limit.weight for limit in CONSTANTS.RATE_LIMITS])
-        throttler = web_utils.build_api_factory().throttler
+        throttler = AsyncThrottler(CONSTANTS.RATE_LIMITS)
         for path in WebullDialect.PATHS:
             self.assertEqual(path, throttler.get_related_limits(path)[0].limit_id)
 
@@ -92,7 +93,7 @@ class TestTheBudgets(WebullStandInTestCase):
     """With the throttler that the connector gets. The other tests ask without waiting."""
 
     async def test_each_budget_is_used_up_after_its_number_of_requests_and_leaves_the_others(self):
-        throttler = web_utils.build_api_factory().throttler
+        throttler = self.factory_of_a_connector().throttler
         # The one for cancels comes last: nothing that was asked for before may have used any of it.
         for limit in sorted(CONSTANTS.RATE_LIMITS, key=lambda limit: limit.limit_id == CANCEL):
             with self.subTest(path=limit.limit_id):
@@ -107,7 +108,7 @@ class TestTheBudgets(WebullStandInTestCase):
         for limit in limits:
             limit.time_interval /= 2  # one second for a read
         self.patch(CONSTANTS, "RATE_LIMITS", limits)
-        factory = web_utils.build_api_factory(auth=self.auth)
+        factory = self.factory_of_a_connector()
 
         async def ask(path: str, method: RESTMethod, **sent):
             assistant = await factory.get_rest_assistant()
@@ -160,6 +161,30 @@ class TestEachRequestIsSentOnce(WebullStandInTestCase):
         self.assertEqual(200, (await self.send(await self.signed(CANCEL, data=self.ids)))[0])
         self.assertEqual(["POST", "POST"], [request.method for request in self.stand_in.requests])
         self.assertEqual("CANCELLED", self.stand_in.orders["A"].state)
+
+    async def test_a_redirected_post_is_sent_once_also_if_somebody_takes_the_factory_out_of_the_connector(self):
+        """There is no other factory that signs requests. This one gives each request a connection that follows nothing."""
+        self.assertFalse(hasattr(web_utils, "build_api_factory"))
+        order = {
+            "combo_type": "NORMAL", "client_order_id": "B", "symbol": "BTCUSD", "instrument_type": "CRYPTO", "market": "US",
+            "order_type": "LIMIT", "limit_price": "100", "quantity": "1", "side": "BUY", "time_in_force": "GTC",
+            "entrust_type": "QTY"}
+
+        async def place() -> Any:
+            assistant = await self.connector._web_assistants_factory.get_rest_assistant()
+            return await assistant.execute_request(
+                url=web_utils.private_rest_url(PLACE), throttler_limit_id=PLACE, method=RESTMethod.POST, is_auth_required=True,
+                data={"account_id": self.dialect.account_id, "new_orders": [order]})
+
+        for status in (307, 308):
+            with self.subTest(status=status):
+                self.stand_in.requests.clear()
+                self.stand_in.redirect_next(PLACE, status)
+                with self.assertRaisesRegex(PolledAnswerIncompleteError, f"another address .HTTP {status}"):
+                    await place()
+                self.assertEqual([("POST", PLACE)], [(sent.method, sent.path) for sent in self.stand_in.requests])
+                self.assertNotIn("B", self.stand_in.orders)
+        self.assertEqual("B", (await place())["client_order_id"])  # nothing but the redirect was wrong
 
     async def test_a_request_whose_connection_breaks_is_an_error_and_is_not_repeated(self):
         """aiohttp would repeat a read by itself: the same request, with the same nonce and without asking the budget."""

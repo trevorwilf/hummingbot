@@ -470,7 +470,7 @@ class TestTheLookup(UnknownOutcomeTestCase):
         self.assertEqual(4, self.number_of_requests(ORDER))
 
 
-class TestAnOrderThatWebullDoesNotHave(UnknownOutcomeTestCase):
+class MissingOrderTestCase(UnknownOutcomeTestCase):
     """The rule for missing orders is one of the base class. Only a test moves its clock, so nobody waits for the 600 seconds."""
 
     async def asyncSetUp(self):
@@ -492,6 +492,23 @@ class TestAnOrderThatWebullDoesNotHave(UnknownOutcomeTestCase):
         self.assertEqual("PolledOrderMissingError", self.failure_of(order_id)[0])
         self.assertEqual(1, len(self.sent_orders(order_id)))
 
+    async def passes_at(self, sent_at: float, *seconds: float):
+        """One pass at each of these times after the sending. Each question is answered, also by that there is no such order."""
+        for each in seconds:
+            self.clock = sent_at + each
+            self.assertTrue(await self.read())
+
+    async def assert_ends_only_by_three_new_answers(self, order: InFlightOrder, sent_at: float):
+        """The last pass was 600 seconds after the sending, and the misses before it do not count any more."""
+        await self.passes_at(sent_at, 610, 760, 909.5)
+        self.assert_unknown(order, is_on_exchange=False)
+        await self.passes_at(sent_at, 910)
+        await self.assert_failed_as_missing(order)
+        await self.connector._update_balances()
+        self.assertNotIn(order.client_order_id, self.connector._holds)
+
+
+class TestAnOrderThatWebullDoesNotHave(MissingOrderTestCase):
     async def test_an_order_that_never_arrived_fails_after_three_clear_answers_and_not_before(self):
         """The same question has found another order. Without that it would prove nothing, however often it is asked."""
         order = await self.place_without_arriving()
@@ -543,21 +560,6 @@ class TestAnOrderThatWebullDoesNotHave(UnknownOutcomeTestCase):
                 with self.subTest(seconds=seconds, changes=changes):
                     self.assert_unknown(order)
         self.assert_known(other)
-
-    async def passes_at(self, sent_at: float, *seconds: float):
-        """One pass at each of these times after the sending. Each question is answered, also by that there is no such order."""
-        for each in seconds:
-            self.clock = sent_at + each
-            self.assertTrue(await self.read())
-
-    async def assert_ends_only_by_three_new_answers(self, order: InFlightOrder, sent_at: float):
-        """The last pass was 600 seconds after the sending, and the misses before it do not count any more."""
-        await self.passes_at(sent_at, 610, 760, 909.5)
-        self.assert_unknown(order, is_on_exchange=False)
-        await self.passes_at(sent_at, 910)
-        await self.assert_failed_as_missing(order)
-        await self.connector._update_balances()
-        self.assertNotIn(order.client_order_id, self.connector._holds)
 
     async def test_a_good_status_without_any_order_starts_the_count_over_and_shows_nothing(self):
         """

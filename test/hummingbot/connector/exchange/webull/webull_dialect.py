@@ -6,18 +6,21 @@ the code INVALID_TOKEN for a wrong signature, the answers "Order not present." a
 permissions", and that an order is looked up and cancelled by account_id and client_order_id. So are the names of the fields of
 the accounts, the balances, the positions, the instruments, the prices and one order, that their numbers are texts, their
 parameters, and that one request gives the prices of 20 symbols at most. So is the body of the request that places an order,
-with the values that a limit order for a coin can have, and that a client_order_id has 32 characters at most.
+with the values that a limit order for a coin can have, and that a client_order_id has 32 characters at most. The list of the
+open orders is for all symbols, has the same fields for each order as the answer about one, and names no total. Only its last
+page has no pagination_key.
 
 Made up are the keys and the account of each test, the text of every other error, how far the clock may be off, and what a
-cancel of an order that has ended is answered. So are all amounts and prices, how many instruments are on a page, the form of
-the key for the next page, that the answer about the prices leaves out a symbol without any, and the code for a wrong category.
-For an order that is not written as documented, or whose client_order_id is there already, the codes are made up. So is that
-the average price of the fills has eight decimal places, and that an order whose fee nobody knows has no commission in it.
+cancel of an order that has ended is answered. So are all amounts and prices, how many instruments or orders are on a page, the
+form of the key for the next page, that the oldest order comes first, that the answer about the prices leaves out a symbol
+without any, and the code for a wrong category or a wrong key of a page. For an order that is not written as documented, or
+whose client_order_id is there already, the codes are made up. So is that the average price of the fills has eight decimal
+places, and that an order whose fee nobody knows has no commission in it.
 
-Not here yet are the lists of the orders. A request for one of these paths gets HTTP 501 with a made-up code. So does a read
-with a parameter that is not in READ_PARAMETERS: the documentation does not have it for this path, or no test needs it. A test
-can also put an order into the stand-in with place_order. The answer about one order has only its two ids, unless a test sets
-shows_details: then it has the documented fields.
+Not here is the list of the past orders. A request for its path gets HTTP 501 with a made-up code. So does a read with a
+parameter that is not in READ_PARAMETERS: the documentation does not have it for this path, or no test needs it. A test can
+also put an order into the stand-in with place_order. The answer about one order has only its two ids, unless a test sets
+shows_details: then it has the documented fields. The list of the open orders always has them.
 """
 
 import base64
@@ -37,7 +40,7 @@ from test.hummingbot.connector.utilities.polled_exchange.polled_stand_in import 
     StandInQuote,
     StandInRequest,
 )
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qsl, quote
 
 
@@ -57,7 +60,8 @@ class WebullDialect:
         INSTRUMENTS_PATH, SNAPSHOTS_PATH)
     READ_PARAMETERS = {
         ACCOUNTS_PATH: set(), BALANCES_PATH: {"account_id"}, POSITIONS_PATH: {"account_id"},
-        INSTRUMENTS_PATH: {"category", "pagination_key"}, SNAPSHOTS_PATH: {"category", "symbols"}}
+        INSTRUMENTS_PATH: {"category", "pagination_key"}, SNAPSHOTS_PATH: {"category", "symbols"},
+        OPEN_ORDERS_PATH: {"account_id", "pagination_key"}}
     CATEGORY = "US_CRYPTO"
     MAX_SYMBOLS = 20
     # Of an order that is placed: the only values that a limit order for an amount of a coin can have, and its other fields.
@@ -93,8 +97,10 @@ class WebullDialect:
         self.account_classes = ["INDIVIDUAL_CASH", "CRYPTO"]  # of the accounts that the key gives access to
         self.instruments = [self.instrument("BTCUSD"), self.instrument("ETHUSD")]
         self.page_size = 100  # of the instruments
+        self.order_page_size = 100  # of the open orders
         self.bid_size, self.ask_size = "3.5", "4.25"
         self.shows_details = False  # of an order that is asked for: all documented fields instead of its two ids
+        self.only_accepts_cancels_of: Set[str] = set()  # client order ids: the answer is good, but the order stays open
 
     @classmethod
     def instrument(cls, symbol: Any, **changes) -> Dict[str, Any]:
@@ -178,7 +184,8 @@ class WebullDialect:
             return self.refusal(*self.NOT_FOUND)
         if order.is_ended:
             return self.refusal(*self.HAS_ENDED)
-        stand_in.end_order(order.client_order_id, self.CANCELED)
+        if order.client_order_id not in self.only_accepts_cancels_of:
+            stand_in.end_order(order.client_order_id, self.CANCELED)
         return 200, self._order_row(order)
 
     def _read(self, stand_in: PolledStandIn, path: str, sent: Dict[str, str]) -> Tuple[int, Any]:
@@ -196,7 +203,10 @@ class WebullDialect:
         if path == self.POSITIONS_PATH:
             return 200, [self.position(token, total) for token, (total, _) in stand_in.balances.items() if token != "USD"]
         if path == self.INSTRUMENTS_PATH:
-            return self._page_of_instruments(sent.get("pagination_key"))
+            return self._page_of(self.instruments, self.page_size, sent.get("pagination_key"))
+        if path == self.OPEN_ORDERS_PATH:
+            orders = [self.order_detail(order) for order in stand_in.shown_orders() if not order.is_ended]
+            return self._page_of(orders, self.order_page_size, sent.get("pagination_key"))
         symbols = sent.get("symbols", "").split(",")
         if len(symbols) > self.MAX_SYMBOLS:
             return self.refusal(*self.WRONG_PARAMETER)
@@ -238,14 +248,14 @@ class WebullDialect:
             "option_strategy": "SINGLE", "instrument_type": "CRYPTO", "last_price": "1.0", "cost_price": "1.0",
             "unrealized_profit_loss": "0.0", **changes}
 
-    def _page_of_instruments(self, key: Optional[str]) -> Tuple[int, Any]:
+    def _page_of(self, rows: List[Dict[str, Any]], size: int, key: Optional[str]) -> Tuple[int, Any]:
         """The made-up keys have signs that are encoded in a query."""
-        keys = {self.page_key(start): start for start in range(self.page_size, len(self.instruments), self.page_size)}
+        keys = {self.page_key(start): start for start in range(size, len(rows), size)}
         if key is not None and key not in keys:
             return self.refusal(*self.WRONG_PARAMETER)
         start = keys.get(key, 0)
-        answer, following = {"data": self.instruments[start:start + self.page_size]}, start + self.page_size
-        return 200, {**answer, "pagination_key": self.page_key(following)} if following < len(self.instruments) else answer
+        answer, following = {"data": rows[start:start + size]}, start + size
+        return 200, {**answer, "pagination_key": self.page_key(following)} if following < len(rows) else answer
 
     @staticmethod
     def page_key(start: int) -> str:

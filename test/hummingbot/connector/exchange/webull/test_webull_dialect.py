@@ -21,13 +21,14 @@ from hummingbot.connector.exchange.webull import (
     webull_web_utils as web_utils,
 )
 from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
+from hummingbot.connector.exchange.webull.webull_exchange import WebullExchange
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledRefusalError
-from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
+from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
-ORDER, CANCEL = WebullDialect.ORDER_PATH, WebullDialect.CANCEL_PATH
+ORDER, CANCEL, OPEN_ORDERS = WebullDialect.ORDER_PATH, WebullDialect.CANCEL_PATH, WebullDialect.OPEN_ORDERS_PATH
 
 
 def clock_at(moment: float) -> SimpleNamespace:
@@ -60,11 +61,22 @@ class WebullStandInTestCase(IsolatedAsyncioWrapperTestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
+    def factory_of_a_connector(self, auth: Optional[WebullAuth] = None) -> WebAssistantsFactory:
+        """
+        Nothing else makes one that signs requests. Two parts of it are replaced: a test can bring its own signer, and an HTTP
+        401 keeps the code that Webull gives, where the connector has one error for all of them.
+        """
+        factory = WebullExchange(self.dialect.app_key, self.dialect.app_secret)._web_assistants_factory
+        auth = auth or self.auth
+        factory._auth, factory._rest_post_processors = auth, [web_utils.ErrorAnswers(auth)]
+        return factory
+
     async def ask(self, path: str, params: Optional[Dict[str, Any]] = None, data: Optional[Dict[str, Any]] = None,
                   auth: Optional[WebullAuth] = None, **kwargs) -> Any:
         """A request on the way that the requests of the connector take, without the wait for the budgets."""
-        throttler = AsyncThrottler([RateLimit(limit_id=path, limit=1000, time_interval=1)])
-        assistant = await web_utils.build_api_factory(throttler, auth or self.auth).get_rest_assistant()
+        with patch.object(CONSTANTS, "RATE_LIMITS", [RateLimit(limit_id=path, limit=1000, time_interval=1)]):
+            factory = self.factory_of_a_connector(auth)
+        assistant = await factory.get_rest_assistant()
         return await assistant.execute_request(
             url=web_utils.private_rest_url(path), throttler_limit_id=path, params=params, data=data,
             method=RESTMethod.GET if data is None else RESTMethod.POST, is_auth_required=True, **kwargs)
@@ -208,6 +220,26 @@ class TestTheAnswers(WebullStandInTestCase):
         self.assertEqual("CANCELLED", self.stand_in.orders["A"].state)
         status, answer = await self.send(await self.signed(CANCEL, data=self.ids))
         self.assertEqual((417, "MADE_UP_ORDER_HAS_ENDED"), (status, answer["error_code"]))
+
+    async def test_the_list_of_the_open_orders_has_pages_and_the_documented_fields(self):
+        """Each entry is what the question for this one order gives. Only the last page has no key for the next one."""
+        for number in range(4):
+            self.stand_in.place_order(f"B{number}", "ETH-USD", "SELL", "LIMIT", "5", "1")
+        self.stand_in.end_order("B0", "CANCELLED")
+        self.stand_in.hide_order("B1")
+        self.dialect.order_page_size, account = 2, {"account_id": self.dialect.account_id}
+        status, first = await self.send(await self.signed(OPEN_ORDERS, params=account))
+        self.assertEqual((200, {"data", "pagination_key"}), (status, set(first)))
+        self.assertEqual(["A", "B2"], [group["client_order_id"] for group in first["data"]])
+        self.assertEqual(
+            ({"client_order_id", "combo_order_id", "combo_type", "orders"}, "BTCUSD", "SUBMITTED"),
+            (set(first["data"][0]), first["data"][0]["orders"][0]["symbol"], first["data"][0]["orders"][0]["status"]))
+        self.assertEqual(self.dialect.order_detail(self.stand_in.orders["A"]), first["data"][0])
+        params = {**account, "pagination_key": first["pagination_key"]}
+        status, last = await self.send(await self.signed(OPEN_ORDERS, params=params))
+        self.assertEqual((200, {"data"}, ["B3"]), (status, set(last), [group["client_order_id"] for group in last["data"]]))
+        for change, expected in (({"pagination_key": "another"}, 417), ({"account_id": "FAKE-ACCOUNT-another-one"}, 403)):
+            self.assertEqual(expected, (await self.send(await self.signed(OPEN_ORDERS, params={**params, **change})))[0])
 
     async def test_the_words_for_the_states_are_the_ones_that_the_connector_knows(self):
         self.stand_in.fill("A", 1, 100)

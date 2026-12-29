@@ -7,11 +7,9 @@ import aiohttp
 from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
 from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledRefusalError
-from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.core.web_assistant.connections.data_types import RESTResponse
 from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessorBase
-from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 
 def public_rest_url(path_url: str, domain: Optional[str] = None) -> str:
@@ -86,14 +84,3 @@ class SentOnceConnections(ConnectionsFactory):
         client = await super()._get_shared_client()
         client._retry_connection = False
         return client
-
-
-def create_throttler() -> AsyncThrottler:
-    return AsyncThrottler(CONSTANTS.RATE_LIMITS)
-
-
-def build_api_factory(throttler: Optional[AsyncThrottler] = None, auth: Optional[WebullAuth] = None,
-                      on_refused_credentials: Optional[Callable[[], None]] = None) -> WebAssistantsFactory:
-    return WebAssistantsFactory(
-        throttler=throttler or create_throttler(), auth=auth, connections_factory=SentOnceConnections(),
-        rest_post_processors=[ErrorAnswers(auth, on_refused_credentials)])
