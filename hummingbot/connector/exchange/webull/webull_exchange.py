@@ -107,7 +107,7 @@ def _seconds(text: Any) -> Optional[float]:
 def _reported_fee(row: Dict[str, Any]) -> Optional[Decimal]:
     """
     The commission and the fees that Webull calls actual, for everything that has filled. None if one of them is missing or
-    cannot be read. Rounded like the value of the fills: one with more digits would keep the fill from ever being booked.
+    cannot be read, or if the total does not fit into 27 digits with 18 decimal places. The base class books no fill with more.
     """
     try:
         [commission] = _rows([row.get("commission")])
@@ -116,7 +116,7 @@ def _reported_fee(row: Dict[str, Any]) -> Optional[Decimal]:
             total = _EXACT.add(total, _number(fee, "actual_value"))
     except PolledAnswerIncompleteError:
         return None  # only the fee is missing. The amounts and the state in the same answer count all the same
-    return _rounded(total)
+    return None if (total := total.quantize(_LAST_DECIMAL_PLACE, context=Context(prec=27, traps=[]))).is_nan() else total
 
 
 class WebullTradingRule(TradingRule):
@@ -270,9 +270,10 @@ class WebullExchange(PolledExchangeBase):
         stops = self._stops
         try:
             answer = await self._api_get(path_url=path_url, params=params, is_auth_required=True)
-        except PolledAuthError:
+        except (PolledAuthError, PolledRefusalError) as error:
             self._drop_after_a_stop(stops)
-            self._note_refused_account()
+            if isinstance(error, PolledAuthError):
+                self._note_refused_account()
             raise
         self._drop_after_a_stop(stops)
         return answer
@@ -708,19 +709,21 @@ class WebullExchange(PolledExchangeBase):
 
     def _snapshot_of(self, order: InFlightOrder, answer: Any) -> PolledOrderSnapshot:
         """
-        The base class uses it if it fits the order by its ids, its symbol and its side. What the answer lacks, or says in a
-        way that cannot be read, is missing in here too. That is never an error: Webull has shown the order, and an error
-        would hide that. The order could end later as one that Webull never had.
-
-        Webull says the average price of all fills, and not their value. Without a fill it can be missing.
+        The base class uses it if it fits the order by its ids, its symbol and its side. One without the documented shape has no
+        state, so it changes nothing. But it names the order that Webull has shown: an error would hide that, and the order could
+        end later as one that Webull never had. The price is the average of all fills. Without a fill it can be missing.
         """
-        try:
-            [row] = _rows_in(answer, "orders")
-        except (PolledAnswerIncompleteError, ValueError):  # it does not have the documented shape with one order
-            answer, row = {}, {}
-        client_order_id = self._usable_id(row.get("client_order_id"))
-        if answer.get("client_order_id", client_order_id) != client_order_id:
-            client_order_id = ""  # there are two different ones
+        answer = answer if isinstance(answer, dict) else {}
+        listed = answer.get("orders") if isinstance(answer.get("orders"), list) else []
+        rows = [row for row in listed if row and isinstance(row, dict)]
+        if not rows and not answer.get("client_order_id"):
+            raise PolledAnswerIncompleteError("The answer of Webull shows no order.")
+        named = {self._usable_id(each.get("client_order_id")) for each in (answer, *rows)} - {""}
+        client_order_id, row = named.pop() if len(named) == 1 else "", rows[0] if len(listed) == len(rows) == 1 else {}
+        is_as_documented = (
+            isinstance(answer.get("combo_type"), str)
+            and all(isinstance(row.get(name), str) for name in CONSTANTS.WEBULL_REQUIRED_ORDER_FIELDS)
+            and answer.get("client_order_id", client_order_id) == row["client_order_id"])
         filled = _number_or_nan(row, "filled_quantity")
         price = None if row.get("filled_price") is None else _number_or_nan(row, "filled_price")
         return PolledOrderSnapshot(
@@ -728,7 +731,7 @@ class WebullExchange(PolledExchangeBase):
             exchange_order_id=self._usable_id(row.get("order_id")),
             trading_pair=order.trading_pair if row.get("symbol") == self._symbol(order) else "",
             is_buy={"BUY": True, "SELL": False}.get(str(row.get("side"))),
-            state=CONSTANTS.ORDER_STATE.get(str(row.get("status"))),
+            state=CONSTANTS.ORDER_STATE.get(row["status"]) if is_as_documented else None,
             cumulative_base=filled,
             cumulative_quote=None if price is None else _rounded(_EXACT.multiply(filled, price)),
             average_price=None if price is None else _rounded(price),

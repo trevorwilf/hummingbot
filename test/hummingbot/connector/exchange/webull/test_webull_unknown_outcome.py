@@ -317,6 +317,27 @@ class TestTheLookup(UnknownOutcomeTestCase):
         self.assertTrue(await self.read())
         self.assertEqual((OrderState.FILLED, [(Decimal("0.4"), REPORTED)]), (order.current_state, self.fees_of(order)))
 
+    async def test_a_whole_answer_about_another_order_books_and_ends_nothing(self):
+        """
+        Both client order ids in it name that one, and its exchange order id is a new one. Everything else fits the order that
+        was asked for, which stays unknown until there is an answer about itself.
+        """
+        order, another = await self.place_with_unknown_outcome(amount="1"), "f" * 32
+        self.stand_in.fill(order.client_order_id, "1", "100", fee="0.4")
+        before = self.what_is_known(order)
+        for changes in ({}, {"status": "FAILED", "filled_quantity": "0", "filled_price": None}):
+            with self.subTest(changes=changes):
+                row = self.row_of(order, client_order_id=another, order_id="E-another", **changes)
+                self.stand_in.change_next_answer(ORDER, client_order_id=another, orders=[row])
+                self.assertFalse(await self.read())
+                self.assertEqual(before, self.what_is_known(order))
+                self.assert_unknown(order)
+        self.assertTrue(await self.read())
+        self.assertEqual(
+            (OrderState.FILLED, self.stand_in.orders[order.client_order_id].exchange_order_id),
+            (order.current_state, order.exchange_order_id))
+        self.assertEqual([(Decimal("0.4"), REPORTED)], self.fees_of(order))
+
     async def test_refused_credentials_during_a_read_change_no_order(self):
         """One is partly filled, one is unknown and one is open. No new order is accepted until the balances can be read."""
         partly_filled = await self.place(amount="0.5")
@@ -393,7 +414,7 @@ class TestAnOrderThatWebullDoesNotHave(UnknownOutcomeTestCase):
         for changes in (
             {"status": "NEW"}, {"filled_quantity": None}, {"filled_price": "some"}, {"order_id": None},
             {"filled_quantity": "1E+50", "filled_price": "1E+50"}, {"client_order_id": None}, {"side": None},
-            {"symbol": None}, {"orders": []}, {"orders": None},
+            {"symbol": None}, {"total_quantity": None}, {"orders": []}, {"orders": None},
         ):
             with self.subTest(changes=changes):
                 order = await self.place_with_unknown_outcome()
@@ -416,6 +437,96 @@ class TestAnOrderThatWebullDoesNotHave(UnknownOutcomeTestCase):
             for changes, order in orders:
                 with self.subTest(seconds=seconds, changes=changes):
                     self.assert_unknown(order)
+        self.assert_known(other)
+
+    async def passes_at(self, sent_at: float, *seconds: float):
+        """One pass at each of these times after the sending. Each question is answered, also by that there is no such order."""
+        for each in seconds:
+            self.clock = sent_at + each
+            self.assertTrue(await self.read())
+
+    async def assert_ends_only_by_three_new_answers(self, order: InFlightOrder, sent_at: float):
+        """The last pass was 600 seconds after the sending, and the misses before it do not count any more."""
+        await self.passes_at(sent_at, 610, 760, 909.5)
+        self.assert_unknown(order, is_on_exchange=False)
+        await self.passes_at(sent_at, 910)
+        await self.assert_failed_as_missing(order)
+        await self.connector._update_balances()
+        self.assertNotIn(order.client_order_id, self.connector._holds)
+
+    async def test_a_good_status_without_any_order_starts_the_count_over_and_shows_nothing(self):
+        """It names no order. So it is no sign that Webull has this one, which would hold its money for ever otherwise."""
+        await self.place(amount="0.1")
+        for answer in (
+            {"error_code": "SYSTEM_ERROR", "message": "made up"}, {}, [], {"combo_type": "NORMAL", "orders": []},
+            {"client_order_id": None, "combo_type": "NORMAL", "orders": [{}]},
+        ):
+            with self.subTest(answer=answer):
+                order, sent_at = await self.place_without_arriving(), self.clock
+                await self.passes_at(sent_at, 10, 300, 450)
+                self.clock = sent_at + 600
+                with patch.object(self.dialect, "refusal", lambda *_: (200, answer)):  # instead of not found
+                    self.assertFalse(await self.read())
+                self.assert_unknown(order, is_on_exchange=False)
+                await self.assert_ends_only_by_three_new_answers(order, sent_at)
+
+    async def test_an_incomplete_answer_shows_the_order_that_it_names_and_not_the_one_that_was_asked_for(self):
+        """It comes in the pass that would have ended the order that it names, after the third miss of that one."""
+        await self.place(amount="0.1")
+        detail = self.dialect.order_detail
+        for has_row in (False, True):
+            with self.subTest(has_row=has_row):
+                named, asked_for = [await self.place_with_unknown_outcome() for _ in range(2)]
+                sent_at, misses = self.clock, []
+                for order in (named, asked_for):
+                    self.stand_in.hide_order(order.client_order_id)
+                await self.passes_at(sent_at, 10, 300, 450)
+                answer = {
+                    "client_order_id": named.client_order_id, "combo_type": "NORMAL",
+                    "orders": [self.row_of(named, client_order_id=None)] if has_row else []}
+
+                def answer_about_the_named_one(order):
+                    if order.client_order_id != asked_for.client_order_id:
+                        return detail(order)
+                    misses.append(len(self.connector._misses.get(named.client_order_id, [])))
+                    return answer
+
+                self.clock = sent_at + 600
+                self.stand_in.hide_order(asked_for.client_order_id, seconds=0)
+                with patch.object(self.dialect, "order_detail", answer_about_the_named_one):
+                    self.assertFalse(await self.read())
+                self.stand_in.hide_order(asked_for.client_order_id)
+                self.assertEqual([3], misses)
+                await self.passes_at(sent_at, 750, 900, 1049.5)
+                self.assert_unknown(asked_for)
+                await self.passes_at(sent_at, 1050)
+                await self.assert_failed_as_missing(asked_for)
+                self.assert_unknown(named)
+
+    async def test_an_answer_of_not_found_that_comes_after_a_stop_is_no_miss(self):
+        """Somebody outside the network asks. The third answer is under way when the network stops."""
+        order = await self.place_without_arriving()
+        other, sent_at = await self.place(amount="0.1"), self.clock
+        await self.passes_at(sent_at, 10, 300, 450)
+        ask, has_come, may_go_on = self.connector._api_get, asyncio.Event(), asyncio.Event()
+
+        async def ask_and_hold_a_refusal(**kwargs):
+            try:
+                return await ask(**kwargs)
+            except PolledRefusalError:
+                has_come.set()
+                await may_go_on.wait()
+                raise
+
+        self.clock = sent_at + 600
+        with patch.object(self.connector, "_api_get", ask_and_hold_a_refusal):
+            reading = asyncio.ensure_future(self.read())
+            await asyncio.wait_for(has_come.wait(), timeout=20)
+            await self.connector.stop_network()
+            may_go_on.set()
+            self.assertFalse(await asyncio.wait_for(reading, timeout=20))
+        self.assert_unknown(order, is_on_exchange=False)
+        await self.assert_ends_only_by_three_new_answers(order, sent_at)
         self.assert_known(other)
 
 

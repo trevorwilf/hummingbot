@@ -51,6 +51,11 @@ ORDER_STATE = {
     "FAILED": OrderState.FAILED,
 }
 
+# What each order in the answer about one order has to have, all of them texts: reference_order-detail.md calls them required.
+WEBULL_REQUIRED_ORDER_FIELDS = (
+    "client_order_id", "entrust_type", "order_id", "order_type", "place_time_at", "side", "status", "symbol", "time_in_force",
+    "total_quantity")
+
 # The only values that this connector works with. A row of an answer with any other one is left out. Only a position with a type
 # that is not documented makes the whole answer unusable: it can be a coin.
 WEBULL_ACCOUNT_CLASS = "CRYPTO"

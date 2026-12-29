@@ -39,6 +39,10 @@ PLACE = WebullDialect.PLACE_PATH
 CREATED, FILL, COMPLETED = "BuyOrderCreatedEvent", "OrderFilledEvent", "BuyOrderCompletedEvent"
 CANCELLED, FAILURE = "OrderCancelledEvent", "MarketOrderFailureEvent"
 REPORTED, ESTIMATED = "rest_poll", "rest_poll (fee estimated)"
+# Of one order in an answer, by docs/webull/reference_order-detail.md.
+REQUIRED_FIELDS = (
+    "client_order_id", "entrust_type", "order_id", "order_type", "place_time_at", "side", "status", "symbol", "time_in_force",
+    "total_quantity")
 
 
 class WebullOrdersTestCase(WebullConnectorTestCase):
@@ -239,9 +243,7 @@ class TestTheStandIn(WebullOrdersTestCase):
     async def test_its_answer_about_an_order_has_the_documented_fields(self):
         order = await self.place()
         params = {"account_id": self.dialect.account_id, "client_order_id": order.client_order_id}
-        required = {
-            "client_order_id", "entrust_type", "order_id", "order_type", "place_time_at", "side", "status", "symbol",
-            "time_in_force", "total_quantity"}
+        required = set(REQUIRED_FIELDS)
         optional = {"instrument_type", "limit_price", "filled_quantity", "filled_price"}
         of_a_fill = {"filled_time_at", "commission", "fees"}
         for has_filled in (False, True):
@@ -538,12 +540,36 @@ class TestReading(WebullOrdersTestCase):
         self.assertEqual((OrderState.FAILED, [CREATED, FAILURE]), (
             order.current_state, self.names_of(order.client_order_id)))
 
+    async def test_an_end_does_not_count_if_the_answer_lacks_something_that_the_documentation_calls_required(self):
+        """The ids, the symbol, the side and the state are right where they are there. Nothing has filled."""
+        order = await self.place()
+        before = self.what_is_known(order)
+        for state in (self.dialect.FAILED, self.dialect.CANCELED):
+            row = self.row_of(order, status=state)
+            answers = {"no combo_type": {"orders": [row]}, "combo_type null": {"combo_type": None, "orders": [row]}}
+            for name in REQUIRED_FIELDS:
+                without = {other: value for other, value in row.items() if other != name}
+                answers[f"no {name}"] = {"combo_type": "NORMAL", "orders": [without]}
+                answers[f"{name} null"] = {"combo_type": "NORMAL", "orders": [{**row, name: None}]}
+            for what, answer in answers.items():
+                with self.subTest(state=state, what=what):
+                    with (patch.object(self.dialect, "order_detail", lambda _: answer),
+                          self.assertLogs(self.connector.logger(), level="ERROR")):
+                        self.assertFalse(await self.read())
+                    self.assertEqual(before, self.what_is_known(order))
+        self.change_row(order, status=self.dialect.FAILED)
+        self.assertTrue(await self.read())
+        self.assertEqual(OrderState.FAILED, order.current_state)
+
     async def test_an_answer_that_fits_counts_whatever_else_it_says(self):
-        """The price and the amount can be changed on Webull, and the other fields say nothing that this connector uses."""
+        """
+        The price and the amount can be changed on Webull, and the other fields say nothing that this connector uses. The
+        required ones have to be there, see the test before this one.
+        """
         for changes in (
-            {"limit_price": "99.5"}, {"limit_price": None}, {"total_quantity": "2"}, {"total_quantity": None},
-            {"instrument_type": None}, {"instrument_type": "EQUITY"}, {"order_type": "MARKET"}, {"time_in_force": "DAY"},
-            {"entrust_type": "AMOUNT"}, {"combo_type": "MASTER"},
+            {"limit_price": "99.5"}, {"limit_price": None}, {"total_quantity": "2"}, {"instrument_type": None},
+            {"instrument_type": "EQUITY"}, {"order_type": "MARKET"}, {"time_in_force": "DAY"}, {"entrust_type": "AMOUNT"},
+            {"combo_type": "MASTER"},
         ):
             with self.subTest(changes=changes):
                 order = await self.place()
@@ -702,7 +728,11 @@ class TestFees(WebullOrdersTestCase):
             {"fees": None}, {"commission": self.commission(None)}, {"commission": {"receivable_commission": "0.4"}},
             {"commission": self.commission("some")}, {"commission": self.commission(0.4)}, {"commission": "0.4"},
             {"commission": []}, {"fees": "0.4"}, {"fees": [self.fee(None)]}, {"fees": [self.fee("0.1"), None]},
-            {"commission": self.commission("1E+50")},  # too large for any number that this connector writes
+            {"fees": [{"type": "MADE_UP", "receivable_value": "0.4"}]},
+            # The base class uses no report that has a number with more than 27 digits. These have more.
+            {"commission": self.commission("1E+50")}, {"commission": self.commission("1E+27")},
+            {"commission": self.commission("1234567890.123456789012345678")},
+            {"commission": self.commission("9E+26"), "fees": [self.fee("1E+26")]},
         ):
             with self.subTest(changes=changes):
                 order = await self.place()
@@ -715,6 +745,29 @@ class TestFees(WebullOrdersTestCase):
                 self.assertEqual(OrderState.PARTIALLY_FILLED, order.current_state)
                 self.stand_in.end_order(order.client_order_id, self.dialect.CANCELED)
                 self.assertTrue(await self.read())
+
+    async def test_a_fee_is_estimated_as_a_whole_if_the_answer_does_not_have_one_of_its_two_parts_at_all(self):
+        """The other part is good, but alone it would be too low. That there are no fees is said by an empty list."""
+        for missing in ("commission", "fees"):
+            with self.subTest(missing=missing):
+                order = await self.place()
+                self.stand_in.fill(order.client_order_id, "0.5", "100", fee="0.1")
+                row = self.row_of(order, fees=[self.fee("0.2")])
+                del row[missing]
+                self.stand_in.change_next_answer(ORDER, orders=[row])
+                self.assertTrue(await self.read())
+                self.assertEqual(
+                    (OrderState.PARTIALLY_FILLED, [(Decimal("0.5"), ESTIMATED)]), (order.current_state, self.fees_of(order)))
+                # Otherwise the next pass asks for this one first, and it gets the changed answer about the next order.
+                self.stand_in.end_order(order.client_order_id, self.dialect.CANCELED)
+                self.assertTrue(await self.read())
+
+    async def test_only_a_fill_with_an_estimate_is_logged_as_one(self):
+        order = await self.place(amount="3", price="120")
+        with self.assertLogs(self.connector.logger(), level="INFO") as logs:
+            await self.book_fills(order, ("0.5", "0.5", REPORTED), (None, "1", ESTIMATED), ("2", "0.5", REPORTED))
+        [line] = [line for line in logs.output if "estimate" in line]
+        self.assertIn(f"the fee of fill {order.client_order_id}-2. It is booked with an estimate.", line)
 
     async def test_a_fee_with_many_digits_is_rounded_and_keeps_no_order_open(self):
         """A small one that was counted as a float has 19 decimal places. The base class uses no report with more than 18."""
