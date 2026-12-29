@@ -2282,6 +2282,27 @@ class PolledExchangeBase(ExchangePyBase):
             raise PolledAnswerIncompleteError(f"There is no good price for {trading_pair}.")
         return float(quote.book.price)
 
+    async def get_fresh_mid_prices(self, trading_pairs: List[str]) -> Dict[str, Tuple[Decimal, float]]:
+        """
+        For whoever wants to know what coins are worth now, like the API: the middle of the best bid and the best ask of each
+        pair, and its age in seconds, counted from the request that brought it. Not the last trade: that can be old, and not
+        every exchange names one.
+
+        All pairs without a good price are asked for together. A pair that has none after that is left out, for whatever
+        reason, and takes nothing from the others.
+        """
+        missing = [trading_pair for trading_pair in trading_pairs if self._orderbook_ds.quote_to_show(trading_pair) is None]
+        if missing:
+            try:
+                await self._update_quotes(missing)
+            except Exception as error:
+                self.logger().warning(f"No new prices of {self.name} for {len(missing)} pairs ({type(error).__name__}).")
+            self._orderbook_ds.update_books()  # the books must not go on showing a quote that was too old
+        quotes = {trading_pair: self._orderbook_ds.quote_to_show(trading_pair) for trading_pair in trading_pairs}
+        return {
+            trading_pair: ((quote.book.bids[0][0] + quote.book.asks[0][0]) / 2, quote.age)
+            for trading_pair, quote in quotes.items() if quote is not None}
+
     # === Requests ===
 
     async def _update_balances(self):
