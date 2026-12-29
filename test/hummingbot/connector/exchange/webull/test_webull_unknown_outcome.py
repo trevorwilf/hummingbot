@@ -18,7 +18,7 @@ from test.hummingbot.connector.exchange.webull.test_webull_orders import (
 from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import BALANCES, ORDER
 from test.hummingbot.connector.exchange.webull.webull_dialect import WebullDialect
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
 from hummingbot.connector.utilities.polled_exchange import (
@@ -167,6 +167,7 @@ class TestTheAnswerToThePlacing(UnknownOutcomeTestCase):
         for changes in (
             {"order_id": None}, {"order_id": ""}, {"order_id": 7}, {"order_id": UNKNOWN}, {"client_order_id": "another"},
             {"client_order_id": None}, None,
+            {"order_id": " MADE-UP-1"}, {"order_id": "MADE-UP-1 "},  # without the blank it would be one
         ):
             with self.subTest(changes=changes):
                 if changes is None:
@@ -267,19 +268,98 @@ class TestTheLookup(UnknownOutcomeTestCase):
     async def test_after_a_restart_no_new_order_is_accepted_before_each_one_was_looked_up_once(self):
         """
         Webull has one of the two orders, and never got the other one. The report about the first one is an answer, and so is
-        the documented one that there is no such order. An error is none.
+        the documented one that there is no such order. An error is none. That one would come for a wrong id too, so each
+        pass has to ask for exactly these two.
         """
-        await self.place_with_unknown_outcome()
+        shown = (await self.place_with_unknown_outcome()).client_order_id
         self.stand_in.drop_next_request(PLACE, is_closed=True)
-        self.assert_unknown(await self.place(amount="0.1"), is_on_exchange=False)
+        order = await self.place(amount="0.1")
+        self.assert_unknown(order, is_on_exchange=False)
+        missing = order.client_order_id
         await self.start_anew()
+        restored = {order_id: self.connector.in_flight_orders[order_id] for order_id in (shown, missing)}
+
+        async def read_both() -> bool:
+            asked = self.number_of_requests(ORDER)
+            is_complete = await self.read()
+            self.assertCountEqual([shown, missing], [
+                request.parameters["client_order_id"] for request in self.stand_in.requests_for(ORDER)[asked:]])
+            return is_complete
+
         for errors, left in ((2, 2), (1, 1)):
             for _ in range(errors):
                 self.stand_in.refuse_next(ORDER, 500, "SYSTEM_ERROR")
-            self.assertFalse(await self.read())
+            self.assertFalse(await read_both())
             self.assertIn(f"That is still to come for {left} of them.", await self.refused_locally(amount="0.1"))
-        self.assertTrue(await self.read())
+        self.assertEqual({shown, missing}, set(self.connector._holds))
+        self.assertTrue(await read_both())
+        self.assert_known(restored[shown])
+        self.assertEqual(
+            (OrderState.OPEN, UNKNOWN), (restored[missing].current_state, restored[missing].exchange_order_id))
         self.assert_known(await self.place(amount="0.1"))
+        await self.connector._update_balances()  # they end each hold of an order whose outcome is known by now
+        self.assertEqual({missing}, set(self.connector._holds))
+        self.assertEqual([1, 1], [len(self.sent_orders(order_id)) for order_id in (shown, missing)])
+
+    async def test_a_question_that_waits_for_its_turn_over_a_stop_asks_for_nothing_and_changes_nothing(self):
+        """
+        Two ask about the same order, which came back with the start and has filled in part. The network stops when the first
+        answer is there. The second question has not even been sent by then.
+        """
+        order_id = (await self.place_with_unknown_outcome()).client_order_id
+        self.stand_in.fill(order_id, "0.04", "100", fee="0.1")
+        for name in ("_request_order_status", "_all_trade_updates_for_order"):
+            with self.subTest(name=name):
+                await self.start_anew()
+                order = self.connector.in_flight_orders[order_id]
+                has_come, may_go_on = self.hold_back(ORDER, is_first_only=True)
+                asking = [asyncio.ensure_future(getattr(self.connector, name)(order)) for _ in range(2)]
+                await asyncio.wait_for(has_come.wait(), timeout=20)
+                await self.connector.stop_network()
+                before, asked = self.what_is_known(order), len(self.stand_in.requests)
+                may_go_on.set()
+                results = await asyncio.wait_for(asyncio.gather(*asking, return_exceptions=True), timeout=20)
+                self.assertEqual([ConnectionError] * 2, [type(result) for result in results])
+                self.assertEqual(asked, len(self.stand_in.requests))
+                self.assertEqual(before, self.what_is_known(order))
+                self.assertIn("That is still to come for 1 of them.", await self.refused_locally(amount="0.1"))
+        self.assertTrue(await self.read())  # the next one who asks is not concerned
+        self.assertEqual((OrderState.PARTIALLY_FILLED, [FILL]), (order.current_state, self.names_of(order_id)))
+
+    async def test_a_pass_that_a_stop_comes_into_uses_nothing_and_asks_for_nothing_more(self):
+        """
+        The answer about the first of three orders is there, and the one about the second is under way. cancel_all has asked
+        for the pass, and gets its results without an error.
+        """
+        orders = [await self.place(amount="0.1") for _ in range(3)]
+        for order in orders:
+            self.stand_in.fill(order.client_order_id, "0.04", "100", fee="0.1")
+        before = [self.what_is_known(order) for order in orders]
+        self.assertFalse(self.connector._has_read_failed)
+        ask, has_come, may_go_on = self.connector._api_get, asyncio.Event(), asyncio.Event()
+
+        async def ask_and_hold_the_second_answer(**kwargs):
+            answer = await ask(**kwargs)
+            if self.number_of_requests(ORDER) == 2:
+                has_come.set()
+                await may_go_on.wait()
+            return answer
+
+        self.patch(self.connector, "_api_get", ask_and_hold_the_second_answer)
+        self.patch(self.connector, "_send_cancel", AsyncMock(return_value=False))  # there is nothing to cancel, it says
+        cancelling = asyncio.ensure_future(self.connector.cancel_all(60))
+        await asyncio.wait_for(has_come.wait(), timeout=20)
+        await self.connector.stop_network()
+        asked = len(self.stand_in.requests)
+        may_go_on.set()
+        results = await asyncio.wait_for(cancelling, timeout=20)
+        self.assertEqual([False] * 3, [result.success for result in results])
+        self.assertEqual(asked, len(self.stand_in.requests))
+        self.assertEqual(before, [self.what_is_known(order) for order in orders])
+        self.assertTrue(self.connector._has_read_failed)
+        self.assertTrue(await self.read())
+        for order in orders:
+            self.assertEqual([CREATED, FILL], self.names_of(order.client_order_id))
 
     async def test_only_the_documented_answer_says_that_there_is_no_such_order(self):
         is_not_found = self.connector._is_order_not_found_during_status_update_error
@@ -317,10 +397,11 @@ class TestTheLookup(UnknownOutcomeTestCase):
         """All of them have the fill and its fee. If one of them counted, neither would be new in the good answer."""
         order = await self.place_with_unknown_outcome(amount="1")
         self.stand_in.fill(order.client_order_id, "1", "100", fee="0.4")
-        before = self.what_is_known(order)
+        before, its_id = self.what_is_known(order), self.stand_in.orders[order.client_order_id].exchange_order_id
         for changes in (
             {"order_id": UNKNOWN}, {"order_id": None}, {"status": "NEW"}, {"side": "SELL"}, {"symbol": "ETHUSD"},
             {"client_order_id": "another"}, {"filled_price": None}, {"filled_quantity": "1.1"},
+            {"order_id": f" {its_id}"}, {"order_id": f"{its_id} "},
         ):
             with self.subTest(changes=changes):
                 self.change_row(order, **changes)
@@ -333,6 +414,7 @@ class TestTheLookup(UnknownOutcomeTestCase):
         self.assertEqual(before, self.what_is_known(order))
         self.assertTrue(await self.read())
         self.assertEqual((OrderState.FILLED, [(Decimal("0.4"), REPORTED)]), (order.current_state, self.fees_of(order)))
+        self.assertEqual((its_id, 1), (order.exchange_order_id, len(self.sent_orders(order.client_order_id))))
 
     async def test_a_whole_answer_about_another_order_books_and_ends_nothing(self):
         """
@@ -435,6 +517,9 @@ class TestAnOrderThatWebullDoesNotHave(UnknownOutcomeTestCase):
             # These have a field for an id, but nothing in it names an order. So they are about the one that was asked for.
             {"client_order_id": UNKNOWN, "orders": []},
             {"client_order_id": None, "orders": [{"client_order_id": None, "order_id": None}]},
+            # Here the one id stands next to the rows, and no order that is known has it.
+            {"client_order_id": None, "order_id": "MADE-UP-1", "orders": []},
+            {"client_order_id": None, "order_id": "MADE-UP-2", "orders": [{"symbol": "BTCUSD"}]},
         ):
             with self.subTest(changes=changes):
                 order = await self.place_with_unknown_outcome()
@@ -531,6 +616,37 @@ class TestAnOrderThatWebullDoesNotHave(UnknownOutcomeTestCase):
                 await self.passes_at(sent_at, 1050)
                 await self.assert_failed_as_missing(asked_for)
                 self.assert_unknown(named)
+
+    async def test_an_answer_with_only_the_exchange_order_id_of_another_order_shows_that_one(self):
+        """The other one is open. So the one that was asked for was not shown, and can still end as one that never arrived."""
+        order = await self.place_without_arriving()
+        other, sent_at = await self.place(amount="0.1"), self.clock
+        await self.passes_at(sent_at, 10, 300, 450)
+        self.clock = sent_at + 600
+        with patch.object(self.dialect, "refusal", lambda *_: (200, {"order_id": other.exchange_order_id})):
+            self.assertFalse(await self.read())
+        self.assert_unknown(order, is_on_exchange=False)
+        await self.assert_ends_only_by_three_new_answers(order, sent_at)
+        self.assert_known(other)
+
+    async def test_no_missing_order_ends_in_a_pass_that_a_stop_comes_into(self):
+        """The third clear answer is there. The one about the other order is under way when the network stops."""
+        order = await self.place_without_arriving()
+        other, sent_at = await self.place(amount="0.1"), self.clock
+        await self.passes_at(sent_at, 10, 300, 450)
+        has_come, may_go_on = self.hold_back(ORDER)  # good answers only, so not the one that there is no such order
+        self.clock = sent_at + 600
+        reading = asyncio.ensure_future(self.read())
+        await asyncio.wait_for(has_come.wait(), timeout=20)
+        self.assertEqual(3, len(self.connector._misses[order.client_order_id]))
+        await self.connector.stop_network()
+        may_go_on.set()
+        self.assertFalse(await asyncio.wait_for(reading, timeout=20))
+        self.assertEqual(set(), self.connector._refused_orders)
+        self.assert_unknown(order, is_on_exchange=False)
+        await self.passes_at(sent_at, 610)  # the three answers still count
+        await self.assert_failed_as_missing(order)
+        self.assert_known(other)
 
     async def test_an_answer_of_not_found_that_comes_after_a_stop_is_no_miss(self):
         """Somebody outside the network asks. The third answer is under way when the network stops."""

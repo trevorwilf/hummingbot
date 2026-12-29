@@ -5,7 +5,7 @@ import time
 from contextvars import ContextVar
 from datetime import datetime
 from decimal import ROUND_CEILING, Context, Decimal, InvalidOperation
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Dict, List, Optional, Tuple
 
 from bidict import bidict
 
@@ -43,6 +43,10 @@ _LAST_DECIMAL_PLACE = Decimal("1E-18")  # the base class uses no report about an
 
 # How often the network had stopped when the order was placed that this task sends. None in every other task.
 _STOPS_AT_PLACING: ContextVar[Optional[int]] = ContextVar("stops_at_placing", default=None)
+
+# The same for the question about orders that this task asks, see _ask_until_a_stop. A task that is started in the middle of
+# one has it too. So only what is a part of each such question looks at it.
+_STOPS_AT_QUESTION: ContextVar[Optional[int]] = ContextVar("stops_at_question", default=None)
 
 
 def _rows(rows: Any) -> List[Dict[str, Any]]:
@@ -245,16 +249,22 @@ class WebullExchange(PolledExchangeBase):
         """For each HTTP 401, whatever was asked for: the documentation gives it for nothing else."""
         raise PolledAuthError(CONSTANTS.WEBULL_REFUSED_CREDENTIALS_MESSAGE)
 
-    def _drop_after_a_stop(self, stops: int):
+    def _drop_after_a_stop(self, stops: Optional[int]):
         """
         The one place where the result of a read is dropped, also a refusal: what was asked for before a stop counts for nobody
         after it. The base class ends its own reads at a stop. One of somebody else goes on, also if it waits for its budget.
+
+        :param stops: how often the network had stopped when it was asked for. None if nobody has kept that.
         """
-        if stops != self._stops:
+        if stops not in (None, self._stops):
             raise ConnectionError("The network of the connector has stopped since this was asked for.")
 
     async def _signed_get(self, path_url: str, **params: str) -> Any:
-        """Every read goes through here. The base class ends a refusal with the next good balances, and only so."""
+        """
+        Every read goes through here. The base class ends a refusal with the next good balances, and only so. It notes one of
+        the balances or of an order by itself once more, in the same step. That changes nothing: it only looks whether there
+        was another one since a request.
+        """
         stops = self._stops
         try:
             answer = await self._api_get(path_url=path_url, params=params, is_auth_required=True)
@@ -687,8 +697,35 @@ class WebullExchange(PolledExchangeBase):
         return isinstance(error, PolledRefusalError) and (
             error.status == 429 or (error.status == 417 and error.code in CONSTANTS.WEBULL_PLACE_REFUSAL_CODES))
 
+    async def _ask_until_a_stop(self, question: Awaitable[None]):
+        """
+        For each question about orders, about one of them or about all. It waits until those before it are done, and can have
+        many reads. So what counts for all of it is how often the network had stopped when it began to wait.
+        """
+        context = _STOPS_AT_QUESTION.set(self._stops)
+        try:
+            await question
+        finally:
+            _STOPS_AT_QUESTION.reset(context)
+
+    async def _read_and_use(self, order: InFlightOrder):
+        await self._ask_until_a_stop(super()._read_and_use(order))
+
+    async def _reconcile_orders(self):
+        """After a stop it ends without an error: cancel_all, which asks for this too, has to give its results all the same."""
+        try:
+            await self._ask_until_a_stop(super()._reconcile_orders())
+        except ConnectionError:
+            self._note_incomplete_pass()
+
+    def _use_reports(self, reports: List[Tuple[Optional[str], PolledOrderSnapshot]]) -> bool:
+        """After a stop also what has come before it is not used. No missing order ends then either: that would come next."""
+        self._drop_after_a_stop(_STOPS_AT_QUESTION.get())
+        return super()._use_reports(reports)
+
     async def _request_order_snapshot(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
         """Always by the client order id: Webull does not find an order by its own one."""
+        self._drop_after_a_stop(_STOPS_AT_QUESTION.get())
         account_id = await self._get_account_id()
         try:
             return self._snapshot_of(order, await self._signed_get(
@@ -707,7 +744,7 @@ class WebullExchange(PolledExchangeBase):
         answer = answer if isinstance(answer, dict) else {}
         listed = answer.get("orders") if isinstance(answer.get("orders"), list) else []
         rows = [row for row in listed if isinstance(row, dict) and row.keys() & {"client_order_id", "order_id"}]
-        if not rows and not answer.get("client_order_id"):
+        if not rows and not answer.get("client_order_id") and not answer.get("order_id"):
             raise PolledAnswerIncompleteError("The answer of Webull has no id of an order, so it shows none.")
         named = {self._usable_id(each.get("client_order_id")) for each in (answer, *rows)} - {""}
         client_order_id, row = named.pop() if len(named) == 1 else "", rows[0] if len(listed) == len(rows) == 1 else {}
@@ -719,7 +756,7 @@ class WebullExchange(PolledExchangeBase):
         price = None if row.get("filled_price") is None else _number_or_nan(row, "filled_price")
         return PolledOrderSnapshot(
             client_order_id=client_order_id,
-            exchange_order_id=self._usable_id(row.get("order_id")),
+            exchange_order_id=self._usable_id(row.get("order_id", answer.get("order_id"))),
             trading_pair=order.trading_pair if row.get("symbol") == self._symbol(order) else "",
             is_buy={"BUY": True, "SELL": False}.get(str(row.get("side"))),
             state=CONSTANTS.ORDER_STATE.get(row["status"]) if is_as_documented else None,
