@@ -15,7 +15,7 @@ from hummingbot.connector.exchange.robinhood import robinhood_constants as CONST
 from hummingbot.connector.exchange.robinhood.robinhood_exchange import RobinhoodExchange
 from hummingbot.connector.utilities.polled_exchange import polled_constants as POLLED_CONSTANTS
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError
-from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledOrderTracker
+from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import PolledOrderSnapshot, PolledOrderTracker
 from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.data_type.trade_fee import TradeFeeSchema
@@ -466,13 +466,23 @@ class TestCancelAll(CancellingTestCase):
 
 
 class TestOpenOrders(CancellingTestCase):
-    """Mostly on the way of the base class, which gives the ids of the orders and sees to the wait after HTTP 429."""
+    """
+    Mostly on the way of the base class, which looks whether the pages make a list, gives the ids of the orders and sees to the
+    wait after HTTP 429.
+    """
 
     PENDING, OPEN = RobinhoodDialect.PENDING, RobinhoodDialect.OPEN
     ENDED = (RobinhoodDialect.FILLED, RobinhoodDialect.CANCELED, RobinhoodDialect.FAILED)
+    TWO_PAGES = "An order is on two pages, so the list has moved meanwhile"
 
     async def ask(self, trading_pair: str = "BTC-USD") -> List[str]:
         return await self.connector.open_order_ids_on_exchange(trading_pair)
+
+    async def rows(self) -> List[PolledOrderSnapshot]:
+        """Those of all pages that the base class gets. Robinhood names no total, so no page has one."""
+        pages = await self.connector._request_open_orders("BTC-USD")
+        self.assertEqual({None}, {total for _, total in pages})
+        return [row for page, _ in pages for row in page]
 
     async def assert_no_list(self, reason: str):
         """There is an error instead, for this reason, and nothing in it is a secret. Each fault of the test has come."""
@@ -523,8 +533,8 @@ class TestOpenOrders(CancellingTestCase):
 
         with patch.object(self.connector, "_request_page", request_and_go_on):
             set_word(self.PENDING)
-            ((rows, total),) = await self.connector._request_open_orders("BTC-USD")
-            self.assertEqual(([order_ids] * 2, None), (answers, total))
+            rows = await self.rows()
+            self.assertEqual([order_ids] * 2, answers)
             self.assertCountEqual(order_ids, [row.client_order_id for row in rows])
             set_word(self.PENDING)
             self.assertCountEqual(order_ids, await self.ask())
@@ -554,18 +564,21 @@ class TestOpenOrders(CancellingTestCase):
         other = self.row(order, id=str(uuid.uuid4()), state=self.OPEN)
         self.show_next()
         self.show_next(other)
-        ((rows, _),) = await self.connector._request_open_orders("BTC-USD")
-        self.assertCountEqual([order.exchange_order_id, other["id"]], [row.exchange_order_id for row in rows])
+        self.assertCountEqual(
+            [order.exchange_order_id, other["id"]], [row.exchange_order_id for row in await self.rows()])
         self.show_next()
         self.show_next(other)
         self.assertEqual([order.client_order_id] * 2, await self.ask())
 
     async def test_an_order_that_comes_twice_with_one_filter_makes_the_answer_unreadable(self):
-        """Before the second page the last order ends, and a new one comes to the front. So the second one is on both pages."""
+        """
+        Before the second page the last order ends, and a new one comes to the front. So the second one is on both pages. That
+        the pending ones have moved is seen too if all of them go on to open, so that the second answer has them once more.
+        """
         self.dialect.PAGE_SIZE = 2
         request_page = self.connector._request_page
-        for word in (self.PENDING, self.OPEN):
-            with self.subTest(word):
+        for word, goes_on in ((self.PENDING, False), (self.PENDING, True), (self.OPEN, False)):
+            with self.subTest(word, goes_on=goes_on):
                 last, *others = [await self.place_elsewhere(word) for _ in range(3)]  # the list has the newest one first
                 pages = []
 
@@ -576,10 +589,13 @@ class TestOpenOrders(CancellingTestCase):
                         if len(pages) == 1:
                             self.stand_in.end_order(last, RobinhoodDialect.CANCELED)
                             others.append(await self.place_elsewhere(word))
+                        elif goes_on:
+                            for order_id in others:
+                                self.stand_in.orders[order_id].state = self.OPEN
                     return answer
 
                 with patch.object(self.connector, "_request_page", request_and_move):
-                    await self.assert_no_list("comes twice with one filter")
+                    await self.assert_no_list(self.TWO_PAGES)
                 self.assertEqual([[others[1], others[0]], [others[0]]], pages)
                 self.assertCountEqual(others, await self.ask())
                 for order_id in others:
@@ -603,7 +619,7 @@ class TestOpenOrders(CancellingTestCase):
         foreign, partly_filled = await self.place_elsewhere(), await self.place_elsewhere()
         self.stand_in.fill(partly_filled, "0.2", "100")
 
-        ((rows, _),) = await self.connector._request_open_orders("BTC-USD")
+        rows = await self.rows()
         self.assertEqual({
             foreign: OrderState.OPEN, known.client_order_id: OrderState.PARTIALLY_FILLED,
             unread.client_order_id: OrderState.OPEN, unknown.client_order_id: OrderState.OPEN},
@@ -622,7 +638,7 @@ class TestOpenOrders(CancellingTestCase):
         partial_rows = self.row(known), self.dialect._order_row(self.stand_in.orders[partly_filled])
         self.show_next()
         self.show_next(*partial_rows)
-        ((rows, _),) = await self.connector._request_open_orders("BTC-USD")
+        rows = await self.rows()
         self.assertEqual(Decimal("0.2"), known.executed_amount_base)
         self.assertEqual({
             known.client_order_id: (OrderState.PARTIALLY_FILLED, Decimal("0.3")),
@@ -634,24 +650,38 @@ class TestOpenOrders(CancellingTestCase):
         self.assertCountEqual([partly_filled, *followed], await self.ask())
 
     async def test_an_order_whose_placing_is_not_answered_yet_is_there_too(self):
-        self.patch(POLLED_CONSTANTS, "PLACE_ORDER_TIMEOUT", 1.5)
+        self.patch(POLLED_CONSTANTS, "PLACE_ORDER_TIMEOUT", 2.5)  # both questions have to be answered before that
         self.stand_in.lose_next_answer(self.PLACE)
         order_id = self.start_order(amount="0.5")
         await self.until(lambda: order_id in self.stand_in.orders)
         self.stand_in.fill(order_id, "0.1", "99")  # so no filter shows it
         self.assertEqual([order_id], await self.ask())
+        # Neither has the row of somebody else an exchange order id here. That does not make the two one order.
+        foreign = self.order()["client_order_id"]
+        without_id = {**self.dialect._order_row(self.stand_in.orders[order_id]), "id": None, "client_order_id": foreign}
+        self.show_next()
+        self.show_next({**without_id, "state": self.OPEN})
+        self.assertCountEqual([order_id, foreign], await self.ask())
         self.assertTrue(self.connector.in_flight_orders[order_id].is_pending_create)
         self.assert_unknown(await self.outcome_of(order_id))
 
-    async def test_a_row_with_another_pair_another_state_or_no_usable_id_makes_the_answer_unreadable(self):
-        """Whichever of the two answers has it. The text of the error repeats nothing of the row, and no order changes."""
+    async def test_what_a_row_with_another_pair_another_state_or_without_one_of_its_ids_does_to_the_answer(self):
+        """
+        Whichever of the two answers has it. The base class leaves out what is of another pair, and takes the other id if one of
+        them is missing or cannot be used. All else makes the answer unreadable. The text of the error repeats nothing of the row,
+        and no order changes.
+        """
         order = await self.new_order(amount="0.1")
         row, before = self.row(order), order.to_json()
         other = {**row, "id": str(uuid.uuid4()), "client_order_id": str(uuid.uuid4())}
-        for changes in (
-            {"symbol": "ETH-USD"}, {"symbol": "btc-usd"}, {"symbol": None}, {"symbol": ["BTC-USD"]},
-            *({"state": word} for word in (*self.ENDED, "expired", None, self.dialect.account)),
-            {"id": None}, {"id": ""}, {"id": "FAKE"}, {"id": self.dialect.account}, {"id": None, "client_order_id": None},
+        own, no_client_id = order.client_order_id, f"{POLLED_CONSTANTS.NO_CLIENT_ID_MARKER}{other['id']}"
+        for changes, expected in (
+            ({"symbol": "ETH-USD"}, [own]),
+            *(({"symbol": pair}, "does not say its pair as it has to") for pair in ("btc-usd", None, ["BTC-USD"])),
+            *(({"state": word}, "has another state") for word in (*self.ENDED, "expired", None, self.dialect.account)),
+            *(({"id": wrong}, [own, other["client_order_id"]]) for wrong in (None, "", "FAKE", self.dialect.account)),
+            *(({"client_order_id": wrong}, [own, no_client_id]) for wrong in (None, "FAKE")),
+            ({"id": None, "client_order_id": None}, "has none of the two ids"),
         ):
             for is_in_the_second in (False, True):
                 with self.subTest(changes=changes, is_in_the_second=is_in_the_second):
@@ -659,12 +689,24 @@ class TestOpenOrders(CancellingTestCase):
                     if is_in_the_second:
                         self.show_next()
                     self.show_next(row, {**other, **changes})
-                    await self.assert_no_list("has another pair, another state or no usable id")
-        for client_order_id in (None, "FAKE"):  # by its exchange order id it can be told from the others all the same
-            self.show_next(row, {**other, "client_order_id": client_order_id})
-            self.show_next()
-            self.assertCountEqual(
-                [order.client_order_id, f"{POLLED_CONSTANTS.NO_CLIENT_ID_MARKER}{other['id']}"], await self.ask())
+                    if isinstance(expected, str):
+                        await self.assert_no_list(expected)
+                    else:
+                        self.assertCountEqual(expected, await self.ask())
+        self.assertEqual((before, [self.CREATED]), (order.to_json(), self.event_names))
+
+    async def test_an_own_order_with_a_wrong_pair_or_without_a_usable_exchange_order_id_is_not_left_out(self):
+        """The bot follows it as an open one of this pair. So there is an error, and no list that lacks it or has it twice."""
+        order = await self.new_order(amount="0.1")
+        before = order.to_json()
+        for changes in ({"symbol": "ETH-USD"}, {"id": None}, {"id": ""}, {"id": "FAKE"}):
+            for is_in_the_second in (False, True):
+                with self.subTest(changes=changes, is_in_the_second=is_in_the_second):
+                    if is_in_the_second:
+                        self.show_next()
+                    self.show_next(self.row(order, **changes))
+                    await self.assert_no_list(self.TWO_PAGES)
+        self.assertEqual([order.client_order_id], await self.ask())
         self.assertEqual((before, [self.CREATED]), (order.to_json(), self.event_names))
 
     async def test_a_page_that_fails_is_an_error_whichever_it_is(self):

@@ -12,10 +12,7 @@ from bidict import bidict
 
 from hummingbot.connector.constants import s_decimal_NaN
 from hummingbot.connector.exchange.robinhood import robinhood_constants as CONSTANTS, robinhood_web_utils as web_utils
-from hummingbot.connector.exchange.robinhood.robinhood_api_order_book_data_source import (
-    RobinhoodAPIOrderBookDataSource,
-    refuse_depth,
-)
+from hummingbot.connector.exchange.robinhood.robinhood_api_order_book_data_source import RobinhoodAPIOrderBookDataSource
 from hummingbot.connector.exchange.robinhood.robinhood_auth import RobinhoodAuth
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utilities.polled_exchange import polled_constants as POLLED_CONSTANTS
@@ -92,13 +89,6 @@ class RobinhoodExchange(PolledExchangeBase):
 
     web_utils = web_utils
 
-    get_price_for_volume = refuse_depth
-    get_vwap_for_volume = refuse_depth
-    get_price_for_quote_volume = refuse_depth
-    get_quote_volume_for_base_amount = refuse_depth
-    get_volume_for_price = refuse_depth
-    get_quote_volume_for_price = refuse_depth
-
     def __init__(self,
                  robinhood_api_key: str,
                  robinhood_private_key: str,
@@ -159,10 +149,6 @@ class RobinhoodExchange(PolledExchangeBase):
         return self._trading_pairs
 
     @property
-    def is_cancel_request_in_exchange_synchronous(self) -> bool:
-        return True
-
-    @property
     def is_trading_required(self) -> bool:
         return self._trading_required
 
@@ -170,9 +156,6 @@ class RobinhoodExchange(PolledExchangeBase):
         return [OrderType.LIMIT]
 
     def _is_order_not_found_during_status_update_error(self, status_update_exception: Exception) -> bool:
-        return False
-
-    def _is_order_not_found_during_cancelation_error(self, cancelation_exception: Exception) -> bool:
         return False
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
@@ -267,10 +250,13 @@ class RobinhoodExchange(PolledExchangeBase):
             raise PolledAnswerIncompleteError("An answer of Robinhood does not have the documented form.")
         return answer
 
-    async def _request_all_rows(
-            self, path_url: str, refuses_empty_pages: bool = False, **parameters: str) -> List[Dict[str, Any]]:
+    async def _request_all_rows(self, path_url: str, **parameters: str) -> List[Dict[str, Any]]:
+        return [row for page in await self._request_all_pages(path_url, **parameters) for row in page]
+
+    async def _request_all_pages(
+            self, path_url: str, refuses_empty_pages: bool = False, **parameters: str) -> List[List[Dict[str, Any]]]:
         """
-        The rows of all pages of a list. Only the cursor is taken from the address of the next page: so no answer decides where
+        The rows of a list, page by page. Only the cursor is taken from the address of the next page: so no answer decides where
         a signed request goes.
 
         The list ends where the documentation says so, with null. Anything else that names no page, also a missing field, can
@@ -280,15 +266,15 @@ class RobinhoodExchange(PolledExchangeBase):
             documentation a page names a next one only if there is more. So a page without a row lacks some, unless it is the
             whole list. Nobody has seen whether Robinhood keeps to that, so the other lists do not depend on it.
         """
-        rows, cursors = [], set()
+        pages, cursors = [], set()
         while True:
             answer = await self._request_page(path_url, parameters)
-            rows.extend(answer["results"])
+            pages.append(answer["results"])
             next_page = answer.get("next", "")
             if refuses_empty_pages and not answer["results"] and (cursors or next_page is not None):
                 raise PolledAnswerIncompleteError("A list of Robinhood has a page without a row.")
             if next_page is None:
-                return rows
+                return pages
             query = next_page.partition("?")[2] if isinstance(next_page, str) else ""
             cursor = parse_qs(query).get("cursor", [""])[-1]
             if not cursor or cursor in cursors:
@@ -596,7 +582,11 @@ class RobinhoodExchange(PolledExchangeBase):
         """In whatever state they are, so an order that has ended is in the list too."""
         return await self._request_orders(updated_at_start=self._time_text(since - CONSTANTS.ROBINHOOD_UPDATE_OVERLAP))
 
-    async def _request_orders(self, refuses_empty_pages: bool = False, **parameters: str) -> List[PolledOrderSnapshot]:
+    async def _request_orders(self, **parameters: str) -> List[PolledOrderSnapshot]:
+        return [snapshot for page in await self._request_order_pages(**parameters) for snapshot in page]
+
+    async def _request_order_pages(
+            self, refuses_empty_pages: bool = False, **parameters: str) -> List[List[PolledOrderSnapshot]]:
         """
         All pages of the list of orders. The balances tell which account it is. The first status pass asks for them at the same
         time, so here it mostly waits for that answer only, and sends no request of its own.
@@ -604,11 +594,11 @@ class RobinhoodExchange(PolledExchangeBase):
         if self._account_number is None:
             await self._update_balances()
         account_number = self._account_number
-        rows = await self._request_all_rows(
+        pages = await self._request_all_pages(
             CONSTANTS.ORDERS_PATH_URL, refuses_empty_pages=refuses_empty_pages, account_number=account_number, **parameters)
-        if any(row.get("account_number") != account_number for row in rows):
+        if any(row.get("account_number") != account_number for page in pages for row in page):
             raise PolledAnswerIncompleteError("An order at Robinhood is not one of this account.")
-        return [self._with_booked_value(self._snapshot_of(row)) for row in rows]
+        return [[self._with_booked_value(self._snapshot_of(row)) for row in page] for page in pages]
 
     def _apply_snapshot(self, order: InFlightOrder, snapshot: PolledOrderSnapshot):
         """
@@ -747,29 +737,38 @@ class RobinhoodExchange(PolledExchangeBase):
     async def _request_open_orders(self, trading_pair: str) -> List[Tuple[List[PolledOrderSnapshot], Optional[int]]]:
         """
         The list is read with the two filters that an open order can have, because the history of a pair grows for ever. First
-        those that are pending: one that goes on to open meanwhile is in one of the two answers for certain. One that is in both
-        counts once, so all rows are given as one page. Robinhood names no total.
+        those that are pending: one that goes on to open meanwhile is in one of the two answers for certain. Robinhood names no
+        total.
+
+        The base class takes an order on two pages for a list that has moved. So of one that is in both answers one pending row
+        is taken out. Only one: if the pending pages have it twice, they have moved, and the base class has to see that.
 
         UNPROVEN: the documentation does not say whether the filter "open" also gives orders that are partly filled. So those
-        that the bot itself follows as open are added if both answers lack them. One of another origin can be missing.
+        that the bot itself follows as open are added, as a page of their own, if no row of this pair has their id. One of
+        another origin can be missing.
 
-        A row with another pair, another state or no usable id makes the answer unreadable, and so does an order that comes
-        twice with the same filter: the pages have moved then. If they move in another way while they are read, or if the first
-        one is empty and calls itself the last one, nothing tells that.
+        The base class looks at the ids and the pairs, but not at the states. If the pages move and no order comes twice by that,
+        or if the first one is empty and calls itself the last one, nothing tells that.
         """
-        found: Dict[str, PolledOrderSnapshot] = {}  # by exchange order id
-        for state in ("pending", "open"):
-            rows = await self._request_orders(refuses_empty_pages=True, symbol=trading_pair, state=state)
-            for row in rows:
-                if (row.trading_pair != trading_pair or not row.exchange_order_id
-                        or row.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)):
-                    raise PolledAnswerIncompleteError("An open order at Robinhood has another pair, another state or no usable id.")
-                known_id = found.get(row.exchange_order_id, row).client_order_id  # this row can lack it
-                found[row.exchange_order_id] = replace(row, client_order_id=row.client_order_id or known_id)
-            if len({row.exchange_order_id for row in rows}) < len(rows):
-                raise PolledAnswerIncompleteError("An open order at Robinhood comes twice with one filter.")
+        pending, working = [
+            await self._request_order_pages(refuses_empty_pages=True, symbol=trading_pair, state=state)
+            for state in ("pending", "open")]
+        if any(row.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
+               for page in (*pending, *working) for row in page):
+            raise PolledAnswerIncompleteError("An open order at Robinhood has another state.")
+        places = {  # of the open rows, by exchange order id
+            row.exchange_order_id: (page, number) for page in working for number, row in enumerate(page)
+            if row.exchange_order_id and row.trading_pair == trading_pair}
+        for pending_page in pending:
+            for row in list(pending_page):
+                if row.trading_pair == trading_pair and row.exchange_order_id in places:
+                    page, number = places.pop(row.exchange_order_id)
+                    pending_page.remove(row)
+                    if not page[number].client_order_id:  # only one of the two rows can have it
+                        page[number] = replace(page[number], client_order_id=row.client_order_id)
         # Two orders can have the same client order id. So that one counts only as long as the other id is not known.
-        own_ids = {row.client_order_id for row in found.values()}
+        listed = [row for page in (*pending, *working) for row in page if row.trading_pair == trading_pair]
+        exchange_ids, own_ids = {row.exchange_order_id for row in listed}, {row.client_order_id for row in listed}
         followed = [
             PolledOrderSnapshot(
                 client_order_id=order.client_order_id, exchange_order_id=order.exchange_order_id, trading_pair=trading_pair,
@@ -777,6 +776,7 @@ class RobinhoodExchange(PolledExchangeBase):
                 cumulative_base=order.executed_amount_base, cumulative_quote=order.executed_amount_quote, average_price=None,
                 cumulative_fee=None, fee_token=None, update_time=order.last_update_timestamp)
             for order in self.in_flight_orders.values()
-            if order.trading_pair == trading_pair and order.is_open and order.exchange_order_id not in found
-            and (order.exchange_order_id not in _NO_ID or order.client_order_id not in own_ids)]
-        return [([*found.values(), *followed], None)]
+            if order.trading_pair == trading_pair and order.is_open
+            and (order.client_order_id not in own_ids if order.exchange_order_id in _NO_ID
+                 else order.exchange_order_id not in exchange_ids)]
+        return [(page, None) for page in (*pending, *working, followed)]
