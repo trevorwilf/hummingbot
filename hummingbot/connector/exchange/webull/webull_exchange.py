@@ -1,7 +1,8 @@
 import asyncio
+import math
 import time
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
-from typing import Any, Awaitable, Dict, List, Optional, Set, Tuple
+from typing import Any, Awaitable, Dict, List, Optional, Tuple
 
 from bidict import bidict
 
@@ -126,7 +127,8 @@ class WebullExchange(PolledExchangeBase):
         self._account_checked_at: Optional[float] = None  # when the network check confirmed it, by time.monotonic()
         self._refusals = 0  # of the credentials, counted without trading only: see _refuse_credentials
         self._refusals_over = 0  # how many of them there were when the last good prices or rules were asked for
-        self._reads: Set[asyncio.Task] = set()  # what the next stop of the network ends: see _read_until_a_stop
+        # What the next stop of the network ends, and whether it goes on if that is the first start: see _read_until_a_stop.
+        self._reads: Dict[asyncio.Task, bool] = {}
         self._has_balances_of_this_start = False  # whether they could be read since the last stop. Each start begins with one
         self._filled_in_balances: Dict[str, Decimal] = {}  # what the last balances know of each open sell: see _read_balances
         self._is_starting = False
@@ -221,37 +223,42 @@ class WebullExchange(PolledExchangeBase):
         The next start has to read the account and the balances again: the ones from before can be wrong by then. So whoever
         still reads one of them gets an error: see _read_until_a_stop.
 
-        Whoever still waits for prices gets one too, and nothing more is sent for them: see _wait_for_prices. That is so
-        without a start before too, because prices can be asked for without one. Only the stop that a start begins with ends
-        nothing, if the network was not running.
+        Whoever still waits for prices, or for the symbols that they need, gets one too, and nothing more is sent for them:
+        see _wait_for_prices. That is so without a start before too, because both can be asked for without one. Only the stop
+        that a start begins with does not end these, if the network was not running.
         """
-        if self._has_tracker_started or not self._is_starting:
+        is_first_start = self._is_starting and not self._has_tracker_started
+        if not is_first_start:
             for lookup in self._price_lookups:
                 lookup.end(ConnectionError("The network of the connector has stopped."))
             if self._asking_for_prices is not None:
                 self._asking_for_prices.cancel()  # maybe it has not been sent yet, because it waits for the budget
-        reads, self._reads = self._reads, set()
-        for task in reads:
-            task.cancel()
+        for task, goes_on_at_first_start in list(self._reads.items()):
+            if not (is_first_start and goes_on_at_first_start):
+                del self._reads[task]
+                task.cancel()
         await super().stop_network()
         self._is_account_confirmed, self._account_checked_at = False, None
         self._has_balances_of_this_start = False
+        self._balances_asked_at = -math.inf  # maybe that request was ended here. Who asks next does not wait for the interval
 
-    async def _read_until_a_stop(self, reading: Awaitable[Any]) -> Any:
+    async def _read_until_a_stop(self, reading: Awaitable[Any], goes_on_at_first_start: bool = False) -> Any:
         """
-        For the account, the balances and the rules. The next stop of the network ends this, also the one that each start
-        begins with. What has not been sent by then never is, also if it only waits for the budget. An answer that was asked
-        for before counts for nobody: it can be wrong by the next start, and can come after it.
+        For all but the prices. The next stop of the network ends this, also the one that each start begins with. What has not
+        been sent by then never is, also if it only waits for the budget, or for another one who asks for the same. An answer
+        that was asked for before counts for nobody: it can be wrong by the next start, and can come after it.
+
+        :param goes_on_at_first_start: that stop does not end it, if the network was not running
         """
         task = asyncio.ensure_future(reading)
-        self._reads.add(task)
+        self._reads[task] = goes_on_at_first_start
         try:
             await asyncio.wait({task})
             if task not in self._reads:
                 raise ConnectionError("The network of the connector has stopped.")
             return task.result()
         finally:
-            self._reads.discard(task)
+            self._reads.pop(task, None)
             task.cancel()  # changes nothing if it is over. If it is not, the one who waits here gives up
 
     # === Requests ===
@@ -283,12 +290,11 @@ class WebullExchange(PolledExchangeBase):
 
         While the network runs, the list does not matter: a stop would only end the polls for the account in use.
         """
-        asking = self._signed_get(self.check_network_request_path)
+        is_running = self.network_status is NetworkStatus.CONNECTED
         try:
-            if self.network_status is NetworkStatus.CONNECTED:
-                await asking
-            else:  # if this check is good, a start comes next
-                self._confirm_account(await self._read_until_a_stop(asking))
+            accounts = await self._read_until_a_stop(self._signed_get(self.check_network_request_path))
+            if not is_running:  # if this check is good, a start comes next
+                self._confirm_account(accounts)
                 self._account_checked_at = time.monotonic()
         except (PolledAuthError, PolledAnswerIncompleteError) as error:
             if str(error) != self._logged_problem:
@@ -366,13 +372,23 @@ class WebullExchange(PolledExchangeBase):
     async def _format_trading_rules(self, exchange_info_dict: Dict[str, WebullTradingRule]) -> List[TradingRule]:
         return list(exchange_info_dict.values())
 
+    async def trading_pair_symbol_map(self):
+        """The prices need the symbols. So like a request for prices this goes on at the first start of the network."""
+        symbols = super().trading_pair_symbol_map()
+        if self.trading_pair_symbol_map_ready():
+            return await symbols
+        return await self._read_until_a_stop(symbols, goes_on_at_first_start=True)
+
     async def _initialize_trading_pair_symbol_map(self):
         """
         For whoever needs the symbols before the rules were read. The base class only logs an error and goes on without them.
         But refused credentials are the same for all requests. So that error goes on to whoever asked: see _update_quotes.
+        If the rules have come in the meantime their symbols stay, because they belong together.
         """
         try:
-            self._initialize_trading_pair_symbols_from_exchange_info(await self._make_trading_pairs_request())
+            instruments = await self._make_trading_pairs_request()
+            if not self.trading_pair_symbol_map_ready():
+                self._initialize_trading_pair_symbols_from_exchange_info(instruments)
         except PolledAuthError:
             raise
         except Exception:
@@ -422,6 +438,15 @@ class WebullExchange(PolledExchangeBase):
 
     # === Balances ===
 
+    async def _update_balances(self):
+        """
+        A stop of the network also ends whoever waits here for the request of another one. The base class looks at its end
+        whether one more hold can end by now. It does not count the task that has asked, but that is another one in there. So
+        this looks once more.
+        """
+        await self._read_until_a_stop(super()._update_balances())
+        self._ask_for_balances_if_a_hold_can_end()
+
     async def _read_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
         """
         The answer can be from any moment since it was asked for. So only the fills that were known before are in it for sure:
@@ -429,7 +454,7 @@ class WebullExchange(PolledExchangeBase):
         """
         filled = {order_id: order.executed_amount_base for order_id, order in self._order_tracker.active_orders.items()
                   if order.trade_type is TradeType.SELL}
-        balances = await self._read_until_a_stop(super()._read_balances())
+        balances = await super()._read_balances()
         self._filled_in_balances, self._has_balances_of_this_start = filled, True
         return balances
 
@@ -461,19 +486,42 @@ class WebullExchange(PolledExchangeBase):
             balances[token] = quantity, quantity
         return balances
 
-    def _register_order(self, order: InFlightOrder):
+    def _missing_hold(self, order: InFlightOrder) -> Dict[str, Tuple[str, Decimal]]:
         """
-        An order that was not placed here, from somebody who tracks it or without a hold from a saved state, gets its hold here
-        if the balances need not know it: each sell, because those of Webull never do, and each order whose exchange order id
-        is UNKNOWN. Without any id its placing has not begun, and the base class makes the hold with that. Nobody has looked at
-        its numbers: with a hold that is no number nothing could be counted any more, so such an order gets none.
+        For an order that the base class has made no hold for, because it was not placed here. The balances never know a sell,
+        and need not know an order without an exchange order id. One that was refused holds nothing. Nobody has looked at the
+        numbers of such an order: with a hold that is no number nothing could be counted any more, so it gets none.
         """
-        super()._register_order(order)
-        is_unknown = order.exchange_order_id == polled_constants.UNKNOWN_EXCHANGE_ORDER_ID
-        if order.exchange_order_id and order.is_open and (is_unknown or order.trade_type is TradeType.SELL):
-            hold = self._new_hold(order)
-            if hold[1].is_finite():
-                self._holds.setdefault(order.client_order_id, hold)
+        order_id = order.client_order_id
+        is_unknown = order.exchange_order_id in (None, "", polled_constants.UNKNOWN_EXCHANGE_ORDER_ID)
+        if (order_id in self._holds or order_id in self._refused_orders
+                or not (is_unknown or order.trade_type is TradeType.SELL)):
+            return {}
+        hold = self._new_hold(order)
+        return {order_id: hold} if hold[1].is_finite() else {}
+
+    def _enter_exchange_order_id(self, client_order_id: str, exchange_order_id: Any):
+        """From now on the balances can know the order, but only the next ones do for sure. Until then its hold is kept."""
+        order = self._order_tracker.active_orders.get(client_order_id)
+        if order is not None:
+            self._holds.update(self._missing_hold(order))
+        super()._enter_exchange_order_id(client_order_id, exchange_order_id)
+
+    def _note_end(self, order: InFlightOrder):
+        """The same goes for its end: see _orders_whose_hold_can_end."""
+        self._holds.update(self._missing_hold(order))
+        super()._note_end(order)
+
+    def _highest_cost(self, order: InFlightOrder, amount: Decimal) -> Decimal:
+        """
+        As long as nobody knows the fee, see _get_fee, nobody knows what a buy can cost. It counts as more than all there is
+        then: the order is kept, nothing else can be bought, and no new buy is sent.
+        """
+        try:
+            return super()._highest_cost(order, amount)
+        except Exception:
+            available = self._available_on_exchange.get(order.quote_asset, s_decimal_0)
+            return order.price * amount + max(s_decimal_0, available)
 
     @property
     def _orders_whose_hold_can_end(self) -> List[str]:
@@ -488,13 +536,16 @@ class WebullExchange(PolledExchangeBase):
     @property
     def _holds_of_today(self) -> Dict[str, Tuple[str, Decimal]]:
         """
-        An open sell holds what the last balances still have of it. No hold is below zero, whatever the amount of its order is:
-        it would add to what is available. And a part of each coin has to stay unsold, which changes with its best bid. So that
-        is in here too, under a name that is the id of no order.
+        An open sell holds what the last balances still have of it, wherever the order comes from. No hold is below zero,
+        whatever the amount of its order is: it would add to what is available. And a part of each coin has to stay unsold,
+        which changes with its best bid. So that is in here too, under a name that is the id of no order.
         """
+        holds = super()._holds_of_today
+        for order in self._order_tracker.active_orders.values():
+            holds.update(self._missing_hold(order))
         holds = {
             order_id: (token, max(s_decimal_0, amount - self._filled_in_balances.get(order_id, s_decimal_0)))
-            for order_id, (token, amount) in super()._holds_of_today.items()}
+            for order_id, (token, amount) in holds.items()}
         for token, quantity in self._available_on_exchange.items():
             if token != CONSTANTS.WEBULL_CURRENCY:
                 holds[f"reserve of {token}"] = token, self._reserve(token, quantity)
