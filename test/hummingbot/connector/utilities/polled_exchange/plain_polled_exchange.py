@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
 from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
+from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utilities.polled_exchange import polled_constants as CONSTANTS
@@ -123,8 +124,9 @@ class PlainAuth(AuthBase):
 
 class PlainPolledExchange(PolledExchangeBase):
     ORDER_BOOK_IS_BEST_PRICES_ONLY = True
+    CAN_CANCEL_BY_CLIENT_ORDER_ID = True
     ONLY_NOT_FOUND_LOSES_AN_ORDER = True
-    RECOGNIZES_NOT_FOUND_ORDERS = False
+    RECOGNIZES_NOT_FOUND_ORDERS = True
 
     web_utils = SimpleNamespace(public_rest_url=rest_url, private_rest_url=rest_url)
 
@@ -173,21 +175,18 @@ class PlainPolledExchange(PolledExchangeBase):
         return self._trading_pairs
 
     @property
-    def is_cancel_request_in_exchange_synchronous(self) -> bool:
-        return True
-
-    @property
     def is_trading_required(self) -> bool:
         return self._trading_required
 
     def supported_order_types(self) -> List[OrderType]:
         return [OrderType.LIMIT]
 
-    def _is_order_not_found_during_status_update_error(self, status_update_exception: Exception) -> bool:
-        return False
+    @staticmethod
+    def _is_not_found(error: Exception) -> bool:
+        return isinstance(error, PolledRefusalError) and (error.status, error.code) == PlainDialect.NOT_FOUND
 
-    def _is_order_not_found_during_cancelation_error(self, cancelation_exception: Exception) -> bool:
-        return False
+    def _is_order_not_found_during_status_update_error(self, status_update_exception: Exception) -> bool:
+        return self._is_not_found(status_update_exception)
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
         return WebAssistantsFactory(throttler=self._throttler, auth=self._auth)
@@ -245,10 +244,27 @@ class PlainPolledExchange(PolledExchangeBase):
             row = await self._ask_for_account(
                 PlainDialect.ORDER_PATH, params={"client_order_id": order.client_order_id})
         except PolledRefusalError as error:
-            if (error.status, error.code) == PlainDialect.NOT_FOUND:
+            if self._is_not_found(error):
                 return None
             raise
         return self._snapshot_of(row)
+
+    async def _find_order_in_lists(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
+        """The lists go back to the first order, so they need no time. Only the total tells that a page lacks rows."""
+        for path_url in (PlainDialect.OPEN_ORDERS_PATH, PlainDialect.PAST_ORDERS_PATH):
+            rows, start = [], 0
+            while start is not None:
+                answer = await self._ask_for_account(path_url, params={"pair": order.trading_pair, "start": str(start)})
+                rows += answer["orders"]
+                start = answer["next"]
+            if len(rows) != answer["total"]:
+                raise PolledAnswerIncompleteError("The list lacks some of the orders.")
+            has_id = order.exchange_order_id not in (None, CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID)
+            for row in rows:
+                if (row["client_order_id"] == order.client_order_id
+                        or (has_id and row["order_id"] == order.exchange_order_id)):
+                    return self._snapshot_of(row)
+        return None
 
     @staticmethod
     def _snapshot_of(row: Dict[str, Any]) -> PolledOrderSnapshot:
@@ -294,10 +310,30 @@ class PlainPolledExchange(PolledExchangeBase):
             return PolledRefusalError(safe_error.status, code, safe_error.message)
         return safe_error
 
-    # The base class of this phase does not say yet how an order is cancelled.
+    async def _send_cancel(self, order: InFlightOrder) -> bool:
+        try:
+            answer = await self._api_post(
+                path_url=PlainDialect.CANCEL_PATH, is_auth_required=True, data={"client_order_id": order.client_order_id})
+        except PolledRefusalError as error:
+            if self._is_not_found(error):  # this exchange says so of an order that has ended too
+                return False
+            raise
+        if answer.get("client_order_id") != order.client_order_id:
+            raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
+        return True
 
-    async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
-        raise NotImplementedError
+
+class PlainExchangeThatCannotSayNotFound(PlainPolledExchange):
+    """
+    For it an order that is not shown is only not shown, as in an exchange that has nothing but lists. It also needs the
+    exchange order id for a cancel.
+    """
+
+    CAN_CANCEL_BY_CLIENT_ORDER_ID = False
+    RECOGNIZES_NOT_FOUND_ORDERS = False
+
+    def _is_order_not_found_during_status_update_error(self, status_update_exception: Exception) -> bool:
+        return False
 
 
 class PlainExchangeThatReadsNoOrders(PlainPolledExchange):
@@ -307,7 +343,13 @@ class PlainExchangeThatReadsNoOrders(PlainPolledExchange):
 
     One of unknown outcome is never shown, and stays so. For any other one the pass depends on the two methods below, which
     fail unless a test patches them. That way a test decides whether a pass can read its order.
+
+    They are older than the cancelling too, and one of them brings its own _place_cancel, whose answer it believes. The
+    cancel_all of the connector believes only a pass. So this class keeps the one of Hummingbot. That of the connector is
+    tested in test_polled_cancelling.py, also next to a damaged order.
     """
+
+    cancel_all = ExchangePyBase.cancel_all
 
     async def _request_order_snapshot(self, order: InFlightOrder) -> Optional[PolledOrderSnapshot]:
         if order.exchange_order_id not in (None, CONSTANTS.UNKNOWN_EXCHANGE_ORDER_ID):
