@@ -31,46 +31,39 @@ def read_code(answer: Any) -> str:
     return str(code) if re.fullmatch(r"-?[0-9]{1,10}", str(code)) else ""
 
 
-def _contradicts_its_error(answer: Any, url: str) -> bool:
-    """
-    Whether an answer with the code of an error has a result, which the documentation has only next to the code for success, or
-    names another method than the private one that was asked. A field that is missing or null says nothing.
-    """
-    _, is_private, asked_for = url.partition("/private/")
-    return answer.get("result") is not None or (
-        is_private != "" and answer.get("method") not in (None, f"private/{asked_for}"))
-
-
-def check_answer(status: int, answer: Any, url: str = ""):
+def check_answer(status: int, answer: Any):
     """
     Returns if the answer says success, and raises otherwise. The error has nothing of the answer but its code: the message can
     say anything, and the field `original` repeats the request with key and signature.
 
     By some codes the exchange says that it does not have an order: the one for not found, and those that refuse a placing.
-    They can end an order. So an answer with one of them has to be of the documented form, or nothing is concluded from it.
+    They can end an order. The documentation has a result only next to the code for success, so nothing is concluded from one of
+    these codes that comes with a result. A field that is missing or null says nothing.
     They can do that only with the HTTP status that the documentation has for them. With any other one the status keeps its own
     meaning, whatever comes with it: HTTP 401 stops all new orders, also if the code next to it is the one for success.
 
     :param status: the HTTP status. It is 200 for some errors, too
-    :param answer: the answer as it was parsed, None if it cannot be parsed
-    :param url: what was asked
+    :param answer: the answer as it was parsed, None if it cannot be parsed, or if nobody has read it
     """
     code, is_http_error = read_code(answer), status >= 400
     can_end_an_order = (status == 200 and code == CONSTANTS.CRYPTO_COM_NOT_FOUND_CODE) or (
         status == 400 and code in CONSTANTS.CRYPTO_COM_PLACE_REFUSAL_CODES)
-    is_contradiction = can_end_an_order and _contradicts_its_error(answer, url)
+    is_contradiction = can_end_an_order and answer.get("result") is not None
     del answer  # the traceback of an error leads to what this function still holds
     if is_contradiction:
         raise PolledAnswerIncompleteError(
-            f"The exchange answered with HTTP {status} and code {code}, and with something that does not go with this code.")
-    if code == CONSTANTS.SUCCESS_CODE and status != 401:
+            f"The exchange answered with HTTP {status} and code {code}, and with a result, which does not go with this code.")
+    is_refused_by_status = status in CONSTANTS.AUTH_REFUSAL_STATUSES
+    if code == CONSTANTS.SUCCESS_CODE and not is_refused_by_status:
         if is_http_error:
             raise PolledAnswerIncompleteError(f"The exchange answered with HTTP {status} and with the code for success.")
         return
     if not code and not is_http_error:
         raise PolledAnswerIncompleteError("The answer of the exchange has no code that can be read.")
-    message = CONSTANTS.CODE_NAMES.get(code, "The exchange answered with an error that has no name here.")
-    raise PolledRefusalError(status, code, message)
+    unnamed = "The exchange answered with an error that has no name here."
+    if is_refused_by_status:
+        unnamed = "The exchange refuses the key, the signature, the internet address or the kind of user."
+    raise PolledRefusalError(status, code, CONSTANTS.CODE_NAMES.get(code, unnamed))
 
 
 class CryptoComResponse(RESTResponse):
@@ -93,17 +86,23 @@ class CryptoComAnswerCheck(RESTPostProcessorBase):
     Looks at each answer before anybody else does. RESTAssistant would put the whole text of an answer with an HTTP status of
     400 or more into its error, and would take an error with HTTP 200 for a success. The shared base makes the connections, so
     this is also where an answer becomes one that is read with Decimals.
+
+    With HTTP 401 and 403 the status says it all, and it is here as soon as the headers are. The body can break off, come late
+    or never come, so nobody waits for it. The price for that is that the error does not have the code of the exchange.
     """
 
     async def post_process(self, response: RESTResponse) -> RESTResponse:
-        checked = CryptoComResponse(response._aiohttp_response)
-        try:
-            answer = await checked.json()  # the text stays in the response, so it can be read again
-        except (InvalidOperation, LookupError, ValueError):  # the first one: a number that is too large for a Decimal
-            answer = None
+        checked, answer = CryptoComResponse(response._aiohttp_response), None
+        if checked.status in CONSTANTS.AUTH_REFUSAL_STATUSES:
+            checked._aiohttp_response.close()  # with the rest of the answer
+        else:
+            try:
+                answer = await checked.json()  # the text stays in the response, so it can be read again
+            except (InvalidOperation, LookupError, ValueError):  # the first one: a number that is too large for a Decimal
+                pass
         # Not in the except clause: the error for a text that cannot be parsed has the whole text, and would be kept.
         try:
-            check_answer(checked.status, answer, checked.url)
+            check_answer(checked.status, answer)
         except (PolledAnswerIncompleteError, PolledRefusalError):
             # The traceback of the error leads to this function and to the ones that wait for it. All of them have the response,
             # and that has the text with the field `original`. So the response loses it here.

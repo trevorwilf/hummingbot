@@ -29,7 +29,6 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
 )
 from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import (
     _EXACT,
-    _NO_EXCHANGE_ORDER_ID,
     _PLACING,
     PolledExchangeBase,
     PolledOrderSnapshot,
@@ -88,10 +87,11 @@ class CryptoComExchange(PolledExchangeBase):
         # Three by client order id, until the order ends. The first two are saved with it: the symbol that it was sent for, and
         # of its fees the token, the total that the exchange had named with the last fill, and the sizes of all changes of
         # that total added up. The last one has the orders about which a look-up has given a report that could be used, since
-        # the start. For the shared base an order is shown by any report: see its _shown_orders, which is saved here too.
+        # the start. For the shared base an order is shown by any report: see its _shown_orders.
         self._sent_symbols: Dict[str, str] = {}
         self._fee_totals: Dict[str, Tuple[str, Decimal, Decimal]] = {}
         self._looked_up_orders: Set[str] = set()
+        self._cancels_under_way: Counter = Counter()  # by client order id: how many of them right now, see _was_shown
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     @property
@@ -340,6 +340,19 @@ class CryptoComExchange(PolledExchangeBase):
                 balances[token] = total, Context(rounding=ROUND_FLOOR).subtract(total, reserved)
         return balances
 
+    async def _api_post(self, *args, **kwargs):
+        """
+        Every signed request comes through here, and nothing else does. HTTP 401 and 403 say by themselves that the exchange
+        refuses the key, so from then on no new order is sent until the balances can be read again. The error stays as it is:
+        it says nothing about an order that was being placed or cancelled.
+        """
+        try:
+            return await super()._api_post(*args, **kwargs)
+        except PolledRefusalError as error:
+            if error.status in CONSTANTS.AUTH_REFUSAL_STATUSES:
+                self._note_refused_account()
+            raise
+
     async def _read_account(self, method: str, parameters: Dict[str, str]) -> Dict[str, Any]:
         """
         For the methods that only read. The placing and the cancel of an order do not go through here: their errors have
@@ -348,7 +361,7 @@ class CryptoComExchange(PolledExchangeBase):
         try:
             return await self._api_post(path_url=method, data=parameters, is_auth_required=True)
         except PolledRefusalError as error:
-            if error.status == 401 or error.code in CONSTANTS.AUTH_REFUSAL_CODES:
+            if error.status in CONSTANTS.AUTH_REFUSAL_STATUSES or error.code in CONSTANTS.AUTH_REFUSAL_CODES:
                 raise PolledAuthError(f"The exchange does not let this key read the account ({error}).") from None
             if error.code == CONSTANTS.TOO_MANY_REQUESTS_CODE:  # the shared base knows it by the HTTP status only
                 raise PolledRefusalError(429, error.code, error.message) from None
@@ -391,13 +404,9 @@ class CryptoComExchange(PolledExchangeBase):
         The fees go only with a booked report. While the first report with a fill is applied, the order can be saved before
         that fill is booked: at once with its exchange order id, and with its creation. The total of that report counts for
         nothing then, as after a restart the fill is still to come, and by then the exchange can name another total.
-
-        The last part is whether the exchange has shown the order, see _note_shown.
         """
         fees = None if report is None else self._fee_totals.get(order_id)
-        state = [
-            self._sent_symbols.get(order_id), None if fees is None else [fees[0], str(fees[1]), str(fees[2])],
-            order_id in self._shown_orders]
+        state = [self._sent_symbols.get(order_id), None if fees is None else [fees[0], str(fees[1]), str(fees[2])]]
         return super()._to_save(order_id, {**order, self._ORDER_STATE_KEY: state}, hold, report)
 
     def _bring_back(self, order_id: str, saved_order: Any) -> bool:
@@ -406,7 +415,7 @@ class CryptoComExchange(PolledExchangeBase):
         but is not tracked again, so nothing is kept of it here.
         """
         try:
-            symbol, fees, is_shown = saved_order[self._ORDER_STATE_KEY]
+            symbol, fees = saved_order[self._ORDER_STATE_KEY]
             fees = None if fees is None else (fees[0], Decimal(fees[1]), Decimal(fees[2]))
         except Exception:
             return False
@@ -416,21 +425,7 @@ class CryptoComExchange(PolledExchangeBase):
             self._sent_symbols[order_id] = symbol
             if fees is not None:
                 self._fee_totals[order_id] = fees
-            if is_shown:
-                self._shown_orders.add(order_id)
         return True
-
-    def _note_shown(self, snapshot: PolledOrderSnapshot, asked_for: Optional[str] = None):
-        """
-        An order that the exchange has shown never ends as a missing one, and that has to outlast a restart. Its exchange order
-        id says so, and that is saved. But a report that cannot be used gives it none, and neither does the list of the open
-        orders. Then only this is left to say so, and it is saved at once. How often the order was missing is not saved.
-        """
-        before = set(self._shown_orders)
-        super()._note_shown(snapshot, asked_for)
-        orders = self._order_tracker.active_orders
-        if any(orders[order_id].exchange_order_id in _NO_EXCHANGE_ORDER_ID for order_id in self._shown_orders - before):
-            self._commit_tracking_states()
 
     def _note_end(self, order: InFlightOrder):
         """
@@ -643,6 +638,25 @@ class CryptoComExchange(PolledExchangeBase):
             fill = fill._replace(is_taker=False)
         return fill
 
+    async def _ask_to_cancel(self, order: InFlightOrder) -> bool:
+        """Every cancel comes through here. The same order can have more than one under way, so they are counted."""
+        order_id = order.client_order_id
+        self._cancels_under_way[order_id] += 1
+        try:
+            return await super()._ask_to_cancel(order)
+        finally:
+            self._cancels_under_way -= Counter([order_id])  # this also takes out what has come down to zero
+
+    def _was_shown(self, order: InFlightOrder) -> bool:
+        """
+        Also True as long as a cancel of the order is under way. The shared base asks this before it counts an answer of not
+        found, and once more before it ends the order by the rule for missing orders. The answer to the cancel can still show
+        the order, see _send_cancel, and after such an end that would be too late.
+
+        What was counted before stays. If the cancel does not show the order, the next status pass goes on from there.
+        """
+        return order.client_order_id in self._cancels_under_way or super()._was_shown(order)
+
     async def _send_cancel(self, order: InFlightOrder) -> bool:
         """
         By the client order id, so also if the exchange order id is not known. The answer confirms only that the request has
@@ -650,7 +664,8 @@ class CryptoComExchange(PolledExchangeBase):
         the answer says that there is nothing to cancel: the order can have filled meanwhile.
 
         But an answer with an exchange order id shows that the exchange has the order, and it can have filled before the cancel.
-        So such an order never ends as a missing one, see _note_shown. Nothing else is taken from the answer, not even that id.
+        So as long as this process runs, such an order never ends as a missing one, see _note_shown of the shared base. Nothing
+        else is taken from the answer, not even that id.
         """
         try:
             answer = await self._api_post(
@@ -680,7 +695,8 @@ class CryptoComExchange(PolledExchangeBase):
         goes if the pair has got another symbol: the list is about one instrument, and an order of the pair that was sent for
         the other one is not in it.
 
-        Nothing of the list is booked. But it shows that the exchange has these orders, also if it cannot be used otherwise.
+        Nothing of the list is booked, and it changes nothing about an order. An order that only a list shows does not count as
+        shown: the rule for missing orders goes by the look at that order alone.
         """
         await self.trading_pair_symbol_map()  # somebody can ask before the trading rules were read
         market = self.markets.get(trading_pair)
@@ -694,8 +710,6 @@ class CryptoComExchange(PolledExchangeBase):
             raise
         rows = read_rows(answer)
         orders = [self._snapshot_of(trading_pair, market.symbol, row) for row in rows]
-        for order in orders:
-            self._note_shown(order)
         if not all(map(self._is_open_order, rows, orders)):
             raise PolledAnswerIncompleteError("An entry in the list of the open orders cannot be read, or cannot be right.")
         if len({order.exchange_order_id for order in orders}) < len(orders):

@@ -4,6 +4,7 @@ The answer to a cancel confirms only that the request has arrived. Whether the o
 and as long as nobody can say it, the order is open.
 """
 
+import asyncio
 import math
 import time
 from decimal import Decimal
@@ -380,6 +381,85 @@ class TestCancelling(CancellingTestCase):
         self.assertEqual([], [secret for secret in self.stand_in.secrets() if secret in said])
 
 
+class TestRefusedCredentials(CancellingTestCase):
+    """HTTP 401 and 403 say by themselves that the exchange refuses the key, for each of the five signed methods."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.order = await self.place_order(amount="0.1")
+        self.sent = [self.order.client_order_id]
+
+    async def ask_for_the_balances(self):
+        with self.assertRaises(PolledAuthError):
+            await self.connector._update_balances()
+
+    async def look_at_the_orders(self):
+        self.assertFalse(await self.read())
+
+    async def ask_for_the_open_orders(self):
+        with self.assertRaises(PolledAuthError):
+            await self.connector._request_open_orders(self.PAIR)
+
+    async def cancel_the_order(self):
+        self.assertFalse(await self.cancel(self.order))
+        self.assertEqual(frozenset(), self.connector.accepted_cancellations)
+
+    async def place_another_order(self):
+        """That the key is refused says nothing about the order. So it is kept like each one of unknown outcome."""
+        order = await self.place_order(amount="0.1")
+        self.sent.append(order.client_order_id)
+        self.assertEqual(UNKNOWN, order.exchange_order_id)
+        self.assert_open(order)
+
+    async def assert_stops_new_orders(self, status: int, code: str = "40101", **fault):
+        for path, ask_for_it in (
+            (BALANCES_PATH, self.ask_for_the_balances), (ORDER_PATH, self.look_at_the_orders),
+            (OPEN_ORDERS_PATH, self.ask_for_the_open_orders), (CANCEL_PATH, self.cancel_the_order),
+            (PLACE_PATH, self.place_another_order),
+        ):
+            with self.subTest(path=path, status=status, code=code, **fault):
+                self.assertTrue(self.connector.status_dict["account_balance"])
+                self.stand_in.refuse_next(path, status, code, **fault)
+                await asyncio.wait_for(ask_for_it(), timeout=10)
+                self.assertFalse(self.connector.status_dict["account_balance"])
+                self.assert_open(self.order)
+                refused = await self.place_order(amount="0.1")
+                self.assertIs(OrderState.FAILED, refused.current_state)
+                self.assertIn("The exchange refuses the key", self.events[-1].error_message)
+                self.assert_only_these_were_sent(*self.sent)
+                await self.connector._update_balances()
+        self.assertTrue(self.connector.status_dict["account_balance"])
+
+    async def test_the_status_says_it_whatever_else_the_answer_has(self):
+        """Made up: next to it a result, and a code that would end an order with another status, or that means success."""
+        self.dialect.more_in_refusals = {"result": {}}
+        for status in (401, 403):
+            for code in ("40401", "213", "0"):
+                await self.assert_stops_new_orders(status, code)
+
+    async def test_the_status_says_it_if_the_body_breaks_off_or_never_comes(self):
+        for status in (401, 403):
+            for fault in (
+                {"is_broken_off": True}, {"is_cut": True}, {"has_body": False}, {"has_body": False, "is_closed": True},
+            ):
+                await self.assert_stops_new_orders(status, **fault)
+
+    async def test_no_other_status_and_no_public_method_says_it(self):
+        """With another status only the code can say it, and a body that breaks off has none. A public method has no key."""
+        for status, code in ((400, "40101"), (500, "40101")):
+            with self.subTest(status=status):
+                self.stand_in.refuse_next(OPEN_ORDERS_PATH, status, code, is_broken_off=True)
+                with self.assertRaises(ConnectionError):
+                    await self.connector._request_open_orders(self.PAIR)
+                self.assertTrue(self.connector.status_dict["account_balance"])
+        for status in (401, 403):
+            with self.subTest(status=status):
+                self.stand_in.refuse_next(CryptoComDialect.INSTRUMENTS_PATH, status, "40101")
+                with self.assertRaises(PolledRefusalError):
+                    await self.connector._update_trading_rules()
+                self.assertTrue(self.connector.status_dict["account_balance"])
+
+
 class TestOpenOrders(CancellingTestCase):
     async def refuse_and_ask(self, error_type: type, make_fault) -> Any:
         make_fault()
@@ -477,6 +557,32 @@ class TestOpenOrders(CancellingTestCase):
                     [order.exchange_order_id, "7"],
                     [snapshot.exchange_order_id for snapshot in await self.connector._request_open_orders(self.PAIR)])
 
+    async def test_a_list_with_an_entry_that_is_no_object_is_refused_as_a_whole_and_changes_nothing(self):
+        orders = [await self.place_order(amount="0.1"), await self.place_with_unknown_outcome(amount="0.1")]
+        for order in orders:
+            self.stand_in.fill(order.client_order_id, "0.04", 99, "0.01")
+        rows = [self.dialect.order_row(self.stand_in.orders[order.client_order_id]) for order in orders]
+
+        def all_that_is_known():
+            return (
+                [order.to_json() for order in orders], self.saved_orders(), dict(self.connector._holds), len(self.events),
+                set(self.connector._shown_orders), self.connector.status_dict)
+
+        before = all_that_is_known()
+        for entry in (None, "a row", 7, True, [], rows):
+            for position in range(len(rows) + 1):
+                with self.subTest(entry=entry, position=position):
+                    await self.refuse_and_ask(PolledAnswerIncompleteError, lambda: self.stand_in.change_next_answer(
+                        OPEN_ORDERS_PATH, result={"data": [*rows[:position], entry, *rows[position:]]}))
+                    self.assertEqual(before, all_that_is_known())
+        # Without such an entry the same list can be read, and the look at each order still books what has filled.
+        self.assertEqual(
+            [order.client_order_id for order in orders],
+            [snapshot.client_order_id for snapshot in await self.connector._request_open_orders(self.PAIR)])
+        self.assertEqual(before, all_that_is_known())
+        self.assertTrue(await self.read())
+        self.assertEqual([Decimal("0.04")] * 2, [order.executed_amount_base for order in orders])
+
     async def test_a_refusal_of_the_key_stops_new_orders_until_the_balances_can_be_read_again(self):
         sent = []
         for status, code in ((401, "40101"), (400, "40102"), (401, "40103"), (401, "99999")):
@@ -493,41 +599,6 @@ class TestOpenOrders(CancellingTestCase):
                 self.assertTrue(self.connector.status_dict["account_balance"])
                 sent.append((await self.place_order(amount="0.1")).client_order_id)
                 self.assert_only_these_were_sent(*sent)
-
-    async def test_http_401_stops_new_orders_whatever_else_the_answer_has(self):
-        """
-        Made up: next to it a result, and a code that would end an order with another status, or that means success. For each
-        method that only reads the account.
-        """
-        self.dialect.more_in_refusals = {"result": {}}
-        order = await self.place_order(amount="0.1")
-
-        async def ask_for_the_list():
-            with self.assertRaises(PolledAuthError):
-                await self.connector._request_open_orders(self.PAIR)
-
-        async def ask_for_the_balances():
-            with self.assertRaises(PolledAuthError):
-                await self.connector._update_balances()
-
-        async def look_at_the_order():
-            self.assertFalse(await self.read())
-            self.assert_open(order)
-
-        for path, ask in (
-            (OPEN_ORDERS_PATH, ask_for_the_list), (BALANCES_PATH, ask_for_the_balances), (ORDER_PATH, look_at_the_order),
-        ):
-            for code in ("40401", "213", "0"):
-                with self.subTest(path=path, code=code):
-                    self.assertTrue(self.connector.status_dict["account_balance"])
-                    self.stand_in.refuse_next(path, 401, code)
-                    await ask()
-                    self.assertFalse(self.connector.status_dict["account_balance"])
-                    refused = await self.place_order(amount="0.1")
-                    self.assertIs(OrderState.FAILED, refused.current_state)
-                    self.assertIn("The exchange refuses the key", self.events[-1].error_message)
-                    self.assert_only_these_were_sent(order.client_order_id)
-                    await self.connector._update_balances()
 
     async def test_a_pair_whose_symbol_has_changed_has_no_list_as_long_as_an_order_is_open_for_the_old_one(self):
         order_id = (await self.place_order(amount="0.1")).client_order_id

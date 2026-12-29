@@ -12,7 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComDialect, CryptoComStandInTestCase
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 
@@ -146,23 +146,21 @@ class TestCheckAnswer(unittest.TestCase):
                     web_utils.check_answer(status, {"code": code, "result": {}})
                 self.assertIn(str(status), str(caught.exception))
 
-    def test_an_error_that_can_end_an_order_counts_only_in_the_documented_form(self):
-        """The documentation has a result only with the code for success, and the method is the one that was asked."""
+    def test_an_error_that_can_end_an_order_counts_only_without_a_result(self):
+        """The documentation has a result only with the code for success. Which method the answer names makes no difference."""
         for status, code, method, other in (
             (200, 40401, DETAIL, CONSTANTS.CANCEL_ORDER_METHOD), (400, 213, CREATE, DETAIL), (400, "308", CREATE, DETAIL),
         ):
-            for more, is_documented in (
-                ({}, True), ({"result": None}, True), ({"method": method}, True), ({"method": None}, True),
-                ({"method": method, "result": None}, True),
-                ({"result": {"client_oid": "FAKE-ID"}}, False), ({"result": {}}, False), ({"result": []}, False),
-                ({"result": "FAKE-ID"}, False), ({"method": other}, False), ({"method": "FAKE-ID"}, False),
-                ({"method": [method]}, False), ({"method": method, "result": {"client_oid": "FAKE-ID"}}, False),
-            ):
-                expected = PolledRefusalError if is_documented else PolledAnswerIncompleteError
-                with self.subTest(code=code, more=more), self.assertRaises(expected) as caught:
-                    web_utils.check_answer(status, {"code": code, **more}, web_utils.private_rest_url(method))
-                self.assertIn(str(code), str(caught.exception))
-                self.assertNotIn("FAKE-ID", str(caught.exception))
+            for named in ({}, {"method": None}, {"method": method}, {"method": other}, {"method": "FAKE-ID"}):
+                for more, is_documented in (
+                    ({}, True), ({"result": None}, True), ({"result": {"client_oid": "FAKE-ID"}}, False),
+                    ({"result": {}}, False), ({"result": []}, False), ({"result": "FAKE-ID"}, False),
+                ):
+                    expected = PolledRefusalError if is_documented else PolledAnswerIncompleteError
+                    with self.subTest(code=code, named=named, more=more), self.assertRaises(expected) as caught:
+                        web_utils.check_answer(status, {"code": code, **named, **more})
+                    self.assertIn(str(code), str(caught.exception))
+                    self.assertNotIn("FAKE-ID", str(caught.exception))
 
     def test_an_error_that_ends_no_order_keeps_its_meaning_whatever_comes_with_it(self):
         """
@@ -172,20 +170,28 @@ class TestCheckAnswer(unittest.TestCase):
         for status, code in (
             (400, "42901"), (401, "40101"), (400, "204"), (500, "50001"),
             (401, "40401"), (401, "213"), (401, "0"), (429, "40401"), (429, "213"), (500, "40401"), (500, "213"),
-            (400, "40401"), (404, "40401"), (200, "213"),
+            (400, "40401"), (404, "40401"), (200, "213"), (403, "40401"), (403, "213"), (403, "0"),
         ):
-            with self.subTest(code=code), self.assertRaises(PolledRefusalError) as caught:
-                web_utils.check_answer(
-                    status, {"code": code, "method": CREATE, "result": {}}, web_utils.private_rest_url(DETAIL))
+            with self.subTest(status=status, code=code), self.assertRaises(PolledRefusalError) as caught:
+                web_utils.check_answer(status, {"code": code, "method": CREATE, "result": {}})
             self.assertEqual((status, code), (caught.exception.status, caught.exception.code))
 
 
 class TestAnswerThatCannotBeRead(CryptoComStandInTestCase):
     async def error_of(self, status, **text) -> Exception:
-        response = RESTResponse(SimpleNamespace(status=status, text=AsyncMock(**text), url=web_utils.private_rest_url(DETAIL)))
+        response = RESTResponse(SimpleNamespace(status=status, text=AsyncMock(**text)))
         with self.assertRaises((PolledAnswerIncompleteError, PolledRefusalError)) as caught:
             await web_utils.CryptoComAnswerCheck().post_process(response)
         return caught.exception
+
+    async def test_nobody_reads_the_body_if_the_status_says_that_the_key_is_refused(self):
+        for status, is_read in ((401, False), (403, False), (400, True), (404, True), (500, True)):
+            with self.subTest(status=status):
+                answer = SimpleNamespace(status=status, text=AsyncMock(return_value='{"code": 40101}'), close=Mock())
+                with self.assertRaises(PolledRefusalError) as caught:
+                    await web_utils.CryptoComAnswerCheck().post_process(RESTResponse(answer))
+                self.assertEqual((status, "40101" if is_read else ""), (caught.exception.status, caught.exception.code))
+                self.assertEqual((is_read, not is_read), (answer.text.called, answer.close.called))
 
     async def test_nothing_is_concluded_from_it_and_nothing_of_it_is_kept(self):
         undecodable = UnicodeDecodeError("utf-8", b"FAKE-KEY\xff", 8, 9, "invalid start byte")
@@ -219,8 +225,7 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
         # The stand-in cannot write more digits than a float has, so this text does not come from it.
         text = '{"code": 0, "result": {"available": 0.99999999999999999}}'
         self.assertEqual(1, json.loads(text)["result"]["available"])  # a float is more than there is
-        response = RESTResponse(SimpleNamespace(
-            status=200, text=AsyncMock(return_value=text), url=web_utils.private_rest_url(CONSTANTS.USER_BALANCE_METHOD)))
+        response = RESTResponse(SimpleNamespace(status=200, text=AsyncMock(return_value=text)))
         answer = await (await web_utils.CryptoComAnswerCheck().post_process(response)).json()
         self.assertEqual(Decimal("0.99999999999999999"), answer["result"]["available"])
 
@@ -271,8 +276,11 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
                 self.assertEqual("A", answer["result"]["client_oid"])
 
     async def test_an_error_leaves_no_key_and_no_signature_in_any_log_line_or_error_text(self):
-        for status, code in ((401, "40101"), (429, "42901"), (500, "50001"), (200, "40401")):
-            with self.subTest(code=code):
+        # With HTTP 401 and 403 nobody reads the body, so the error does not have the code.
+        for status, code, known_code in (
+            (401, "40101", ""), (403, "40101", ""), (429, "42901", "42901"), (500, "50001", "50001"), (200, "40401", "40401"),
+        ):
+            with self.subTest(status=status, code=code):
                 self.stand_in.refuse_next(PLACE_PATH, status, code)
                 with self.assertLogs(level="DEBUG") as logs:
                     with self.assertRaises(PolledRefusalError) as caught:
@@ -280,7 +288,7 @@ class TestAnswersOnTheWire(CryptoComStandInTestCase):
                     error = caught.exception
                     # This is how the loops of the base class log an error.
                     logging.getLogger("crypto_com_test").warning(f"It failed. Error: {error}", exc_info=error)
-                self.assertEqual((status, code), (error.status, error.code))
+                self.assertEqual((status, known_code), (error.status, error.code))
                 self.assertIsNone(error.__context__)
                 kept = "\n".join((*logs.output, str(error), repr(error), repr(vars(error))))
                 known = self.stand_in.secrets()

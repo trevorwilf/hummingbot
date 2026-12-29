@@ -69,7 +69,9 @@ class TestSignatureCheck(DialectTestCase):
         self.dialect.secret = "FAKE-SECRET-another-one"
         with self.assertRaises(PolledRefusalError) as caught:
             await self.place("A")
-        self.assertEqual((401, "40101"), (caught.exception.status, caught.exception.code))
+        self.assertEqual(CryptoComDialect.BAD_SIGNATURE[0], caught.exception.status)
+        # The connector does not read the body of such an answer, so the code is looked at here.
+        await self.assert_answer(CryptoComDialect.BAD_SIGNATURE, PLACE_PATH, json.loads(self.stand_in.requests[-1].body))
         self.assertEqual({}, self.stand_in.orders)
 
     async def test_a_nonce_can_be_off_by_60_seconds_and_not_by_more(self):

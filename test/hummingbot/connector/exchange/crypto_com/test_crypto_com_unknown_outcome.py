@@ -65,13 +65,19 @@ class UnknownOutcomeTestCase(CryptoComOrdersTestCase):
         return await self.place_order(**{"amount": "0.1", **kwargs})
 
     async def assert_unknown(self, *answers):
-        """Whether the exchange has carried out the request or not: the answer is the same, so nobody can tell."""
+        """
+        Whether the exchange has carried out the request or not: the answer is the same, so nobody can tell. After HTTP 401 and
+        403 no other order would be sent, until the balances can be read again.
+        """
         orders: List[InFlightOrder] = []
         for status, code in answers:
             for is_carried_out in (True, False):
                 with self.subTest(status=status, code=code, is_carried_out=is_carried_out):
                     orders.append(await self.place_with_error(status, code, is_carried_out))
                     self.assert_nobody_knows(orders[-1])
+                    self.assertIs(status not in (401, 403), self.connector.status_dict["account_balance"])
+                    await self.connector._update_balances()
+                    self.assertTrue(self.connector.status_dict["account_balance"])
         self.assertTrue(await self.read())
         for order in orders:
             if order.client_order_id in self.stand_in.orders:
@@ -130,7 +136,7 @@ class TestUnknownCodes(UnknownOutcomeTestCase):
         await self.assert_unknown(*((status, code) for status in (500, 502, 503, 504) for code in ("213", "50001")))
 
     async def test_a_listed_code_with_another_http_status_than_the_documented_one(self):
-        await self.assert_unknown((200, "213"), (401, "213"), (408, "213"), (429, "213"))
+        await self.assert_unknown((200, "213"), (401, "213"), (403, "213"), (408, "213"), (429, "213"))
 
     async def test_a_listed_code_that_comes_with_an_order(self):
         """Made up. The documentation has a result only with a success, so nobody knows which of the two is right."""
@@ -487,6 +493,7 @@ class TestLogs(UnknownOutcomeTestCase):
             await self.place_with_error(400, "213", is_carried_out=False)
             for status, code in ((400, "204"), (401, "40101"), (503, "50001"), (429, "42901")):
                 await self.place_with_error(status, code, is_carried_out=True)
+                await self.connector._update_balances()  # after HTTP 401 the next order would not be sent otherwise
             self.stand_in.fill(order.client_order_id, "0.05", 99, "-0.01")
             for status, code in ((200, "40401"), (500, "50001"), (401, "40101")):
                 self.stand_in.refuse_next(ORDER_PATH, status, code)
