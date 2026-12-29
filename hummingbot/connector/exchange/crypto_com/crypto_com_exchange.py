@@ -1,7 +1,6 @@
 import asyncio
 import re
 from collections import Counter
-from dataclasses import replace
 from decimal import ROUND_FLOOR, Context, Decimal
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -28,12 +27,10 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledRefusalError,
 )
 from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import (
-    _EXACT,
     _PLACING,
     PolledExchangeBase,
     PolledOrderSnapshot,
     _BookedReport,
-    _has_few_digits,
     _is_number,
 )
 from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_source import (
@@ -44,10 +41,9 @@ from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_sourc
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
-from hummingbot.core.utils.estimate_fee import build_trade_fee
 from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.connections.data_types import RESTRequest
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
@@ -65,8 +61,8 @@ class CryptoComExchange(PolledExchangeBase):
     CAN_CANCEL_BY_CLIENT_ORDER_ID = True
     ONLY_NOT_FOUND_LOSES_AN_ORDER = True
     RECOGNIZES_NOT_FOUND_ORDERS = True
-    # What only this connector has to know of an order is saved with the order itself, under this key. See _to_save.
-    _ORDER_STATE_KEY = "crypto_com_order"
+    # The symbol that an order was sent for is saved with the order itself, under this key. See _to_save.
+    _SYMBOL_STATE_KEY = "crypto_com_symbol"
 
     web_utils = web_utils
 
@@ -84,12 +80,10 @@ class CryptoComExchange(PolledExchangeBase):
         self.markets: Dict[str, SpotMarket] = {}  # of each pair that has a trading rule
         # One read at a time. The last one that was sent is then the last one that is taken, whatever takes how long.
         self._instruments_lock = asyncio.Lock()
-        # Three by client order id, until the order ends. The first two are saved with it: the symbol that it was sent for, and
-        # of its fees the token, the total that the exchange had named with the last fill, and the sizes of all changes of
-        # that total added up. The last one has the orders about which a look-up has given a report that could be used, since
-        # the start. For the shared base an order is shown by any report: see its _shown_orders.
+        # Two by client order id, until the order ends. The first one is saved with it: the symbol that it was sent for. The
+        # second one has the orders about which a look-up has given a report that could be used, since the start. For the
+        # shared base an order is shown by any report: see its _shown_orders.
         self._sent_symbols: Dict[str, str] = {}
-        self._fee_totals: Dict[str, Tuple[str, Decimal, Decimal]] = {}
         self._looked_up_orders: Set[str] = set()
         self._cancels_under_way: Counter = Counter()  # by client order id: how many of them right now, see _was_shown
         super().__init__(balance_asset_limit, rate_limits_share_pct)
@@ -132,10 +126,6 @@ class CryptoComExchange(PolledExchangeBase):
         return self._trading_pairs
 
     @property
-    def is_cancel_request_in_exchange_synchronous(self) -> bool:
-        return True
-
-    @property
     def is_trading_required(self) -> bool:
         return self._trading_required
 
@@ -146,9 +136,6 @@ class CryptoComExchange(PolledExchangeBase):
         """Only the answer that the documentation has for it: the code 40401, which comes with HTTP 200."""
         return isinstance(status_update_exception, PolledRefusalError) and (
             (status_update_exception.status, status_update_exception.code) == (200, CONSTANTS.CRYPTO_COM_NOT_FOUND_CODE))
-
-    def _is_order_not_found_during_cancelation_error(self, cancelation_exception: Exception) -> bool:
-        return False  # whatever a cancel is answered, only a look at the order says how it ended
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
         """Nothing else makes one: the shared base puts its connections into this one, and only those follow no redirect."""
@@ -398,33 +385,21 @@ class CryptoComExchange(PolledExchangeBase):
 
     def _to_save(self, order_id: str, order: Dict[str, Any], hold: Optional[Tuple[str, Decimal]],
                  report: Optional[_BookedReport] = None) -> Dict[str, Any]:
-        """
-        The fingerprint of the shared base covers what is added here, too.
-
-        The fees go only with a booked report. While the first report with a fill is applied, the order can be saved before
-        that fill is booked: at once with its exchange order id, and with its creation. The total of that report counts for
-        nothing then, as after a restart the fill is still to come, and by then the exchange can name another total.
-        """
-        fees = None if report is None else self._fee_totals.get(order_id)
-        state = [self._sent_symbols.get(order_id), None if fees is None else [fees[0], str(fees[1]), str(fees[2])]]
-        return super()._to_save(order_id, {**order, self._ORDER_STATE_KEY: state}, hold, report)
+        """The fingerprint of the shared base covers what is added here, too."""
+        return super()._to_save(
+            order_id, {**order, self._SYMBOL_STATE_KEY: self._sent_symbols.get(order_id)}, hold, report)
 
     def _bring_back(self, order_id: str, saved_order: Any) -> bool:
         """
         An order that lacks what _to_save adds is damaged, like any other one that cannot be read. One that has ended is sound,
         but is not tracked again, so nothing is kept of it here.
         """
-        try:
-            symbol, fees = saved_order[self._ORDER_STATE_KEY]
-            fees = None if fees is None else (fees[0], Decimal(fees[1]), Decimal(fees[2]))
-        except Exception:
+        if not isinstance(saved_order, dict) or self._SYMBOL_STATE_KEY not in saved_order:
             return False
         if not super()._bring_back(order_id, saved_order):
             return False
         if order_id in self._order_tracker.active_orders:
-            self._sent_symbols[order_id] = symbol
-            if fees is not None:
-                self._fee_totals[order_id] = fees
+            self._sent_symbols[order_id] = saved_order[self._SYMBOL_STATE_KEY]
         return True
 
     def _note_end(self, order: InFlightOrder):
@@ -439,7 +414,6 @@ class CryptoComExchange(PolledExchangeBase):
         is_open_nowhere = order.is_open and order_id in self._waiting_to_be_sent | self._refused_orders
         super()._note_end(order)
         self._sent_symbols.pop(order_id, None)
-        self._fee_totals.pop(order_id, None)
         self._looked_up_orders.discard(order_id)
         if is_open_nowhere:
             self._commit_tracking_states()
@@ -517,8 +491,8 @@ class CryptoComExchange(PolledExchangeBase):
 
         The instrument has to be the one that the order was sent for, whatever symbol its pair has by now.
 
-        The fee is as the exchange names it, with its sign. If it or its token is missing or cannot be read, a new fill has an
-        estimate. See _apply_snapshot.
+        The fee is the total that the exchange names, with its sign. The shared base works out from it what a fill has cost. If the
+        total or its token is missing or cannot be read, that is an estimate.
 
         No part of the row raises an error here. The report cannot be used then, but it still shows that the exchange has the
         order, and the shared base has to hear of that: such an order never ends because it is missing later.
@@ -549,42 +523,26 @@ class CryptoComExchange(PolledExchangeBase):
 
     def _apply_snapshot(self, order: InFlightOrder, snapshot: PolledOrderSnapshot):
         """
-        The fee of a fill is the size of the change of the total that the exchange names. Nobody has seen yet whether a fee that
-        the account pays comes with a minus, or whether that total can fall. The shared base takes the difference of two totals
-        with its sign. So it gets one that only rises: the sizes of all changes added up. With that its own sums stay right,
-        also after a fill with an estimate.
+        Notes that a look-up has shown the order with a report that can be used, see _is_outcome_known.
 
-        The log has the total as it came, once for each fill that is booked, for whoever wants to find out what the sign means.
+        Nobody has seen yet whether a fee that the account pays comes with a minus. It is booked with the sign that it has. So the
+        log has the total as it came, once for each fill that is booked, for whoever wants to find out what the sign means.
 
         The shared base does not look at an average price that is no number, if it does not need one.
         """
         if snapshot.average_price is not None and not _is_number(snapshot.average_price):
             raise PolledAnswerIncompleteError("The average price of the fills is not a number.")
         order_id, fills = order.client_order_id, len(order.order_fills)
-        before, named = self._fee_totals.get(order_id), snapshot.cumulative_fee
-        if snapshot.names_fee and _has_few_digits(named):  # the shared base refuses a report with any other number
-            is_same_token = before is not None and before[0] == snapshot.fee_token
-            last, sizes = before[1:] if is_same_token else (Decimal(0), Decimal(0))
-            sizes = _EXACT.add(sizes, _EXACT.subtract(named, last).copy_abs())
-            # Before the fill is booked, because the recorder saves the order in the same step. Until then it is not saved, see
-            # _to_save.
-            self._fee_totals[order_id] = snapshot.fee_token, named, sizes
-            snapshot = replace(snapshot, cumulative_fee=sizes)
         try:
             super()._apply_snapshot(order, snapshot)
             if order_id in self._order_tracker.active_orders:
                 self._looked_up_orders.add(order_id)
         finally:
-            if len(order.order_fills) > fills:
-                if snapshot.names_fee:
-                    self.logger().info(
-                        f"Order {order_id}: for the {snapshot.cumulative_base} that have filled so far the exchange reports a "
-                        f"fee of {named:f} {snapshot.fee_token}. What its sign means is not proven, so the size of each "
-                        f"change is booked.")
-            elif before is not None and order_id in self._order_tracker.active_orders:
-                self._fee_totals[order_id] = before  # a total that changes without a fill counts with the next one
-            else:
-                self._fee_totals.pop(order_id, None)
+            if len(order.order_fills) > fills and snapshot.names_fee:
+                self.logger().info(
+                    f"Order {order_id}: for the {snapshot.cumulative_base} that have filled so far the exchange reports a "
+                    f"fee of {snapshot.cumulative_fee:f} {snapshot.fee_token}. It is booked with this sign. What the sign "
+                    f"means is not proven.")
         self._ask_for_balances_if_a_hold_can_end()
 
     def _is_outcome_known(self, order_id: str) -> bool:
@@ -679,72 +637,34 @@ class CryptoComExchange(PolledExchangeBase):
             raise PolledAnswerIncompleteError("The answer to the cancel is not about this order.")
         named = self._exchange_order_id_in(result)
         if named is not None:
-            self._note_shown(self._snapshot_of(order.trading_pair, None, result))
+            self._note_shown(self._snapshot_of(order.trading_pair, None, result), order.client_order_id)
         if result.get("order_id") is not None and (
                 named is None or self._belong_to_two_orders(order.client_order_id, named)):
             raise PolledAnswerIncompleteError("The answer to the cancel has another exchange order id than the order.")
         return True
 
-    async def _request_open_orders(self, trading_pair: str) -> List[PolledOrderSnapshot]:
+    async def _request_open_orders(self, trading_pair: str) -> List[Tuple[List[PolledOrderSnapshot], Optional[int]]]:
         """
-        All open orders of the account for the instrument of this pair, also the ones that somebody else has placed. The
-        documentation has no pages for this list, and nothing that says how many orders there are.
+        One page without a total: the documentation has no pages for this list, and nothing that says how many orders there are.
+        What the rows say is looked at in open_order_ids_on_exchange of the shared base. A row about another instrument than the
+        one that was asked for has no pair in its snapshot, and with such a row there is no list.
 
-        Raises if any entry cannot be read, or is not about an open order of this instrument. Whoever asks wants to know that
-        nothing is left open, so a list that may lack an order is worse than none. An error is no empty list either. The same
-        goes if the pair has got another symbol: the list is about one instrument, and an order of the pair that was sent for
-        the other one is not in it.
-
-        Nothing of the list is booked, and it changes nothing about an order. An order that only a list shows does not count as
-        shown: the rule for missing orders goes by the look at that order alone.
+        Only this class knows that a pair can get another symbol, so that is an error here: the list is about one instrument, and
+        an order of the pair that was sent for the other one is not in it.
         """
         await self.trading_pair_symbol_map()  # somebody can ask before the trading rules were read
         market = self.markets.get(trading_pair)
         if market is None:
             raise PolledAnswerIncompleteError(
                 f"The symbol of {trading_pair} is not known, so nobody can ask for its open orders.")
-        try:
-            answer = await self._read_account(CONSTANTS.OPEN_ORDERS_METHOD, {"instrument_name": market.symbol})
-        except PolledAuthError:
-            self._note_refused_account()  # as the shared base does for the look at one order: no new order is sent then
-            raise
-        rows = read_rows(answer)
-        orders = [self._snapshot_of(trading_pair, market.symbol, row) for row in rows]
-        if not all(map(self._is_open_order, rows, orders)):
-            raise PolledAnswerIncompleteError("An entry in the list of the open orders cannot be read, or cannot be right.")
-        if len({order.exchange_order_id for order in orders}) < len(orders):
-            raise PolledAnswerIncompleteError("The list of the open orders has the same order twice.")
+        rows = read_rows(await self._read_account(CONSTANTS.OPEN_ORDERS_METHOD, {"instrument_name": market.symbol}))
         # Now and not before the request: the symbol can have changed since then.
         symbols = {self._sent_symbols.get(order_id, market.symbol) for order_id, order
                    in self._order_tracker.active_orders.items() if order.trading_pair == trading_pair}
         if trading_pair not in self.markets or symbols | {self.markets[trading_pair].symbol} != {market.symbol}:
             raise PolledAnswerIncompleteError(
                 f"The symbol of {trading_pair} has changed, so the list of its open orders can lack one.")
-        return orders
-
-    def _is_open_order(self, row: Dict[str, Any], snapshot: PolledOrderSnapshot) -> bool:
-        """
-        Whether an entry in the list of the open orders is about one, can be read, and can be right.
-
-        The amount and the filled amount have to be there, and not more can have filled than the amount. The value and the average
-        price of the fills can be missing. If there is one, it is above zero if something has filled, and zero if nothing has. The
-        numbers come from the row: the snapshot has no amount, and lacks an average price that nobody needs for a booking.
-
-        An entry about an order of this connector also has to fit to what is known of that order.
-        """
-        amount, filled = self._number_in(row, "quantity"), snapshot.cumulative_base
-        if (snapshot.exchange_order_id is None or snapshot.trading_pair == "" or snapshot.is_buy is None
-                or snapshot.state is not OrderState.OPEN or not _is_positive(amount) or not _is_number(filled)
-                or not 0 <= filled <= amount):
-            return False
-        for number in (self._number_in(row, "cumulative_value"), self._number_in(row, "avg_price")):
-            if number is not None and not (_is_positive(number) if filled > 0 else number == 0):
-                return False
-        order_id = snapshot.client_order_id
-        if order_id is not None and self._belong_to_two_orders(order_id, snapshot.exchange_order_id):
-            return False
-        order = self._order_tracker.active_orders.get(order_id)
-        return order is None or (filled <= order.amount and snapshot.is_buy is (order.trade_type is TradeType.BUY))
+        return [([self._snapshot_of(trading_pair, market.symbol, row) for row in rows], None)]
 
     # === Fees ===
 
@@ -763,9 +683,7 @@ class CryptoComExchange(PolledExchangeBase):
         if is_maker is None:
             is_maker = order_type is OrderType.LIMIT_MAKER
         try:
-            return build_trade_fee(
-                self.name, is_maker, base_currency=base_currency, quote_currency=quote_currency, order_type=order_type,
-                order_side=order_side, amount=amount, price=price)
+            return super()._get_fee(base_currency, quote_currency, order_type, order_side, amount, price, is_maker)
         except Exception as error:
             raise NotImplementedError(f"The bot has no fees for {self.name} ({type(error).__name__}).") from None
 

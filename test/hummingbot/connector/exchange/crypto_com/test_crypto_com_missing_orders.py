@@ -448,7 +448,7 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
         """
         found = await self.place_and_find()
         never_arrived = await self.place_without_arriving()
-        orders = [await self.place_hidden() for _ in range(3)]
+        orders = [await self.place_hidden() for _ in range(4)]
         await self.passes_at(never_arrived, 300, 450)
 
         def times_of_misses():
@@ -457,23 +457,28 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
         self.assertEqual(
             {order.client_order_id: (self.sent_at + 300, self.sent_at + 450) for order in (never_arrived, *orders)},
             times_of_misses())
-        for order, fault in zip(orders, (None, "a word that is not known", "an entry that is no object")):
+        for order, fault, is_good in zip(
+                orders, (None, "a word that is not known", "another instrument", "an entry that is no object"),
+                (True, True, False, False)):
             with self.subTest(fault=fault):
                 order_id = order.client_order_id
                 before = order.to_json(), self.saved_orders(), times_of_misses(), set(self.connector._shown_orders)
                 self.stand_in.hide_order(order_id, seconds=0)
-                if fault is None:
-                    snapshots = await self.connector._request_open_orders(self.PAIR)
-                    self.assertEqual([found.client_order_id, order_id], [snapshot.client_order_id for snapshot in snapshots])
-                else:
-                    rows = [self.dialect.order_row(self.stand_in.orders[each.client_order_id]) for each in (order, found)]
-                    if fault == "a word that is not known":
-                        rows[1]["status"] = "a new word"
-                    else:
-                        rows.append("a row")
+                rows = [self.dialect.order_row(self.stand_in.orders[each.client_order_id]) for each in (found, order)]
+                if fault == "a word that is not known":
+                    rows[1]["status"] = "a new word"
+                elif fault == "another instrument":
+                    rows[0]["instrument_name"] = self.OTHER_SYMBOL
+                elif fault == "an entry that is no object":
+                    rows.append("a row")
+                if fault is not None:
                     self.stand_in.change_next_answer(OPEN_ORDERS_PATH, result={"data": rows})
+                if is_good:
+                    self.assertEqual(
+                        [found.client_order_id, order_id], await self.connector.open_order_ids_on_exchange(self.PAIR))
+                else:
                     with self.assertRaises(PolledAnswerIncompleteError):
-                        await self.connector._request_open_orders(self.PAIR)
+                        await self.connector.open_order_ids_on_exchange(self.PAIR)
                 self.stand_in.hide_order(order_id)
                 self.assertEqual(before, (
                     order.to_json(), self.saved_orders(), times_of_misses(), self.connector._shown_orders))
@@ -486,7 +491,7 @@ class TestAnOrderThatWasShown(MissingOrdersTestCase):
         missing_ids = [order.client_order_id for order in missing]
         self.assertCountEqual(missing_ids, self.failed_orders())
         self.assertEqual({found.client_order_id}, set(self.connector.in_flight_orders))
-        self.assertEqual(3, len(self.stand_in.requests_for(OPEN_ORDERS_PATH)))
+        self.assertEqual(4, len(self.stand_in.requests_for(OPEN_ORDERS_PATH)))
         self.assert_only_these_were_sent(found.client_order_id, *missing_ids)
 
     async def test_a_confirmed_cancel_with_an_exchange_order_id_shows_the_order(self):

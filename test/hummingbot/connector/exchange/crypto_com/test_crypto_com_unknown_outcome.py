@@ -225,7 +225,8 @@ class TestLostAnswers(UnknownOutcomeTestCase):
     async def test_a_look_up_without_an_id_that_can_be_right_leaves_the_order_unknown(self):
         """The order would keep the wrong id, and no later report would fit it. The last one here is the largest there can be."""
         order = await self.place_with_error(503, "50001", is_carried_out=True)
-        for value in (2 ** 63, str(2 ** 63), "9" * 19, "7" * 20, "null", None):
+        right_id = self.stand_in.orders[order.client_order_id].exchange_order_id
+        for value in (2 ** 63, str(2 ** 63), "9" * 19, "7" * 20, "null", None, f" {right_id}", f"{right_id}\n"):
             with self.subTest(value=value):
                 self.change_next_row(order, order_id=value)
                 self.assertFalse(await self.read())
@@ -273,6 +274,31 @@ class TestLostAnswers(UnknownOutcomeTestCase):
         self.assertTrue(await self.read())
         self.assertEqual(2, len(self.fills))
         self.assert_only_these_were_sent(known, unknown)  # by all requests, also those of the restart
+
+    async def test_after_a_restart_no_new_order_is_sent_before_each_one_that_came_back_was_looked_up(self):
+        """An error is no look-up, also if it has the code for not found. The documented answer of not found is one."""
+        known = (await self.place_order(amount="0.1")).client_order_id
+        self.stand_in.drop_next_request(PLACE_PATH, is_closed=True)
+        never_arrived = (await self.place_order(amount="0.1")).client_order_id
+        await self.restart()
+
+        async def assert_refused(left: int):
+            refused = await self.place_order(amount="0.1")
+            self.assertIs(OrderState.FAILED, refused.current_state)
+            self.assertIn(f"That is still to come for {left} of them", self.events[-1].error_message)
+            self.assert_only_these_were_sent(known, never_arrived)
+
+        await assert_refused(left=2)
+        for status, code in ((500, "50001"), (404, "40401")):
+            with self.subTest(status=status, code=code):
+                self.stand_in.refuse_next(ORDER_PATH, status, code)  # for the first order, which is the known one
+                self.assertFalse(await self.read())
+                await assert_refused(left=1)
+        self.assertTrue(await self.read())
+        new = await self.place_order(amount="0.1")
+        self.assertIs(OrderState.OPEN, new.current_state)
+        self.assertEqual(UNKNOWN, self.connector.in_flight_orders[never_arrived].exchange_order_id)
+        self.assert_only_these_were_sent(known, never_arrived, new.client_order_id)
 
 
 class TestHolds(UnknownOutcomeTestCase):

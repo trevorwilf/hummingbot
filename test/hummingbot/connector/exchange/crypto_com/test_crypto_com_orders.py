@@ -206,6 +206,7 @@ class TestPlacing(CryptoComOrdersTestCase):
         for symbol, state in ((self.SYMBOL, OrderState.OPEN), ("COIN_USD_2", OrderState.FAILED)):
             with self.subTest(symbol=symbol):
                 await self.restart()  # with a new budget, which is for one order
+                self.assertTrue(await self.read())  # no new order is accepted before those that came back were looked up
                 sent.append((await self.place_order(amount="0.1")).client_order_id)
                 order_id = self.start_order(amount="0.1")
                 await self.until(lambda: order_id in self.connector._waiting_to_be_sent)
@@ -341,7 +342,7 @@ class TestFills(CryptoComOrdersTestCase):
         self.assertIs(OrderState.FILLED, order.current_state)
         self.assert_only_these_were_sent(order_id)
 
-    async def test_a_negative_fee_is_booked_with_its_size_and_logged_as_it_came(self):
+    async def test_a_negative_fee_is_booked_and_logged_as_it_came(self):
         order_id = (await self.place_order()).client_order_id
         booked = []
         for amount, fee, total in (("0.4", "-0.3", "-0.3"), ("0.6", "-0.2", "-0.5")):
@@ -354,17 +355,17 @@ class TestFills(CryptoComOrdersTestCase):
             self.assertIn(f"a fee of {total} USD.", lines[0])
             booked += [fill.trade_fee.flat_fees for fill in self.fills]
             await self.restart()
-        self.assertEqual([[TokenAmount("USD", Decimal("0.3"))], [TokenAmount("USD", Decimal("0.2"))]], booked)
+        self.assertEqual([[TokenAmount("USD", Decimal("-0.3"))], [TokenAmount("USD", Decimal("-0.2"))]], booked)
 
     @staticmethod
     def fees_of(order: InFlightOrder):
         return [(charge.token, charge.amount) for fill in order.order_fills.values() for charge in fill.fee.flat_fees]
 
-    async def test_the_fee_of_a_fill_is_the_size_of_the_change_of_the_total(self):
+    async def test_the_fee_of_a_fill_is_what_the_total_has_changed_by_up_or_down(self):
         """What a total means that falls or changes its sign is not known. The rule is the same for each, also after a restart."""
-        for totals, sizes in (
-            (("0.3", "0.5"), ("0.3", "0.2")), (("-0.3", "-0.5"), ("0.3", "0.2")), (("0.3", "0.2"), ("0.3", "0.1")),
-            (("-0.3", "-0.2"), ("0.3", "0.1")), (("0.3", "-0.2"), ("0.3", "0.5")), (("0.3", "0.3"), ("0.3", "0")),
+        for totals, booked in (
+            (("0.3", "0.5"), ("0.3", "0.2")), (("-0.3", "-0.5"), ("-0.3", "-0.2")), (("0.3", "0.2"), ("0.3", "-0.1")),
+            (("-0.3", "-0.2"), ("-0.3", "0.1")), (("0.3", "-0.2"), ("0.3", "-0.5")), (("0.3", "0.3"), ("0.3", "0")),
         ):
             for has_restart in (False, True):
                 with self.subTest(totals=totals, has_restart=has_restart):
@@ -377,7 +378,7 @@ class TestFills(CryptoComOrdersTestCase):
                         if has_restart:
                             await self.restart()
                     self.assertIs(OrderState.FILLED, order.current_state)
-                    self.assertEqual([("USD", Decimal(size)) for size in sizes], self.fees_of(order))
+                    self.assertEqual([("USD", Decimal(fee)) for fee in booked], self.fees_of(order))
 
     async def test_a_total_fee_that_changes_without_a_fill_counts_with_the_next_fill(self):
         order = await self.place_order()
@@ -418,7 +419,7 @@ class TestFills(CryptoComOrdersTestCase):
                 self.assertEqual([("USD", Decimal("0.2"))], self.fees_of(order))
 
     async def test_the_next_total_after_an_estimate_makes_the_sum_right(self):
-        """Whatever sign the exchange gives to a fee: after the last fill the order has cost 0.9 USD."""
+        """Whatever sign the exchange gives to a fee: after the last fill all that is booked adds up to the total that it names."""
         estimate = 99 * Decimal("0.2") * self.DEFAULT_TAKER_FEE
         for sign in ("", "-"):
             with self.subTest(sign=sign):
@@ -428,7 +429,9 @@ class TestFills(CryptoComOrdersTestCase):
                     self.change_next_row(order, cumulative_fee=total)
                     self.assertTrue(await self.read())
                 self.assertEqual(
-                    [("USD", Decimal("0.3")), ("USD", estimate), ("USD", Decimal("0.6") - estimate)], self.fees_of(order))
+                    [("USD", Decimal(f"{sign}0.3")), ("USD", estimate), ("USD", Decimal(f"{sign}0.6") - estimate)],
+                    self.fees_of(order))
+                self.assertEqual(Decimal(f"{sign}0.9"), sum(amount for _, amount in self.fees_of(order)))
 
     async def test_the_line_about_a_fee_comes_only_with_a_fill_that_is_booked_with_it(self):
         order = await self.place_order()
@@ -454,12 +457,12 @@ class TestFills(CryptoComOrdersTestCase):
             f"Order {order_id}: for the 0.4 that have filled so far the exchange reports a fee of -0.4 USD.",
             "\n".join(logs.output))
         estimate = 99 * Decimal("0.1") * self.DEFAULT_TAKER_FEE
-        self.assertEqual([("USD", estimate)] * 3 + [("USD", Decimal("0.4") - 3 * estimate)], self.fees_of(order))
+        self.assertEqual([("USD", estimate)] * 3 + [("USD", Decimal("-0.4") - 3 * estimate)], self.fees_of(order))
 
     async def test_a_fee_is_in_the_token_that_the_exchange_names(self):
         self.dialect.fee_token = "COIN"
         await self.filled_order(99, "-0.0005")
-        self.assertEqual([TokenAmount("COIN", Decimal("0.0005"))], self.fills[0].trade_fee.flat_fees)
+        self.assertEqual([TokenAmount("COIN", Decimal("-0.0005"))], self.fills[0].trade_fee.flat_fees)
 
     async def test_a_fee_that_is_not_known_is_an_estimate_that_is_marked(self):
         """By DEFAULT_FEES and not by the fee that the owner has set: so the shared base has it for every exchange."""
@@ -487,6 +490,7 @@ class TestFills(CryptoComOrdersTestCase):
                 await self.restart()
                 fill, = self.connector.in_flight_orders[order_id].order_fills.values()
                 self.assertIs(role == "taker", fill.is_taker)
+                self.assertTrue(await self.read())  # no new order is accepted before the one that came back was looked up
 
     async def test_a_new_fill_waits_for_a_report_that_has_the_value(self):
         """The average price is the one of all fills together. With it the second fill here would have a wrong price for good."""
@@ -630,20 +634,20 @@ class TestLookUp(CryptoComOrdersTestCase):
 
 class TestEnds(CryptoComOrdersTestCase):
     def known_orders(self) -> List[Set[str]]:
-        """Of which orders the connector has a symbol, a total fee, and that a look-up has given a report that could be used."""
-        return [set(self.connector._sent_symbols), set(self.connector._fee_totals), set(self.connector._looked_up_orders)]
+        """Of which orders the connector has a symbol, and of which that a look-up has given a report that could be used."""
+        return [set(self.connector._sent_symbols), set(self.connector._looked_up_orders)]
 
     async def test_what_only_this_connector_knows_of_an_order_goes_with_its_end(self):
         resting = (await self.place_order(amount="0.1")).client_order_id
         self.stand_in.fill(resting, "0.05", 99, "0.01")
         self.assertTrue(await self.read())
-        self.assertEqual([{resting}] * 3, self.known_orders())
+        self.assertEqual([{resting}] * 2, self.known_orders())
         # The exchange refuses the first one. The second one is never sent, as there is not enough money for it.
         self.stand_in.refuse_next(PLACE_PATH, 400, "213")
         for amount in ("0.1", "50"):
             with self.subTest(amount=amount):
                 self.assertIs(OrderState.FAILED, (await self.place_order(amount=amount)).current_state)
-                self.assertEqual([{resting}] * 3, self.known_orders())
+                self.assertEqual([{resting}] * 2, self.known_orders())
         self.assertEqual(2, len(self.stand_in.requests_for(PLACE_PATH)))
         for filled, word, total_fee in (
             ("0.1", "FILLED", "0.02"), ("0", "REJECTED", None), ("0", "EXPIRED", None), ("0.04", "CANCELED", "0.02"),
@@ -656,19 +660,18 @@ class TestEnds(CryptoComOrdersTestCase):
                     self.stand_in.fill(order_id, filled, 99, "0.02")
                 if word != "FILLED":  # that one ends with the first look at it
                     self.assertTrue(await self.read())
-                    with_fee = {resting} if filled == "0" else {resting, order_id}
-                    self.assertEqual([{resting, order_id}, with_fee, {resting, order_id}], self.known_orders())
+                    self.assertEqual([{resting, order_id}] * 2, self.known_orders())
                 self.stand_in.end_order(order_id, word)
                 if total_fee is not None:
                     self.stand_in.orders[order_id].fee = Decimal(total_fee)
                 self.assertTrue(await self.read())
                 self.assertFalse(order.is_open)
-                self.assertEqual([{resting}] * 3, self.known_orders())
+                self.assertEqual([{resting}] * 2, self.known_orders())
         # The last save is from the moment of the last end, so it still has that order.
         self.assertEqual({resting, order_id}, set(self.saved_orders()))
         await self.restart()
         self.assertEqual({resting}, set(self.connector.in_flight_orders))
-        self.assertEqual([{resting}, {resting}, set()], self.known_orders())
+        self.assertEqual([{resting}, set()], self.known_orders())
 
     async def test_an_answer_that_comes_after_the_end_of_its_order_is_still_about_its_instrument(self):
         """So the one line about what is not booked any more comes, and not one about another pair."""
