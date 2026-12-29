@@ -454,7 +454,7 @@ class RobinhoodExchangeTestCase(RobinhoodTestCase):
     more than 40 reads in a minute, and 15 of them for the trading pairs. A test that needs more of them would wait.
 
     Each status pass and each call asks for the balances here, and not only once in 30 seconds. A test about that time sets
-    the real interval again.
+    the interval of the connector again, which is in balance_interval.
     """
 
     async def asyncSetUp(self):
@@ -464,6 +464,7 @@ class RobinhoodExchangeTestCase(RobinhoodTestCase):
         self.stand_in.set_balance("USD", 0, "900.5")  # Robinhood shows no total, so the first number is seen by nobody
         self.stand_in.set_balance("BTC", 3, 2)
         self.patch(OrderBookTracker, "_sleep", AsyncMock())
+        self.balance_interval = RobinhoodExchange.BALANCE_POLL_INTERVAL  # the real one, wherever the connector has it from
         self.patch(RobinhoodExchange, "BALANCE_POLL_INTERVAL", 0.0)
         self.now = 1_000_000.0
         self.connector = self.new_connector()

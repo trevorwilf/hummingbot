@@ -1,3 +1,4 @@
+import asyncio
 import math
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
@@ -91,6 +92,7 @@ class RobinhoodExchange(PolledExchangeBase):
         self._orders_of_unknown_account = set()  # their client order ids: see restore_tracking_states
         self._network_problem = ""  # what the log says already
         self._has_logged_estimate = False
+        self._account_task: Optional[asyncio.Task] = None  # only without trading: see start_network
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     # === What the base class wants to know ===
@@ -166,11 +168,17 @@ class RobinhoodExchange(PolledExchangeBase):
         return self._good_start == self._starts and super()._is_user_stream_initialized()
 
     async def start_network(self):
-        """Without trading there is no status pass. The stop of the network ends this task as it ends the usual one."""
+        """Without trading there is no status pass. So a task of its own looks after the account then."""
         self._starts += 1
         await super().start_network()
         if not self.is_trading_required:
-            self._status_polling_task = safe_ensure_future(self._look_after_the_account())
+            self._account_task = safe_ensure_future(self._look_after_the_account())
+
+    async def stop_network(self):
+        if self._account_task is not None:
+            self._account_task.cancel()
+            self._account_task = None
+        await super().stop_network()
 
     async def _look_after_the_account(self):
         """
@@ -335,10 +343,17 @@ class RobinhoodExchange(PolledExchangeBase):
         """
         Only an answer that the base class finds good decides which account this connector belongs to, and counts for a start.
         That is the start in which it was asked for: a stop of the network does not end the read of somebody else than the poll.
+        And only the total of such an answer is one that the log has to call an estimate.
         """
         start = self._starts
         balances = await super()._read_balances()
         self._account_number, self._good_start = self._answered_account, start
+        total, buying_power = balances["USD"]
+        if total != buying_power and not self._has_logged_estimate:
+            self._has_logged_estimate = True
+            self.logger().info(
+                "The USD total of Robinhood is an estimate while buy orders are open: the buying power, and for each of these"
+                " orders its price times the amount that is not filled, with the fee at the standard rate.")
         return balances
 
     async def _request_account(self) -> Dict[str, Any]:
@@ -363,12 +378,16 @@ class RobinhoodExchange(PolledExchangeBase):
         """
         The total and the available amount of each coin. If one row cannot be right, none of them is taken. The base class
         looks whether the amounts are numbers, and whether more is available than there is.
+
+        USD is no coin: the account tells the buying power. A row for it would be replaced by that before the base class sees it.
         """
         coins = {}
         for row in holdings:
             token = row.get("asset_code")
             if not isinstance(token, str) or not token:
                 raise PolledAnswerIncompleteError("A holding at Robinhood has no name.")
+            if token == "USD":
+                raise PolledAnswerIncompleteError("Robinhood shows USD among the coins, and not only as buying power.")
             if row.get("account_number") != account_number:
                 raise PolledAnswerIncompleteError("A holding at Robinhood is not one of this account.")
             amounts = tuple(self._decimal(row.get(name)) for name in ("total_quantity", "quantity_available_for_trading"))
@@ -414,11 +433,6 @@ class RobinhoodExchange(PolledExchangeBase):
         held = sum(
             self._highest_cost(order, order.amount - order.executed_amount_base)
             for order in open_buys if self._is_open_buy(order))
-        if held and not self._has_logged_estimate:
-            self._has_logged_estimate = True
-            self.logger().info(
-                "The USD total of Robinhood is an estimate while buy orders are open: the buying power, and for each of these"
-                " orders its price times the amount that is not filled, with the fee at the standard rate.")
         balances["USD"] = (buying_power + held, buying_power)
         self._answered_account = account_number
         return balances

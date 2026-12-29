@@ -170,6 +170,7 @@ class TestStart(RobinhoodExchangeTestCase):
         asked = reads_of_the_account()
         await asyncio.sleep(1.2)  # the task looks twice in this time
         self.assertEqual(asked, reads_of_the_account())
+        self.assertIsNone(self.connector._status_polling_task)  # the base class would take it for a status pass
         # If the key is refused for something else, only the balances can take that back. So the task asks for them again.
         self.stand_in.refuse_next(CONSTANTS.BEST_BID_ASK_PATH_URL, 401, "client_error")
         with self.assertRaises(PolledAuthError):
@@ -184,6 +185,9 @@ class TestStart(RobinhoodExchangeTestCase):
         await self.connector.stop_network()
         self.assertEqual(NetworkStatus.CONNECTED, await self.connector.check_network())
         self.assertIn("account_balance", self.not_ready())
+        asked = reads_of_the_account()
+        await asyncio.sleep(1.2)  # the task would ask in this time, but it has ended with the network
+        self.assertEqual(asked, reads_of_the_account())
         await self.connector.start_network()
         await self.until(lambda: self.connector.ready)
 
@@ -248,7 +252,8 @@ class TestStart(RobinhoodExchangeTestCase):
                 {"results": [{**account, "buying_power": "NaN"}]}), ()),
             (CONSTANTS.HOLDINGS_PATH_URL, update_balances, (
                 *no_rows, {"next": ""}, {"results": [{**holding, "asset_code": None}]}, {"results": [holding, holding]},
-                {"results": [{**holding, "quantity_available_for_trading": "2"}]}), ()),
+                {"results": [{**holding, "quantity_available_for_trading": "2"}]},
+                {"results": [{**holding, "asset_code": "USD", "quantity_available_for_trading": "2"}]}), ()),
             (CONSTANTS.TRADING_PAIRS_PATH_URL, self.connector._update_trading_rules, (
                 *no_rows, {"next": False}, {"next": "?"}), (
                 # The last two: a pair of this bot that gets no rule, and a rule for a pair that this bot does not have.
@@ -389,7 +394,7 @@ class TestStart(RobinhoodExchangeTestCase):
             read = asyncio.ensure_future(self.connector._update_balances())
             await self.until(lambda: CONSTANTS.HOLDINGS_PATH_URL in answered)
             # From here on the balances of this read are too young to be asked for again, except by a new start.
-            self.patch(RobinhoodExchange, "BALANCE_POLL_INTERVAL", PolledExchangeBase.BALANCE_POLL_INTERVAL)
+            self.patch(RobinhoodExchange, "BALANCE_POLL_INTERVAL", self.balance_interval)
             self.dialect.account_changes = [{"is_api_tradable": False}]
             await self.connector.stop_network()
             await self.connector.start_network()
@@ -754,6 +759,15 @@ class TestBalances(RobinhoodExchangeTestCase):
         with self.assertNoLogs(self.connector.logger(), level="INFO"):
             await self.connector._update_balances()
         self.track(OrderState.OPEN)
+        # The total of an answer that is not used is seen by nobody. So the one line is still to come after it.
+        with self.assertNoLogs(self.connector.logger(), level="INFO"):
+            for buying_power, available in (("NaN", "6"), ("900.5", "8")):
+                self.dialect.account_changes = [{"buying_power": buying_power}]
+                self.stand_in.change_next_answer(
+                    CONSTANTS.HOLDINGS_PATH_URL, results=[self.holding(quantity_available_for_trading=available)])
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.connector._update_balances()
+        self.dialect.account_changes = [{}]
         with self.assertLogs(self.connector.logger(), level="INFO") as logs:
             for _ in range(3):
                 await self.connector._update_balances()
@@ -797,6 +811,9 @@ class TestBalances(RobinhoodExchangeTestCase):
             [self.holding(), self.holding()], [self.holding(), self.holding(total_quantity="8")],
             [self.holding(asset_code="ETH"), self.holding(account_number=SECOND_ACCOUNT)],
             [self.holding(account_number=None)], [self.holding(account_number="")],
+            # The buying power would take the place of a row for USD, and nobody would see what is wrong with it.
+            [self.holding(asset_code="USD", total_quantity="1", quantity_available_for_trading="10")],
+            [self.holding(asset_code="USD", total_quantity="NaN")], [self.holding(), self.holding(asset_code="USD")],
         ):
             with self.subTest(rows):
                 self.stand_in.change_next_answer(CONSTANTS.HOLDINGS_PATH_URL, results=rows)
@@ -819,6 +836,7 @@ class TestBalances(RobinhoodExchangeTestCase):
             (PolledRefusalError, None),
             (PolledAnswerIncompleteError, {"account_number": SECOND_ACCOUNT}),  # in the answer for the first one
             (PolledAnswerIncompleteError, {"quantity_available_for_trading": "8"}),  # more than there is
+            (PolledAnswerIncompleteError, {"asset_code": "USD", "quantity_available_for_trading": "8"}),
         ):
             with self.subTest(error=error.__name__, wrong=wrong):
                 self.connector = self.new_connector()
@@ -947,16 +965,28 @@ class TestBalances(RobinhoodExchangeTestCase):
         self.assertEqual(Decimal("1E-18"), self.connector.get_available_balance("BTC"))
 
     async def test_the_balances_are_read_every_30_seconds_also_after_an_error(self):
-        self.patch(RobinhoodExchange, "BALANCE_POLL_INTERVAL", PolledExchangeBase.BALANCE_POLL_INTERVAL)
+        """
+        By the interval that the connector itself has. It counts from the last read, whether that was good or not. The polls do
+        not come to the second, and two callers can come at the same moment. Each read is one request for each of the lists.
+        """
+        self.assertEqual(30, self.balance_interval)
+        self.patch(RobinhoodExchange, "BALANCE_POLL_INTERVAL", self.balance_interval)
         clock = SimpleNamespace(now=5000.0)
         self.patch(polled_exchange_base, "time", SimpleNamespace(monotonic=lambda: clock.now))
-        reads = []
-        for seconds in range(0, 150, 10):
-            clock.now = 5000.0 + seconds
-            asked = len(self.stand_in.requests_for(CONSTANTS.ACCOUNTS_PATH_URL))
-            if seconds == 90:
-                self.stand_in.refuse_next(CONSTANTS.HOLDINGS_PATH_URL, 503, "server_error")
-            await self.connector._update_all_balances()
-            if len(self.stand_in.requests_for(CONSTANTS.ACCOUNTS_PATH_URL)) > asked:
-                reads.append(seconds)
-        self.assertEqual([0, 30, 60, 90, 120], reads)
+        accounts, holdings = CONSTANTS.ACCOUNTS_PATH_URL, CONSTANTS.HOLDINGS_PATH_URL
+        failure, refusal = (holdings, 503, "server_error"), (accounts, 401, "client_error")
+        for seconds, fault, requests in (
+            (0, None, [accounts, holdings]), (10, None, []), (29.75, None, []),
+            (30, None, [accounts, holdings]), (30.25, None, []), (59.75, None, []),
+            (62.5, None, [accounts, holdings]), (90, None, []), (92.25, None, []),  # this poll was late, so the next read is too
+            (92.5, failure, [accounts, holdings]), (102.5, None, []), (122.25, None, []),
+            (122.5, refusal, [accounts]), (132.5, None, []), (152.25, None, []),
+            (152.5, None, [accounts, holdings]), (182.25, None, []),
+        ):
+            with self.subTest(seconds=seconds):
+                clock.now = 5000.0 + seconds
+                if fault is not None:
+                    self.stand_in.refuse_next(*fault)
+                asked = len(self.stand_in.requests)
+                await asyncio.gather(*(self.connector._update_all_balances() for _ in range(2)))
+                self.assertEqual(requests, [request.path for request in self.stand_in.requests[asked:]])

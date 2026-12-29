@@ -135,6 +135,9 @@ def private_rest_url(path_url: str, domain: Optional[str] = None) -> str:
 
 def build_api_factory(throttler: AsyncThrottlerBase, auth: AuthBase) -> WebAssistantsFactory:
     """
+    Only for RobinhoodExchange: PolledExchangeBase puts its own connections into this factory, which follow no redirect. Without
+    them it would send an order once more to where a redirect points.
+
     Robinhood has no request for its time, so requests are signed with the clock of this computer.
 
     :param throttler: the one of the connector, so that all its requests count together
