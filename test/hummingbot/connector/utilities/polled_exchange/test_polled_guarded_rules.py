@@ -360,7 +360,7 @@ class MissedFillTestCase(RecorderTestCase):
         self.assertEqual([self.trade_id], failed)
         self.assertEqual([], self.fee_rows(self.order_id))
         self.assertEqual(["BuyOrderCreatedEvent", "OrderFilledEvent", "BuyOrderCompletedEvent"], self.event_names)
-        self.assertEqual("BuyOrderCompleted", self.recorder.get_recorded_end(self.order_id))
+        self.assertIsNone(self.recorder.get_recorded_end(self.order_id))  # the end waits for the fill
         self.assertNotIn(self.order_id, self.connector.in_flight_orders)
 
     def assert_recorded_once(self):
@@ -386,23 +386,13 @@ class TestMissedFill(MissedFillTestCase):
 
 
 class TestRestartBeforeRetry(MissedFillTestCase):
-    async def asyncSetUp(self):
-        await super().asyncSetUp()
-        # The completion transaction saved the fill in the order's tracking state.
-        saved = self.saved_orders()[self.order_id]
-        self.assertEqual(str(OrderState.FILLED.value), saved["last_state"])
-        self.assertEqual([self.trade_id], list(saved["order_fills"]))
+    async def test_a_restart_before_the_next_try_books_the_fill_once(self):
+        """The saved state of the order is the one from before the fill, so the exchange is asked for it again."""
+        self.assertFalse(self.saved_orders()[self.order_id]["order_fills"])
         await self.restart()
-        self.assertNotIn(self.order_id, self.connector.in_flight_orders)
-        self.assertTrue(await self.read())
-        self.assertEqual(1, self.reads_of(self.order_id))  # Only the original report.
-        self.assertEqual([], self.events)
-        self.assertEqual("BuyOrderCompleted", self.recorder.get_recorded_end(self.order_id))
+        self.assertIn(self.order_id, self.connector.in_flight_orders)
+        for _ in range(2):
+            self.assertTrue(await self.read())
+            self.assertNotIn(self.order_id, self.connector.in_flight_orders)
+            self.assert_recorded_once()
         self.assertEqual(1, len(self.sent_orders()))
-
-    def test_a_restart_before_write_missed_records_finds_the_end_and_no_trade(self):
-        """
-        Known limit: the write that has failed is kept in memory only, so it is gone with the process. The order has its end,
-        and the trade is missing. It is not there with a wrong fee, a wrong id or twice.
-        """
-        self.assertEqual([], self.fee_rows(self.order_id))

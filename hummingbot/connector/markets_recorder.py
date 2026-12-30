@@ -4,6 +4,7 @@ import logging
 import math
 import os.path
 import platform
+import sqlite3
 import sys
 import threading
 import time
@@ -17,7 +18,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple, 
 import pandas as pd
 from pydantic import ValidationError
 from sqlalchemy import func, or_
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Query, Session
 
 from hummingbot import data_path
@@ -25,7 +26,7 @@ from hummingbot.client.config.client_config_map import MarketDataCollectionConfi
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.utils import TradeFillOrderDetails
 from hummingbot.core.data_type.common import OrderType, PriceType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.event.event_forwarder import SourceInfoEventForwarder
 from hummingbot.core.event.events import (
@@ -94,8 +95,17 @@ class OrderOrigin(NamedTuple):
     next_run_started: Optional[float]
 
 
+class _FillToWrite(NamedTuple):
+    event: OrderFilledEvent
+    fee_in_quote: Optional[Decimal]
+    exchange_order_id: Optional[str]
+    tracked_order: Optional[InFlightOrder]
+    received_timestamp_ms: int
+
+
 class MarketsRecorder:
     _logger = None
+    _RETRY_INTERVAL = 60.0
     _shared_instance: "MarketsRecorder" = None
     market_event_tag_map: Dict[int, MarketEvent] = {
         event_obj.value: event_obj
@@ -150,6 +160,9 @@ class MarketsRecorder:
         self._lifecycle_writer: Optional[LifecycleWriter] = None
         # What could not be written about an order, by what it is: the event, and the call that writes it
         self._missed_records: Dict[str, Tuple[Any, Callable[[], None]]] = {}
+        self._retry_handle: Optional[asyncio.TimerHandle] = None
+        # A later cumulative fill includes the earlier ones. They must reach the database together.
+        self._pending_fills: Dict[Tuple[str, str], Dict[str, _FillToWrite]] = {}
         # The script config of the bot that this one goes on from, or None. See restore_market_states.
         resumed_from = os.environ.get("RESUMED_FROM_SCRIPT_CONFIG")
         self._resumed_from: Optional[str] = resumed_from if resumed_from not in ("", config_file_path) else None
@@ -375,6 +388,9 @@ class MarketsRecorder:
         if self._market_data_collection_task is not None:
             self._market_data_collection_task.cancel()
         self.write_end_of_run(stop_reason)
+        if self._retry_handle is not None:
+            self._retry_handle.cancel()
+            self._retry_handle = None
         if self._bot_run_id:
             get_structured_logger().emit("bot_run_stopped",
                 bot_run_id=self._bot_run_id,
@@ -667,11 +683,33 @@ class MarketsRecorder:
             else:
                 return query.limit(number_of_rows).all()
 
-    def save_market_states(self, config_file_path: str, market: ConnectorBase, session: Session):
+    def save_market_states(self, config_file_path: str, market: ConnectorBase, session: Session,
+                           filled_order_id: Optional[str] = None):
         market_states: Optional[MarketState] = self.get_market_states(config_file_path, market, session=session)
         timestamp: int = self.db_timestamp
         saved_state = self._strict_json(market.tracking_states)
         self._set_saved_fee_totals(saved_state)
+
+        # The tracker has already applied a fill by the time it tells us. Until its transaction succeeds,
+        # keep the entire previous order (including holds and fingerprint), even if it has since ended.
+        # Other orders must still be saved, in particular before sending a new one.
+        pending = {order_id for name, order_id in self._pending_fills
+                   if name == market.display_name and order_id != filled_order_id}
+        if pending:
+            previous = market_states.saved_state if market_states is not None else {}
+            # Lists alongside the orders hold processed trade IDs and the fill poll watermark.
+            lists = [key for key, value in saved_state.items() if isinstance(value, list)]
+            for key in lists:
+                if key in previous:
+                    saved_state[key] = previous[key]
+                else:
+                    del saved_state[key]
+            for order_id in pending:
+                if order_id in previous:
+                    saved_state[order_id] = previous[order_id]
+                else:
+                    fills = self._pending_fills[market.display_name, order_id]
+                    self._save_before_first_fill(saved_state, order_id, fills)
 
         if market_states is not None:
             market_states.saved_state = saved_state
@@ -682,6 +720,32 @@ class MarketsRecorder:
                                         timestamp=timestamp,
                                         saved_state=saved_state)
             session.add(market_states)
+
+    @classmethod
+    def _save_before_first_fill(cls, saved_state: Dict[str, Any], order_id: str, pending: Dict[str, _FillToWrite]):
+        """A stream can beat creation, or even the first checkpoint can fail. Keep the order replayable."""
+        order = saved_state.get(order_id)
+        if order is None:
+            # The tracker may have removed the order since the first failed write.
+            tracked = next(iter(pending.values())).tracked_order
+            if not isinstance(tracked, InFlightOrder):
+                return  # a history event without a tracked order
+            order = saved_state[order_id] = cls._strict_json(tracked.to_json())
+        if not isinstance(order, dict) or not order.get("order_fills"):
+            return
+        fills = order["order_fills"]
+        for trade_id in pending:
+            fill = fills.pop(trade_id, None)
+            if fill is None:
+                continue
+            order.get("fill_sources", {}).pop(trade_id, None)
+            for asset in ("base", "quote"):
+                key = f"executed_amount_{asset}"
+                order[key] = str(Decimal(order[key]) - Decimal(fill[f"fill_{asset}_amount"]))
+        if order["last_state"] not in (str(OrderState.PENDING_CREATE.value), str(OrderState.PENDING_CANCEL.value)):
+            order["last_state"] = str(OrderState.PARTIALLY_FILLED.value if fills else OrderState.OPEN.value)
+        for key, to_quote in (("cumulative_fee_paid_base", False), ("cumulative_fee_paid_quote", True)):
+            order[key] = cls._saved_fee_total(order, to_quote)
 
     @classmethod
     def _strict_json(cls, value: Any) -> Any:
@@ -887,18 +951,59 @@ class MarketsRecorder:
             write()
         except Exception:
             self._missed_records[record] = (evt, write)
+            if self._retry_handle is None:
+                self._retry_handle = self._ev_loop.call_later(self._RETRY_INTERVAL, self._retry_missed_records)
             raise
         self._missed_records.pop(record, None)
 
-    def write_missed_records(self):
-        """Try again, in the same order, to write what could not be written. Raises an error if a part still cannot be."""
-        missed_records, self._missed_records = self._missed_records, {}
-        for record, (evt, write) in missed_records.items():
+    def _retry_missed_records(self):
+        self._retry_handle = None
+        if self._missed_records:
             try:
-                write()
-            except Exception:
-                self.logger().error(f"The {record} still cannot be written: {evt}", exc_info=True)
-                self._missed_records[record] = (evt, write)
+                self.write_missed_records(periodic=True)
+            except RuntimeError:
+                # Each failure has already been logged. Keep trying even on an otherwise idle market. The time counts from
+                # here, so that a write that hangs leaves the bot its time.
+                self._retry_handle = self._ev_loop.call_later(self._RETRY_INTERVAL, self._retry_missed_records)
+
+    @staticmethod
+    def _database_unavailable(error: Exception) -> bool:
+        if isinstance(error, DBAPIError) and error.connection_invalidated:
+            return True
+        if not isinstance(error, OperationalError):
+            return False
+        # A SQLite OperationalError can also be specific to one table. Strip the extended
+        # result code so e.g. SQLITE_BUSY_SNAPSHOT counts as SQLITE_BUSY.
+        code = getattr(error.orig, "sqlite_errorcode", None)
+        return code is None or (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_CANTOPEN)
+
+    def write_missed_records(self, *, periodic: bool = False):
+        """
+        Try again, in the same order, to write what could not be written. Raises an error if a part still cannot be. As long
+        as something was written, what is left is tried once more: the end of an order waits for its fills.
+
+        :param periodic: this is a try while the bot runs, and another one follows
+        """
+        failed, is_written = {}, True
+        while self._missed_records and is_written:
+            failed, is_written = {}, False
+            for record, (evt, write) in list(self._missed_records.items()):
+                try:
+                    write()
+                except Exception as error:
+                    failed[record] = (evt, error)
+                    # A lock or an unavailable database costs a synchronous wait on the event loop.
+                    # Pay it once per round. The final retry at shutdown still tries every record.
+                    if periodic and self._database_unavailable(error):
+                        is_written = False
+                        break
+                else:
+                    self._missed_records.pop(record, None)
+                    is_written = True
+        for record, (evt, error) in failed.items():
+            # The last try says what is lost with the process.
+            self.logger().error(f"The {record} still cannot be written ({type(error).__name__})" + (
+                "." if periodic else f": {evt}"))
         if self._missed_records:
             raise RuntimeError(f"This is not in the database: {', '.join(self._missed_records)}")
 
@@ -1027,28 +1132,26 @@ class MarketsRecorder:
 
         fee_in_quote = self._fee_in_quote(
             evt.trade_fee, evt.trading_pair, evt.price, evt.amount, max_fee=self._MAX_FILL_FEE_IN_QUOTE)
-        record = f"trade {evt.exchange_trade_id} of order {evt.order_id} on {market.display_name}"
-        self._write_or_keep(record, evt, partial(
-            self._write_fill, event_tag, market, evt, fee_in_quote, self._exchange_order_id_for_event(market, evt),
+        fills = self._pending_fills.setdefault((market.display_name, evt.order_id), {})
+        fills.setdefault(evt.exchange_trade_id, _FillToWrite(
+            evt, fee_in_quote, self._exchange_order_id_for_event(market, evt),
             self._tracked_order(market, evt.order_id), self.db_timestamp))
+        first = next(iter(fills.values())).event
+        record = f"trade {first.exchange_trade_id} of order {evt.order_id} on {market.display_name}"
+        self._write_or_keep(record, first, partial(self._write_fill, event_tag, market, evt.order_id))
 
-    def _write_fill(self,
-                    event_tag: int,
-                    market: ConnectorBase,
-                    evt: OrderFilledEvent,
-                    fee_in_quote: Optional[Decimal],
-                    exchange_order_id: Optional[str],
-                    tracked_order: Optional[InFlightOrder],
-                    received_timestamp_ms: int):
-        base_asset, quote_asset = evt.trading_pair.split("-")
-        timestamp: int = self._seconds_to_ms(evt.timestamp) or received_timestamp_ms
+    def _write_fill(self, event_tag: int, market: ConnectorBase, order_id: str):
         event_type: MarketEvent = self.market_event_tag_map[event_tag]
-        order_id: str = evt.order_id
-
-        event_data = {}
+        fills = self._pending_fills[market.display_name, order_id]
+        persisted = []
         try:
-            with self._sql_manager.get_new_session() as session:
-                with session.begin():
+            with self._sql_manager.get_new_session() as session, session.begin():
+                for evt, fee_in_quote, exchange_order_id, tracked_order, received_timestamp_ms in fills.values():
+                    # A duplicate in a batch must not roll back the other fills and advance their checkpoint.
+                    if len(fills) > 1 and session.get(TradeFill, (market.display_name, order_id, evt.exchange_trade_id)):
+                        continue
+                    base_asset, quote_asset = evt.trading_pair.split("-")
+                    timestamp = self._seconds_to_ms(evt.timestamp) or received_timestamp_ms
                     # Try to find the order record, and update it if necessary.
                     order_record: Optional[Order] = session.query(Order).filter(Order.id == order_id).one_or_none()
                     if order_record is not None:
@@ -1127,11 +1230,6 @@ class MarketsRecorder:
 
                     session.add(order_status)
                     session.add(trade_fill_record)
-                    self.save_market_states(self._config_file_path, market, session=session)
-
-                    market.add_trade_fills_from_market_recorder({TradeFillOrderDetails(trade_fill_record.market,
-                                                                                       trade_fill_record.exchange_trade_id,
-                                                                                       trade_fill_record.symbol)})
 
                     event_data = {
                         "order_id": order_id,
@@ -1151,6 +1249,11 @@ class MarketsRecorder:
                         "connector": market.display_name,
                         "fee_json": evt.trade_fee.to_json(),
                     }
+                    persisted.append((evt, event_data))
+                self.save_market_states(self._config_file_path, market, session=session, filled_order_id=order_id)
+                for evt, _ in persisted:
+                    market.add_trade_fills_from_market_recorder({
+                        TradeFillOrderDetails(market.display_name, evt.exchange_trade_id, evt.trading_pair)})
         except IntegrityError as integrity_error:
             # ONLY a duplicate TradeFill (its primary key is market, order_id, exchange_trade_id) is
             # benign here -- the fill is already recorded. ANY OTHER integrity error (a foreign-key or
@@ -1159,7 +1262,7 @@ class MarketsRecorder:
             # other connector (e.g. MEXC, Kraken) on every path except the exact duplicate-fill case.
             _err = str(integrity_error).lower()
             is_duplicate_trade_fill = ("unique" in _err or "duplicate" in _err) and "tradefill" in _err
-            if not is_duplicate_trade_fill:
+            if not is_duplicate_trade_fill or len(fills) != 1:
                 raise
             # The transaction is rolled back by the context manager; re-checkpoint the market states in a
             # SEPARATE session so a benign duplicate never silently skips save_market_states (which
@@ -1174,11 +1277,18 @@ class MarketsRecorder:
                         order_record = recovery_session.get(Order, order_id)
                         if order_record is not None:
                             self._fill_in_exchange_order_id(market, order_record, exchange_order_id)
-                        self.save_market_states(self._config_file_path, market, session=recovery_session)
+                        self.save_market_states(self._config_file_path, market, session=recovery_session,
+                                                filled_order_id=order_id)
             except Exception:
                 self.logger().warning(
                     "Failed to re-save market states after a duplicate fill.", exc_info=True)
-            return
+            persisted.clear()
+        del self._pending_fills[market.display_name, order_id]
+        for evt, event_data in persisted:
+            self._emit_persisted_fill(market, evt, event_data)
+
+    def _emit_persisted_fill(self, market: ConnectorBase, evt: OrderFilledEvent, event_data: dict):
+        order_id = evt.order_id
         # Emit structured event AFTER commit
         try:
             get_structured_logger().emit("trade_fill_persisted", **event_data)
@@ -1309,6 +1419,8 @@ class MarketsRecorder:
                 if order_record is None and creation in self._missed_records:
                     raise RuntimeError(f"The {creation} has to be written first")
                 if order_record is not None:
+                    if (market.display_name, order_id) in self._pending_fills:
+                        raise RuntimeError(f"The fills of order {order_id} on {market.display_name} must be written first")
                     order_record.last_status = event_type.name
                     order_record.last_update_timestamp = timestamp
                     self._fill_in_exchange_order_id(market, order_record, exchange_order_id)
