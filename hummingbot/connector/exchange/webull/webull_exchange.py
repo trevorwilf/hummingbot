@@ -5,7 +5,7 @@ import time
 from contextvars import ContextVar
 from datetime import datetime
 from decimal import ROUND_CEILING, Context, Decimal, InvalidOperation
-from typing import Any, Awaitable, Dict, List, Optional, Tuple
+from typing import AbstractSet, Any, Awaitable, Dict, List, Optional, Tuple
 
 from bidict import bidict
 
@@ -168,6 +168,7 @@ class WebullExchange(PolledExchangeBase):
         self._balances_turn, self._symbols_turn = asyncio.Lock(), asyncio.Lock()  # see _update_balances
         self._filled_in_balances: Dict[str, Decimal] = {}  # what the last balances know of each sell: see _request_balances
         self._filled_before_request: Dict[str, Decimal] = {}  # the same for the last request, whatever comes of it
+        self._is_usd_missing = False
         self._logged_problem = ""  # of the network check
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -465,27 +466,39 @@ class WebullExchange(PolledExchangeBase):
         if len(currencies) != 1:
             raise PolledAnswerIncompleteError(
                 f"The balances of Webull have to have exactly one row for {CONSTANTS.WEBULL_CURRENCY}.")
-        cash, frozen, buying_power = (
-            _number(currencies[0], name) for name in ("cash_balance", "frozen_amount", "buying_power"))
-        if frozen < 0:  # it would add to the cash that is there
-            raise PolledAnswerIncompleteError("The frozen_amount in the balances of Webull is below zero.")
-        balances = {CONSTANTS.WEBULL_CURRENCY: (cash, min(cash - frozen, buying_power))}
+        currency, balances = currencies[0], {}
+        if "cash_balance" in currency and "buying_power" in currency:
+            cash, buying_power = _number(currency, "cash_balance"), _number(currency, "buying_power")
+            frozen = _number(currency, "frozen_amount") if "frozen_amount" in currency else cash - buying_power
+            if frozen < 0:  # it would add to the cash that is there
+                raise PolledAnswerIncompleteError("The frozen_amount in the balances of Webull is below zero.")
+            balances[CONSTANTS.WEBULL_CURRENCY] = cash, min(cash - frozen, buying_power)
         for row in positions:
             # Of a coin without its type or its name an amount would be missing in the balances, and nobody would notice.
             if row.get("instrument_type") in CONSTANTS.WEBULL_OTHER_POSITION_TYPES:
                 continue
             token = _base_token(row)
-            if row.get("instrument_type") != CONSTANTS.WEBULL_POSITION_TYPE or not token or token in balances:
+            if (row.get("instrument_type") != CONSTANTS.WEBULL_POSITION_TYPE
+                    or not token or token == CONSTANTS.WEBULL_CURRENCY or token in balances):
                 raise PolledAnswerIncompleteError(
                     "A position of Webull has no known type or no name of a coin, or its coin comes twice.")
             quantity = _number(row, "quantity")
             balances[token] = quantity, quantity
         return balances
 
-    async def _read_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
-        balances = await super()._read_balances()
-        self._filled_in_balances = self._filled_before_request  # in the step in which the base class takes the balances
-        return balances
+    def _apply_balances(self, balances: Dict[str, Tuple[Decimal, Decimal]], ending: List[str]):
+        """A missing cash figure leaves USD and its holds untouched. The positions still cover the sells."""
+        usd = CONSTANTS.WEBULL_CURRENCY
+        self._is_usd_missing = usd not in balances
+        if self._is_usd_missing:
+            if usd in self._available_on_exchange:
+                balances[usd] = self._account_balances[usd], self._available_on_exchange[usd]
+            ending = [order_id for order_id in ending if self._holds[order_id][0] != usd]
+        self._filled_in_balances = self._filled_before_request
+        super()._apply_balances(balances, ending)
+        if self._is_usd_missing:
+            raise PolledAnswerIncompleteError(
+                "Webull omitted cash_balance or buying_power. Positions were updated but new buys must wait for USD.")
 
     @property
     def _orders_whose_hold_can_end(self) -> List[str]:
@@ -632,6 +645,11 @@ class WebullExchange(PolledExchangeBase):
 
     # === Orders ===
 
+    def _check_funds(self, order_id: str, hold: Tuple[str, Decimal], not_counted: AbstractSet[str] = frozenset()):
+        if self._is_usd_missing and hold[0] == CONSTANTS.WEBULL_CURRENCY:
+            raise OrderNotSentError("The last request for the USD balance of Webull lacked cash_balance or buying_power.")
+        super()._check_funds(order_id, hold, not_counted)
+
     def _check_price(self, trading_pair: str):
         """The quote_time can be too long ago before the quote itself is too old. The order book shows no price then either."""
         super()._check_price(trading_pair)
@@ -718,7 +736,7 @@ class WebullExchange(PolledExchangeBase):
         try:
             answer = await self._api_post(path_url=CONSTANTS.PLACE_ORDER_PATH_URL, data=data, is_auth_required=True)
         except PolledAuthError:
-            self._note_refused_account()  # the base class does that for a read only
+            self._note_refused_account()  # the signer can refuse here, before there is an HTTP status
             raise
         finally:
             _STOPS_AT_PLACING.reset(context)
@@ -753,7 +771,8 @@ class WebullExchange(PolledExchangeBase):
         try:
             answer = await self._api_post(path_url=CONSTANTS.CANCEL_ORDER_PATH_URL, data=data, is_auth_required=True)
         except PolledAuthError:
-            self._note_refused_account()  # the base class does that for a read only
+            if not self._is_cancel_refused:  # a local signing error, without a refusal of the right to cancel
+                self._note_refused_account()
             raise
         except PolledRefusalError as error:
             if self._is_order_not_found_during_status_update_error(error):
@@ -867,6 +886,13 @@ class WebullExchange(PolledExchangeBase):
             and answer.get("client_order_id", client_order_id) == row["client_order_id"])
         filled = _number_or_nan(row, "filled_quantity")
         price = None if row.get("filled_price") is None else _number_or_nan(row, "filled_price")
+        if (is_as_documented and row["status"] == "FILLED" and "filled_quantity" not in row
+                and price is not None and price.is_finite() and price > 0):
+            # The base can book a smaller total as a partial fill. Never infer even that much from a different quantity.
+            order = self.in_flight_orders.get(client_order_id)
+            total = _number_or_nan(row, "total_quantity")
+            if order is not None and total == order.amount:
+                filled = total
         return PolledOrderSnapshot(
             client_order_id=client_order_id,
             exchange_order_id=self._usable_id(row.get("order_id", answer.get("order_id"))),

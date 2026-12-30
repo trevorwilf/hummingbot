@@ -92,6 +92,9 @@ class TestWhatIsARefusal(UnknownOutcomeTestCase):
                     self.stand_in.refuse_next(PLACE, status, code, is_carried_out=is_carried_out)
                     orders.append(await self.place(amount="0.1"))
                     self.assert_unknown(orders[-1], is_on_exchange=is_carried_out)
+                    if status == 403:
+                        self.assertFalse(self.connector.status_dict["account_balance"])
+                        await self.connector._update_balances()
         self.assertTrue(await self.read())
         for order in orders:
             if order.client_order_id in self.stand_in.orders:

@@ -251,6 +251,7 @@ class TestCancelsOfOneOrder(CancellingTestCase):
     async def test_no_other_answer_to_a_cancel_is_a_success_or_changes_the_order(self):
         """Also if Robinhood has carried out the cancel. The next pass finds out. And none of them is sent a second time."""
         refuse, change = self.stand_in.refuse_next, self.stand_in.change_next_answer
+        accepted = 0
         for number, (name, set_up, is_carried_out) in enumerate((
             ("500", lambda: refuse(self.CANCEL, 500, "server_error", is_carried_out=True), True),
             ("503", lambda: refuse(self.CANCEL, 503, "server_error"), False),
@@ -272,16 +273,22 @@ class TestCancelsOfOneOrder(CancellingTestCase):
                 set_up()
                 self.assertIs(False, await self.connector._place_cancel(order.client_order_id, order))
                 self.assertEqual(before, (order.to_json(), self.connector._holds, self.events))
-                self.assertEqual((asked, number), (len(self.lists()), len(self.cancelled_ids())))
+                self.assertEqual((asked, number + accepted), (len(self.lists()), len(self.cancelled_ids())))
                 self.assertEqual(frozenset(), self.connector.accepted_cancellations)
                 self.assertEqual(is_carried_out, self.word_on_exchange(order) == RobinhoodDialect.CANCELED)
-                # That is only for reads: neither do they wait now, nor is the connector not ready.
+                # Neither the pause after a read nor the refusal that a balance can clear applies here.
                 self.assertEqual((False, False), (self.connector._has_to_wait, self.connector._is_account_refused))
                 if is_carried_out:
                     await self.assert_next_pass_ends(order)
                 else:
                     self.assertTrue(await self.read())
                     self.assert_open(order)
+                    if name in ("401", "403"):
+                        await self.connector._update_balances()
+                        self.assertTrue(self.connector._is_cancel_refused)
+                        self.assertEqual(order.client_order_id, await self.cancel(order))
+                        self.assertFalse(self.connector._is_cancel_refused)
+                        accepted += 1
 
     async def test_only_http_200_about_exactly_this_order_is_an_accepted_cancel(self):
         """Robinhood has carried out each of these cancels. Only the next pass finds that out."""
@@ -477,19 +484,21 @@ class TestCancelAll(CancellingTestCase):
             CancellationResult(cancelled.client_order_id, True),
             CancellationResult(still_open.client_order_id, False, accepted=True),
             CancellationResult(filled.client_order_id, False),
-            CancellationResult(unknown.client_order_id, False)], await self.connector.cancel_all(10))
-        self.assertEqual(["POST"] * 3 + ["GET"], [request.method for request in self.stand_in.requests[asked:]])
+            CancellationResult(unknown.client_order_id, True)], await self.connector.cancel_all(10))
+        self.assertEqual(
+            ["POST"] * 3 + ["GET", "POST", "GET"], [request.method for request in self.stand_in.requests[asked:]])
         self.assertCountEqual(
-            [self.id_on_exchange(order) for order in (cancelled, still_open, filled)], self.cancelled_ids())
+            [self.id_on_exchange(order) for order in (cancelled, still_open, filled, unknown)], self.cancelled_ids())
         self.assertEqual(
             [OrderState.CANCELED, OrderState.OPEN, OrderState.FILLED],
             [order.current_state for order in (cancelled, still_open, filled)])
         self.assertEqual(Decimal("0.5"), filled.executed_amount_base)
 
-        self.assert_found(unknown)  # by the pass, so now it can be cancelled too
-        self.assertEqual([
-            CancellationResult(still_open.client_order_id, False, accepted=True),
-            CancellationResult(unknown.client_order_id, True)], await self.connector.cancel_all(10))
+        self.assertEqual(self.id_on_exchange(unknown), self.cancelled_ids()[-1])
+        self.assertEqual((self.id_on_exchange(unknown), OrderState.CANCELED),
+                         (unknown.exchange_order_id, unknown.current_state))
+        self.assertEqual([CancellationResult(still_open.client_order_id, False, accepted=True)],
+                         await self.connector.cancel_all(10))
         self.assertEqual([still_open.client_order_id], list(self.connector.in_flight_orders))
 
 

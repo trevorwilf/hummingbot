@@ -1,9 +1,11 @@
 """How an order is sent, what the words for its state mean, how the lists of orders are read, and how fills are booked."""
 
+import asyncio
 import json
 import math
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodOrdersTestCase
@@ -191,6 +193,115 @@ class TestStates(RobinhoodOrdersTestCase):
         self.assertEqual([queries[0]] * 3, queries)
         self.assertEqual([OrderState.FILLED] * 5, [order.current_state for order in orders])
         self.assertEqual(5, self.event_names.count(self.FILL))
+
+
+class TestSlowChanges(RobinhoodOrdersTestCase):
+    async def old_orders(self):
+        # Each creation window contains only its own order. All three are on the first list of changes together.
+        orders = []
+        for days in (3, 2, 1):
+            sent_at = self.now - days * 86400
+            self.connector._set_current_timestamp(sent_at)
+            order = await self.new_order(amount="0.1")
+            on_exchange = self.stand_in.orders[order.client_order_id]
+            on_exchange.created_at = on_exchange.updated_at = sent_at
+            orders.append(order)
+        self.connector._set_current_timestamp(self.now)
+        self.dialect.PAGE_SIZE = 1
+        return orders
+
+    def delay_second_page(self, delay_first_window=False):
+        execute = self.connector._throttler.execute_task
+        requests = []
+
+        @asynccontextmanager
+        async def wait_for_capacity(limit_id):
+            if limit_id == CONSTANTS.ORDERS_PATH_URL:
+                requests.append(limit_id)
+                if len(requests) == 2 or (delay_first_window and len(requests) == 3):
+                    await asyncio.Event().wait()  # the remaining budget arrives too late
+            async with execute(limit_id=limit_id):
+                yield
+
+        self.patch(self.connector, "ORDER_POLL_INTERVAL", 1.0)
+        self.patch(self.connector._throttler, "execute_task", wait_for_capacity)
+
+    def assert_each_was_asked(self, orders):
+        changes, *windows = self.lists()
+        self.assertEqual(iso(int(orders[0].creation_timestamp) - 60), changes["updated_at_start"])
+        self.assertCountEqual(
+            [iso(int(order.creation_timestamp) - 300) for order in orders],
+            [query["created_at_start"] for query in windows])
+
+    async def test_a_restart_can_finish_by_looking_up_each_old_order(self):
+        orders = await self.old_orders()
+        self.restore()
+        self.delay_second_page()
+        asked_at = self.now
+        self.patch(self.connector, "_time", return_value=asked_at)
+        await self.start_until_ready()
+        self.assertFalse(self.connector.is_balance_settling)
+        self.assert_each_was_asked(orders)
+        self.assertEqual({order.client_order_id for order in orders}, set(self.connector.in_flight_orders))
+        self.assertTrue(await self.read())
+        self.assertEqual(iso(int(asked_at) - 60), self.lists()[4]["updated_at_start"])
+        self.assertEqual(3, len(self.sent_orders()))
+
+    async def test_an_order_that_never_arrived_does_not_keep_the_old_start(self):
+        orders = await self.old_orders()
+        self.connector._set_current_timestamp(self.now - 4 * 86400)
+        self.stand_in.refuse_next(self.PLACE, 503, "server_error")
+        lost = await self.new_order(amount="0.1")
+        self.assertEqual("UNKNOWN", lost.exchange_order_id)
+        self.connector._set_current_timestamp(self.now)
+        self.restore()
+        self.delay_second_page()
+        await self.start_until_ready()
+        self.assertGreater(self.connector._changes_since, 0)
+        self.assertEqual({order.client_order_id for order in [lost, *orders]}, set(self.connector.in_flight_orders))
+        self.assertEqual("UNKNOWN", self.connector.in_flight_orders[lost.client_order_id].exchange_order_id)
+
+    async def test_one_missing_order_keeps_the_old_start_even_if_the_other_windows_work(self):
+        orders = await self.old_orders()
+        self.stand_in.hide_order(orders[1].client_order_id)
+        self.fill(orders[2], "0.1", "99", fee="0.09")
+        self.delay_second_page()
+        self.assertFalse(await self.read())
+        self.assert_each_was_asked(orders)
+        self.assertEqual([OrderState.OPEN, OrderState.OPEN, OrderState.FILLED], [order.current_state for order in orders])
+        self.assertTrue(await self.read())
+        self.assertEqual(self.lists()[0]["updated_at_start"], self.lists()[4]["updated_at_start"])
+        self.assertEqual(1, self.event_names.count(self.FILL))
+        self.assertEqual(3, len(self.sent_orders()))
+
+    async def test_three_answers_are_not_enough_if_one_cannot_be_used(self):
+        orders = await self.old_orders()
+        self.fill(orders[0], "0.1", "99", fee="0.09")
+        self.delay_second_page()
+        self.stand_in.change_next_answer(self.LIST)  # the first page, then the next page waits at the limit
+        self.show_next(self.row(orders[0], side="sell"))
+        self.assertFalse(await self.read())
+        self.assert_each_was_asked(orders)
+        self.assertEqual([OrderState.OPEN] * 3, [order.current_state for order in orders])
+        self.assertNotIn(self.FILL, self.event_names)
+        self.assertTrue(await self.read())
+        self.assertEqual(self.lists()[0]["updated_at_start"], self.lists()[4]["updated_at_start"])
+        self.assertIs(OrderState.FILLED, orders[0].current_state)
+        self.assertEqual(1, self.event_names.count(self.FILL))
+        self.assertEqual(3, len(self.sent_orders()))
+
+    async def test_if_the_read_pool_is_still_empty_the_next_budget_goes_to_the_orders_first(self):
+        orders = await self.old_orders()
+        self.delay_second_page(delay_first_window=True)
+        self.assertFalse(await self.read())
+        self.assertEqual(0, self.connector._changes_since)
+        self.assertEqual(3, len(self.lists()))  # the first page and two windows
+        self.assertTrue(await self.read())
+        self.assertCountEqual(
+            [iso(int(order.creation_timestamp) - 300) for order in orders],
+            [query["created_at_start"] for query in self.lists()[3:]])
+        self.assertGreater(self.connector._changes_since, 0)
+        self.assertEqual(3, len(self.sent_orders()))
 
 
 class TestLookup(RobinhoodOrdersTestCase):

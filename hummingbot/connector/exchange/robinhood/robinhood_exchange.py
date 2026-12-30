@@ -104,6 +104,7 @@ class RobinhoodExchange(PolledExchangeBase):
         self._answered_account: Optional[str] = None  # that of the answer that is being read: see _read_balances
         self._starts = 0  # of the network, how many there were
         self._good_start: Optional[int] = None  # the last one in which the balances were asked for with a good answer
+        self._orders_start: Optional[int] = None  # the last one with a complete list of orders
         self._orders_of_unknown_account = set()  # their client order ids: see restore_tracking_states
         self._network_problem = ""  # what the log says already
         self._has_logged_estimate = False
@@ -179,10 +180,31 @@ class RobinhoodExchange(PolledExchangeBase):
 
     def _is_user_stream_initialized(self) -> bool:
         """
-        Each start needs one good answer about the account first, also without trading: what the account was like before says
-        nothing about now, and without a key there are no prices either.
+        Each start needs good answers about the account and the orders, also without trading.
         """
-        return self._good_start == self._starts and super()._is_user_stream_initialized()
+        return self._good_start == self._orders_start == self._starts and super()._is_user_stream_initialized()
+
+    async def _update_order_status(self):
+        await super()._update_order_status()
+        if not self.in_flight_orders:
+            await self._read_orders_at_start()
+
+    async def _read_orders_at_start(self):
+        """When no order needs a lookup, prove once per start that this key can read orders too."""
+        if self._orders_start == self._starts:
+            return
+        # The balance task of this pass goes first. It tells us the account without another request.
+        async with self._balance_lock:
+            if self._good_start != self._starts:
+                return
+        async with self._reconcile_lock:
+            if self._orders_start == self._starts:
+                return
+            try:
+                self._raise_if_it_has_to_wait()
+                await self._ask_about_orders(self._request_changed_snapshots(self._time()))
+            except Exception as error:
+                self._note_failed_read("The first list of orders at Robinhood", error)
 
     async def start_network(self):
         """Without trading there is no status pass. So a task of its own looks after the account then."""
@@ -206,6 +228,7 @@ class RobinhoodExchange(PolledExchangeBase):
             status = self.status_dict
             if not (status["account_balance"] and status["user_stream_initialized"]):
                 await self._update_all_balances()
+                await self._read_orders_at_start()
             await self._sleep(self.ORDER_POLL_INTERVAL)
 
     def restore_tracking_states(self, saved_states: Dict[str, Any]):
@@ -281,6 +304,8 @@ class RobinhoodExchange(PolledExchangeBase):
                 raise PolledAnswerIncompleteError("A list of Robinhood does not tell where it goes on.")
             cursors.add(cursor)
             parameters["cursor"] = cursor
+            if path_url == CONSTANTS.ORDERS_PATH_URL and "updated_at_start" in parameters:
+                self._has_more_changes = True
 
     @staticmethod
     def _decimal(value: Any) -> Decimal:
@@ -595,6 +620,7 @@ class RobinhoodExchange(PolledExchangeBase):
         All pages of the list of orders. The balances tell which account it is. The first status pass asks for them at the same
         time, so here it mostly waits for that answer only, and sends no request of its own.
         """
+        start = self._starts
         if self._account_number is None:
             await self._update_balances()
         account_number = self._account_number
@@ -602,7 +628,10 @@ class RobinhoodExchange(PolledExchangeBase):
             CONSTANTS.ORDERS_PATH_URL, refuses_empty_pages=refuses_empty_pages, account_number=account_number, **parameters)
         if any(row.get("account_number") != account_number for page in pages for row in page):
             raise PolledAnswerIncompleteError("An order at Robinhood is not one of this account.")
-        return [[self._with_booked_value(self._snapshot_of(row)) for row in page] for page in pages]
+        snapshots = [[self._with_booked_value(self._snapshot_of(row)) for row in page] for page in pages]
+        if start == self._starts:
+            self._orders_start = start
+        return snapshots
 
     def _apply_snapshot(self, order: InFlightOrder, snapshot: PolledOrderSnapshot):
         """

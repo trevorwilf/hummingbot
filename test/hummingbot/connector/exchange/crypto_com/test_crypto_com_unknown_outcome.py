@@ -460,6 +460,49 @@ class TestLostAnswers(UnknownOutcomeTestCase):
 
 
 class TestHolds(UnknownOutcomeTestCase):
+    async def test_pending_keeps_the_hold_through_balance_reads_and_a_restart(self):
+        order = await self.place_with_error(503, "50001", True, amount="5")
+        order_id = order.client_order_id
+        self.assert_nobody_knows(order)
+        left = 900 - 5 * 99 * (1 + self.TAKER_FEE)
+        self.stand_in.orders[order_id].state = "PENDING"
+        for restart in (False, True):
+            if restart:
+                await self.restart()
+                order = self.connector.in_flight_orders[order_id]
+            self.assertTrue(await self.read())
+            self.assert_found(order)
+            self.assertIs(OrderState.OPEN, order.current_state)
+            await self.connector._update_balances()
+            self.assertIn("polled_hold", self.saved_orders()[order_id])
+            self.assertEqual(left, self.connector.get_available_balance("USD"))
+            self.assertIs(OrderState.FAILED, (await self.place_order(amount="5")).current_state)
+        self.stand_in.orders[order_id].state = "NEW"
+        self.assertTrue(await self.read())
+        self.assertEqual(left, self.connector.get_available_balance("USD"))
+        self.stand_in.set_balance("USD", 1000, 400)
+        await self.connector._update_balances()
+        self.assertEqual(Decimal(400), self.connector.get_available_balance("USD"))
+        self.assertNotIn("polled_hold", self.saved_orders()[order_id])
+        self.assert_only_these_were_sent(order_id)
+
+    async def test_active_or_an_end_also_allows_the_next_balance_to_release_a_pending_hold(self):
+        for status in ("ACTIVE", "REJECTED"):
+            with self.subTest(status=status):
+                order = await self.place_order()
+                order_id = order.client_order_id
+                self.stand_in.orders[order_id].state = "PENDING"
+                self.assertTrue(await self.read())
+                await self.connector._update_balances()
+                self.assertIn(order_id, self.connector._holds)
+                self.stand_in.orders[order_id].state = status
+                self.assertTrue(await self.read())
+                self.assertIn(order_id, self.connector._holds)
+                await self.connector._update_balances()
+                self.assertNotIn(order_id, self.connector._holds)
+                self.assertIs(OrderState.OPEN if status == "ACTIVE" else OrderState.FAILED, order.current_state)
+                self.assert_sent_once(order_id)
+
     async def test_a_confirmed_order_keeps_its_hold_until_a_look_up_has_shown_it(self):
         """
         The confirmation says only that the request has arrived. Until the exchange has taken the order its balance is the one

@@ -1100,6 +1100,19 @@ class TestBalances(WebullConnectorTestCase):
                 await self.connector._update_balances()
                 self.assertEqual((Decimal(cash), Decimal(available)), self.balance("USD"))
 
+    async def test_without_frozen_amount_the_difference_is_frozen(self):
+        for cash, buying in (("100.50", "72.25"), ("250", "250"), ("300", "0")):
+            usd = self.dialect.currency(cash, 0, buying)
+            del usd["frozen_amount"]
+            self.stand_in.change_next_answer(BALANCES, account_currency_assets=[usd])
+            await self.connector._update_balances()
+            self.assertEqual((Decimal(cash), Decimal(buying)), self.balance("USD"))
+        self.stand_in.change_next_answer(
+            BALANCES, account_currency_assets=[{"currency": "USD", "cash_balance": "100", "buying_power": "101"}])
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.connector._update_balances()
+        self.assertEqual((Decimal(300), Decimal(0)), self.balance("USD"))
+
     async def test_the_reserve_is_taken_off_the_available_amount(self):
         """2.25 USD at the best bid of 70 are 0.0321..., which is 0.033 in steps of 0.001."""
         for quantity, available in (("3", "2.967"), ("0.034", "0.001"), ("0.033", "0"), ("0.02", "0"), ("0", "0")):

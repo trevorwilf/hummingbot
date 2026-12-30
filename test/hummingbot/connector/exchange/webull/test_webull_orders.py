@@ -26,7 +26,11 @@ from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
 from hummingbot.connector.exchange.webull.webull_exchange import WebullExchange, _plain_text
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.utilities.polled_exchange import polled_constants
-from hummingbot.connector.utilities.polled_exchange.polled_errors import OrderNotSentError, PolledRefusalError
+from hummingbot.connector.utilities.polled_exchange.polled_errors import (
+    OrderNotSentError,
+    PolledAnswerIncompleteError,
+    PolledRefusalError,
+)
 from hummingbot.core.api_throttler import async_request_context_base, async_throttler
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
@@ -261,6 +265,39 @@ class TestTheStandIn(WebullOrdersTestCase):
 
 
 class TestPlacing(WebullOrdersTestCase):
+    async def test_missing_cash_or_buying_power_keeps_usd_and_buy_holds_but_updates_positions(self):
+        existing = await self.place()
+        held = self.connector.get_available_balance("USD")
+        self.assertLess(held, Decimal(100_000))
+        waiting, release = self.hold_back_the_placing()
+        queued = self.start_order()
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        before = self.connector.get_available_balance("USD")
+        for quantity, missing in enumerate(("buying_power", "cash_balance"), start=5):
+            with self.subTest(missing=missing):
+                self.stand_in.set_balance("BTC", quantity, quantity)
+                usd = self.dialect.currency(2000, 100, 1900)
+                del usd[missing]
+                self.stand_in.change_next_answer(WebullDialect.BALANCES_PATH, account_currency_assets=[usd])
+                with self.assertRaises(PolledAnswerIncompleteError):
+                    await self.connector._update_balances()
+                self.assertEqual(Decimal(quantity), self.connector.get_balance("BTC"))
+                self.assertEqual(Decimal(100_000), self.connector.get_balance("USD"))
+                self.assertFalse(self.connector._are_balances_good)
+                self.assertTrue(self.connector.is_balance_settling)
+                self.assertIn(existing.client_order_id, self.connector._holds)
+                release.set()
+                self.assertIs(OrderState.FAILED, (await self.outcome_of(queued)).current_state)
+                self.assertEqual([], self.sent_orders(queued))
+                self.assertIn("USD", await self.refused_locally())
+                self.assertEqual(before, self.connector.get_available_balance("USD"))
+        self.assertIs(OrderState.OPEN, (await self.place(TradeType.SELL, "4")).current_state)
+        self.stand_in.set_balance("USD", 2000, 1900)
+        await self.connector._update_balances()
+        self.assertEqual(Decimal(1900), self.connector.get_available_balance("USD"))
+        self.assertIs(OrderState.OPEN, (await self.place()).current_state)
+        self.assertEqual(3, len(self.sent_orders()))
+
     async def test_the_request_is_the_one_of_the_documentation(self):
         """The example of docs/webull/trade-api_crypto.md with these numbers. Only GTC stands where the example has DAY."""
         for number, (trade_type, amount, price, trading_pair, texts) in enumerate((
@@ -439,6 +476,34 @@ class TestWhatASellLeaves(WebullOrdersTestCase):
 
 
 class TestReading(WebullOrdersTestCase):
+    async def test_only_a_priced_full_fill_can_supply_an_omitted_filled_quantity(self):
+        order = await self.place()
+        order_id = order.client_order_id
+        self.stand_in.fill(order_id, "0.4", "100", fee="0.1")
+        self.assertTrue(await self.read())
+        self.stand_in.fill(order_id, "0.6", "99", fee="0.2")
+        row = self.row_of(order)
+        del row["filled_quantity"]
+        before = self.what_is_known(order)
+        wrong = [{"status": word} for word in ("PENDING", "SUBMITTED", "PARTIAL_FILLED", "FAILED", "CANCELLED")]
+        wrong += [{"total_quantity": total} for total in ("0.8", "1.1", "none", None)]
+        wrong += [{"filled_price": price} for price in (None, "0", "NaN")]
+        wrong += [{"filled_quantity": amount} for amount in (None, "", "NaN")]
+        for change in wrong:
+            with self.subTest(change=change):
+                self.stand_in.change_next_answer(ORDER, orders=[{**row, **change}])
+                self.assertFalse(await self.read())
+                self.assertEqual(before, self.what_is_known(order))
+        self.stand_in.change_next_answer(ORDER, orders=[{k: v for k, v in row.items() if k != "filled_price"}])
+        self.assertFalse(await self.read())
+        self.assertEqual(before, self.what_is_known(order))
+        self.stand_in.change_next_answer(ORDER, orders=[{**row, "total_quantity": "1.00"}])
+        self.assertTrue(await self.read())
+        self.assertIs(OrderState.FILLED, order.current_state)
+        self.assertEqual([(Decimal("0.4"), Decimal(100)), (Decimal("0.6"), Decimal(99))], self.fills_of(order))
+        self.assertEqual([CREATED, FILL, FILL, COMPLETED], self.names_of(order_id))
+        self.assertEqual(1, len(self.sent_orders(order_id)))
+
     async def test_the_request_has_the_account_and_the_client_order_id(self):
         order = await self.place()
         self.assertTrue(await self.read())

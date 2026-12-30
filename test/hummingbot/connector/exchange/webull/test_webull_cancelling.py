@@ -223,6 +223,10 @@ class TestWhatIsNoSuccess(CancellingTestCase):
                 else:
                     self.assertTrue(await self.read())
                     self.assert_open(order)
+                    if "HTTP 403" in text:
+                        await self.connector._update_balances()
+                        self.assertIn("refuses the key", await self.refused_locally(amount="0.1"))
+                        self.assertEqual(order.client_order_id, await self.cancel(order))
 
     async def test_an_answer_with_the_exchange_order_id_of_another_order_is_not_about_this_one(self):
         """
@@ -312,11 +316,13 @@ class TestWhatIsNoSuccess(CancellingTestCase):
         self.stand_in.refuse_next(CANCEL, 401, "INVALID_TOKEN")
         self.assertIsNone(await self.cancel(order))
         self.assertEqual((before, 0), (self.what_is_known(order), self.reads_of(order)))
-        self.assertFalse(self.connector.status_dict["account_balance"])
+        self.assertTrue(self.connector._is_cancel_refused)
         self.assertIn("refuses the key or the signature", await self.refused_locally(amount="0.1"))
+        await self.connector._update_balances()
+        self.assertTrue(self.connector._is_cancel_refused)
         self.assertEqual(order.client_order_id, await self.cancel(order))  # a cancel is sent all the same
         await self.connector._update_balances()
-        self.assertTrue(self.connector.status_dict["account_balance"])
+        self.assertFalse(self.connector._is_cancel_refused)
         self.assert_known(await self.place(amount="0.1"))
 
     async def test_the_answer_that_there_is_no_such_order_ends_nothing(self):
