@@ -1673,7 +1673,7 @@ class PolledExchangeBase(ExchangePyBase):
                 return
             try:
                 listed, asked_at = await self._read_list()
-                reports, answered = [(None, snapshot) for snapshot in listed or ()], 0
+                reports = [(None, snapshot) for snapshot in listed or ()]
                 for order in orders if listed is None else self._not_shown(orders, listed):
                     if self._has_to_wait:
                         self._note_incomplete_pass()
@@ -1690,15 +1690,12 @@ class PolledExchangeBase(ExchangePyBase):
                         continue
                     if snapshot is not None:
                         reports.append((order.client_order_id, snapshot))
-                    if snapshot is not None or order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
-                        answered += 1
             except asyncio.CancelledError:
                 self._note_incomplete_pass()
                 raise
-            # A timed out list can be replaced only by answers about every order. A failed or skipped lookup must not move the
-            # next list past an unseen change, and neither must a window without an order that the exchange has shown. One
-            # without an exchange order id is asked for alone in every pass, so the start of the list means nothing for it.
-            if listed is None and asked_at is not None and answered != len(orders):
+            # A timed out list can be replaced only by usable answers about every order. A window without the order
+            # proves nothing, and a failed or skipped lookup must not move the next list past an unseen change.
+            if listed is None and asked_at is not None and len(reports) != len(orders):
                 self._note_incomplete_pass()
                 asked_at = None
             if self._use_reports(reports) and asked_at is not None:

@@ -47,6 +47,9 @@ Rules for the checks:
   again.
 - Before the first order the connector reads the list of orders once. If the key has no right to read them, the connector does not
   get ready, and no order is sent.
+- **A long history and an order in doubt.** If the bot starts again with an order that Robinhood has never shown, and the list of
+  changed orders since then is longer than the rate limit lets it read, the connector does not get ready. It places no order then.
+  Follow the owner's step below.
 
 ## The owner's step for orders that Robinhood never shows
 
