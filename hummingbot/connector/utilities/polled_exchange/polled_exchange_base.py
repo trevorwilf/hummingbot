@@ -489,6 +489,7 @@ class PolledExchangeBase(ExchangePyBase):
     MARKET_DATA_NEEDS_KEYS = False
     # True: an order can be cancelled before its exchange order id is known.
     CAN_CANCEL_BY_CLIENT_ORDER_ID = False
+    _REFUSED_CANCEL_IN_STATUS = "new_orders_allowed (the exchange has refused a cancel)"
     # Where a fill comes from, as it is recorded with it. The second one marks a fee that the exchange has not said.
     _FILL_SOURCE = "rest_poll"
     _FILL_SOURCE_WITH_ESTIMATED_FEE = "rest_poll (fee estimated)"
@@ -702,24 +703,26 @@ class PolledExchangeBase(ExchangePyBase):
     @property
     def status_dict(self) -> Dict[str, bool]:
         status = super().status_dict
-        status["account_balance"] = status["account_balance"] and not (self._is_account_refused or self._is_cancel_refused)
+        status["account_balance"] = status["account_balance"] and not self._is_account_refused
         # Also without trading: get_price rounds to the price step of the pair, and fails without the rules.
         status["trading_rule_initialized"] = len(self._trading_rules) > 0
         if self._damaged_orders:
             status[self._damage_in_status] = False
+        if self._is_cancel_refused:
+            status[self._REFUSED_CANCEL_IN_STATUS] = False
         return status
 
     @property
     def ready(self) -> bool:
         """
-        A damaged saved order is in the status, but does not count here. It stops new orders only: a strategy that waits for
-        the connector would not look after the orders that came back.
+        A damaged saved order and a refused cancel are in the status, but do not count here. They stop new orders only: a
+        strategy that waits for the connector would not look after the orders that are open, and would cancel none of them.
         """
-        return all(is_good for name, is_good in self.status_dict.items() if name != self._damage_in_status)
+        no_reason_to_wait = (self._damage_in_status, self._REFUSED_CANCEL_IN_STATUS)
+        return all(is_good for name, is_good in self.status_dict.items() if name not in no_reason_to_wait)
 
     async def start_network(self):
-        self._is_settled = False
-        self._is_cancel_refused = False
+        self._is_settled = False  # but a refused cancel still counts: the network also starts again after a short outage
         self._balances_asked_at = -math.inf  # the first pass after a start asks for them
         await super().start_network()
         if not self.is_trading_required:
@@ -728,7 +731,7 @@ class PolledExchangeBase(ExchangePyBase):
     async def stop_network(self):
         if self._count_stops_in_base:
             self._stops += 1
-        self._give_up_before_sending(*self._waiting_to_be_sent)
+        self._give_up_before_sending(*self._pending_sends)  # also those whose task has not begun yet
         for trading_pair, adding in self._pairs_being_added.items():
             if inspect.getcoroutinestate(adding.get_coro()) == inspect.CORO_SUSPENDED:  # it has begun, and is not done
                 self._orderbook_ds.add_trading_pair(trading_pair)  # the next start makes its book
@@ -1262,7 +1265,7 @@ class PolledExchangeBase(ExchangePyBase):
             self._is_cancel_refused = True
             self.logger().error(
                 f"The exchange refused a cancel (HTTP {status}). Check the key, its permission to cancel orders and the "
-                "computer clock. No new order will be sent until a cancel is accepted or the connector is restarted.")
+                "computer clock. No new order will be sent until a cancel is accepted or the bot is started again.")
 
     async def _ask_to_cancel(self, order: InFlightOrder) -> bool:
         """
@@ -1668,7 +1671,7 @@ class PolledExchangeBase(ExchangePyBase):
                 return
             try:
                 listed, asked_at = await self._read_list()
-                reports = [(None, snapshot) for snapshot in listed or ()]
+                reports, answered = [(None, snapshot) for snapshot in listed or ()], 0
                 for order in orders if listed is None else self._not_shown(orders, listed):
                     if self._has_to_wait:
                         self._note_incomplete_pass()
@@ -1685,12 +1688,15 @@ class PolledExchangeBase(ExchangePyBase):
                         continue
                     if snapshot is not None:
                         reports.append((order.client_order_id, snapshot))
+                    if snapshot is not None or order.exchange_order_id in _NO_EXCHANGE_ORDER_ID:
+                        answered += 1
             except asyncio.CancelledError:
                 self._note_incomplete_pass()
                 raise
-            # A timed out list can be replaced only by usable answers about every order. A window without the order
-            # proves nothing, and a failed or skipped lookup must not move the next list past an unseen change.
-            if listed is None and asked_at is not None and len(reports) != len(orders):
+            # A timed out list can be replaced only by answers about every order. A failed or skipped lookup must not move the
+            # next list past an unseen change, and neither must a window without an order that the exchange has shown. One
+            # without an exchange order id is asked for alone in every pass, so the start of the list means nothing for it.
+            if listed is None and asked_at is not None and answered != len(orders):
                 self._note_incomplete_pass()
                 asked_at = None
             if self._use_reports(reports) and asked_at is not None:

@@ -411,10 +411,15 @@ class TestRefusedCredentials(CancellingTestCase):
         self.assertFalse(await self.cancel(self.order))
         self.assertEqual(frozenset(), self.connector.accepted_cancellations)
 
+    @property
+    def may_orders_leave(self) -> bool:
+        """A refused cancel has a place of its own in the status, because it must not keep the strategy waiting."""
+        return self.connector.status_dict["account_balance"] and not self.connector._is_cancel_refused
+
     async def restore_cancel_permission(self):
-        self.assertFalse(self.connector.status_dict["account_balance"])
+        self.assertTrue(self.connector._is_cancel_refused)
         self.assertTrue(await self.cancel(self.order))
-        self.assertTrue(self.connector.status_dict["account_balance"])
+        self.assertFalse(self.connector._is_cancel_refused)
         self.order = await self.place_order(amount="0.1")
         self.sent.append(self.order.client_order_id)
 
@@ -432,10 +437,10 @@ class TestRefusedCredentials(CancellingTestCase):
             (PLACE_PATH, self.place_another_order),
         ):
             with self.subTest(path=path, status=status, code=code, **fault):
-                self.assertTrue(self.connector.status_dict["account_balance"])
+                self.assertTrue(self.may_orders_leave)
                 self.stand_in.refuse_next(path, status, code, **fault)
                 await asyncio.wait_for(ask_for_it(), timeout=10)
-                self.assertFalse(self.connector.status_dict["account_balance"])
+                self.assertFalse(self.may_orders_leave)
                 self.assert_open(self.order)
                 refused = await self.place_order(amount="0.1")
                 self.assertIs(OrderState.FAILED, refused.current_state)
@@ -444,7 +449,7 @@ class TestRefusedCredentials(CancellingTestCase):
                 await self.connector._update_balances()
                 if path == CANCEL_PATH:
                     await self.restore_cancel_permission()
-        self.assertTrue(self.connector.status_dict["account_balance"])
+        self.assertTrue(self.may_orders_leave)
 
     async def test_the_status_says_it_whatever_else_the_answer_has(self):
         """Made up: next to it a result, and a code that would end an order with another status, or that means success."""
@@ -493,7 +498,7 @@ class TestRefusedCredentials(CancellingTestCase):
             try:
                 await asyncio.wait_for(has_answered.wait(), timeout=10)
                 await ask_for_it()
-                self.assertEqual((False, False), (asking.done(), self.connector.status_dict["account_balance"]))
+                self.assertEqual((False, False), (asking.done(), self.may_orders_leave))
             finally:  # otherwise nobody else could ask for the balances any more
                 may_arrive.set()
                 await asking
@@ -504,11 +509,11 @@ class TestRefusedCredentials(CancellingTestCase):
         for path, ask_for_it in ((CANCEL_PATH, self.cancel_the_order), (PLACE_PATH, self.place_another_order)):
             for status in (401, 403):
                 with self.subTest(path=path, status=status):
-                    self.assertTrue(self.connector.status_dict["account_balance"])
+                    self.assertTrue(self.may_orders_leave)
                     self.stand_in.refuse_next(path, status, "40101")
                     await self.balances_that_arrive_after(ask_for_it)
                     self.assertTrue(self.connector._are_balances_good)
-                    self.assertFalse(self.connector.status_dict["account_balance"])
+                    self.assertFalse(self.may_orders_leave)
                     self.assert_open(self.order)
                     refused = await self.place_order(amount="0.1")
                     self.assertIs(OrderState.FAILED, refused.current_state)
@@ -517,7 +522,7 @@ class TestRefusedCredentials(CancellingTestCase):
                     await self.connector._update_balances()
                     if path == CANCEL_PATH:
                         await self.restore_cancel_permission()
-                    self.assertTrue(self.connector.status_dict["account_balance"])
+                    self.assertTrue(self.may_orders_leave)
                     self.sent.append((await self.place_order(amount="0.1")).client_order_id)
                     self.assert_only_these_were_sent(*self.sent)
 

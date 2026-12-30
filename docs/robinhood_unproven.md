@@ -39,6 +39,15 @@ Rules for the checks:
 | R-16 | The list with `state=open` also gives an order that is partly filled. The documentation names no filter for `partially_filled`. The bot reads its open orders with the filters `open` and `pending`, not from the whole history. | An order of another origin that is partly filled can be missing in the list of the open orders of a pair. The bot's own orders are not missing there: they are added from what the bot follows. | Only if it occurs: while an order is partly filled, read the list with `state=open`. |
 | R-17 | The prices of `best_bid_ask` are those of now. The answer has no time. The connector counts their age from its own request. | A price that Robinhood itself repeats for a long time looks fresh, and orders are placed by it. | Read the prices of a busy pair several times in a minute, and compare them with the app. |
 
+## A refused key
+
+- HTTP 401 or 403 to a cancel stops new orders until Robinhood accepts a cancel or the bot is started again. One error line says so.
+  The open orders stay as they are. They are looked up as before, and the bot goes on asking for their cancel.
+- HTTP 401 or 403 to an order, or to a question for the balances or the orders, stops new orders until the balances can be read
+  again.
+- Before the first order the connector reads the list of orders once. If the key has no right to read them, the connector does not
+  get ready, and no order is sent.
+
 ## The owner's step for orders that Robinhood never shows
 
 The log names such an order every 5 minutes with "The exchange does not show order". It keeps its money in the bot and its place

@@ -193,11 +193,11 @@ class TestBeforeTheRequest(PlacingTestCase):
         orders = [self.start_order(side) for side in (TradeType.BUY, TradeType.SELL)]
         self.assertEqual({}, self.connector.in_flight_orders)
         await self.connector.stop_network()
-        await self.until(lambda: len(waiting) == 2)
-        self.assertEqual(set(orders), set(self.saved_orders()))
         may_go_on.set()
         for order_id in orders:
-            await self.assert_failed_before_sending(order_id, "network of the connector has stopped")
+            self.assertIs(OrderState.FAILED, (await self.outcome_of(order_id)).current_state)
+            self.assertNotIn(order_id, self.saved_orders())  # a restart would bring it back as one of unknown outcome
+        self.assertEqual([], waiting)
         self.assertEqual(([], [], {}), (self.sent_orders(), self.created.event_log, self.stand_in.orders))
 
     async def test_a_stop_during_the_wait_refuses_only_the_orders_from_before_it(self):

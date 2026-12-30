@@ -285,9 +285,9 @@ class TestCancelsOfOneOrder(CancellingTestCase):
                     self.assert_open(order)
                     if name in ("401", "403"):
                         await self.connector._update_balances()
-                        self.assertFalse(self.connector.status_dict["account_balance"])
+                        self.assertTrue(self.connector._is_cancel_refused)
                         self.assertEqual(order.client_order_id, await self.cancel(order))
-                        self.assertTrue(self.connector.status_dict["account_balance"])
+                        self.assertFalse(self.connector._is_cancel_refused)
                         accepted += 1
 
     async def test_only_http_200_about_exactly_this_order_is_an_accepted_cancel(self):

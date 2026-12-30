@@ -33,7 +33,7 @@ This file lists what is assumed, what happens if it is wrong, and how the owner 
 
 **Assumed:** Without two-factor authentication no token is needed. With it, the owner makes a token outside the bot, confirms it in the app and enters it as `webull_access_token`. It becomes invalid after 15 days without a call. The connector never makes or renews one.
 
-**If it is wrong:** Webull answers with HTTP 401. The connector waits for a successful balance read before sending new orders. HTTP 401 or 403 on a cancel blocks new orders until Webull accepts a cancel or the connector restarts. Check the token, key, secret, permissions and computer clock.
+**If it is wrong:** Webull answers with HTTP 401. The connector waits for a successful balance read before sending new orders. HTTP 401 or 403 on a cancel blocks new orders until Webull accepts a cancel or the bot is started again. Check the token, key, secret, permissions and computer clock.
 
 **How to check:** Start the bot without an order and let it read `/trading/accounts/list`. A good answer proves the signature too.
 

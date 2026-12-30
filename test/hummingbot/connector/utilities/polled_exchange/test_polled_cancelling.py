@@ -472,7 +472,38 @@ class TestRefusedOrderRequests(CancellingTestCase):
         self.assertIs(OrderState.OPEN, (await self.place()).current_state)
         self.assertEqual(2, len(self.sent_orders()))
 
-    async def test_only_an_accepted_cancel_or_restart_allows_placing_after_a_refused_cancel(self):
+    async def test_after_a_refused_cancel_the_strategy_still_looks_after_the_other_orders(self):
+        await self.connector.start_network()
+        await self.one_status_pass()
+        await self.until(lambda: self.connector.ready)
+        first, second = await self.place(amount="0.5"), await self.place(amount="0.5")
+        self.stand_in.refuse_next(CANCEL_PATH, 403, "DENIED")
+        self.assertIsNone(await self.cancel(first))
+        self.stand_in.fill(first.client_order_id, "0.5", "99", fee="0.1")
+        await self.one_status_pass()
+        await self.until(lambda: first.current_state is OrderState.FILLED and not self.connector.is_balance_settling)
+        self.assert_open(second)
+        refused = {name for name, is_good in self.connector.status_dict.items() if not is_good}
+        self.assertEqual({"new_orders_allowed (the exchange has refused a cancel)"}, refused)
+        self.assertTrue(self.connector.ready)  # otherwise no controller would cancel the second order
+        self.assertIs(OrderState.FAILED, (await self.place(amount="0.1")).current_state)
+        self.assertEqual(second.client_order_id, await self.cancel(second))
+        self.assertTrue(all(self.connector.status_dict.values()))
+        self.assertIs(OrderState.OPEN, (await self.place(amount="0.1")).current_state)
+
+    async def test_a_cancel_refused_at_the_start_of_the_bot_is_not_forgotten_by_the_start_of_the_network(self):
+        order_id = (await self.place(amount="0.5")).client_order_id
+        self.restore()
+        self.stand_in.refuse_next(CANCEL_PATH, 403, "DENIED")
+        await self.connector.cancel_all(10)  # as TradingCore does with restored orders, before the clock runs
+        await self.connector.start_network()
+        await self.one_status_pass()
+        await self.until(lambda: self.connector.ready)
+        self.assertIn(order_id, self.connector.in_flight_orders)
+        self.assertIs(OrderState.FAILED, (await self.place(amount="0.1")).current_state)
+        self.assertEqual(1, len(self.sent_orders()))
+
+    async def test_only_an_accepted_cancel_or_a_new_start_of_the_bot_allows_placing_after_a_refused_cancel(self):
         order = await self.place()
         order_id = order.client_order_id
         self.stand_in.dialect.only_accepts_cancels_of.add(order_id)
@@ -507,8 +538,8 @@ class TestRefusedOrderRequests(CancellingTestCase):
         self.assertIsNone(await self.cancel(order))
         self.assertIs(OrderState.FAILED, (await self.place()).current_state)
         await self.connector.start_network()
-        await self.one_status_pass()
-        await self.until(lambda: self.connector._last_good_quote(self.PAIR) is not None)
+        self.assertIs(OrderState.FAILED, (await self.place()).current_state)
+        await self.restart()
         self.assertIs(OrderState.OPEN, (await self.place()).current_state)
         self.assertEqual((3, [order_id] * 5), (len(self.sent_orders()), self.cancels()))
 

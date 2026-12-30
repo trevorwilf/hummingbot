@@ -54,7 +54,7 @@ something else. No key, account number or balance belongs in this file or in a r
   restart ends as missing, look in the app for what became of it.
 - **No order without fees.** Without `DEFAULT_FEES` in the connector no order is sent, because a fill whose fee the exchange does
   not name could not be booked.
-- **A refused key.** HTTP 401 or 403 on a cancel blocks new orders until the exchange accepts a cancel or the connector restarts.
+- **A refused key.** HTTP 401 or 403 on a cancel blocks new orders until the exchange accepts a cancel or the bot is started again.
   On placing or a signed read, HTTP 401 or 403 blocks new orders until a successful balance read. Codes 40101 to 40104 on a
   signed read with the matching `id` and `method` (C-17) also require a successful balance read. Public requests for instruments,
   books and last prices use no key and cannot trigger these blocks.

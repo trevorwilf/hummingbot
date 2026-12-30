@@ -247,6 +247,20 @@ class TestSlowChanges(RobinhoodOrdersTestCase):
         self.assertEqual(iso(int(asked_at) - 60), self.lists()[4]["updated_at_start"])
         self.assertEqual(3, len(self.sent_orders()))
 
+    async def test_an_order_that_never_arrived_does_not_keep_the_old_start(self):
+        orders = await self.old_orders()
+        self.connector._set_current_timestamp(self.now - 4 * 86400)
+        self.stand_in.refuse_next(self.PLACE, 503, "server_error")
+        lost = await self.new_order(amount="0.1")
+        self.assertEqual("UNKNOWN", lost.exchange_order_id)
+        self.connector._set_current_timestamp(self.now)
+        self.restore()
+        self.delay_second_page()
+        await self.start_until_ready()
+        self.assertGreater(self.connector._changes_since, 0)
+        self.assertEqual({order.client_order_id for order in [lost, *orders]}, set(self.connector.in_flight_orders))
+        self.assertEqual("UNKNOWN", self.connector.in_flight_orders[lost.client_order_id].exchange_order_id)
+
     async def test_one_missing_order_keeps_the_old_start_even_if_the_other_windows_work(self):
         orders = await self.old_orders()
         self.stand_in.hide_order(orders[1].client_order_id)
