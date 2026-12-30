@@ -430,11 +430,12 @@ def check(_):
         status = states.get(service["container_name"], "not there")
         once = service.get("restart") == "no" and "healthcheck" not in service
         expect("(healthy)" in status or (once and "Exited (0)" in status) or (name == "autoheal" and status.startswith("Up")), f"{service['container_name']}: {status}")
-    ours = {service["container_name"] for service in wanted.values() if service["container_name"] in states} | set(bots())
+    ours = {service["container_name"] for service in wanted.values() if service["container_name"] in states}
     try:
+        ours |= set(bots())
         users = sharing_networks()
         ours |= set(bots())  # one can have come up between the two questions
-    except (ValueError, OSError, subprocess.TimeoutExpired):
+    except (ValueError, OSError, subprocess.TimeoutExpired, SystemExit):  # run ends the program if Docker says no
         # No answer is no leak: start would close the gate for it, and then no bot could cancel its orders.
         expect(False, "cannot check which containers share networks")
         users = None
@@ -454,7 +455,8 @@ def check(_):
             expect(False, f"cannot check the containers on {network}")
             continue
         if others or users is not None:
-            expect(not others, f"other containers on {network}: {', '.join(others) or 'none'}", leak=True)
+            # Without the answer above, one of these can be a bot of ours.
+            expect(not others, f"other containers on {network}: {', '.join(others) or 'none'}", leak=users is not None)
     hosts = {host: name for name, found in EXCHANGES.items() for host in found}
     for _attempt in range(3):
         allowed, broken = the_list()

@@ -482,6 +482,8 @@ class PolledExchangeBase(ExchangePyBase):
     MARKET_DATA_NEEDS_KEYS = False
     # True: an order can be cancelled before its exchange order id is known.
     CAN_CANCEL_BY_CLIENT_ORDER_ID = False
+    # The recorder never puts a saved order together by itself: without its fingerprint it would count as damaged.
+    SAVES_ORDERS_WITH_FINGERPRINT = True
     # Where a fill comes from, as it is recorded with it. The second one marks a fee that the exchange has not said.
     _FILL_SOURCE = "rest_poll"
     _FILL_SOURCE_WITH_ESTIMATED_FEE = "rest_poll (fee estimated)"

@@ -378,6 +378,20 @@ class TestTheToolForTheNas(unittest.TestCase):
         self.assertIn("BAD cannot check which containers share networks", output)
         self.assertNotIn("other containers on inner: none", output)
 
+    def test_a_failed_question_for_the_bots_does_not_close_the_gate(self):
+        for failing in (0, 1):
+            calls = []
+
+            def bots():
+                calls.append(1)
+                if len(calls) == failing + 1:
+                    raise SystemExit("docker ps ended with 1")
+                return ["worker"]
+            with self.subTest(failing=failing), patch.object(self.tool, "bots", bots):
+                result, output = self.check()
+                self.assertEqual(1, result, output)
+                self.assertIn("BAD cannot check which containers share networks", output)
+
     def test_a_bot_that_comes_up_between_the_two_questions_is_ours(self):
         answers = [["worker"], ["worker", "visitor"]]
         with patch.object(self.tool, "bots", lambda: answers.pop(0) if len(answers) > 1 else answers[0]):

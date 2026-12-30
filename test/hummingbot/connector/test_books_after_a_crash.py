@@ -20,6 +20,7 @@ from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.model.market_state import MarketState
 from hummingbot.model.sql_connection_manager import SQLConnectionManager, SQLConnectionType
 from hummingbot.model.trade_fill import TradeFill
 from hummingbot.strategy.strategy_py_base import StrategyPyBase
@@ -259,6 +260,22 @@ class TestFailedFill(FileBooks):
             with self.assertLogs(level="ERROR") as logs, self.assertRaises(RuntimeError):
                 self.recorder.write_missed_records()
         self.assertTrue(any("OrderFilledEvent" in line and order_id in line for line in logs.output), logs.output)
+        trade_id = trade_id_of(order_id, Decimal("1"))
+        self.assertTrue(any(f"order {order_id}" in line and f"trades {trade_id}." in line for line in logs.output), logs.output)
+
+    async def test_the_recorder_puts_no_order_without_a_fingerprint_together(self):
+        order_id = (await self.place()).client_order_id
+        with self.interrupt(TradeFill, OSError):
+            self.stand_in.fill(order_id, "1", "100", fee="0.04")
+            self.assertTrue(await self.read())
+        # As if the transaction had worked, and only its answer had been lost: the order has ended and is not saved any more.
+        with self.sql.get_new_session() as session, session.begin():
+            row, = session.query(MarketState)
+            row.saved_state = {key: value for key, value in row.saved_state.items() if key != order_id}
+        self.assertTrue(self.connector._commit_tracking_states())
+        self.assertNotIn(order_id, self.saved_orders())
+        await self.restart()
+        self.assertIsNotNone((await self.place()).exchange_order_id)
 
     async def test_idle_retry_keeps_trying_and_commits_both_partial_fills_before_restart(self):
         self.assertLessEqual(MarketsRecorder._RETRY_INTERVAL, 60)

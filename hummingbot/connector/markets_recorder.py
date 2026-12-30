@@ -707,7 +707,8 @@ class MarketsRecorder:
             for order_id in pending:
                 if order_id in previous:
                     saved_state[order_id] = previous[order_id]
-                else:
+                elif not getattr(market, "SAVES_ORDERS_WITH_FINGERPRINT", False):
+                    # An order that is put together here has no fingerprint, and would count as damaged after a restart.
                     fills = self._pending_fills[market.display_name, order_id]
                     self._save_before_first_fill(saved_state, order_id, fills)
 
@@ -1004,6 +1005,9 @@ class MarketsRecorder:
             # The last try says what is lost with the process.
             self.logger().error(f"The {record} still cannot be written ({type(error).__name__})" + (
                 "." if periodic else f": {evt}"))
+        if not periodic:
+            for (market, order_id), fills in self._pending_fills.items():
+                self.logger().error(f"Not in the database for order {order_id} on {market}: trades {', '.join(fills)}.")
         if self._missed_records:
             raise RuntimeError(f"This is not in the database: {', '.join(self._missed_records)}")
 
