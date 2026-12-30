@@ -149,7 +149,7 @@ class EmptyDestination:
         assert await self.read()
         assert await self.read()
         # Robinhood asks once for its list of orders at the start. Nobody asks for this order.
-        assert not any(oid in str(vars(r)) for r in self.stand_in.requests[start:])
+        assert not any(oid in str(r) for r in self.stand_in.requests[start:])
         assert oid not in c._order_tracker.all_updatable_orders
         assert c.get_available_balance('USD') >= 100
         assert current.processed_data['free_buy_budget_quote'] > 98
