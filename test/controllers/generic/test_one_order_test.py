@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -39,6 +40,9 @@ class TestConfig(unittest.TestCase):
         terms = config(send_until="2031-01-01T17:30:00-07:00")
         self.assertIs(OneOrderTest, terms.get_controller_class())
         self.assertIn("send_until", OneOrderTestConfig.model_json_schema()["required"])
+        description = OneOrderTestConfig.model_json_schema()["properties"]["test_id"]["description"]
+        self.assertIn("data folder", description)
+        self.assertIn("fresh deployment can send again", description)
         self.assertEqual({"webull": {"BTC-USD", "ETH-USD"}}, terms.update_markets(MarketDict(webull={"ETH-USD"})))
         self.assertEqual(Decimal("3"), terms.max_cost_quote)
         self.assertEqual("2031-01-01T17:30:00-07:00", terms.model_dump(mode="json")["send_until"])
@@ -247,6 +251,25 @@ class TestRobinhood(_OrderChecks, RobinhoodOrdersTestCase):
     PAIR = "BTC-USD"
     REFUSAL = (400, "validation_error")
 
+    async def test_foreign_open_order_does_not_exhaust_the_shared_read_budget(self):
+        other = self.stand_in.place_order(str(uuid.uuid4()), "ETH-USD", "buy", "limit", "5", "1")
+        other.exchange_order_id = str(uuid.uuid4())
+        before = len(self.stand_in.requests_for(self.LIST))
+        # Two pairs, each with pending and open. Simulate a minute of one-second ticks.
+        with self.assertLogs(self.controller.logger(), level="INFO") as logs:
+            for second in range(60):
+                await self.controller.control_task()
+                scans = 1 + second // (2 * self.connector.ORDER_POLL_INTERVAL)
+                self.assertEqual(before + 4 * scans, len(self.stand_in.requests_for(self.LIST)))
+                self.clock.return_value += 1
+        self.assertEqual(["waiting for no open orders on the exchange"], [r.getMessage() for r in logs.records])
+        self.assertEqual(12, len(self.stand_in.requests_for(self.LIST)) - before)
+        self.assertFalse(list(self.folder.iterdir()))
+        await self.assert_placements(0)
+        self.stand_in.end_order(other.client_order_id, self.dialect.CANCELED)
+        await self.send()
+        self.assertEqual(16, len(self.stand_in.requests_for(self.LIST)) - before)
+
 
 class TestCryptoCom(_OrderChecks, CryptoComOrdersTestCase):
     PLACE = CryptoComDialect.PLACE_PATH
@@ -375,6 +398,7 @@ class TestWebull(_OrderChecks, WebullOrdersTestCase):
             self.stand_in.place_order("elsewhere", self.OTHER_PAIR, "BUY", "LIMIT", "5", "1")
             await waiting_for("open orders on the exchange")
             self.stand_in.end_order("elsewhere", self.dialect.CANCELED)
+            self.clock.return_value += len(self.connector.trading_pairs) * self.connector.ORDER_POLL_INTERVAL
             order = await self.send()
             self.assertEqual((Decimal("0.025"), Decimal("99")), (order.amount, order.price))
         text = self.lines() + "\n".join(logs.output)
@@ -394,6 +418,30 @@ class TestWebull(_OrderChecks, WebullOrdersTestCase):
                     await waiting.control_task()
                     buy.assert_not_called()
                     self.assertFalse(list(self.folder.iterdir()))
+        await self.assert_placements(0)
+
+    async def test_wait_names_the_blocking_rule_once_without_account_details(self):
+        for changes, reason in (
+            ({"limit_price": "0.001"}, "lower than the price step"),
+            ({"amount": "0.00001"}, "lower than minimum order size"),
+            ({"amount": "0.02"}, "lower than minimum notional size"),
+            ({"amount": "5001"}, "higher than maximum order size"),
+            ({"amount": "1200"}, "higher than the maximum value"),
+        ):
+            with self.subTest(**changes):
+                waiting = self.make_controller(**changes)
+                with self.assertLogs(waiting.logger(), level="INFO") as logs:
+                    await waiting.control_task()
+                    await waiting.control_task()
+                self.assertEqual(1, len(logs.records))
+                self.assertIn(reason, logs.records[0].getMessage())
+                self.assertIn(reason, self.lines(waiting))
+                self.assert_private(self.lines(waiting) + logs.output[0])
+        self.connector._note_refused_cancel(403)
+        await self.controller.control_task()
+        self.assertIn("refuses the key or the signature", self.lines())
+        self.assert_private(self.lines())
+        self.assertFalse(list(self.folder.iterdir()))
         await self.assert_placements(0)
 
     async def test_zero_distance_allows_crossing_and_the_inclusive_cost_boundary(self):
@@ -421,11 +469,60 @@ class TestWebull(_OrderChecks, WebullOrdersTestCase):
         await self.assert_placements(1)
 
     async def test_a_failed_open_order_read_cannot_mean_empty(self):
+        before = len(self.stand_in.requests_for(self.dialect.OPEN_ORDERS_PATH))
         self.stand_in.refuse_next(self.dialect.OPEN_ORDERS_PATH, 503, "BUSY")
-        await self.controller.control_task()
+        with self.assertLogs(self.controller.logger(), level="INFO") as logs:
+            await self.controller.control_task()
+            await self.controller.control_task()
+        self.assertEqual(1, len(logs.records))
+        self.assertIn("PolledAnswerIncompleteError", logs.records[0].getMessage())
+        self.assertIn("PolledAnswerIncompleteError", self.lines())
+        self.assert_private(self.lines() + logs.output[0])
+        self.assertEqual(before + 1, len(self.stand_in.requests_for(self.dialect.OPEN_ORDERS_PATH)))
         await self.assert_placements(0)
         self.assertFalse(list(self.folder.iterdir()))
+        self.clock.return_value += len(self.connector.trading_pairs) * self.connector.ORDER_POLL_INTERVAL
         await self.send()
+
+    async def test_no_connection_at_dispatch_is_reported_as_not_sent(self):
+        waiting, release = self.hold_back_the_placing()
+        with self.assertLogs(self.controller.logger(), level="INFO") as logs:
+            await self.controller.control_task()
+            await asyncio.wait_for(waiting.wait(), 5)
+            self.stand_in.stop()
+            try:
+                release.set()
+                order = await self.outcome_of(self.controller._client_id)
+            finally:
+                self.stand_in.start()
+        self.assertEqual("NoConnectionError", self.failure_of(order.client_order_id)[0])
+        self.assertEqual(OrderState.FAILED, order.current_state)
+        self.assertIn("ended not sent (no connection)", logs.records[-1].getMessage())
+        self.assertIn("ended not sent (no connection)", self.lines())
+        self.assert_private(self.lines() + "\n".join(logs.output))
+        await self.controller.control_task()
+        await self.make_controller().control_task()
+        await self.assert_placements(0)
+
+    async def test_a_booked_fill_stops_warnings_even_if_the_report_lacks_the_rest(self):
+        order = await self.send()
+        self.stand_in.fill(order.client_order_id, "0.01", "98", "0.005")
+        for _ in range(2):
+            self.change_row(order, status=self.dialect.FILLED)
+            self.assertFalse(await self.read())
+            self.assertEqual(OrderState.PARTIALLY_FILLED, order.current_state)
+            self.assertEqual(1, self.lines().count("fill 0.01"))
+            self.assertNotIn("ended", self.lines())
+            self.assertNotIn("open on exchange", self.lines())
+            self.clock.return_value += 60
+            with self.assertNoLogs(self.controller.logger(), level="WARNING"):
+                await self.controller.control_task()
+        self.assertTrue(await self.read())
+        self.assertEqual(1, self.lines().count("open on exchange"))
+        self.stand_in.fill(order.client_order_id, "0.015", "98", "0.006")
+        self.assertTrue(await self.read())
+        self.assertIn("ended FILLED", self.lines())
+        await self.assert_never_again()
 
     async def test_two_controllers_that_both_saw_no_file_can_only_claim_it_once(self):
         gate = asyncio.Event()
@@ -495,6 +592,53 @@ class TestWebull(_OrderChecks, WebullOrdersTestCase):
         self.assertEqual(1, len(list(self.folder.iterdir())))
         await self.controller.control_task()
         await self.make_controller().control_task()
+        await self.assert_placements(0)
+
+    async def test_stop_during_the_last_open_order_read_prevents_buy(self):
+        waiting, release = asyncio.Event(), asyncio.Event()
+        read_orders = self.connector.open_order_ids_on_exchange
+
+        async def hold_last_answer(pair):
+            result = await read_orders(pair)
+            if pair == self.OTHER_PAIR:
+                waiting.set()
+                await release.wait()
+            return result
+
+        self.controller.update_interval = 0
+        with patch.object(self.connector, "open_order_ids_on_exchange", hold_last_answer), \
+                patch.object(self.connector, "buy", wraps=self.connector.buy) as buy, \
+                self.assertLogs(self.controller.logger(), level="INFO") as logs:
+            self.controller.start()
+            try:
+                await asyncio.wait_for(waiting.wait(), 5)
+            finally:
+                self.controller.stop()
+                release.set()
+                await asyncio.wait_for(self.controller.control_loop_task, 5)
+            buy.assert_not_called()
+        self.assertIn("permission to start", self.lines())
+        for text in (logs.records[0].getMessage(), self.lines()):
+            self.assertIn("one_order_test_trial-1.json", text)
+            self.assertIn("this bot's data folder", text)
+            self.assertIn("fresh deployment can send again", text)
+            self.assert_private(text)
+        self.assertFalse(list(self.folder.iterdir()))
+        await self.assert_placements(0)
+
+    async def test_stop_while_waiting_for_the_rate_limit_prevents_dispatch(self):
+        waiting, release = self.hold_back_the_placing()
+        await self.controller.control_task()
+        await asyncio.wait_for(waiting.wait(), 5)
+        self.controller.stop()
+        release.set()
+        order = await self.outcome_of(self.controller._client_id)
+        self.assertEqual(OrderState.FAILED, order.current_state)
+        self.assertIn("ended not sent", self.lines())
+        self.assertNotIn(f"sent {order.client_order_id}", self.lines())
+        restarted = self.make_controller()
+        await restarted.control_task()
+        self.assertIn("already used", self.lines(restarted))
         await self.assert_placements(0)
 
     async def test_deadline_expires_while_waiting_for_the_rate_limit(self):

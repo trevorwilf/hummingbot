@@ -1,4 +1,8 @@
-"""One small spot limit buy. A test_id is spent before buy(), even if the bot dies there."""
+"""One small spot limit buy per test_id in this bot's data folder.
+
+The marker is durable before buy(). A fresh dashboard deployment with an empty
+data folder cannot see it and can send again. Never redeploy a used test_id.
+"""
 import json
 import os
 from datetime import datetime, timezone
@@ -17,7 +21,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import (
     PolledOrderMissingError,
     PolledRefusalError,
 )
-from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import _PLACING
+from hummingbot.connector.utilities.polled_exchange.polled_exchange_base import _PLACING, NoConnectionError
 from hummingbot.core.data_type.common import MarketDict, OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.event.event_forwarder import EventForwarder
@@ -36,7 +40,9 @@ class OneOrderTestConfig(ControllerConfigBase):
     max_cost_quote: Decimal = Field(default=Decimal("3"), gt=0, le=5, frozen=True)
     min_distance_pct: Decimal = Field(ge=0, lt=100, frozen=True, description="1 means 1% below bid. 0 allows a fill now.")
     send_until: AwareDatetime = Field(frozen=True)
-    test_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$", frozen=True)
+    test_id: str = Field(
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$", frozen=True,
+        description="Used once in this bot's data folder. A fresh deployment can send again. Never reuse a test_id.")
 
     @classmethod
     def model_json_schema(cls, *args, **kwargs):
@@ -72,7 +78,12 @@ class OneOrderTest(ControllerBase):
     def __init__(self, config: OneOrderTestConfig, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
         self._spent = False
+        self._marker_name = f"one_order_test_{config.test_id}.json"
+        self._marker_notice = (
+            f"Keep {self._marker_name} in this bot's data folder across restarts. "
+            "A fresh deployment can send again. Never redeploy a used test_id.")
         self._path = None
+        self._next_order_check = 0.0
         self._waiting_for = set()
         self._state = "waiting"
         self._timeline = []
@@ -83,6 +94,9 @@ class OneOrderTest(ControllerBase):
         self._has_id = self._shown = self._ended = False
         self._fills = set()
         self._next_warning = 60
+
+    async def on_start(self):
+        self.logger().warning(self._marker_notice)
 
     def _wait(self, reason):
         self._state = f"waiting for {reason}"
@@ -118,8 +132,9 @@ class OneOrderTest(ControllerBase):
             return "a fresh bid"
         try:
             terms = connector._price_and_amount_to_send(c.trading_pair, OrderType.LIMIT, c.limit_price, c.amount)
-        except OrderNotSentError:
-            return "terms and a quote accepted by the connector"
+        except OrderNotSentError as error:
+            # This local check reports only the rule, quote or permission that blocked the order.
+            return f"the connector to allow the order. {error}"
         if terms != (c.limit_price, c.amount):
             return "exact price and amount steps"
         if connector._default_fee_percent is None:
@@ -158,7 +173,8 @@ class OneOrderTest(ControllerBase):
 
     async def control_task(self):
         if self._spent:
-            if self._sent_at is not None and not self._shown and not self._ended:
+            # A fill can be booked even when the rest of the report is incomplete.
+            if self._sent_at is not None and not self._shown and not self._fills and not self._ended:
                 elapsed = monotonic() - self._sent_at
                 if elapsed >= self._next_warning:
                     self._next_warning = elapsed + 60
@@ -169,19 +185,25 @@ class OneOrderTest(ControllerBase):
             # A restart with an open order should not even poll the open-order lists.
             # Exclusive creation below decides races between two starts.
             try:
-                self._path = Path(data_path()) / f"one_order_test_{c.test_id}.json"
+                self._path = Path(data_path()) / self._marker_name
                 if self._path.exists() or self._path.is_symlink():
                     return self._give_up("test_id already used")
             except Exception:
                 return self._give_up("could not check test_id")
         if _now() >= c.send_until:
             return self._give_up("send window closed")
+        if monotonic() < self._next_order_check:
+            return
         try:
             connector = self.market_data_provider.get_connector(c.connector_name)
             reason = self._check(connector)
             if reason:
                 return self._wait(reason)
-            for pair in sorted(set(connector.trading_pairs) | {c.trading_pair}):
+            # Robinhood shares reads with quotes and network checks. Budget one poll interval
+            # per pair for a full scan, even if a read fails. Never send from a cached list.
+            pairs = sorted(set(connector.trading_pairs) | {c.trading_pair})
+            self._next_order_check = monotonic() + len(pairs) * connector.ORDER_POLL_INTERVAL
+            for pair in pairs:
                 if await connector.open_order_ids_on_exchange(pair):
                     return self._wait("no open orders on the exchange")
             if self._spent:
@@ -189,8 +211,8 @@ class OneOrderTest(ControllerBase):
             reason = self._check(connector)
             if reason:
                 return self._wait(reason)
-        except Exception:
-            return self._wait("complete connector and open order information")
+        except Exception as error:
+            return self._wait(f"complete connector and open order information ({type(error).__name__})")
 
         self._spent = True  # No path back, even on a failed write or an exception from buy.
         try:
@@ -238,7 +260,7 @@ class OneOrderTest(ControllerBase):
             raise OrderNotSentError("The one order test no longer allows this request.")
         self._check_request(request)
         self._connections._check_before_sending = self._check_request
-        self._sent_at = monotonic()
+        self._sent_at = monotonic()  # Dispatch to HTTP. A connection failure can still prove nothing left.
         self._record(f"sent {self._client_id}")
 
     def _on_report(self, order, snapshot):
@@ -274,8 +296,12 @@ class OneOrderTest(ControllerBase):
             self._ended = True
             end = order.current_state.name
             if order.current_state is OrderState.FAILED:
-                end = {PolledOrderMissingError.__name__: "missing", OrderNotSentError.__name__: "not sent",
-                       PolledRefusalError.__name__: "refused"}.get(event.error_type, "FAILED")
+                end = {
+                    PolledOrderMissingError.__name__: "missing",
+                    OrderNotSentError.__name__: "not sent",
+                    NoConnectionError.__name__: "not sent (no connection)",
+                    PolledRefusalError.__name__: "refused",
+                }.get(event.error_type, "FAILED")
             self._record(f"ended {end}")
             self.stop_awaiting_late_fills()
 
@@ -300,4 +326,4 @@ class OneOrderTest(ControllerBase):
         c = self.config
         return [f"{c.test_id} {c.connector_name} {c.trading_pair} LIMIT BUY {c.amount} at {c.limit_price}",
                 f"max cost {c.max_cost_quote} including fees, distance {c.min_distance_pct}%, until {c.send_until.isoformat()}",
-                f"State {self._state}", *self._timeline]
+                self._marker_notice, f"State {self._state}", *self._timeline]
