@@ -45,7 +45,11 @@ _LAST_DECIMAL_PLACE = Decimal("1E-18")  # the base class uses no report about an
 # Value is positive for a buy and negative for a sale. Only a history row can lack a fee. Booked
 # fills already include the estimate or correction applied by the order tracker.
 _PastFill = NamedTuple("_PastFill", [
-    ("quantity", Decimal), ("value", Decimal), ("fee", Optional[Decimal]), ("when", float), ("placed", Optional[float])])
+    ("quantity", Decimal), ("value", Decimal), ("fee", Optional[Decimal]), ("when", float), ("earliest", Optional[float])])
+
+# Only a lookup that the base accepts can establish a lower bound for the next part of a sale.
+_SaleLookup = NamedTuple("_SaleLookup", [
+    ("snapshot", PolledOrderSnapshot), ("placed", Optional[float]), ("last_purchase", float)])
 
 # How often the network had stopped when the order was placed that this task sends. None in every other task.
 _STOPS_AT_PLACING: ContextVar[Optional[int]] = ContextVar("stops_at_placing", default=None)
@@ -180,12 +184,16 @@ class WebullExchange(PolledExchangeBase):
         self._logged_buying_power = False
         self._spending_limit = spending_limit(webull_spending_limit_usd)
         self._spending_since = spending_since(webull_spending_limit_since, self._spending_limit)
-        self._usable_usd = self._usable_before_request = s_decimal_0
+        self._usable_usd: Optional[Decimal] = None
+        self._usable_before_request = s_decimal_0
         self._remaining_usd = s_decimal_0
         # Same exchange order id in both sources. History gives one total, the tracker can give several fills.
         self._history: Dict[str, _PastFill] = {}
-        self._own_fills: Dict[str, List[_PastFill]] = {}
-        self._has_read_history = False
+        self._own_fills: Dict[str, Dict[str, _PastFill]] = {}
+        self._last_purchase = -math.inf  # latest purchase time reported by Webull, never the local clock
+        self._sale_lookups: Dict[str, _SaleLookup] = {}
+        self._sale_checked_after: Dict[str, float] = {}
+        self._has_read_history = False  # once for this connector, even if its network reconnects
         self._history_complete = False
         self._history_read_at = -math.inf
         self._history_task: Optional[asyncio.Task] = None
@@ -282,9 +290,8 @@ class WebullExchange(PolledExchangeBase):
             if self._history_task is not None:
                 self._history_task.cancel()
                 self._history_task = None
-            self._has_read_history = False
             self._history_complete, self._history_read_at = False, -math.inf
-            self._usable_usd = s_decimal_0
+            self._usable_usd = None
             self._update_limited_usd()
         await super().stop_network()
 
@@ -538,8 +545,7 @@ class WebullExchange(PolledExchangeBase):
                 raise PolledAnswerIncompleteError("The frozen_amount in the balances of Webull is below zero.")
             if self._spending_limit:
                 self._usable_before_request = max(s_decimal_0, cash - frozen, buying_power)
-                capped = min(self._usable_before_request, self._remaining_usd)
-                balances[CONSTANTS.WEBULL_CURRENCY] = capped, capped
+                balances[CONSTANTS.WEBULL_CURRENCY] = self._limited_usd(self._usable_before_request)
             else:
                 balances[CONSTANTS.WEBULL_CURRENCY] = cash, min(cash - frozen, buying_power)
         for row in positions:
@@ -555,8 +561,16 @@ class WebullExchange(PolledExchangeBase):
             balances[token] = quantity, quantity
         return balances
 
+    def _limited_usd(self, usable: Optional[Decimal]) -> Tuple[Decimal, Decimal]:
+        # Keep the last known total unavailable while the answer is uncertain. A new controller can
+        # otherwise initialize its fund from a false zero even though the balance is still settling.
+        if not self._history_complete or usable is None:
+            return self.get_balance(CONSTANTS.WEBULL_CURRENCY), s_decimal_0
+        capped = min(usable, self._remaining_usd)
+        return capped, capped
+
     def _apply_balances(self, balances: Dict[str, Tuple[Decimal, Decimal]], ending: List[str]):
-        """Missing cash preserves holds and blocks buys. With a limit it also hides any previous buying power."""
+        """Missing cash preserves holds and blocks buys."""
         usd = CONSTANTS.WEBULL_CURRENCY
         self._is_usd_missing = usd not in balances
         if self._is_usd_missing:
@@ -564,10 +578,9 @@ class WebullExchange(PolledExchangeBase):
                 balances[usd] = self._account_balances[usd], self._available_on_exchange[usd]
             ending = [order_id for order_id in ending if self._holds[order_id][0] != usd]
         if self._spending_limit:
-            self._usable_usd = s_decimal_0 if self._is_usd_missing else self._usable_before_request
+            self._usable_usd = None if self._is_usd_missing else self._usable_before_request
             # A fill or a history read can have arrived while positions were being read.
-            capped = min(self._usable_usd, self._remaining_usd)
-            balances[usd] = capped, capped
+            balances[usd] = self._limited_usd(self._usable_usd)
         self._filled_in_balances = self._filled_before_request
         super()._apply_balances(balances, ending)
         if self._is_usd_missing:
@@ -648,6 +661,9 @@ class WebullExchange(PolledExchangeBase):
                     if current.quantity == previous.quantity and current.fee is None and previous.fee is not None:
                         history[key] = previous
                 self._history = history
+                for fill in history.values():
+                    if fill.value > 0:
+                        self._last_purchase = max(self._last_purchase, fill.when)
                 self._has_read_history = True
                 self._history_complete, self._warned_history = True, False
             except Exception as error:
@@ -727,35 +743,41 @@ class WebullExchange(PolledExchangeBase):
             return _PastFill(quantity, value.copy_negate(), fee, when, _seconds(row.get("place_time_at")))
         return _PastFill(quantity, value, fee, when, None)
 
-    def _remember_fills(self, order: InFlightOrder):
-        """Keep the actual booked fills beyond the lifetime of the tracker's cache, including its fee estimates."""
+    def _remember_fills(self, order: InFlightOrder, earliest: Optional[float] = None):
+        """Keep each booked part and its original timing evidence beyond the lifetime of the tracker's cache."""
         if not order.order_fills:
             return
-        fills = []
-        for fill in order.order_fills.values():
-            if fill.fill_timestamp >= self._spending_since.timestamp():
+        fills = self._own_fills.setdefault(order.exchange_order_id, {})
+        for trade_id, fill in order.order_fills.items():
+            if trade_id not in fills and fill.fill_timestamp >= self._spending_since.timestamp():
                 value = fill.fill_quote_amount
                 if order.trade_type is TradeType.SELL:
                     value = value.copy_negate()
                 charge = s_decimal_0
                 for fee in fill.fee.flat_fees:
                     charge = _EXACT.add(charge, fee.amount)
-                fills.append(_PastFill(fill.fill_base_amount, value, charge, fill.fill_timestamp, None))
+                fills[trade_id] = _PastFill(fill.fill_base_amount, value, charge, fill.fill_timestamp, earliest)
         if fills:
-            self._own_fills[order.exchange_order_id] = sorted(fills, key=lambda fill: fill.when)
             self._update_limited_usd()
 
     def _costs_of_order(self, key: str) -> List[Tuple[float, Decimal]]:
         """Keep the times of all booked parts. History supplies only the difference from their total."""
+        past = self._history.get(key)
+        # A restored fill, like a history row, can combine several executions. Without evidence
+        # from an earlier lookup, credit only spending that predates placement.
+        placed = past.earliest if past is not None and past.earliest is not None else self._spending_since.timestamp()
         costs = []
         quantity = value = fees = s_decimal_0
-        for fill in self._own_fills.get(key, ()):
-            costs.append((fill.when, _EXACT.add(fill.value, fill.fee)))
+        for fill in self._own_fills.get(key, {}).values():
+            cost = _EXACT.add(fill.value, fill.fee)
+            when = fill.when
+            if cost < 0:
+                when = min(when, fill.earliest if fill.earliest is not None else placed)
+            costs.append((when, cost))
             quantity = _EXACT.add(quantity, fill.quantity)
             value = _EXACT.add(value, fill.value)
             fees = _EXACT.add(fees, fill.fee)
 
-        past = self._history.get(key)
         if past is None or past.quantity < quantity or (past.quantity == quantity and past.fee is None):
             return costs
         extra_value = _EXACT.subtract(past.value, value)
@@ -773,11 +795,12 @@ class WebullExchange(PolledExchangeBase):
             if difference < 0:
                 # History can put several executions at the last fill time. Only restore spending that
                 # predates placement, since even the first execution could have produced a surplus.
-                when = min(when, past.placed) if past.placed is not None else self._spending_since.timestamp()
+                when = min(when, placed)
             costs.append((when, difference))
         elif difference:
             # A corrected total at the same quantity changes no fill time. Apply a credit to the
             # earliest part and a charge to the last, so a correction cannot carry a surplus forward.
+            costs.sort()
             index = 0 if difference < 0 else -1
             when, cost = costs[index]
             costs[index] = when, _EXACT.add(cost, difference)
@@ -796,7 +819,7 @@ class WebullExchange(PolledExchangeBase):
             self._remaining_usd = max(s_decimal_0, _EXACT.subtract(self._spending_limit, spent))
         usd = CONSTANTS.WEBULL_CURRENCY
         if usd in self._available_on_exchange:
-            self._account_balances[usd] = self._available_on_exchange[usd] = min(self._usable_usd, self._remaining_usd)
+            self._account_balances[usd], self._available_on_exchange[usd] = self._limited_usd(self._usable_usd)
 
     def _register_order(self, order: InFlightOrder):
         # The recorder's last write can include an ended order. Its fills still count while history catches up,
@@ -807,15 +830,32 @@ class WebullExchange(PolledExchangeBase):
 
     def _apply_snapshot(self, order: InFlightOrder, snapshot: PolledOrderSnapshot):
         previous = order.executed_amount_base
+        key = order.client_order_id
+        lookup = self._sale_lookups.pop(key, None)
+        if lookup is not None and lookup.snapshot is not snapshot:
+            lookup = None
+        earliest = self._sale_checked_after.get(key)
+        if lookup is not None and lookup.placed is not None:
+            earliest = max(lookup.placed, earliest) if earliest is not None else lookup.placed
         try:
             super()._apply_snapshot(order, snapshot)
         finally:
             # The base can book a partial fill and then raise because a final report lacks the rest.
             if self._spending_limit and order.executed_amount_base > previous:
-                self._remember_fills(order)
+                if order.trade_type is TradeType.BUY and snapshot.update_time is not None:
+                    self._last_purchase = max(self._last_purchase, snapshot.update_time)
+                self._remember_fills(order, earliest)
+        if lookup is not None and not order.is_done and lookup.last_purchase != -math.inf:
+            past = self._history.get(order.exchange_order_id)
+            if past is None or past.quantity <= order.executed_amount_base:
+                # A later increase can repay purchases already seen BEFORE this request. Sort just
+                # after that purchase, capped at the reported fill time so ties still go to sales.
+                self._sale_checked_after[key] = math.nextafter(lookup.last_purchase, math.inf)
 
     def _note_end(self, order: InFlightOrder):
         super()._note_end(order)
+        self._sale_lookups.pop(order.client_order_id, None)
+        self._sale_checked_after.pop(order.client_order_id, None)
         if self._spending_limit and (order.client_order_id in self._ids_of_orders or order.client_order_id in self._holds):
             self._history_read_at = -math.inf
             self._start_history_read()
@@ -1120,8 +1160,16 @@ class WebullExchange(PolledExchangeBase):
         self._drop_after_a_stop(_STOPS_AT_QUESTION.get())
         account_id = await self._get_account_id()
         try:
-            return self._snapshot_of(order.trading_pair, await self._signed_get(
-                CONSTANTS.ORDER_PATH_URL, account_id=account_id, client_order_id=order.client_order_id))
+            last_purchase = self._last_purchase
+            answer = await self._signed_get(
+                CONSTANTS.ORDER_PATH_URL, account_id=account_id, client_order_id=order.client_order_id)
+            snapshot = self._snapshot_of(order.trading_pair, answer)
+            if self._spending_limit and order.trade_type is TradeType.SELL and snapshot.state is not None:
+                # A recognized state requires exactly one documented row. Keep the evidence with
+                # this answer until the pass checks its identity, side, quantities and state.
+                placed = _seconds(answer["orders"][0]["place_time_at"])
+                self._sale_lookups[order.client_order_id] = _SaleLookup(snapshot, placed, last_purchase)
+            return snapshot
         except PolledRefusalError as error:
             if self._is_order_not_found_during_status_update_error(error):
                 return None

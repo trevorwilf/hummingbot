@@ -400,27 +400,37 @@ Selling restores only what you have used so far. If you spend 6 USD including fe
 leaves 9 USD. Getting 7 USD back instead restores the full 10 USD. The extra dollar is gone from the calculation.
 Your next 5 USD purchase including fees would leave 5 USD.
 
-If the bot records two parts of a sale separately and you buy between them, only the second part can restore that
-purchase. If Webull combines both parts in one order update, the bot sees one time. That can make too much look
-available for a later buy. For proceeds known only from the history, the bot restores only purchases made before
-you placed the sell order. If the placement time is missing, those proceeds restore nothing. A new bot with less
-detail can therefore show less money left.
+Webull can combine several parts of a sale in one update. The bot normally counts the proceeds only against
+purchases made before you placed the sell order. For example, suppose you buy while a sell order is open. If the
+bot then checks the sale and sees that part is still open, later fills of that part can restore the purchase too.
+Without that check, even a sale reported after the purchase might have filled mostly before it. A restart loses
+these checks, so the bot may show less money left. Without a placement time or a check, the sale restores nothing.
 
 Keep the same start time and limit when restarting or replacing the bot. Moving the start forward leaves older spending
 out. Run one bot at a time. Before switching, check the app for open orders and make sure recent fills appear in Webull's
 history. A new bot with an empty folder relies on that history. A running bot also counts fills it has seen while the
 list catches up.
 
-**At startup and after a reconnect**, the strategy waits for the first complete history. If that read keeps failing,
+**When you start the bot**, the strategy waits for the first complete history. If that read keeps failing,
 the strategy cannot manage or cancel open orders, including orders from before the restart. They can still fill.
 Check the Webull app and cancel any unwanted orders there. Other strategies in the same bot may also be waiting.
 
 After that first read the bot checks again when orders end and otherwise about every five minutes. During a refresh
 it uses the last complete list and its own fills. A manual trade can take five minutes or longer to show up. Avoid
-trading by hand while the bot is buying. If a refresh fails or looks incomplete, the bot shows zero USD, marks the
-balance as unsettled and blocks buys until a complete read succeeds. A history failure alone leaves the running
-strategy able to check and cancel orders. Look for the warning about Webull order history. The bot normally retries
-about 30 seconds after a failure.
+trading by hand while the bot is buying.
+
+**If a refresh fails or the network reconnects**, the last known USD total stays on display. It may be out of date.
+Available USD is zero and the balance stays unsettled. Buys are blocked until the bot reads the full history again.
+Once the connection and regular polls recover, the running strategy can check and cancel orders while that read is
+still pending or failing. Look for the warning about Webull order history. The bot normally retries about 30 seconds
+after a failure. Wait for a complete read before starting a new strategy, especially if you allow it to start with
+unavailable funds.
+
+**For a long history**, raise `other_commands_timeout` under `commands_timeout` in `conf_client.yml` before using
+`hbot connect` without a name, `hbot balance` or the client's status check. These commands normally allow 30 seconds.
+A single balance check can wait up to four minutes for history alone. Allow time for the other requests too, for
+example 300 seconds in all. A timeout can interrupt the check of all exchanges even with working keys. Raising this
+setting gives the commands more time. It does not change Webull's page or request limits.
 
 **If the list exceeds 100 pages, retrying with the same start time will not shorten it.** Even cancelled orders take
 space. The bot asks for 61 extra days before the start in case Webull lists orders by the day you placed them. This

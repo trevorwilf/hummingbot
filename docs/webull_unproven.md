@@ -217,11 +217,17 @@ placement, including on cancelled orders. Compare both times with the app when a
 a sale. A wrong time can put proceeds on the wrong side of a purchase. Choose a start when no order was partly filled.
 An order spanning that time could otherwise count earlier fills too.
 
-The connector uses the time of each booked fill, also after restoring saved fills. Sales come first at a tie. A single
-lookup can still combine several executions since the previous lookup. If their times differ, the reported time for
-that group can change how much a sale restores. History adds only the amount beyond the booked fills. For proceeds
-seen only in history the connector counts the sale at the earlier of placement and fill, giving no credit without a
-placement time. This can leave less room after a restart that loses the separate fill times.
+One order lookup can combine several executions at the time of the last one. The connector counts proceeds at the
+earlier of placement and fill, including for saved fills and the part seen only in history. With neither placement
+nor a previous lookup, proceeds restore nothing. Sales come first at a tie. The running bot can also credit an
+increase to purchases it had already seen before a successful lookup showed the smaller amount. It uses Webull's
+purchase times for this, without comparing the bot's clock with Webull's. These observations are lost on a restart,
+so the remaining limit can be lower afterwards.
+
+This assumes order detail shows all executions up to the request and the times are comparable across pairs. A
+stale detail answer could make earlier proceeds look new and restore too much. Check the running quantity against
+the app before and after a partial sale, including when a purchase in another pair falls between executions.
+Compare the result when both parts first appear together after a pause and when a lookup separates them.
 
 If `filled_quantity` is absent, the connector assumes a priced `FILLED` row gives the full amount in `total_quantity`.
 An incorrect total could misstate spending. Check this against the app for both bot and manual orders. Check whether
