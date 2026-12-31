@@ -1747,6 +1747,7 @@ class RangeInventoryLadderController(ControllerBase):
     keeps_books = True
 
     STATE_SCHEMA_VERSION = 10
+    RESTORED_CANCEL_INTERVAL = 60.0
     SUPPORTED_STATE_SCHEMA_VERSIONS = {6, 7, 8, 9, 10}
     STATE_MAX_FUTURE_SKEW_SECONDS = Decimal("86400")  # 1 day
     INITIALIZATION_UNAVAILABLE_BALANCE_TOLERANCE = Decimal("0.00000001")
@@ -1791,8 +1792,9 @@ class RangeInventoryLadderController(ControllerBase):
         self._state: Dict = {}
         self._state_loaded = False
         self._run = {"id": uuid.uuid4().hex, "started_at": time.time()}
-        self._crash_report: Optional[str] = None
         self._review_marker: Optional[dict] = None
+        self._review_trades: List[str] = []
+        self._next_restored_cancel: Dict[str, float] = {}
         self._start_pending = False
         self._stop_failed = False
         self._reseed_waiting = False
@@ -1801,6 +1803,7 @@ class RangeInventoryLadderController(ControllerBase):
         self._last_fill_wall: Optional[float] = None
         self._had_open_orders = False
         self._fill_refresh_pending: Set[str] = set()
+        self._pending_fill_triggers: Set[TradeType] = set()
         self._balance_wait_since: Optional[float] = None
         self._balance_wait_warned = False
         self._balance_wait_sides: Set[str] = set()
@@ -2880,7 +2883,6 @@ class RangeInventoryLadderController(ControllerBase):
         return None
 
     def _adopt_loaded_state(self) -> None:
-        self._state_loaded = True
         # hbpurse P5 (CDX-R07): seed the carried-prune drift running total from the persisted state
         # key so the reported total survives restart (the derived `drift` from the purse records is
         # authoritative regardless; this is the supplementary reporting marker).
@@ -2889,12 +2891,14 @@ class RangeInventoryLadderController(ControllerBase):
         )
         self._take_over_orders_left_open()
         if not self._state.get("initialized"):
+            self._state_loaded = True
             return
         self._start_pending = True
         # An order that nobody follows cannot be resolved by a missing row.
         missing = any(not self._follows_order(oid) and not self._has_recorded_end(oid)
                       for oid in self._earlier_orders)
         if "run" in self._state or missing:
+            self._review_marker = self._marker_for_review()
             # Restoration can finish between on_start and the first cycle.
             # Retain the first observation of each order across that interval.
             if self._order_tracker is None:
@@ -2904,10 +2908,9 @@ class RangeInventoryLadderController(ControllerBase):
             for oid, entry in self._restored_entries.items():
                 if oid not in self._earlier_orders:
                     self._earlier_orders[oid] = self._with_booking(entry, self._state.get("booked_fill_progress") or {})
-            self._review_marker = self._state.get("run") or dict(self._run_marker(), id=uuid.uuid4().hex)
-            self._review_marker = {"reseed_generation": self.config.reseed_generation, **self._review_marker}
             self._report_interrupted_run()
         self._report_orders_left_open()
+        self._state_loaded = True
 
     def _report_orders_left_open(self) -> None:
         """Name the orders that an earlier run could not resolve, with what was booked of them. The state
@@ -2915,58 +2918,87 @@ class RangeInventoryLadderController(ControllerBase):
         orders = self._state.get("unresolved_orders")
         if not orders:
             return
-        if not self._crash_report:
+        if self._review_marker is None:
             self.logger().warning(f"{self.config.id}: earlier orders awaiting resolution: {orders!r}")
         self._emit_structured("range_ladder_orders_left_open", orders=orders)
 
     def _run_marker(self) -> Dict[str, Any]:
         return {**self._run, "reseed_generation": self.config.reseed_generation}
 
+    def _marker_for_review(self) -> dict:
+        """A damaged marker must not send valid books through quarantine and fresh initialization."""
+        marker = self._state.get("run")
+        if "run" not in self._state:
+            return dict(self._run_marker(), id=uuid.uuid4().hex)
+        if not isinstance(marker, dict):
+            marker = {}
+        run_id = marker.get("id")
+        started = marker.get("started_at")
+        generation = marker.get("reseed_generation", self.config.reseed_generation)
+        if (not isinstance(run_id, str) or not run_id or run_id.split() != [run_id]
+                or not (started == "unknown" or (type(started) in (int, float) and 0 <= started < float("inf")))
+                or type(generation) is not int or generation < 0):
+            # Use a fresh answer id so a stale hot setting cannot release a damaged run.
+            return dict(self._run_marker(), id=uuid.uuid4().hex, started_at="unknown")
+        return {**marker, "reseed_generation": generation}
+
     def _report_interrupted_run(self) -> None:
         from hummingbot.connector.markets_recorder import MarketsRecorder
 
         marker = self._review_marker
-        base, quote = split_hb_trading_pair(self.config.trading_pair)
+        # The first write during review (including takeover or progress pruning)
+        # must carry the original cutoff through every unanswered restart.
         try:
-            since = self.state_path.stat().st_mtime
+            if "review_since" not in marker:
+                marker["review_since"] = self.state_path.stat().st_mtime
+            since = marker["review_since"]
+            if type(since) not in (int, float) or not 0 <= since < float("inf"):
+                raise ValueError("Missing trade window")
             read = getattr(MarketsRecorder._shared_instance, "get_trades_of_controller", None)
-            trades = [f"{t.timestamp} {t.order_id} {t.trade_type} {t.amount} {t.symbol} at {t.price}"
-                      for t in read(self.config.id, since)]
+            self._review_trades = [
+                f"{t.timestamp} {t.order_id} {t.trade_type} {t.amount} {t.symbol} at {t.price}"
+                for t in read(self.config.id, since)]
         except Exception:
-            trades = ["unavailable"]
+            marker.setdefault("review_since", None)
+            self._review_trades = ["unavailable"]
+        self.logger().error(self._crash_report())
+
+    def _crash_report(self) -> Optional[str]:
+        marker = self._review_marker
+        if marker is None:
+            return None
+        base, quote = split_hb_trading_pair(self.config.trading_pair)
         try:
             wallet_quote, wallet_base = self._strict_wallet_totals()
             wallet = f"{wallet_base} {base}, {wallet_quote} {quote}"
         except _WalletReadError:
             wallet = "unavailable"
         open_ids = self._open_order_ids()
-        self._crash_report = (
+        return (
             f"{self.config.id}: waiting for owner after interrupted run {marker['id']} "
             f"started at {marker['started_at']}. Purse {self._state['owned_base']} {base}, "
             f"{self._state['owned_quote']} {quote}. Wallet {wallet}. "
-            f"Recorded trades since last state write (may be incomplete) {trades}. "
+            f"Recorded trades since last state write before review (may be incomplete) {self._review_trades}. "
             f"Open or unknown orders {sorted(open_ids)}. Once resolved, set after_crash to "
             f"go_on {marker['id']} or increase reseed_generation to reseed from the wallet."
         )
-        self.logger().error(self._crash_report)
 
     def _start_run(self) -> bool:
         """A failed start retries the same marker. Stopping during review preserves the old id."""
-        if not self._start_pending:
-            return True
-        marker = self._review_marker or self._run_marker()
-        changes = {"run": marker}
-        if self._earlier_orders:
-            changes["unresolved_orders"] = list(self._earlier_orders.values())
-        if any(self._state.get(k) != v for k, v in changes.items()):
-            if not self._commit_state(changes, reason="start_run"):
+        if self._start_pending:
+            changes = {"run": self._review_marker or self._run_marker()}
+            if self._earlier_orders:
+                changes["unresolved_orders"] = list(self._earlier_orders.values())
+            changed = any(self._state.get(k) != v for k, v in changes.items())
+            if changed and not self._commit_state(changes, reason="start_run"):
                 return False
-        self._start_pending = False
+            self._start_pending = False
         if self._review_marker and self.unresolved_orders is None:
-            # Request cancellation only for our own restored orders. A request
-            # (even an accepted one) never changes whether the order is open.
+            # No executor is left to retry. Even an accepted request is not an end.
+            now = self.market_data_provider.time()
             for oid in self._earlier_orders:
-                if self._follows_order(oid):
+                if now >= self._next_restored_cancel.get(oid, now) and self._follows_order(oid):
+                    self._next_restored_cancel[oid] = now + self.RESTORED_CANCEL_INTERVAL
                     self._had_open_orders = True
                     try:
                         connector = self.market_data_provider.get_connector(self.config.connector_name)
@@ -2988,7 +3020,7 @@ class RangeInventoryLadderController(ControllerBase):
     def _waiting_reason(self) -> Optional[str]:
         if self._start_pending or self._uncommitted_fill_actuals:
             return "booking"
-        if self._crash_report:
+        if self._review_marker is not None:
             return "after_crash"
         if self._refresh_unowned_order_guard() is True:
             return "unowned_order"
@@ -4830,25 +4862,39 @@ class RangeInventoryLadderController(ControllerBase):
         return True
 
     def _executors_of_earlier_orders(self, progress: Dict[str, Dict[str, str]]) -> List[SimpleNamespace]:
-        """Use the last committed entry as baseline, even after a failed save."""
+        """Legacy replacements share one executor's baseline and journal booking.
+        Add each order's new fills to it, keeping each debit's own timestamp."""
         self._find_earlier_orders()
-        executors = []
+        executors = {}
         for entry in self._earlier_orders.values():
             fills = self._new_fills(entry)
             if not fills:
                 continue
             executor_id = entry["executor_id"]
             order = self._earlier_in_flight_orders[entry["order_id"]]
-            price = self._safe_order_decimal(order, "price") or Decimal("0")
-            booked = {key: entry[f"booked_{key}"] for key in ("base", "quote", "fees")}
-            native = dict(entry.get("booked_native_fees") or {})
-            if native:
-                booked["native_fees"] = native
-            progress[executor_id] = booked
-            totals = {asset: self._d(value) for asset, value in native.items()}
-            totals.setdefault(order.quote_asset, self._d(entry["booked_fees"]))
-            base = quote = Decimal("0")
-            debits: Dict[str, List[Tuple[float, Decimal]]] = {"quote": [], "base": []}
+            if executor_id not in executors:
+                booked = {key: entry[f"booked_{key}"] for key in ("base", "quote", "fees")}
+                native = entry.get("booked_native_fees") or {}
+                if native:
+                    booked["native_fees"] = native
+                progress[executor_id] = booked
+                totals = {asset: self._d(value) for asset, value in native.items()}
+                totals.setdefault(order.quote_asset, self._d(booked["fees"]))
+                executors[executor_id] = SimpleNamespace(
+                    id=executor_id,
+                    config=SimpleNamespace(
+                        level_id=order.level_id or entry["order_id"], side=order.trade_type,
+                        price=self._safe_order_decimal(order, "price") or Decimal("0")),
+                    custom_info={
+                        "filled_amount_base": self._d(booked["base"]),
+                        "filled_amount_quote": self._d(booked["quote"]),
+                        "native_fees": totals,
+                    },
+                    debits={"quote": [], "base": []},
+                )
+            executor = executors[executor_id]
+            totals = executor.custom_info["native_fees"]
+            debits = executor.debits
             for fill in fills.values():
                 fees = self._flat_fees([fill])
                 if not fees:
@@ -4858,22 +4904,11 @@ class RangeInventoryLadderController(ControllerBase):
                     fees[order.quote_asset] = fee
                 for asset, amount in fees.items():
                     totals[asset] = totals.get(asset, Decimal("0")) + amount
-                base += fill.fill_base_amount
-                quote += fill.fill_quote_amount
+                executor.custom_info["filled_amount_base"] += fill.fill_base_amount
+                executor.custom_info["filled_amount_quote"] += fill.fill_quote_amount
                 debits["quote"].append((fill.fill_timestamp, fill.fill_quote_amount + fees.get(order.quote_asset, 0)))
                 debits["base"].append((fill.fill_timestamp, fill.fill_base_amount + fees.get(order.base_asset, 0)))
-            executors.append(SimpleNamespace(
-                id=executor_id,
-                config=SimpleNamespace(
-                    level_id=order.level_id or entry["order_id"], side=order.trade_type, price=price),
-                custom_info={
-                    "filled_amount_base": self._d(entry["booked_base"]) + base,
-                    "filled_amount_quote": self._d(entry["booked_quote"]) + quote,
-                    "native_fees": totals,
-                },
-                debits=debits,
-            ))
-        return executors
+        return list(executors.values())
 
     def _already_cut(self, asset: str, debits: List[Tuple[float, Decimal]],
                      cuts: _ReanchorCuts) -> Tuple[Decimal, Decimal]:
@@ -5249,8 +5284,9 @@ class RangeInventoryLadderController(ControllerBase):
                 booking_mutations["unresolved_orders"] = left_open
             if is_fee_new:
                 booking_mutations["unavailable_fees"] = unavailable_fees
-            if is_final and "run" not in self._state:
-                # A late fill after finish reopens the stop until its journal is safe.
+            if is_final and (self._review_marker or "run" not in self._state):
+                # Preserve review even if its first save failed. A late fill
+                # after finish reopens the stop until its journal is safe.
                 booking_mutations["run"] = self._review_marker or self._run_marker()
             committed = self._commit_state(booking_mutations, reason="fill_booking")
             if not committed:
@@ -5301,8 +5337,10 @@ class RangeInventoryLadderController(ControllerBase):
                 self._last_fill_wall = time.time()
                 if self._booked_buy_fill_this_cycle:
                     self._fill_refresh_pending.add("sell")
+                    self._pending_fill_triggers.add(TradeType.BUY)
                 if self._booked_sell_fill_this_cycle:
                     self._fill_refresh_pending.add("buy")
+                    self._pending_fill_triggers.add(TradeType.SELL)
                 self.logger().info(
                     f"{self.config.id}: ledger updated from fills. "
                     f"owned_quote={owned_quote} owned_base={owned_base}"
@@ -5451,7 +5489,8 @@ class RangeInventoryLadderController(ControllerBase):
                 if self._start_pending and self._review_marker and not self._start_run():
                     failures.append("the interrupted run could not be saved")
                 self._book_and_save(is_final, failures)
-                if is_final and not failures and not self._stop_failed and not self._crash_report and "run" in self._state:
+                if (is_final and not failures and not self._stop_failed
+                        and self._review_marker is None and "run" in self._state):
                     if not self._commit_state({"run": None}, reason="finish_run"):
                         failures.append(f"the stop could not be saved ({self._last_state_error})")
         except Exception as e:
@@ -5755,7 +5794,7 @@ class RangeInventoryLadderController(ControllerBase):
         now = self.market_data_provider.time()
         open_ids = self._observe_order_ends(now)
         run = self._state.get("run", {})
-        if self._crash_report:
+        if self._review_marker is not None:
             if open_ids or self._uncommitted_fill_actuals:
                 return
             if self.config.after_crash == f"go_on {run['id']}":
@@ -5763,7 +5802,6 @@ class RangeInventoryLadderController(ControllerBase):
                 if self.config.reseed_fund_from_wallet_once:
                     changes["declined_reseed_token"] = reseed_token
                 if self._commit_state(changes, reason="after_crash"):
-                    self._crash_report = None
                     self._review_marker = None
                 return
             if self.config.reseed_generation <= run.get("reseed_generation", 0):
@@ -5927,7 +5965,6 @@ class RangeInventoryLadderController(ControllerBase):
         )
         if not committed:
             return  # save failed -> token NOT consumed; the reseed retries next cycle.
-        self._crash_report = None
         self._review_marker = None
         self._reseed_waiting = False
         self._earlier_orders.clear()
@@ -7401,15 +7438,19 @@ class RangeInventoryLadderController(ControllerBase):
             best_ask = self._safe_market_price(PriceType.BestAsk, "best_ask")
         except ValueError as e:
             error_message = str(e)
-            if self._market_data_unavailable_since is None:
-                self._market_data_unavailable_since = now
-                if not self._state_loaded:
-                    self._load_state_without_price(stopping=False)
-            if self._state.get("initialized") and self._start_run() and self._earlier_orders:
-                if self._state.get("purse_initialized"):
-                    self._ensure_purse(self._purse_last_ref_price)
-                self._book_fills_from_orders()
-                self._observe_order_ends(now)
+            try:
+                if self._market_data_unavailable_since is None:
+                    self._market_data_unavailable_since = now
+                    if not self._state_loaded:
+                        self._load_state_without_price(stopping=False)
+                if self._state.get("initialized") and self._start_run() and self._earlier_orders:
+                    if self._state.get("purse_initialized"):
+                        self._ensure_purse(self._purse_last_ref_price)
+                    self._book_fills_from_orders()
+                    self._observe_order_ends(now)
+            except Exception as error:
+                # Still publish the outage and run the hard-pause watch below.
+                self.logger().error(f"{self.config.id}: fill booking without prices failed ({type(error).__name__})")
             self._handle_live_runtime_settings_update()
             unavailable_for = now - self._market_data_unavailable_since
             if self._market_data_hard_pause and unavailable_for < self.config.max_market_data_unavailable_seconds:
@@ -7592,10 +7633,22 @@ class RangeInventoryLadderController(ControllerBase):
             self._book_fills_from_orders()
             self._maybe_reseed_fund(reference_price)
         except Exception as e:
-            self._accounting_degraded = True
-            self.logger().exception(f"{self.config.id}: fill booking or fund re-seed failed")
-            self._emit_structured("range_ladder_ledger_update_error", error=str(e))
+            # An unsuccessful pass blocks this cycle. Only a failed state write
+            # needs the durable-save latch, which a quiet ladder cannot clear.
+            self.logger().error(f"{self.config.id}: fill booking or fund re-seed failed ({type(e).__name__})")
+            self._emit_structured("range_ladder_ledger_update_error", error=type(e).__name__)
+            self._set_unavailable_processed_data(
+                base_asset=base_asset, quote_asset=quote_asset, reference_price=reference_price,
+                best_bid=best_bid, best_ask=best_ask, market_data_ready=True,
+                initialization_ready=False, initialization_blocked_reason="ledger_update_failed",
+            )
+            return
 
+        # Multiple unpriced booking passes can precede a single refresh pass.
+        # Consume each committed side once, including in legacy recycle mode.
+        self._booked_buy_fill_this_cycle = TradeType.BUY in self._pending_fill_triggers
+        self._booked_sell_fill_this_cycle = TradeType.SELL in self._pending_fill_triggers
+        self._pending_fill_triggers.clear()
         if self.config.event_refresh_enabled:
             # Per-side cooldown + immediate cross-side refresh: a booked fill on one side dirties
             # the OPPOSITE side now and arms its own cooldown; cooldown lapse re-centers the same
@@ -7656,7 +7709,7 @@ class RangeInventoryLadderController(ControllerBase):
         # cached wallet can be transiently stale-low, which would falsely read as an over-claim.
         # v15: connectors without a settling flag (poll-only balances, e.g. Kraken) get the same
         # protection from a time-based grace window after each booked fill.
-        balance_settling = bool(self._crash_report) or not self._wallet_is_current(now)
+        balance_settling = self._review_marker is not None or not self._wallet_is_current(now)
 
         # v12 Issue 1: self-heal a persistently over-claimed ledger by re-anchoring DOWN to
         # wallet truth. Runs right after owned_* are loaded and BEFORE managed_* are computed
@@ -9959,8 +10012,9 @@ class RangeInventoryLadderController(ControllerBase):
         return actions
 
     def to_format_status(self) -> List[str]:
+        report = self._crash_report()
         if not self.processed_data:
-            return [self._crash_report or "Controller not ready."]
+            return [report or "Controller not ready."]
         p = self.processed_data
         blocked = sorted(list(p["blocked_level_ids"]))
         # hbpurse P4: the purse block rides processed_data on healthy cycles; degraded/
@@ -10095,16 +10149,17 @@ class RangeInventoryLadderController(ControllerBase):
                           f"@ limit {self.config.buy_prices[-1]} (crossing)")
             state = "placed (live)" if oob_id in p["blocked_level_ids"] else "armed"
             lines.append(f"Out-of-range exit: {state} | {sizing}")
-        if self._crash_report:
-            lines.insert(0, self._crash_report)
+        if report:
+            lines.insert(0, report)
         return lines
 
     def get_custom_info(self) -> dict:
+        report = self._crash_report()
         if not self.processed_data:
-            return {"after_crash": self._crash_report} if self._crash_report else {}
+            return {"after_crash": report} if report else {}
         p = self.processed_data
         return {
-            **({"after_crash": self._crash_report} if self._crash_report else {}),
+            **({"after_crash": report} if report else {}),
             "strategy": "range_inventory_ladder",
             "connector": self.config.connector_name,
             "trading_pair": self.config.trading_pair,
