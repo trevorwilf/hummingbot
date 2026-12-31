@@ -366,3 +366,16 @@ Everything else in the file stays as it is.
 
 The file is `api/data/bots/credentials/master_account/conf_client.yml` in the folder of the stack. A new bot starts with what is
 in there. A bot that is running does not notice the change.
+
+## 11. When the range ladder stops after a kill
+
+The error line and status show the run id and start time, the purse and wallet, recorded trades since
+the last state write, and open or unknown orders. The trade list can be incomplete. Compare it with
+the exchange. The ladder asks to cancel its restored orders and keeps booking new fills.
+It places nothing and leaves the fund uncut until all orders are resolved and you answer.
+
+- To keep the books, set `after_crash: go_on ID` with the exact run id shown.
+- To count the fund again from the wallet, increase `reseed_generation`. The ladder waits for late
+  fills and a fresh, complete balance before it uses the new generation.
+
+Each answer applies once. Restarting alone leaves the review open.

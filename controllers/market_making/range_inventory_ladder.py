@@ -5,6 +5,7 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -902,6 +903,11 @@ class RangeInventoryLadderConfig(ControllerConfigBase):
             "is_updatable": True,
         },
     )
+    after_crash: str = Field(
+        default="",
+        description="After reviewing the stopped run, enter go_on followed by its run id to keep the books.",
+        json_schema_extra={"prompt_on_new": False, "is_updatable": True},
+    )
     reseed_generation: int = Field(
         default=0,
         json_schema_extra={
@@ -1601,7 +1607,7 @@ class RangeInventoryLadderController(ControllerBase):
       window (replacing the v12 one-sided-total heuristic).
     - Part C: a guarded, one-shot `reseed_fund_from_wallet_once` (+ optional
       `reseed_fund_target_quote`, re-armable via `reseed_generation`) re-seeds the managed
-      baseline from the CURRENT wallet and clears the booking progress. Idempotent per token.
+      baseline from the CURRENT wallet and retains the booked totals. Idempotent per token.
 
     Per-side cooldown + immediate cross-side refresh (event_refresh_enabled=True, the default):
     - A "refresh" is a per-side operation: cancel the side's resting orders (bypass-marked so no
@@ -1784,6 +1790,20 @@ class RangeInventoryLadderController(ControllerBase):
         self.config = config
         self._state: Dict = {}
         self._state_loaded = False
+        self._run = {"id": uuid.uuid4().hex, "started_at": time.time()}
+        self._crash_report: Optional[str] = None
+        self._review_marker: Optional[dict] = None
+        self._start_pending = False
+        self._stop_failed = False
+        self._reseed_waiting = False
+        self._last_end_ts: Optional[float] = None
+        self._last_end_wall: Optional[float] = None
+        self._last_fill_wall: Optional[float] = None
+        self._had_open_orders = False
+        self._fill_refresh_pending: Set[str] = set()
+        self._balance_wait_since: Optional[float] = None
+        self._balance_wait_warned = False
+        self._balance_wait_sides: Set[str] = set()
         self._startup_logged = False
         self._cycles_seen = 0
         self._last_drift_warning_time: float = 0.0
@@ -1814,24 +1834,16 @@ class RangeInventoryLadderController(ControllerBase):
         # connector's own orders, which go on adding up what they fill (see _take_over_orders_left_open).
         self._earlier_orders: Dict[str, Dict[str, Any]] = {}
         self._earlier_in_flight_orders: Dict[str, Any] = {}
+        self._restored_entries: Dict[str, Dict[str, Any]] = {}
         self._order_tracker = None  # of the connector
-        # Those that the connector does not know, as the database has them, and whether its amounts are exact.
-        self._recorded_orders: Dict[str, InFlightOrder] = {}
-        self._are_records_exact = False
-        # Those that could not be read from the database, by order ID, with the reason (see _find_recorded_order).
-        self._unread_orders: Dict[str, str] = {}
         # Those that the connector does not know, but that have ended by the database (see _has_recorded_end).
         self._recorded_ends: Set[str] = set()
-        # The state in memory names orders of a run that was killed, and the file does not have them yet.
-        self._has_unsaved_entries = False
         # The connector reports their fills to this. It has only a weak reference (see stop_awaiting_late_fills).
         self._earlier_fill_forwarder = SourceInfoEventForwarder(self._did_fill_earlier_order)
         self._earlier_fill_source = None  # the connector, as long as it does so
         # What is known of the fee of each of their fills, and whether that is all of it, by order ID, trade ID
         # and whether it is in quote (see fee_of_earlier_fill).
         self._earlier_fees: Dict[Tuple[str, str, bool], Tuple[Decimal, bool]] = {}
-        # Which of their fills this run has booked, by order ID and trade ID.
-        self._booked_earlier_trades: Set[Tuple[str, str]] = set()
         # What this run has used of the cuts of the re-anchors (see _ReanchorCuts).
         self._used_cuts: Dict[Tuple[str, float], Decimal] = {}
         # What the final booking needs of the executors that the strategy may archive although their whole
@@ -1975,10 +1987,6 @@ class RangeInventoryLadderController(ControllerBase):
         # balance poll (~120s on poll-only connectors), so over-claim checks defer within
         # fill_settle_grace_seconds of this timestamp (see _within_fill_settle_grace).
         self._last_fill_booked_ts: Optional[float] = None
-        # v13 Part C: set for one cycle right after a guarded re-seed so booking re-baselines
-        # open orders to their current cumulative executed amount instead of retroactively
-        # re-booking already-realized fills.
-        self._reseed_just_applied: bool = False
 
         # Per-side cooldown + immediate cross-side refresh model (event_refresh_enabled=True).
         # A booked fill on one side immediately marks the OPPOSITE side dirty (deploy the new
@@ -2654,8 +2662,8 @@ class RangeInventoryLadderController(ControllerBase):
 
         # hbpurse P2 (CLA-M03): validate booked_fill_progress with the SAME discipline as the
         # monetary fields. It is an OPTIONAL v10 key, so missing/None -> {}. But a value that
-        # loads clean yet is unbookable (a non-dict payload, a non-string key, or a base/quote/
-        # fees that is non-numeric / non-finite / negative) would raise EVERY booking cycle into
+        # loads clean yet is unbookable (a non-dict payload, a non-string key, a non-finite
+        # number or negative base/quote volume) would raise EVERY booking cycle into
         # the blanket except -- booking silently dies while trading continues, and the poison
         # rides copy-forward to the next deploy. Refuse it here (quarantine) instead.
         progress_raw = validated.get("booked_fill_progress")
@@ -2685,10 +2693,15 @@ class RangeInventoryLadderController(ControllerBase):
                         f"booked_fill_progress[{entry_key}].{money_key}",
                         default="0",
                     )
-                    if parsed < Decimal("0"):
+                    if money_key != "fees" and parsed < Decimal("0"):
                         raise ValueError(
                             f"State 'booked_fill_progress[{entry_key}].{money_key}' must be non-negative"
                         )
+                native = entry_val.get("native_fees", {})
+                if not isinstance(native, dict):
+                    raise ValueError("State native_fees must be a JSON object")
+                for amount in native.values():
+                    _safe_decimal(amount, "native fee")
             # A valid progress map is left UNTOUCHED (loads byte-identically).
 
         # hbpurse P2 (CLA-M03): validate the P1 (F5/CLA-M02) optional keys too. MISSING keys are
@@ -2847,18 +2860,20 @@ class RangeInventoryLadderController(ControllerBase):
 
         self._adopt_loaded_state()
 
-    def _load_state_at_the_stop(self) -> Optional[str]:
-        """The bot is being stopped before the first cycle of this ladder, for example because there was no
-        price. The state can name orders of an earlier run, so it is read all the same. Returns why that is
-        not possible, or None. The file stays where it is then: the next start sets it aside and says so."""
+    def _load_state_without_price(self, *, stopping: bool) -> Optional[str]:
+        """Review an interrupted run and follow earlier orders even before the first
+        quote. Leave fresh initialization, migration and quarantine to a priced cycle."""
         try:
             if not self.state_path.exists():
                 return None  # it has never run, so there is nothing to book
             with self.state_path.open("r", encoding="utf-8") as f:
                 state = self._validate_loaded_state(json.load(f))
         except Exception as e:
-            self.logger().error(f"{self.config.id}: the state cannot be read at the stop", exc_info=True)
+            if stopping:
+                self.logger().error(f"{self.config.id}: the state cannot be read at the stop", exc_info=True)
             return f"the state could not be read ({e!r})"
+        if not stopping and "run" not in state and not state.get("unresolved_orders"):
+            return None
         state.pop("migrated_from_schema_version", None)
         self._state = state
         self._adopt_loaded_state()
@@ -2873,8 +2888,26 @@ class RangeInventoryLadderController(ControllerBase):
             self._state.get("carried_prune_drift_quote_cum"), "0"
         )
         self._take_over_orders_left_open()
+        if not self._state.get("initialized"):
+            return
+        self._start_pending = True
+        # An order that nobody follows cannot be resolved by a missing row.
+        missing = any(not self._follows_order(oid) and not self._has_recorded_end(oid)
+                      for oid in self._earlier_orders)
+        if "run" in self._state or missing:
+            # Restoration can finish between on_start and the first cycle.
+            # Retain the first observation of each order across that interval.
+            if self._order_tracker is None:
+                self._find_order_tracker()
+            else:
+                self._capture_restored_orders(self._order_tracker)
+            for oid, entry in self._restored_entries.items():
+                if oid not in self._earlier_orders:
+                    self._earlier_orders[oid] = self._with_booking(entry, self._state.get("booked_fill_progress") or {})
+            self._review_marker = self._state.get("run") or dict(self._run_marker(), id=uuid.uuid4().hex)
+            self._review_marker = {"reseed_generation": self.config.reseed_generation, **self._review_marker}
+            self._report_interrupted_run()
         self._report_orders_left_open()
-        self._take_over_orders_of_a_killed_run()
 
     def _report_orders_left_open(self) -> None:
         """Name the orders that an earlier run could not resolve, with what was booked of them. The state
@@ -2882,168 +2915,91 @@ class RangeInventoryLadderController(ControllerBase):
         orders = self._state.get("unresolved_orders")
         if not orders:
             return
-        self.logger().warning(
-            f"{self.config.id}: these orders could still be open when an earlier run of the bot ended. What they "
-            f"have filled after that is not in the ledger. It is booked when the bot stops, as far as the "
-            f"connector or the database has it: {orders!r}"
-        )
+        if not self._crash_report:
+            self.logger().warning(f"{self.config.id}: earlier orders awaiting resolution: {orders!r}")
         self._emit_structured("range_ladder_orders_left_open", orders=orders)
 
-    def _take_over_orders_of_a_killed_run(self) -> None:
-        """A run that was killed leaves orders that no stop has put into the state. The connector takes them over all
-        the same. Those that are ours get an entry like the ones of a stop, so that the next stop books what they have
-        filled. They are ours if their row in the database names this ladder and an executor that this run does not
-        have. An order whose creation was not answered yet has no row, but it gets one with the names that it has itself
-        (see get_origin_of_order). This has to see the state as that run has left it: the first booking pass drops the
-        progress of its executors, and writes the entries in the same commit."""
-        if not self._state.get("initialized"):
-            return  # there is no ledger yet, and it will be made from the wallet
+    def _run_marker(self) -> Dict[str, Any]:
+        return {**self._run, "reseed_generation": self.config.reseed_generation}
+
+    def _report_interrupted_run(self) -> None:
         from hummingbot.connector.markets_recorder import MarketsRecorder
 
-        self._find_order_tracker()
-        own_executors = [executor.id for executor in self.executors_info]
-        set_aside = [entry.get("order_id") for entry in self._state.get("unreadable_orders") or []
-                     if isinstance(entry, dict)]
-        entries, unattributed = [], []
-        for order_id, order in self._earlier_in_flight_orders.items():
-            if (order.trading_pair != self.config.trading_pair or order_id in self._earlier_orders
-                    or order_id in set_aside):
-                continue
-            try:
-                origin = MarketsRecorder._shared_instance.get_origin_of_order(order)
-            except Exception:  # there is no recorder, or its database does not answer
-                self.logger().error(
-                    f"{self.config.id}: it cannot be looked up whose order {order_id} is", exc_info=True)
-                origin = None
-            if origin is None or origin.controller_id is None or origin.executor_id is None:
-                if order.controller_id in (None, self.config.id):
-                    unattributed.append(order_id)
-            elif origin.controller_id == self.config.id and origin.executor_id not in own_executors:
-                entries.append(self._entry_of_order(order, origin))
-                self._earlier_orders[order_id] = entries[-1]
-        if unattributed:
-            self.logger().warning(
-                f"{self.config.id}: the connector has taken over these orders on {self.config.trading_pair} from an "
-                f"earlier run, and the database does not say which controller has placed them. If they are of this "
-                f"ladder, what they have filled since is not in the ledger, and it will not be booked: {unattributed!r}"
-            )
-        if entries:
-            self._state = {**self._state, "unresolved_orders": list(self._earlier_orders.values())}
-            self._has_unsaved_entries = True
-            self.logger().warning(
-                f"{self.config.id}: an earlier run has ended without a stop and has left these orders. What they have "
-                f"filled, and the ledger does not have, is booked when the bot stops. An order without a list of "
-                f"trades is only named, because it cannot be told how much of it is in the ledger: {entries!r}"
-            )
-        if entries or unattributed:
-            self._emit_structured(
-                "range_ladder_orders_of_a_killed_run", orders=entries, unattributed_order_ids=unattributed)
-
-    def _entry_of_order(self, order: InFlightOrder, origin) -> Dict[str, Any]:
-        """What a stop would have written of an order of a run that was killed (see OrderOrigin). If it cannot be
-        told which of its trades the ledger has, there are no trade_ids, as in an entry of an earlier fund, and
-        is_booking_unknown says why. can_lack_trades is about the whole executor (see _can_lack_trades). A build that
-        does not know these names reads the entry all the same."""
-        booked = (self._state.get("booked_fill_progress") or {}).get(origin.executor_id)
-        trade_ids = self._trades_in_the_ledger(order, origin, booked)
-        fills = [fill for trade_id, fill in order.order_fills.items() if trade_ids is None or trade_id in trade_ids]
-        return {
-            "connector": self.config.connector_name,
-            "order_id": order.client_order_id,
-            "executor_id": origin.executor_id,
-            "filled_base": str(sum((fill.fill_base_amount for fill in fills), Decimal("0"))),
-            "filled_quote": str(sum((fill.fill_quote_amount for fill in fills), Decimal("0"))),
-            **({"is_booking_unknown": True} if trade_ids is None else {"trade_ids": trade_ids}),
-            **({"can_lack_trades": True} if self._can_lack_trades(origin, booked, trade_ids) else {}),
-            **{f"booked_{key}": str((booked or {}).get(key, "0")) for key in ("base", "quote", "fees")},
-        }
-
-    def _has_another_entry(self, executor_id: str) -> bool:
-        return any(entry["executor_id"] == executor_id for entry in self._earlier_orders.values())
-
-    def _can_lack_trades(self, origin, booked: Optional[Dict[str, str]], trade_ids: Optional[List[str]]) -> bool:
-        """Whether the ledger can lack trades of the orders that the executor had before this one. The stop has to say
-        so even if this order itself never fills. That is so if its progress does not add up. It is also so if nothing
-        was booked of the executor, but the database has trades of those orders. An executor that was archived had all
-        of its trades booked before that, so nothing is wrong if only its progress is gone."""
-        if booked is None:
-            return trade_ids is not None and bool(origin.other_fills)
-        return trade_ids is None and not self._has_another_entry(origin.executor_id)
-
-    def _trades_in_the_ledger(self, order: InFlightOrder, origin,
-                              booked: Optional[Dict[str, str]]) -> Optional[List[str]]:
-        """Which trades of an order of a run that was killed are booked, or None if that cannot be told. `booked` is
-        the progress of its executor: the sum of the trades that were booked, in the order in which they came. So the
-        ledger has the first trades of the order that add up to it, and the sum has to come out even.
-
-        If the executor had other orders before, the progress need not be a sum of trades: while the bot runs, it is
-        the largest amount that any of the orders had, in base, in quote and in fees, each for itself. Then all three
-        have to come out even together with the trades of those orders, which only the database has.
-
-        All of these numbers are exact, so even means equal. A difference that is small beside the whole can be a
-        trade."""
-        if self._has_another_entry(origin.executor_id):
-            return None  # the final booking adds the fills of one order to the progress of an executor
-        if booked is None:
-            # Either nothing was booked, or the progress was dropped: that of an executor that was archived, and that
-            # of all executors by a later run. A later run can also have made a new fund from the wallet.
-            has_traded = bool(origin.other_fills) or any(
-                trade_id not in origin.later_trade_ids for trade_id in order.order_fills)
-            if (origin.is_executor_stored and has_traded) or not self._is_state_older_than(origin.next_run_started):
-                return None
-            return []
-        if origin.other_fills and not self._has_exact_records():
-            return None  # what the columns cut off can be a whole step of this market
-        booked_base, booked_quote, booked_fees = (self._d(booked.get(key)) for key in ("base", "quote", "fees"))
-        base = sum((amount for amount, _, _ in origin.other_fills), Decimal("0"))
-        quote = sum((amount for _, amount, _ in origin.other_fills), Decimal("0"))
-        trade_ids = []
-        for trade_id, fill in order.order_fills.items():
-            if base >= booked_base:
-                break
-            if trade_id in origin.later_trade_ids:
-                return None
-            trade_ids.append(trade_id)
-            base += fill.fill_base_amount
-            quote += fill.fill_quote_amount
-        if base != booked_base or quote != booked_quote:
-            return None
-        if origin.other_fills:
-            fees = [fee for _, _, fee in origin.other_fills]
-            fees.extend(order.order_fills[trade_id].fee for trade_id in trade_ids)
-            if self._sum_of_charges(fees, order.quote_asset) != booked_fees:
-                return None
-        return trade_ids
-
-    @staticmethod
-    def _sum_of_charges(fees, asset: str) -> Optional[Decimal]:
-        """What the exchange has charged in this asset, or None if a fee cannot be read or is not a plain amount of it.
-        Such a fee was converted when the ladder booked it, and nobody can tell afterwards at which rate."""
-        total = Decimal("0")
-        for fee in fees:
-            if fee is None or fee.percent != 0:
-                return None
-            for charge in fee.flat_fees:
-                if charge.token == asset:
-                    total += charge.amount
-                elif charge.amount != 0:
-                    return None
-        return total
-
-    def _is_state_older_than(self, run_started: Optional[float]) -> bool:
-        """Whether the run that has written the state last began before the given one. Its owner file says so."""
-        if run_started is None:
-            return True
+        marker = self._review_marker
+        base, quote = split_hb_trading_pair(self.config.trading_pair)
         try:
-            marker = json.loads(Path(f"{self.state_path}.owner").read_text(encoding="utf-8"))
-            return float(marker["started_at"]) < run_started
+            since = self.state_path.stat().st_mtime
+            read = getattr(MarketsRecorder._shared_instance, "get_trades_of_controller", None)
+            trades = [f"{t.timestamp} {t.order_id} {t.trade_type} {t.amount} {t.symbol} at {t.price}"
+                      for t in read(self.config.id, since)]
         except Exception:
-            self.logger().debug(f"{self.config.id}: the owner file of the state cannot be read", exc_info=True)
-            return False
+            trades = ["unavailable"]
+        try:
+            wallet_quote, wallet_base = self._strict_wallet_totals()
+            wallet = f"{wallet_base} {base}, {wallet_quote} {quote}"
+        except _WalletReadError:
+            wallet = "unavailable"
+        open_ids = self._open_order_ids()
+        self._crash_report = (
+            f"{self.config.id}: waiting for owner after interrupted run {marker['id']} "
+            f"started at {marker['started_at']}. Purse {self._state['owned_base']} {base}, "
+            f"{self._state['owned_quote']} {quote}. Wallet {wallet}. "
+            f"Recorded trades since last state write (may be incomplete) {trades}. "
+            f"Open or unknown orders {sorted(open_ids)}. Once resolved, set after_crash to "
+            f"go_on {marker['id']} or increase reseed_generation to reseed from the wallet."
+        )
+        self.logger().error(self._crash_report)
+
+    def _start_run(self) -> bool:
+        """A failed start retries the same marker. Stopping during review preserves the old id."""
+        if not self._start_pending:
+            return True
+        marker = self._review_marker or self._run_marker()
+        changes = {"run": marker}
+        if self._earlier_orders:
+            changes["unresolved_orders"] = list(self._earlier_orders.values())
+        if any(self._state.get(k) != v for k, v in changes.items()):
+            if not self._commit_state(changes, reason="start_run"):
+                return False
+        self._start_pending = False
+        if self._review_marker and self.unresolved_orders is None:
+            # Request cancellation only for our own restored orders. A request
+            # (even an accepted one) never changes whether the order is open.
+            for oid in self._earlier_orders:
+                if self._follows_order(oid):
+                    self._had_open_orders = True
+                    try:
+                        connector = self.market_data_provider.get_connector(self.config.connector_name)
+                        connector.cancel(self.config.trading_pair, oid)
+                    except Exception:
+                        self.logger().warning(f"{self.config.id}: cancellation of {oid} remains unconfirmed")
+        return True
+
+    def _follows_order(self, order_id: str) -> bool:
+        return self._order_tracker is not None and order_id in self._order_tracker.all_updatable_orders
+
+    def _open_order_ids(self) -> Set[str]:
+        ids = {oid for oid in self._earlier_orders if self._can_still_be_open(oid)}
+        ids.update(order.client_order_id for order in self._same_pair_unowned_connector_orders())
+        ids.update(self._executor_order_id(executor) or executor.id
+                   for executor in self._order_executors_active_or_shutting_down())
+        return ids
+
+    def _waiting_reason(self) -> Optional[str]:
+        if self._start_pending or self._uncommitted_fill_actuals:
+            return "booking"
+        if self._crash_report:
+            return "after_crash"
+        if self._refresh_unowned_order_guard() is True:
+            return "unowned_order"
+        if self._reseed_waiting:
+            return "reseed"
+        if any(self._can_still_be_open(oid) for oid in self._earlier_orders):
+            return "earlier_order"
+        return None
 
     def _take_over_orders_left_open(self) -> None:
-        """Keep the orders at hand that the state names. The entries stay as they are during this run: what
-        the final booking adds to them is always the difference to the end of the run before."""
+        """Each entry advances in the same state commit as its fills."""
         self._earlier_orders = {}
         unreadable = []
         entries = self._state.get("unresolved_orders") or []
@@ -3070,8 +3026,7 @@ class RangeInventoryLadderController(ControllerBase):
         self._find_earlier_orders()
 
     async def on_start(self):
-        """The connector has taken over the orders of the run before by now. The state, which says which of
-        them are ours, is read with the first price. The connector can have let go of an order by then."""
+        """Capture restored orders before any fill that arrives while waiting for prices."""
         await super().on_start()
         self._find_order_tracker()
 
@@ -3081,12 +3036,30 @@ class RangeInventoryLadderController(ControllerBase):
         try:
             connector = self.market_data_provider.get_connector(self.config.connector_name)
             tracker = connector._order_tracker
-            self._earlier_in_flight_orders = dict(tracker.all_fillable_orders)
+            self._capture_restored_orders(tracker)
             self._order_tracker = tracker
             connector.add_listener(MarketEvent.OrderFilled, self._earlier_fill_forwarder)
             self._earlier_fill_source = connector
         except Exception:  # it has none, or there is no such connector
             self.logger().debug(f"{self.config.id}: the orders of the connector cannot be read", exc_info=True)
+
+    def _capture_restored_orders(self, tracker) -> None:
+        for oid, order in tracker.all_fillable_orders.items():
+            self._earlier_in_flight_orders[oid] = order
+            if (getattr(order, "controller_id", None) != self.config.id
+                    or order.trading_pair != self.config.trading_pair or not getattr(order, "executor_id", None)):
+                continue
+            # An order seen at attachment can end before the first priced cycle.
+            # Even a cancel with no fill must start the reseed wait.
+            if oid in tracker.all_updatable_orders:
+                self._had_open_orders = True
+            if oid not in self._restored_entries:
+                # Without a saved entry only subsequent fills are known to be new.
+                self._restored_entries[oid] = {
+                    "connector": self.config.connector_name, "order_id": oid, "executor_id": order.executor_id,
+                    "filled_base": str(order.executed_amount_base), "filled_quote": str(order.executed_amount_quote),
+                    "trade_ids": list(order.order_fills),
+                }
 
     def stop_awaiting_late_fills(self) -> None:
         """The connector is gone. Its listener must not be left to the garbage collector (see OrderExecutor)."""
@@ -3144,101 +3117,32 @@ class RangeInventoryLadderController(ControllerBase):
             return {}
 
     def get_earlier_orders(self) -> List[Tuple[str, InFlightOrder]]:
-        """A fund that was seeded again does not have what they fill (see _without_trade_ids), but their executors
-        have traded it all the same, so they are here too."""
+        """The strategy also keeps the positions of these orders up to date."""
         self._find_earlier_orders()
         return [(entry["executor_id"], self._earlier_in_flight_orders[order_id])
                 for order_id, entry in self._earlier_orders.items() if order_id in self._earlier_in_flight_orders]
 
     def _find_earlier_orders(self) -> None:
-        """Get the connector's own orders. They stay readable when the connector has let go of them, or is
-        gone itself at the end of a stop. An order that it does not know can have ended in a run that was killed
-        after that. The database has its trades, also one that the connector finds only now."""
+        """Keep the connector's objects for late fills, even after they leave the tracker.
+        Recorder trades are evidence for the owner only."""
         if self._earlier_orders:
             self._find_order_tracker()
-        if self._order_tracker is None:
-            return
         for order_id in self._earlier_orders:
             if order_id not in self._earlier_in_flight_orders:
-                order = self._order_tracker.all_fillable_orders.get(order_id)
+                order = self._order_tracker.all_fillable_orders.get(order_id) if self._order_tracker else None
                 if order is not None:
                     self._earlier_in_flight_orders[order_id] = order
-                else:
-                    self._find_recorded_order(order_id)
-
-    def _find_recorded_order(self, order_id: str) -> None:
-        from hummingbot.connector.markets_recorder import MarketsRecorder
-
-        try:
-            order = MarketsRecorder._shared_instance.get_recorded_order(order_id)
-        except Exception as e:  # there is no recorder, its database does not answer, or a record cannot be read
-            self.logger().debug(f"{self.config.id}: order {order_id} cannot be looked up", exc_info=True)
-            self._unread_orders[order_id] = repr(e)
-            return
-        self._unread_orders.pop(order_id, None)
-        if order is not None:
-            self._recorded_orders[order_id] = order
-
-    def _is_recorded_exactly(self, entry: Dict[str, Any], order: InFlightOrder) -> bool:
-        """The database has six decimals of a price and of an amount. An order can only be booked from there if no
-        price and no amount of its market has more, and if the trades that the entry names add up to what it says."""
-        known = sum((fill.fill_base_amount for trade_id, fill in order.order_fills.items()
-                     if trade_id in entry["trade_ids"]), Decimal("0"))
-        return known == self._d(entry["filled_base"]) and self._has_exact_records()
-
-    def _has_exact_records(self) -> bool:
-        """Whether no price and no amount of this market has more than the six decimals of the database."""
-        if not self._are_records_exact:
-            try:
-                connector = self.market_data_provider.get_connector(self.config.connector_name)
-                rule = connector.trading_rules[self.config.trading_pair]
-                self._are_records_exact = all(
-                    step > 0 and step % Decimal("0.000001") == 0
-                    for step in (rule.min_price_increment, rule.min_base_amount_increment))
-            except Exception:
-                self.logger().debug(f"{self.config.id}: the trading rule cannot be read", exc_info=True)
-        return self._are_records_exact
-
-    def _order_of(self, entry: Dict[str, Any]) -> Optional[InFlightOrder]:
-        order_id = entry["order_id"]
-        return self._earlier_in_flight_orders.get(order_id) or self._recorded_orders.get(order_id)
 
     def _new_fills(self, entry: Dict[str, Any]) -> Dict[str, Any]:
-        """What an order of an earlier run has filled since that run ended, by trade ID. An entry without
-        trade IDs is only named (see _maybe_reseed_fund and _trades_in_the_ledger)."""
-        order = self._order_of(entry)
+        """Only an explicit list of trade IDs gives a baseline for later fills."""
+        order = self._earlier_in_flight_orders.get(entry["order_id"])
         known = entry.get("trade_ids")
         if order is None or known is None:
             return {}
-        fills = {trade_id: fill for trade_id, fill in order.order_fills.items() if trade_id not in known}
-        is_from_database = entry["order_id"] not in self._earlier_in_flight_orders
-        if fills and is_from_database and not self._is_recorded_exactly(entry, order):
-            return {}
-        return fills
-
-    def _orders_that_cannot_be_booked(self) -> List[str]:
-        """The orders that have filled something of which it cannot be told whether the ledger has it, or how much
-        it was. Those of an earlier fund are not among them: it is known that the ledger does not have it. Those that
-        have ended, but whose trades cannot be read, are: nobody knows whether there is something to book."""
-        order_ids = []
-        for entry in self._earlier_orders.values():
-            order_id, order = entry["order_id"], self._order_of(entry)
-            if order is None:
-                if order_id in self._unread_orders and self._has_recorded_end(order_id):
-                    order_ids.append(order_id)
-                continue
-            if "trade_ids" not in entry and not entry.get("is_booking_unknown") or self._new_fills(entry):
-                continue
-            if any(trade_id not in entry.get("trade_ids", []) for trade_id in order.order_fills):
-                order_ids.append(order_id)
-        return order_ids
+        return {trade_id: fill for trade_id, fill in order.order_fills.items() if trade_id not in known}
 
     def _with_new_fills(self, entry: Dict[str, Any]) -> Dict[str, Any]:
         """The entry with everything that the order is known to have filled by now."""
-        order = self._order_of(entry)
-        if order is not None and entry.get("is_booking_unknown"):
-            return {**entry, "filled_base": str(order.executed_amount_base),
-                    "filled_quote": str(order.executed_amount_quote)}
         fills = self._new_fills(entry)
         if not fills:
             return entry
@@ -3372,6 +3276,8 @@ class RangeInventoryLadderController(ControllerBase):
         commit clears accounting_degraded. Returns True on a durable commit, False otherwise."""
         candidate = dict(self._state)
         candidate.update(mutations)
+        if candidate.get("run") is None:
+            candidate.pop("run", None)
         # hbpurse P4: once the purse journal is durably on disk, the bridge marker
         # `purse_initialized: true` rides EVERY state commit until it lands (piggyback -- no
         # extra write). _purse_marker_due() is False until the journal content is clean on
@@ -3723,7 +3629,7 @@ class RangeInventoryLadderController(ControllerBase):
             self._purse_pending_records.pop(0)
         if self._purse_pending_rollup is not None:
             pending = self._purse_pending_rollup
-            purse.update_fills_rollup(
+            self._apply_rollup(
                 epoch_id=purse.current_epoch_id(),
                 d_base=pending["d_base"],
                 d_quote=pending["d_quote"],
@@ -3827,6 +3733,18 @@ class RangeInventoryLadderController(ControllerBase):
         self._purse_checkpoint_due = False
         self._last_checkpoint_ts = now
 
+    def _apply_rollup(self, *, epoch_id, d_base, d_quote, d_fees, fills, ts):
+        # Journal v1 accepts only non-negative fee increments. Apply a reduction
+        # to the same rollup before saving. Its full signed cash flow is in d_quote.
+        purse = self._purse
+        purse.update_fills_rollup(epoch_id=epoch_id, d_base=d_base, d_quote=d_quote,
+                                  d_fees=max(d_fees, Decimal("0")), fills=fills, ts=ts)
+        if d_fees < 0:
+            for record in purse._doc["records"]:
+                if record["kind"] == "fills_rollup" and record["epoch_id"] == epoch_id:
+                    record["fees_quote_cum"] = str(max(Decimal("0"), self._d(record["fees_quote_cum"]) + d_fees))
+                    break
+
     def _purse_update_rollup(self, *, d_base: Decimal, d_quote: Decimal, d_fees: Decimal,
                              fills: int) -> None:
         """Guarded fills_rollup update + save, called AFTER the booking state commit succeeded
@@ -3851,7 +3769,7 @@ class RangeInventoryLadderController(ControllerBase):
             )
             return
         try:
-            purse.update_fills_rollup(
+            self._apply_rollup(
                 epoch_id=purse.current_epoch_id(),
                 d_base=d_base, d_quote=d_quote, d_fees=d_fees, fills=int(fills), ts=now,
             )
@@ -4314,15 +4232,11 @@ class RangeInventoryLadderController(ControllerBase):
                 base_seed_value = min(desired_base_value, Decimal(target_quote))
                 claim_source = "claimed_base_amount"
             elif self.config.claimed_base_value_quote > Decimal("0"):
-                base_seed_value = min(available_base_value, Decimal(self.config.claimed_base_value_quote))
+                base_seed_value = min(available_base_value, self.config.claimed_base_value_quote, target_quote)
                 claim_source = "claimed_base_value_quote"
             base_seed_value = max(Decimal("0"), base_seed_value)
             if base_seed_value > Decimal("0"):
-                claimed_base_amount = Decimal(
-                    self.market_data_provider.quantize_order_amount(
-                        self.config.connector_name, self.config.trading_pair, base_seed_value / reference_price
-                    )
-                )
+                claimed_base_amount = self._quantize_amount_down(base_seed_value / reference_price)
                 # Re-derive value from the quantized amount so seed_value stays consistent.
                 base_seed_value = claimed_base_amount * reference_price
 
@@ -4376,6 +4290,11 @@ class RangeInventoryLadderController(ControllerBase):
 
         unavailable_quote_balance = max(Decimal("0"), total_quote_balance - available_quote_balance)
         unavailable_base_balance = max(Decimal("0"), total_base_balance - available_base_balance)
+        connector = self.market_data_provider.get_connector(self.config.connector_name)
+        unsellable = getattr(connector, "unsellable_amount", None)
+        reserve = unsellable(self.config.trading_pair) if callable(unsellable) else None
+        if isinstance(reserve, Decimal) and reserve.is_finite() and reserve > 0:
+            unavailable_base_balance = max(Decimal("0"), unavailable_base_balance - reserve)
 
         if (
             not self.config.allow_initialize_with_unavailable_wallet_funds
@@ -4432,6 +4351,7 @@ class RangeInventoryLadderController(ControllerBase):
         )
 
         initial_state = {
+            "run": self._run_marker(),
             "schema_version": self.STATE_SCHEMA_VERSION,
             "controller_name": self.config.controller_name,
             "controller_type": self.config.controller_type,
@@ -4640,106 +4560,53 @@ class RangeInventoryLadderController(ControllerBase):
         except (ValueError, TypeError, InvalidOperation):
             return None
 
-    def _order_fee_breakdown(self, order, info: Dict, quote_asset: str, base_asset: str,
-                             exec_quote: Decimal, order_price: Decimal = Decimal("0")):
-        """Cumulative fee for an order, source-robust. Returns (fee_in_quote, alt_fees) where
-        alt_fees maps any NON-quote fee asset -> cumulative NATIVE amount (recorded for visibility).
+    def _flat_fees(self, fills) -> Dict[str, Decimal]:
+        amounts = {}
+        for fill in fills:
+            for charge in getattr(getattr(fill, "fee", None), "flat_fees", None) or ():
+                token = getattr(charge, "token", None)
+                amount = self._safe_order_decimal(charge, "amount")
+                if token and amount is not None:
+                    amounts[token] = amounts.get(token, Decimal("0")) + amount
+        return amounts
 
-        Preference: per-fill TradeUpdate fee tokens (NonKYC: quote-denominated flat fees; a
-        base-denominated fee is valued at order_price and folded in -- hbpurse P3/F6) ->
-        connector cumulative_fee_paid(quote) -> property-style cumulative fee ->
-        custom_info.cum_fees_quote -> fee_rate percent estimate.
+    def _order_fee_breakdown(self, order, info: Dict, quote_asset: str, exec_quote: Decimal):
+        """A named token amount, including zero or a refund, takes precedence over
+        converted totals. Older executors also publish zero for a missing fee."""
+        native = info.get("native_fees")
+        if isinstance(native, dict):
+            fees = {token: _safe_decimal(value, "native fee") for token, value in native.items()}
+        else:
+            fills = getattr(order, "order_fills", None)
+            fees = self._flat_fees(fills.values()) if isinstance(fills, dict) else {}
+        if fees:
+            return fees.pop(quote_asset, Decimal("0")), fees
 
-        hbpurse P3 (F6): when an order HAS fills but no recognized quote/base fee is present, the
-        fee is UNKNOWN (fee_in_quote stays None) so the fallback chain -- ending in the fee_rate
-        percent estimate -- runs. The prior code pinned fee_in_quote=0 the moment order_fills was
-        non-empty, which blocked every fallback and understated fees (earnings overstated). Live
-        NonKYC carries a flat QUOTE fee on every fill, so recognized_fee>0 there and this path is
-        byte-identical; the estimate fires only when a recognized quote/base fee is genuinely
-        absent (base-only or third-asset-only fees, or a fee not yet reported for the fill).
-        """
-        alt_fees: Dict[str, Decimal] = {}
-        fee_in_quote: Optional[Decimal] = None
-        quote_fee_from_fills = Decimal("0")
-        base_fee_native = Decimal("0")
-        saw_fills = False
-
-        order_fills = getattr(order, "order_fills", None) if order is not None else None
-        if isinstance(order_fills, dict) and order_fills:
-            saw_fills = True
-            for trade_update in order_fills.values():
-                fee_obj = getattr(trade_update, "fee", None)
-                flat_fees = getattr(fee_obj, "flat_fees", None) or []
-                for token_amount in flat_fees:
-                    token = getattr(token_amount, "token", None)
-                    amount = self._safe_order_decimal(token_amount, "amount") or Decimal("0")
-                    if amount <= Decimal("0"):
-                        continue
-                    if token == quote_asset:
-                        quote_fee_from_fills += amount
-                    else:
-                        # Non-quote fee: record the NATIVE amount for visibility. A base-asset fee
-                        # is additionally valued into quote (below) and IS a recognized cost; a
-                        # third asset cannot be valued from this pair, so it stays alt_fees-only.
-                        alt_fees[str(token)] = alt_fees.get(str(token), Decimal("0")) + amount
-                        if token == base_asset:
-                            base_fee_native += amount
-
-        # hbpurse P3 (F6): a base-denominated fee is a real cost -- value it at the order price and
-        # fold it into the recognized quote fee (alt_fees keeps the native amount informational).
-        base_fee_in_quote = Decimal("0")
-        if base_fee_native > Decimal("0") and order_price > Decimal("0"):
-            base_fee_in_quote = base_fee_native * order_price
-
-        recognized_fee = quote_fee_from_fills + base_fee_in_quote
-        if saw_fills and recognized_fee > Decimal("0"):
-            # Fills carried a usable (quote and/or base-valued) fee -> authoritative; no fallback.
-            fee_in_quote = recognized_fee
-        # else: no fills, OR fills with NO recognized quote/base fee -> leave fee_in_quote None so
-        # the fallback chain below (ending in the fee_rate percent estimate) runs.
-
-        # hbpurse P3 (F6 / CDX-R01): the cumulative-fee fallbacks are authoritative ONLY when they
-        # report a STRICTLY POSITIVE fee. A zero-valued cumulative reading is NOT proof of a
-        # zero-fee fill: the real InFlightOrder.cumulative_fee_paid initializes its accumulator to
-        # Decimal("0") and returns it whenever it cannot derive a fee (no fills, an unconvertible
-        # third-asset fee, a fee not yet reported, or an internal error), and
-        # OrderExecutor.get_custom_info ALWAYS publishes cum_fees_quote (Decimal("0") by default).
-        # Accepting either zero as authoritative would defeat F6's percent-estimate fallback on the
-        # exact real-object path F6 was written to fix (fills present, no recognized quote/base
-        # fee). So a zero cumulative reading falls THROUGH to the percent estimate; a legitimately
-        # zero-fee deployment sets fee_rate=0 and the estimate is 0 anyway. Live NonKYC is
-        # unaffected -- recognized_fee>0 there sets fee_in_quote above and these fallbacks are
-        # skipped.
-        if fee_in_quote is None and order is not None:
+        if "native_fees" not in info:
             method = getattr(order, "cumulative_fee_paid", None)
             if callable(method):
                 try:
-                    paid = method(quote_asset)
+                    paid = self._d(method(quote_asset))
+                    if paid:
+                        return paid, {}
                 except Exception:
-                    paid = None
-                paid_quote = self._d(paid, "0") if paid is not None else None
-                if paid_quote is not None and paid_quote > Decimal("0"):
-                    fee_in_quote = paid_quote
-
-        if fee_in_quote is None:
+                    pass
             for attr in ("cumulative_fee_in_quote", "cum_fees_quote"):
-                val = self._safe_order_decimal(order, attr)
-                if val is not None and val > Decimal("0"):
-                    fee_in_quote = val
-                    break
+                paid = self._safe_order_decimal(order, attr)
+                if paid:
+                    return paid, {}
+            paid = self._d(info.get("cum_fees_quote"))
+            if paid:
+                return paid, {}
+        return exec_quote * self.config.fee_rate, {}
 
-        if fee_in_quote is None and info.get("cum_fees_quote") is not None:
-            cust_fee = self._d(info.get("cum_fees_quote"), "0")
-            if cust_fee > Decimal("0"):
-                fee_in_quote = cust_fee
-
-        if fee_in_quote is None:
-            # Fallback: no fills carried a recognized fee and no cumulative source reported a
-            # positive fee; derive from the configured rate so a silent 0 never slowly overstates
-            # the fund.
-            fee_in_quote = max(Decimal("0"), exec_quote * Decimal(self.config.fee_rate))
-
-        return fee_in_quote, alt_fees
+    @staticmethod
+    def _progress(base, quote, fees, other, quote_asset):
+        # The previous reader requires the legacy fees field to be non-negative.
+        value = {"base": str(base), "quote": str(quote), "fees": str(max(Decimal("0"), fees))}
+        if other or fees < 0:
+            value["native_fees"] = {asset: str(amount) for asset, amount in {quote_asset: fees, **other}.items()}
+        return value
 
     def _sample_order_execution(self, executor: ExecutorInfo, quote_asset: str, base_asset: str,
                                 is_final: bool = False):
@@ -4748,12 +4615,13 @@ class RangeInventoryLadderController(ControllerBase):
         Returns (exec_base, exec_quote, exec_fees_quote, alt_fees). These are cumulative
         totals (not increments); the booking loop diffs them against the persisted progress.
 
-        is_final: the executor has ended and its own totals are final. They cover every order that
-        it has had, while the connector may still track the last of them, so they come first.
+        Use the executor's own amounts with its native fees. The tracker may already
+        have the next fill, and a later fee report alone cannot advance the booking.
+        Final reports also cover every order a legacy executor has had.
         """
         info = getattr(executor, "custom_info", {}) or {}
         order = None
-        if not is_final or info.get("filled_amount_base") is None:
+        if info.get("filled_amount_base") is None or (not is_final and "native_fees" not in info):
             order = self._get_executor_in_flight_order(executor)
         order_price = self._d(getattr(executor.config, "price", "0") or "0")
 
@@ -4777,9 +4645,7 @@ class RangeInventoryLadderController(ControllerBase):
             exec_quote = exec_base * order_price
         exec_quote = max(Decimal("0"), exec_quote)
 
-        exec_fees, alt_fees = self._order_fee_breakdown(
-            order, info, quote_asset, base_asset, exec_quote, order_price
-        )
+        exec_fees, alt_fees = self._order_fee_breakdown(order, info, quote_asset, exec_quote)
         return exec_base, exec_quote, exec_fees, alt_fees
 
     # (amount state key, creation-timestamp state key) per asset -- quote first, base second.
@@ -4908,25 +4774,30 @@ class RangeInventoryLadderController(ControllerBase):
         one of them until something shows how it has ended. `progress` has its executor only if the order
         has filled since."""
         progress = progress if isinstance(progress, dict) else {}
-        orders = list(self.unresolved_orders)
+        orders = list(self.unresolved_orders or [])
         orders.extend(self._with_new_fills(entry) for entry in self._earlier_orders.values()
                       if self._can_still_be_open(entry["order_id"]))
-        left_open = []
-        for order in orders:
-            booked = progress.get(order["executor_id"]) or {}
-            left_open.append({**order, **{f"booked_{key}": str(booked.get(key, order.get(f"booked_{key}", "0")))
-                                          for key in ("base", "quote", "fees")}})
-        return left_open
+        return [self._with_booking(order, progress) for order in orders]
+
+    @staticmethod
+    def _with_booking(order, progress):
+        booked = progress.get(order["executor_id"]) or {}
+        result = {**order, **{f"booked_{key}": str(booked.get(key, order.get(f"booked_{key}", "0")))
+                              for key in ("base", "quote", "fees")}}
+        if "native_fees" in booked:
+            result["booked_native_fees"] = booked["native_fees"]
+        elif booked:
+            result.pop("booked_native_fees", None)
+        return result
 
     def _can_still_be_open(self, order_id: str) -> bool:
-        """Whether nobody has resolved an order from before this run. The connector takes over the open and
-        the lost ones when it starts, and lets go of an order when it has ended. If the connector cannot say
-        which orders it follows, or never had this one, only the database can show that it has ended. If its trades
-        cannot be read there, the state has to go on naming it, because nothing else says that they are not booked."""
-        if self._order_tracker is None or order_id in self._order_tracker.all_updatable_orders:
+        if self._follows_order(order_id):
             return True
-        return order_id not in self._earlier_in_flight_orders and (
-            not self._has_recorded_end(order_id) or order_id in self._unread_orders)
+        order = self._earlier_in_flight_orders.get(order_id)
+        if order is not None and order.current_state in (
+                OrderState.CANCELED, OrderState.FILLED, OrderState.COMPLETED, OrderState.FAILED):
+            return False
+        return not self._has_recorded_end(order_id)
 
     def _has_recorded_end(self, order_id: str) -> bool:
         """Whether the database says how the order has ended. If it cannot be read, nobody knows that."""
@@ -4935,59 +4806,62 @@ class RangeInventoryLadderController(ControllerBase):
         from hummingbot.connector.markets_recorder import MarketsRecorder
 
         try:
-            end = MarketsRecorder._shared_instance.get_recorded_end(order_id)
+            recorder = MarketsRecorder._shared_instance
+            end = recorder.get_recorded_end(order_id)
+            if end is None:
+                # get_recorded_end deliberately excludes failures. R12 accepts a
+                # recorded failure only once the connector no longer follows it.
+                from hummingbot.model.order import Order
+
+                with recorder.sql_manager.get_new_session() as session:
+                    status = session.query(Order.last_status).filter(Order.id == order_id).scalar()
+                    if status == MarketEvent.OrderFailure.name:
+                        end = MarketEvent.OrderFailure.name
         except Exception:  # there is no recorder, or its database does not answer
             self.logger().debug(f"{self.config.id}: the end of order {order_id} cannot be looked up", exc_info=True)
             return False
-        if end is None:
+        if not isinstance(end, str) or not end:
             return False
         self._recorded_ends.add(order_id)
-        if order_id in self._unread_orders:
-            self.logger().error(
-                f"{self.config.id}: order {order_id} could still be open when an earlier run of the bot ended. The "
-                f"connector does not know it, and by the database it has ended ({end}), but the trades that the "
-                f"database has of it cannot be read ({self._unread_orders[order_id]}). They are not booked, and the "
-                f"state goes on naming the order.")
-            return True
         self.logger().warning(
             f"{self.config.id}: order {order_id} could still be open when an earlier run of the bot ended. The "
-            f"connector does not know it, and by the database it has ended ({end}), so it is not named any more. The "
-            f"ledger gets the trades that the database has of it."
+            f"connector does not know it, and by the database it has ended ({end})."
         )
         return True
 
     def _executors_of_earlier_orders(self, progress: Dict[str, Dict[str, str]]) -> List[SimpleNamespace]:
-        """The orders of an earlier run that have filled since it ended, each in the form of the executor
-        that it had then. Like those of an executor its amounts are cumulative: they start with what was
-        booked by the end of that run, and `progress` gets that too. A fee that cannot be converted gets the
-        estimate of the ladder for that fill, but not less than the known part of it."""
+        """Use the last committed entry as baseline, even after a failed save."""
         self._find_earlier_orders()
         executors = []
         for entry in self._earlier_orders.values():
             fills = self._new_fills(entry)
             if not fills:
                 continue
-            executor_id, order_id = entry["executor_id"], entry["order_id"]
-            order = self._order_of(entry)
+            executor_id = entry["executor_id"]
+            order = self._earlier_in_flight_orders[entry["order_id"]]
             price = self._safe_order_decimal(order, "price") or Decimal("0")
-            base = quote = fees = Decimal("0")
-            is_fee_available = True
-            # What the fills that are not booked yet take from the ledger, by asset, each with its time.
+            booked = {key: entry[f"booked_{key}"] for key in ("base", "quote", "fees")}
+            native = dict(entry.get("booked_native_fees") or {})
+            if native:
+                booked["native_fees"] = native
+            progress[executor_id] = booked
+            totals = {asset: self._d(value) for asset, value in native.items()}
+            totals.setdefault(order.quote_asset, self._d(entry["booked_fees"]))
+            base = quote = Decimal("0")
             debits: Dict[str, List[Tuple[float, Decimal]]] = {"quote": [], "base": []}
-            for trade_id, fill in fills.items():
-                fee, is_whole_fee = self.fee_of_earlier_fill(order, fill, to_quote=True)
-                if not is_whole_fee:
-                    fee = max(fee, fill.fill_quote_amount * Decimal(self.config.fee_rate))
-                    is_fee_available = False
+            for fill in fills.values():
+                fees = self._flat_fees([fill])
+                if not fees:
+                    fee, known = self.fee_of_earlier_fill(order, fill, to_quote=True)
+                    if not known or not fee:
+                        fee = fill.fill_quote_amount * self.config.fee_rate
+                    fees[order.quote_asset] = fee
+                for asset, amount in fees.items():
+                    totals[asset] = totals.get(asset, Decimal("0")) + amount
                 base += fill.fill_base_amount
                 quote += fill.fill_quote_amount
-                fees += fee
-                if (order_id, trade_id) not in self._booked_earlier_trades:
-                    debits["quote"].append((fill.fill_timestamp, fill.fill_quote_amount + fee))
-                    debits["base"].append((fill.fill_timestamp, fill.fill_base_amount))
-            if not is_fee_available:
-                self._unavailable_fees.append(executor_id)
-            progress.setdefault(executor_id, {key: entry[f"booked_{key}"] for key in ("base", "quote", "fees")})
+                debits["quote"].append((fill.fill_timestamp, fill.fill_quote_amount + fees.get(order.quote_asset, 0)))
+                debits["base"].append((fill.fill_timestamp, fill.fill_base_amount + fees.get(order.base_asset, 0)))
             executors.append(SimpleNamespace(
                 id=executor_id,
                 config=SimpleNamespace(
@@ -4995,18 +4869,16 @@ class RangeInventoryLadderController(ControllerBase):
                 custom_info={
                     "filled_amount_base": self._d(entry["booked_base"]) + base,
                     "filled_amount_quote": self._d(entry["booked_quote"]) + quote,
-                    "cum_fees_quote": self._d(entry["booked_fees"]) + fees,
+                    "native_fees": totals,
                 },
                 debits=debits,
-                trades=[(order_id, trade_id) for trade_id in fills],
             ))
         return executors
 
     def _already_cut(self, asset: str, debits: List[Tuple[float, Decimal]],
                      cuts: _ReanchorCuts) -> Tuple[Decimal, Decimal]:
         """What the re-anchors have already taken off the ledger of these debits, and how much of that the offset
-        still has. An offset expires, because a fill is booked a moment after it. An order of an earlier run is
-        booked only at the stop, so here it counts which re-anchor came after which fill."""
+        still has. Only a cut after the corresponding fill can have paid for it."""
         offset_since = float(self._state.get(f"reanchor_offset_{asset}_ts") or 0)
         taken = [part for fill_ts, debit in sorted(debits) for part in cuts.take(asset, debit, since=fill_ts).items()]
         return (sum((amount for _, amount in taken), Decimal("0")),
@@ -5023,9 +4895,11 @@ class RangeInventoryLadderController(ControllerBase):
         base_asset, quote_asset = split_hb_trading_pair(self.config.trading_pair)
         filled = self._sample_order_execution(executor_info, quote_asset, base_asset)
         booked = (self._state.get("booked_fill_progress") or {}).get(executor_info.id) or {}
-        if not all(amount <= self._d(booked.get(key), "0") for key, amount in zip(("base", "quote", "fees"), filled)):
+        keys = ("base", "quote") if "native_fees" in executor_info.custom_info else ("base", "quote", "fees")
+        if not all(amount <= self._d(booked.get(key), "0") for key, amount in zip(keys, filled)):
             return False
-        if filled[0] > Decimal("0") and executor_info.custom_info.get("cum_fees_quote", "0") is None:
+        if (filled[0] > 0 and "native_fees" not in executor_info.custom_info
+                and executor_info.custom_info.get("cum_fees_quote", "0") is None):
             self._archived_executors[executor_info.id] = SimpleNamespace(
                 id=executor_info.id,
                 config=SimpleNamespace(
@@ -5121,16 +4995,10 @@ class RangeInventoryLadderController(ControllerBase):
         self._booked_buy_fill_this_cycle = False
         self._booked_sell_fill_this_cycle = False
 
-        # One cycle after a re-seed, re-baseline open orders to their current cumulative WITHOUT
-        # booking, so already-realized fills (already reflected in the re-seeded wallet) are not
-        # retroactively re-booked. Subsequent cycles book normally from that baseline.
-        reseed_priming = self._reseed_just_applied
-        # hbpurse P2 (CDX-M01): _reseed_just_applied is cleared ONLY alongside a SUCCESSFUL commit
-        # below -- if the priming save fails, we re-prime next cycle instead of double-booking the
-        # already-realized fills the re-seed's wallet already reflects.
-
         changed = False
-        current_ids = set()
+        # A restored order can still receive late fills. Keep its committed totals
+        # across idle passes, including repeated shutdown bookings.
+        current_ids = {entry["executor_id"] for entry in self._earlier_orders.values()}
         # hbpurse P5 (CDX-R02): ids that booked a NON-ZERO delta this cycle -- captured into
         # _uncommitted_fill_actuals if this cycle's commit fails, so a later vanish surfaces as drift.
         cycle_booked_ids: Set[str] = set()
@@ -5148,7 +5016,7 @@ class RangeInventoryLadderController(ControllerBase):
         purse_fills = 0
 
         cuts = _ReanchorCuts(self._state.get("reanchor_events"), self._used_cuts)
-        earlier_executors = self._executors_of_earlier_orders(progress) if is_final else []
+        earlier_executors = self._executors_of_earlier_orders(progress)
         earlier_debits = {executor.id: executor.debits for executor in earlier_executors}
         archived_executors = []
         if is_final:
@@ -5173,7 +5041,8 @@ class RangeInventoryLadderController(ControllerBase):
             exec_base, exec_quote, exec_fees, alt_fees = self._sample_order_execution(
                 executor, quote_asset, base_asset, is_final
             )
-            if is_final and exec_base > Decimal("0") and executor.custom_info.get("cum_fees_quote", "0") is None:
+            if (is_final and exec_base > 0 and "native_fees" not in executor.custom_info
+                    and executor.custom_info.get("cum_fees_quote", "0") is None):
                 # The executor cannot convert a part of its fee. The sample has an estimate then, which
                 # must not be less than the part that is known, and final_booking says what it is.
                 exec_fees = max(exec_fees, self._d(executor.cum_fees_quote, "0"))
@@ -5182,27 +5051,21 @@ class RangeInventoryLadderController(ControllerBase):
             entry = progress.get(eid) or {}
             booked_base = self._d(entry.get("base"), "0")
             booked_quote = self._d(entry.get("quote"), "0")
-            booked_fees = self._d(entry.get("fees"), "0")
-
-            # Monotonic: never let a momentary low/missing read un-book a prior sample.
-            exec_base = max(exec_base, booked_base)
-            exec_quote = max(exec_quote, booked_quote)
-            exec_fees = max(exec_fees, booked_fees)
-
-            if reseed_priming:
-                # Establish the post-reseed baseline; book nothing this cycle.
-                progress[eid] = {"base": str(exec_base), "quote": str(exec_quote), "fees": str(exec_fees)}
+            native = entry.get("native_fees") or {}
+            booked_fees = self._d(native.get(quote_asset, entry.get("fees")))
+            booked_base_fee = self._d(native.get(base_asset))
+            if exec_base < booked_base:
                 continue
-
-            d_base = max(Decimal("0"), exec_base - booked_base)
-            d_quote = max(Decimal("0"), exec_quote - booked_quote)
-            d_fees = max(Decimal("0"), exec_fees - booked_fees)
-
-            if d_base <= Decimal("0") and d_quote <= Decimal("0") and d_fees <= Decimal("0"):
-                continue  # nothing new for this order
-            # hbpurse P3 (F6): a fee-only delta (d_fees>0, d_base==d_quote==0) reaches here and
-            # BOOKS the fee debit below instead of early-continuing -- a late-reported fee on an
-            # already-booked fill must still reduce the fund.
+            d_base = exec_base - booked_base
+            exec_quote = max(exec_quote, booked_quote)
+            d_quote = exec_quote - booked_quote
+            d_base_fee = alt_fees.get(base_asset, Decimal("0")) - booked_base_fee
+            d_fees = exec_fees - booked_fees
+            if d_base == 0:
+                # A cumulative native report changes only with another fill. Keep the
+                # legacy positive fee-only path for executors without native reports.
+                if "native_fees" in executor.custom_info or native or alt_fees or (d_quote == 0 and d_fees <= 0):
+                    continue
 
             offset_quote_consumed = Decimal("0")
             offset_base_consumed = Decimal("0")
@@ -5210,32 +5073,31 @@ class RangeInventoryLadderController(ControllerBase):
                 quote_debit = d_quote + d_fees
                 if eid in earlier_debits:
                     already_cut, from_offset = self._already_cut("quote", earlier_debits[eid]["quote"], cuts)
-                    offset_quote_consumed = min(quote_debit, already_cut)
+                    offset_quote_consumed = min(max(quote_debit, 0), already_cut)
                     offset_quote = max(Decimal("0"), offset_quote - from_offset)
                     quote_debit -= offset_quote_consumed
                 else:
-                    offset_quote_consumed = min(quote_debit, offset_quote)
+                    offset_quote_consumed = min(max(quote_debit, 0), offset_quote)
                     if offset_quote_consumed > Decimal("0"):
                         offset_quote -= offset_quote_consumed
                         quote_debit -= offset_quote_consumed
                         offset_dirty = True
                         cuts.take("quote", offset_quote_consumed, newest_first=True)
-                owned_base += d_base
+                owned_base += d_base - d_base_fee
                 owned_quote -= quote_debit
                 self._booked_buy_fill_this_cycle = True
-                purse_base_delta += d_base
+                purse_base_delta += d_base - d_base_fee
                 purse_quote_delta -= d_quote + d_fees
-                purse_fees_delta += d_fees
                 purse_fills += 1
             elif side == TradeType.SELL:
-                base_debit = d_base
+                base_debit = d_base + d_base_fee
                 if eid in earlier_debits:
                     already_cut, from_offset = self._already_cut("base", earlier_debits[eid]["base"], cuts)
-                    offset_base_consumed = min(base_debit, already_cut)
+                    offset_base_consumed = min(max(base_debit, 0), already_cut)
                     offset_base = max(Decimal("0"), offset_base - from_offset)
                     base_debit -= offset_base_consumed
                 else:
-                    offset_base_consumed = min(base_debit, offset_base)
+                    offset_base_consumed = min(max(base_debit, 0), offset_base)
                     if offset_base_consumed > Decimal("0"):
                         offset_base -= offset_base_consumed
                         base_debit -= offset_base_consumed
@@ -5244,12 +5106,16 @@ class RangeInventoryLadderController(ControllerBase):
                 owned_base -= base_debit
                 owned_quote += (d_quote - d_fees)
                 self._booked_sell_fill_this_cycle = True
-                purse_base_delta -= d_base
+                purse_base_delta -= d_base + d_base_fee
                 purse_quote_delta += d_quote - d_fees
-                purse_fees_delta += d_fees
                 purse_fills += 1
             else:
                 continue  # unknown side -- do not book
+
+            # The legacy journal totals the non-negative fee fields. A rebate
+            # crossing zero must not inflate that total when the next fill pays
+            # a fee. Native totals and the quote flow keep the full signed value.
+            purse_fees_delta += max(Decimal("0"), exec_fees) - max(Decimal("0"), booked_fees)
 
             # hbpurse P3 (F20): surface a non-dust clamp truncation in LEGACY budgeting
             # (ledger_funded_budgets=False), where owned_* is NOT the budget source, so a
@@ -5281,7 +5147,7 @@ class RangeInventoryLadderController(ControllerBase):
                         reference_price=str(exec_price),
                         min_order_quote=str(dust_quote),
                     )
-            progress[eid] = {"base": str(exec_base), "quote": str(exec_quote), "fees": str(exec_fees)}
+            progress[eid] = self._progress(exec_base, exec_quote, exec_fees, alt_fees, quote_asset)
             changed = True
             cycle_booked_ids.add(eid)
 
@@ -5341,8 +5207,10 @@ class RangeInventoryLadderController(ControllerBase):
         for eid in pruned_ids:
             del progress[eid]
 
-        left_open = self._orders_left_open(progress) if is_final else []
-        is_left_open_new = is_final and left_open != (self._state.get("unresolved_orders") or [])
+        earlier = {oid: self._with_booking(self._with_new_fills(entry), progress)
+                   for oid, entry in self._earlier_orders.items()}
+        left_open = self._orders_left_open(progress) if is_final else list(earlier.values())
+        is_left_open_new = left_open != (self._state.get("unresolved_orders") or [])
         # The ledger keeps the estimate for good, so the executors of the stops before stay in there.
         old_fees = self._state.get("unavailable_fees")
         unavailable_fees = dict(old_fees) if isinstance(old_fees, dict) else {}
@@ -5354,8 +5222,8 @@ class RangeInventoryLadderController(ControllerBase):
         # Nothing comes after the final pass, so it also tries a commit again that has failed before.
         is_last_try = is_final and self._accounting_degraded
 
-        if (changed or pruned_ids or reseed_priming or offset_dirty or uncommitted_lost
-                or is_left_open_new or is_fee_new or is_last_try or self._has_unsaved_entries):
+        if (changed or pruned_ids or offset_dirty or uncommitted_lost
+                or is_left_open_new or is_fee_new or is_last_try):
             # Keep the legacy cumulative marker unchanged for retirement of durable progress.
             # Only an observed, uncommitted delta establishes a quantifiable loss. Persist that
             # addition in the same commit as the prune so it survives restart exactly once.
@@ -5381,9 +5249,12 @@ class RangeInventoryLadderController(ControllerBase):
                 booking_mutations["unresolved_orders"] = left_open
             if is_fee_new:
                 booking_mutations["unavailable_fees"] = unavailable_fees
+            if is_final and "run" not in self._state:
+                # A late fill after finish reopens the stop until its journal is safe.
+                booking_mutations["run"] = self._review_marker or self._run_marker()
             committed = self._commit_state(booking_mutations, reason="fill_booking")
             if not committed:
-                # Degraded: owned_*/progress/offsets and _reseed_just_applied stay at their prior
+                # Degraded: owned_* and progress stay at their prior
                 # values, and we do NOT arm the settle-grace on an unpersisted book. Also roll back
                 # the per-cycle booked-fill flags so the refresh machine cannot cancel/rebuild
                 # EXISTING orders on a fill that did not durably book (existing orders untouched
@@ -5396,12 +5267,8 @@ class RangeInventoryLadderController(ControllerBase):
                 for eid in cycle_booked_ids:
                     self._uncommitted_fill_actuals[eid] = dict(progress[eid])
                 return
-            # The baseline (priming) or the booked deltas are now durable.
-            self._has_unsaved_entries = False
+            self._earlier_orders = earlier
             self._used_cuts = cuts.used
-            self._booked_earlier_trades.update(trade for executor in earlier_executors for trade in executor.trades)
-            if reseed_priming:
-                self._reseed_just_applied = False
             # hbpurse P5 (CDX-R07): the drift running total is now durable in state -> mirror it
             # in the live counter (kept in sync with the persisted value; seeded from state on load).
             if uncommitted_lost:
@@ -5431,6 +5298,11 @@ class RangeInventoryLadderController(ControllerBase):
                 # v15: arm the fill-settle grace window — the wallet snapshot will lag this fill
                 # by up to one balance poll, so over-claim checks defer until it re-syncs.
                 self._last_fill_booked_ts = self.market_data_provider.time()
+                self._last_fill_wall = time.time()
+                if self._booked_buy_fill_this_cycle:
+                    self._fill_refresh_pending.add("sell")
+                if self._booked_sell_fill_this_cycle:
+                    self._fill_refresh_pending.add("buy")
                 self.logger().info(
                     f"{self.config.id}: ledger updated from fills. "
                     f"owned_quote={owned_quote} owned_base={owned_base}"
@@ -5572,28 +5444,23 @@ class RangeInventoryLadderController(ControllerBase):
         failures: List[str] = []
         try:
             if is_final and not self._state_loaded:
-                load_failure = self._load_state_at_the_stop()
+                load_failure = self._load_state_without_price(stopping=True)
                 if load_failure is not None:
                     failures.append(load_failure)
             if self._state.get("initialized"):
+                if self._start_pending and self._review_marker and not self._start_run():
+                    failures.append("the interrupted run could not be saved")
                 self._book_and_save(is_final, failures)
-                not_booked = self._orders_that_cannot_be_booked() if is_final else []
-                if not_booked:
-                    failures.append(f"it cannot be told how much of these orders is in the ledger, so what they have "
-                                    f"filled is not booked: {', '.join(not_booked)}")
-                    self.logger().error(f"{self.config.id}: {failures[-1]}")
-                uneven = [order_id for order_id, entry in self._earlier_orders.items()
-                          if entry.get("can_lack_trades") and order_id not in not_booked] if is_final else []
-                if uneven:
-                    failures.append(f"the ledger can lack trades of the orders that the executors of these orders had "
-                                    f"before, because the sums do not come out even: {', '.join(uneven)}")
-                    self.logger().error(f"{self.config.id}: {failures[-1]}")
+                if is_final and not failures and not self._stop_failed and not self._crash_report and "run" in self._state:
+                    if not self._commit_state({"run": None}, reason="finish_run"):
+                        failures.append(f"the stop could not be saved ({self._last_state_error})")
         except Exception as e:
             self.logger().error(
                 f"{self.config.id}: stop-path final booking pass failed", exc_info=True
             )
             failures.append(repr(e))
         if is_final:
+            self._stop_failed |= bool(failures)
             has_booked = self._booked_buy_fill_this_cycle or self._booked_sell_fill_this_cycle
             self.final_booking = {
                 "result": "failed" if failures else "booked" if has_booked else "nothing_to_book",
@@ -5603,7 +5470,7 @@ class RangeInventoryLadderController(ControllerBase):
             if self.final_booking["unresolved_orders"]:
                 self.logger().warning(
                     f"{self.config.id}: these orders can still be open, and the bot is being stopped. What they "
-                    f"fill after that is not in the ledger before the bot has run and stopped again: "
+                    f"fill after that is booked when the next run sees it: "
                     f"{self.final_booking['unresolved_orders']!r}"
                 )
             if self._unavailable_fees:
@@ -5799,27 +5666,81 @@ class RangeInventoryLadderController(ControllerBase):
             "global_refresh_remaining_s": global_remaining,
         }
 
-    def _without_trade_ids(self) -> Dict[str, Any]:
-        """The change of the state by which a re-seed parts with the orders of an earlier run. The new fund is
-        made from the available balance, so it has neither the money in such an order nor what the order has
-        bought. The state goes on naming the order, but the final booking does not book its fills."""
-        if not self._earlier_orders:
-            return {}
-        return {"unresolved_orders": [
-            {key: value for key, value in entry.items()
-             if key not in ("trade_ids", "is_booking_unknown", "can_lack_trades")}
-            for entry in self._earlier_orders.values()]}
+    def _balance_after(self, asset: str, moment: Optional[float]) -> Optional[bool]:
+        """Generations use the wall clock of the request, never the exchange clock."""
+        if moment is None:
+            return None
+        connector = self.market_data_provider.get_connector(self.config.connector_name)
+        generation = getattr(connector, "balance_generation", None)
+        value = generation(asset) if callable(generation) else None
+        return value > moment if isinstance(value, (int, float)) else None
+
+    def _wallet_is_current(self, now: float, reseed: bool = False) -> bool:
+        if self._is_balance_settling():
+            return False
+        connector = self.market_data_provider.get_connector(self.config.connector_name)
+        complete = getattr(connector, "is_total_complete", None)
+        moment = self._last_fill_wall
+        if reseed and self._last_end_wall is not None:
+            moment = max(moment or 0, self._last_end_wall)
+        for asset in split_hb_trading_pair(self.config.trading_pair):
+            if callable(complete) and complete(asset) is False:
+                return False
+            fresh = self._balance_after(asset, moment)
+            if fresh is False or (fresh is None and self._within_fill_settle_grace(now)):
+                return False
+        return True
+
+    def _update_balance_wait(self, now: float) -> None:
+        """Keep the opposite refresh owed across an empty wallet poll. A connector
+        without generations can still signal the proceeds by making them available."""
+        p = self.processed_data
+        self._balance_wait_sides.clear()
+        for side, asset, exit_regime in (("buy", "quote", "below_buy_range"), ("sell", "base", "above_sell_range")):
+            if not self._side_enabled(side):
+                self._fill_refresh_pending.discard(side)
+                continue
+            pending = side in self._fill_refresh_pending
+            exiting = (self.config.out_of_range_action == "market_exit" and self.config.passive_order_placement
+                       and p["price_regime"] == exit_regime)
+            if not pending and not exiting:
+                continue
+            fresh = self._balance_after(p[f"{asset}_asset"], self._last_fill_wall)
+            short = p[f"available_{asset}_balance"] < p[f"managed_{asset}_total"]
+            empty = (fresh is None and pending and not exiting and short
+                     and not (self._plan_buy_book() if side == "buy" else self._plan_sell_book()))
+            if fresh is False or empty:
+                self._balance_wait_sides.add(side)
+            else:
+                self._fill_refresh_pending.discard(side)
+        if not self._balance_wait_sides:
+            self._balance_wait_since = None
+            self._balance_wait_warned = False
+        elif self._balance_wait_since is None:
+            self._balance_wait_since = now
+        elif not self._balance_wait_warned and now - self._balance_wait_since >= 150:
+            self._balance_wait_warned = True
+            self.logger().warning(f"{self.config.id}: still waiting for a balance after a fill, will keep trying.")
+
+    def _observe_order_ends(self, now: float) -> Set[str]:
+        """Keep the last end through archival, including cancels with no fill."""
+        open_ids = self._open_order_ids()
+        ended = [ex.close_timestamp for ex in self.executors_info
+                 if getattr(ex, "status", None) == RunnableStatus.TERMINATED
+                 and isinstance(getattr(ex, "close_timestamp", None), (int, float))
+                 and ex.custom_info.get("order_was_sent") is not False]
+        if self._had_open_orders and not open_ids:
+            ended.append(now)
+        self._had_open_orders = bool(open_ids)
+        if ended and (self._last_end_ts is None or max(ended) > self._last_end_ts):
+            self._last_end_ts = max(ended)
+            self._last_end_wall = time.time()
+        return open_ids
 
     def _maybe_reseed_fund(self, reference_price: Decimal):
-        """v13 Part C: guarded, one-shot managed-fund re-seed from the CURRENT wallet.
-
-        Re-seeding is the intended way to change the managed baseline, because deposits are
-        deliberately ignored by the fund (a transfer is not an order). Idempotent per
-        (reseed_generation, reseed_fund_target_quote) token: it never repeats for the same token
-        even if reseed_fund_from_wallet_once is left True. Bump reseed_generation to re-arm once.
-        """
-        if not self.config.reseed_fund_from_wallet_once:
-            return
+        """Only a flat, settled wallet may start a new epoch. A generation change
+        during review is an explicit answer even if the normal one-shot switch is off."""
+        self._reseed_waiting = False
         if not self._state.get("initialized"):
             return  # first init handles the seed; nothing to re-seed yet
         if reference_price <= Decimal("0"):
@@ -5831,8 +5752,33 @@ class RangeInventoryLadderController(ControllerBase):
             else Decimal(self.config.total_amount_quote)
         )
         reseed_token = f"{int(self.config.reseed_generation)}:{target_quote}"
-        if self._state.get("last_reseed_token") == reseed_token:
-            return  # this exact re-seed already applied -> idempotent no-op
+        now = self.market_data_provider.time()
+        open_ids = self._observe_order_ends(now)
+        run = self._state.get("run", {})
+        if self._crash_report:
+            if open_ids or self._uncommitted_fill_actuals:
+                return
+            if self.config.after_crash == f"go_on {run['id']}":
+                changes = {"run": self._run_marker()}
+                if self.config.reseed_fund_from_wallet_once:
+                    changes["declined_reseed_token"] = reseed_token
+                if self._commit_state(changes, reason="after_crash"):
+                    self._crash_report = None
+                    self._review_marker = None
+                return
+            if self.config.reseed_generation <= run.get("reseed_generation", 0):
+                return
+        else:
+            if run and run.get("reseed_generation") != self.config.reseed_generation:
+                if not self._commit_state({"run": self._run_marker()}, reason="reseed_requested"):
+                    return
+            if not self.config.reseed_fund_from_wallet_once:
+                return
+        if reseed_token in (self._state.get("last_reseed_token"), self._state.get("declined_reseed_token")):
+            return
+        self._reseed_waiting = not open_ids
+        if self._uncommitted_fill_actuals:
+            return
 
         # hbpurse P4: a re-seed OPENS a new accounting epoch and must be journaled in the same
         # cycle with the old values captured. While the purse journal is KNOWN un-adoptable
@@ -5862,31 +5808,26 @@ class RangeInventoryLadderController(ControllerBase):
         # re-grows and the capital strands outside the fund. Defer until the book is flat: the
         # re-seed applies automatically on the first cycle with no live order executors (e.g.
         # after a session-end cancel wave). The token is NOT consumed by a deferral.
-        active_executors = self._order_executors_active_or_shutting_down()
-        if active_executors:
+        if open_ids:
             if self._reseed_deferred_warned_token != reseed_token:
                 self._reseed_deferred_warned_token = reseed_token
                 self.logger().warning(
                     f"{self.config.id}: re-seed (token={reseed_token}) deferred: "
-                    f"{len(active_executors)} order executor(s) still active or shutting down "
-                    "hold funds that the wallet-based claim would strand. The re-seed applies "
-                    "automatically on the first cycle with a flat book."
+                    f"{len(open_ids)} orders still open or unknown."
                 )
                 self._emit_structured(
                     "range_ladder_reseed_deferred_active_orders",
                     reseed_token=reseed_token,
-                    active_executor_count=len(active_executors),
+                    active_executor_count=len(open_ids),
                 )
             return
 
-        # hbpurse P3 (F19): claim only from a FRESH wallet snapshot. Defer (token NOT consumed)
-        # while the connector is still warming up, while a post-fill/post-reconnect balance sync
-        # is in flight, or within the settle-grace window of a booked fill -- in any of those the
-        # cached wallet can read transiently low and the claim would rebaseline the fund to that
-        # transient. This runs BEFORE booking each cycle, so _within_fill_settle_grace reflects a
-        # PRIOR cycle's fill.
-        now = self.market_data_provider.time()
-        if (not self._connector_ready()) or self._is_balance_settling() or self._within_fill_settle_grace(now):
+        if self._last_end_ts is not None:
+            from hummingbot.strategy_v2.executors.order_executor.order_executor import OrderExecutor
+
+            if now - self._last_end_ts < OrderExecutor._LATE_FILL_WAIT_S:
+                return
+        if not self._connector_ready() or not self._wallet_is_current(now, reseed=True):
             if self._reseed_deferred_unsettled_token != reseed_token:
                 self._reseed_deferred_unsettled_token = reseed_token
                 self.logger().warning(
@@ -5905,10 +5846,9 @@ class RangeInventoryLadderController(ControllerBase):
             return
 
         base_asset, quote_asset = split_hb_trading_pair(self.config.trading_pair)
-        total_quote_balance = self._safe_get_balance(quote_asset)
-        total_base_balance = self._safe_get_balance(base_asset)
-        available_quote_balance = self._safe_get_available_balance(quote_asset)
-        available_base_balance = self._safe_get_available_balance(base_asset)
+        total_quote_balance, total_base_balance = self._strict_wallet_totals()
+        available_quote_balance = self._strict_get_available_balance(quote_asset)
+        available_base_balance = self._strict_get_available_balance(base_asset)
 
         (managed_quote_claim, claimed_base_amount, base_seed_value,
          quote_seed, seed_value_quote, claim_source) = self._compute_seed_claim(
@@ -5950,14 +5890,20 @@ class RangeInventoryLadderController(ControllerBase):
         old_owned_base = self._d(self._state.get("owned_base"), "0")
         old_seed_value = self._d(self._state.get("seed_value_quote"), "0")
 
-        # Recompute owned_*/seed_value/initial_*/reserve_* from the current wallet; clear the
-        # fills bookkeeping so the new baseline books forward cleanly. Never wipe unrelated state.
+        # Commit the wallet claim and every known executor's baseline together.
         reserve_quote = str(max(Decimal("0"), total_quote_balance - managed_quote_claim))
         reserve_base = str(max(Decimal("0"), total_base_balance - claimed_base_amount))
-        # hbpurse P2 (CDX-M01): the reseed token is consumed ONLY inside the committed candidate.
-        # If the save fails, self._state is UNCHANGED -- the token is NOT consumed and owned_* is
-        # NOT rebaselined -- so the reseed retries and applies next cycle exactly once (and
-        # _reseed_just_applied is set only after the successful commit, as it always has been).
+        progress = dict(self._state.get("booked_fill_progress") or {})
+        for entry in self._earlier_orders.values():
+            baseline = {key: entry[f"booked_{key}"] for key in ("base", "quote", "fees")}
+            if entry.get("booked_native_fees"):
+                baseline["native_fees"] = entry["booked_native_fees"]
+            progress.setdefault(entry["executor_id"], baseline)
+        for eid, archived in self._archived_executors.items():
+            progress.setdefault(eid, archived.booked)
+        for executor in self.executors_info:
+            if getattr(executor.config, "level_id", None) is not None:
+                progress.setdefault(executor.id, {"base": "0", "quote": "0", "fees": "0"})
         committed = self._commit_state(
             {
                 "reserve_quote_balance": reserve_quote,
@@ -5968,28 +5914,24 @@ class RangeInventoryLadderController(ControllerBase):
                 "owned_quote": str(managed_quote_claim),
                 "owned_base": str(claimed_base_amount),
                 "seed_value_quote": str(seed_value_quote),
-                "booked_fill_progress": {},
+                "booked_fill_progress": progress,
                 "tracked_fill_executor_ids": [],
-                # hbpurse P1 (F5): the re-seed re-baselines owned_* from the live wallet and
-                # re-primes every open order's cumulative baseline, so an outstanding re-anchor
-                # offset credit no longer corresponds to a pending late fill. Leaving it live would
-                # let it absorb a genuine post-reseed debit (fabricated equity) -- clear it with
-                # the re-baseline.
+                # An old cut cannot pay for a debit in the new fund.
                 "reanchor_offset_quote": "0",
                 "reanchor_offset_base": "0",
                 "last_reseed_token": reseed_token,
-                **self._without_trade_ids(),
+                "run": self._run_marker(),
+                "unresolved_orders": [],
             },
             reason="reseed",
         )
         if not committed:
             return  # save failed -> token NOT consumed; the reseed retries next cycle.
-        self._take_over_orders_left_open()
-        self._archived_executors.clear()  # the wallet that the new fund is made from has paid their fees
-
-        # Next booking pass re-baselines open orders to their current cumulative WITHOUT booking,
-        # so already-realized fills (already reflected in the re-seeded wallet) are not re-booked.
-        self._reseed_just_applied = True
+        self._crash_report = None
+        self._review_marker = None
+        self._reseed_waiting = False
+        self._earlier_orders.clear()
+        self._archived_executors.clear()
 
         # hbpurse P4: journal the reseed epoch in the SAME cycle, old values captured before the
         # overwrite became observable (state committed first per the save-ordering contract; the
@@ -7406,7 +7348,7 @@ class RangeInventoryLadderController(ControllerBase):
         poll behind a fill; the ledger books instantly, so the gap reads as a false over-claim
         until the wallet re-syncs. Deferring the over-claim checks through this window kills
         that false positive without touching the (conservative) budget clamp."""
-        if self._last_fill_booked_ts is None:
+        if self._last_fill_booked_ts is None or self.config.fill_settle_grace_seconds == 0:
             return False
         return (now - self._last_fill_booked_ts) < self.config.fill_settle_grace_seconds
 
@@ -7461,6 +7403,13 @@ class RangeInventoryLadderController(ControllerBase):
             error_message = str(e)
             if self._market_data_unavailable_since is None:
                 self._market_data_unavailable_since = now
+                if not self._state_loaded:
+                    self._load_state_without_price(stopping=False)
+            if self._state.get("initialized") and self._start_run() and self._earlier_orders:
+                if self._state.get("purse_initialized"):
+                    self._ensure_purse(self._purse_last_ref_price)
+                self._book_fills_from_orders()
+                self._observe_order_ends(now)
             self._handle_live_runtime_settings_update()
             unavailable_for = now - self._market_data_unavailable_since
             if self._market_data_hard_pause and unavailable_for < self.config.max_market_data_unavailable_seconds:
@@ -7543,6 +7492,14 @@ class RangeInventoryLadderController(ControllerBase):
         initialized = self._ensure_initialized(reference_price)
         self._cleanup_cooldown_bypass()
 
+        if initialized:
+            # Adopt or bootstrap the journal before writing the run. Its durable
+            # bridge marker can then ride the same write, also on a quiet restart.
+            self._ensure_purse(reference_price)
+            if not self._start_run():
+                initialized = False
+                self._initialization_blocked_reason = "state_commit_failed_at_start"
+
         if not initialized:
             self._set_unavailable_processed_data(
                 base_asset=base_asset,
@@ -7556,15 +7513,6 @@ class RangeInventoryLadderController(ControllerBase):
             )
             self._emit_diagnostic_heartbeat_if_due()
             return
-
-        # hbpurse P4: purse-journal maintenance runs FIRST among the money steps -- it adopts or
-        # bootstraps the journal (one-shot), drains any pending deltas from a degraded window,
-        # and retries unsaved content -- so the reseed/booking/re-anchor sites below always see
-        # an adopted journal on a healthy cycle. Exception-safe; failures degrade (fail closed).
-        self._ensure_purse(reference_price)
-
-        # v13: fill booking moved DOWN to after the balance reads (so the re-seed and the
-        # booked owned_* both feed managed_* the same cycle). See the booking call below.
 
         if self._session_started_ts is None:
             self._session_started_ts = now
@@ -7638,21 +7586,14 @@ class RangeInventoryLadderController(ControllerBase):
         available_quote_balance = self._safe_get_available_balance(quote_asset)
         available_base_balance = self._safe_get_available_balance(base_asset)
 
-        # v13 Part C: guarded one-shot managed-fund re-seed from the CURRENT wallet (idempotent
-        # per token). Runs before booking so the freshly seeded owned_* feed managed_* this cycle.
-        try:
-            self._maybe_reseed_fund(reference_price)
-        except Exception as e:
-            self.logger().exception(f"{self.config.id}: fund re-seed failed")
-            self._emit_structured("range_ladder_ledger_update_error", error=str(e))
-
-        # v13 Part A: book fills from our OWN orders' cumulative executed amounts. Runs AFTER the
-        # balance reads and BEFORE owned_* is loaded for managed_* below, so the ceiling and the
-        # re-anchor see freshly booked values THIS cycle. It mutates and persists owned_*.
+        # Both normal operation and shutdown book the orders of earlier runs.
+        # A reseed can only snapshot amounts that have been booked successfully.
         try:
             self._book_fills_from_orders()
+            self._maybe_reseed_fund(reference_price)
         except Exception as e:
-            self.logger().exception(f"{self.config.id}: fill booking failed")
+            self._accounting_degraded = True
+            self.logger().exception(f"{self.config.id}: fill booking or fund re-seed failed")
             self._emit_structured("range_ladder_ledger_update_error", error=str(e))
 
         if self.config.event_refresh_enabled:
@@ -7715,7 +7656,7 @@ class RangeInventoryLadderController(ControllerBase):
         # cached wallet can be transiently stale-low, which would falsely read as an over-claim.
         # v15: connectors without a settling flag (poll-only balances, e.g. Kraken) get the same
         # protection from a time-based grace window after each booked fill.
-        balance_settling = self._is_balance_settling() or self._within_fill_settle_grace(now)
+        balance_settling = bool(self._crash_report) or not self._wallet_is_current(now)
 
         # v12 Issue 1: self-heal a persistently over-claimed ledger by re-anchoring DOWN to
         # wallet truth. Runs right after owned_* are loaded and BEFORE managed_* are computed
@@ -8318,6 +8259,7 @@ class RangeInventoryLadderController(ControllerBase):
 
         # Zero-level deadlock watchdog (fix 3): runs AFTER processed_data is assembled so the
         # plan/budget checks see THIS cycle's effective budgets.
+        self._update_balance_wait(now)
         self._run_empty_side_watchdog(now)
 
         # hbpurse P4: end-of-cycle backstop for the `purse_initialized` bridge marker (normally
@@ -9546,20 +9488,13 @@ class RangeInventoryLadderController(ControllerBase):
         return [action]
 
     def create_actions_proposal(self) -> List[CreateExecutorAction]:
-        if not self.processed_data:
+        if isinstance(self._waiting_reason(), str) or not self.processed_data:
             return []
 
         if not self.processed_data.get("market_data_ready", True) or not self.processed_data.get("initialization_ready", True):
             return []
 
         if self._market_data_hard_pause or self._session_expired:
-            return []
-
-        # Cross-run ownership invariant: never build a replacement ladder while this
-        # connector still tracks same-pair orders that no live executor owns. This check is
-        # intentionally independent from wallet-budget arithmetic because an orphan may be
-        # far from market yet still fill later and corrupt both exposure and ledger history.
-        if self._refresh_unowned_order_guard() is True:
             return []
 
         # hbpurse P2 (CDX-M01) + P4 (purse contract): fail closed while accounting is degraded
@@ -9618,15 +9553,16 @@ class RangeInventoryLadderController(ControllerBase):
             return []
 
         actions: List[CreateExecutorAction] = []
-        buy_actions = self._create_buy_actions()
-        sell_actions = self._create_sell_actions()
+        buy_actions = [] if "buy" in self._balance_wait_sides else self._create_buy_actions()
+        sell_actions = [] if "sell" in self._balance_wait_sides else self._create_sell_actions()
         actions.extend(buy_actions)
         actions.extend(sell_actions)
 
         # Out-of-range market exit: kept in its OWN list so the per-side dirty-flag
         # bookkeeping below never sees it (it is independent of the refresh state machine),
         # but folded into the budget invariant checks so the exit stays guarded too.
-        oob_actions = self._create_out_of_range_actions()
+        exit_side = "sell" if self.processed_data.get("price_regime") == "above_sell_range" else "buy"
+        oob_actions = [] if exit_side in self._balance_wait_sides else self._create_out_of_range_actions()
         actions.extend(oob_actions)
         oob_buys = [a for a in oob_actions if a.executor_config.side == TradeType.BUY]
         oob_sells = [a for a in oob_actions if a.executor_config.side == TradeType.SELL]
@@ -9662,7 +9598,7 @@ class RangeInventoryLadderController(ControllerBase):
                     self._note_side_creates_issued("buy", buy_actions, now)
                     self._buy_side_dirty = False
                     self._buy_dirty_reason = ""
-                elif not self._plan_buy_book():
+                elif "buy" not in self._balance_wait_sides and not self._plan_buy_book():
                     self._buy_side_dirty = False
                     self._buy_dirty_reason = ""
                     self._refresh_wave["buy"] = None  # nothing to place -> the wave is over
@@ -9671,7 +9607,7 @@ class RangeInventoryLadderController(ControllerBase):
                     self._note_side_creates_issued("sell", sell_actions, now)
                     self._sell_side_dirty = False
                     self._sell_dirty_reason = ""
-                elif not self._plan_sell_book():
+                elif "sell" not in self._balance_wait_sides and not self._plan_sell_book():
                     self._sell_side_dirty = False
                     self._sell_dirty_reason = ""
                     self._refresh_wave["sell"] = None  # nothing to place -> the wave is over
@@ -9737,7 +9673,7 @@ class RangeInventoryLadderController(ControllerBase):
                 setattr(self, reason_attr, "")
                 continue
 
-            if reason == "ladder_reconcile":
+            if side_name in self._balance_wait_sides or reason == "ladder_reconcile":
                 # Heal mode (intended-vs-live reconciliation): NEVER cancel the surviving
                 # orders. Their levels are blocked, so the create path fills only the
                 # missing rungs, sized from the current effective budget.
@@ -10024,7 +9960,7 @@ class RangeInventoryLadderController(ControllerBase):
 
     def to_format_status(self) -> List[str]:
         if not self.processed_data:
-            return ["Controller not ready."]
+            return [self._crash_report or "Controller not ready."]
         p = self.processed_data
         blocked = sorted(list(p["blocked_level_ids"]))
         # hbpurse P4: the purse block rides processed_data on healthy cycles; degraded/
@@ -10159,13 +10095,16 @@ class RangeInventoryLadderController(ControllerBase):
                           f"@ limit {self.config.buy_prices[-1]} (crossing)")
             state = "placed (live)" if oob_id in p["blocked_level_ids"] else "armed"
             lines.append(f"Out-of-range exit: {state} | {sizing}")
+        if self._crash_report:
+            lines.insert(0, self._crash_report)
         return lines
 
     def get_custom_info(self) -> dict:
         if not self.processed_data:
-            return {}
+            return {"after_crash": self._crash_report} if self._crash_report else {}
         p = self.processed_data
         return {
+            **({"after_crash": self._crash_report} if self._crash_report else {}),
             "strategy": "range_inventory_ladder",
             "connector": self.config.connector_name,
             "trading_pair": self.config.trading_pair,
