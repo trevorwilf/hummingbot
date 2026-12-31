@@ -7,18 +7,50 @@ from decimal import Decimal as D
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from controllers._shared.purse_ledger import PurseLedger, purse_path_for_state
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
 from hummingbot.strategy_v2.executors.order_executor.order_executor import OrderExecutor
 from test.hummingbot.strategy_v2.controllers.test_range_inventory_ladder_preflight_retry import (
+    RangeInventoryLadderController,
     _Harness,
     _filled_exec,
     _make_mdp,
     _resting,
 )
+
+
+class _PreRunV10(RangeInventoryLadderController):
+    """Exercise the shared v10 controller with the pre-R13 state contract.
+
+    The historical checkout is unavailable here. Pin the older fee restriction
+    and the absence of run handling. The loader, priced cycle, order tracker,
+    finish, booking, atomic writes and journal all run on the controller.
+    """
+
+    STATE_SCHEMA_VERSION = 10
+    SUPPORTED_STATE_SCHEMA_VERSIONS = {10}
+
+    def _validate_loaded_state(self, raw):
+        state = super()._validate_loaded_state(raw)
+        for sample in (state.get("booked_fill_progress") or {}).values():
+            if self._d(sample.get("fees")) < 0:
+                raise ValueError("Negative v10 fees")
+        return state
+
+    def _adopt_loaded_state(self):
+        # Pre-R13 startup follows the stored entries without interpreting run.
+        self._carried_prune_drift_quote_cum = self._d(self._state.get("carried_prune_drift_quote_cum"))
+        self._take_over_orders_left_open()
+        self._report_orders_left_open()
+        self._state_loaded = True
+
+    def _commit_state(self, mutations, *, reason):
+        # This writer never supplies a run mutation. Whether unknown keys
+        # survive depends on the controller's own copy-forward and disk writes.
+        changes = {key: value for key, value in mutations.items() if key != "run"}
+        return super()._commit_state(changes, reason=reason)
 
 
 class TestLadderPurse(_Harness):
@@ -824,7 +856,7 @@ class TestLadderPurse(_Harness):
                 self.connector.in_flight_orders.clear()
 
     def write_previous_state(self, orders):
-        # Previous schema, including progress and an extension that must round trip.
+        # A minimal v10 file from before the optional progress and purse markers.
         state = dict(schema_version=10, controller_name="range_inventory_ladder", controller_type="market_making",
                      controller_id="ctrl-pfr", connector_name="nonkyc", trading_pair="XMR-USDT",
                      base_asset="XMR", quote_asset="USDT", initialized=True, initialized_timestamp="900",
@@ -835,11 +867,8 @@ class TestLadderPurse(_Harness):
         self._state_path.write_text(json.dumps(state), encoding="utf-8")
         return state
 
-    def book_with_previous_schema(self, executor, open_order=None):
-        """Exercise the pre-run v10 contract for a quote-fee fill. The historical
-        release is not bundled. Keep the reader and arithmetic independent of the
-        new booking code, carrying unknown fields through like the v10 writer."""
-        state = self.state()
+    def assert_v10_fields(self, state):
+        # Check the file independently of any defaults or migrations in the loader.
         self.assertEqual(10, state["schema_version"])
         self.assertIs(True, state["initialized"])
         self.assertEqual(("range_inventory_ladder", "market_making", "ctrl-pfr", "nonkyc", "XMR-USDT", "XMR", "USDT"),
@@ -861,35 +890,80 @@ class TestLadderPurse(_Harness):
             self.assertIsInstance(eid, str)
             for key in ("base", "quote", "fees"):
                 amount(sample[key])
-        journal = PurseLedger(purse_path_for_state(self._state_path), controller_id=state["controller_id"],
-                              controller_name=state["controller_name"], trading_pair=state["trading_pair"])
-        journal.load()
-        info = executor.custom_info
-        current = dict(base=info["filled_amount_base"], quote=info["filled_amount_quote"], fees=info["cum_fees_quote"])
-        previous = progress.get(executor.id, {})
-        if open_order is not None:
-            entry, = state["unresolved_orders"]
-            self.assertEqual((state["connector_name"], open_order.client_order_id, executor.id),
+        for entry in state.get("unresolved_orders", []):
+            self.assertEqual((state["connector_name"], "prior", "buy"),
                              (entry["connector"], entry["order_id"], entry["executor_id"]))
-            previous = {key: entry["booked_" + key] for key in current}
             for key in ("base", "quote"):
-                self.assertEqual(amount(previous[key]), amount(entry["filled_" + key]))
-                entry["filled_" + key] = str(current[key])
-            self.assertTrue(set(entry["trade_ids"]) < set(open_order.order_fills))
-            entry["trade_ids"] = list(open_order.order_fills)
-            for key, value in current.items():
-                entry["booked_" + key] = str(value)
-        base, quote, fee = (amount(current[k]) - amount(previous.get(k, "0")) for k in ("base", "quote", "fees"))
-        self.assertGreater(base, 0)
-        sign = 1 if executor.config.side == TradeType.BUY else -1
-        d_base, d_quote = sign * base, -sign * quote - fee
-        state["owned_base"] = str(D(state["owned_base"]) + d_base)
-        state["owned_quote"] = str(D(state["owned_quote"]) + d_quote)
-        state["booked_fill_progress"] = {executor.id: {k: str(v) for k, v in current.items()}}
-        self.ladder()._write_state_to_disk(state)
-        journal.update_fills_rollup(epoch_id=journal.current_epoch_id(), d_base=d_base, d_quote=d_quote,
-                                    d_fees=fee, fills=1, ts=self.md.time())
-        journal.save()
+                self.assertEqual(amount(entry["booked_" + key]), amount(entry["filled_" + key]))
+            amount(entry["booked_fees"])
+
+    def start_v10(self):
+        with patch(f"{_Harness.__module__}.RangeInventoryLadderController", _PreRunV10):
+            previous = self.ladder()
+        asyncio.run(previous.on_start())
+        if self._state_path.exists():
+            saved = self.state()
+            self.assert_v10_fields(saved)
+            previous._load_state()
+            # Check before the first cycle can retire progress or seed a new fund.
+            self.assertEqual(saved, previous._state)
+        self.cycle(previous)
+        self.assertIsNone(previous._state_recovery_reason)
+        self.assertTrue(previous.processed_data["initialization_ready"])
+        self.assertTrue(previous._purse.loaded)
+        self.assertNotIn("after_crash", previous.get_custom_info())
+        return previous
+
+    def restore_from_tracker_state(self, order):
+        restored = InFlightOrder.from_json(json.loads(json.dumps(order.to_json())))
+        oid = restored.client_order_id
+        self.tracker.all_updatable_orders[oid] = restored
+        self.tracker.all_fillable_orders[oid] = restored
+        self.connector.in_flight_orders[oid] = restored
+        return restored
+
+    def test_start_on_a_v10_stop_with_and_without_an_open_order(self):
+        for left_open in (False, True):
+            with self.subTest(left_open=left_open):
+                self._state_path = self._state_path.with_name(f"v10-{left_open}.json")
+                self.balances.update(XMR=[D(0)] * 2, USDT=[D(250)] * 2)
+                previous = self.start_v10()
+                self.assertNotIn("run", self.state())
+                self.assertEqual([(TradeType.BUY, 100, 1)], self.proposals(previous))
+                order = self.restore()
+                base, fee = ("0.2", "0.1") if left_open else ("1", "0.5")
+                self.fill(order, "old", base, fee)
+                unresolved = []
+                if left_open:
+                    unresolved = [dict(self.unresolved(), filled_base=base, filled_quote="20", trade_ids=["old"])]
+                else:
+                    self.end(order)
+                purchase = _filled_exec("buy_100", TradeType.BUY, 100, "buy", filled_base=base,
+                                        filled_quote=order.executed_amount_quote, fees=fee, close_ts=1000)
+                result = previous.finish([purchase], unresolved)
+                self.assertEqual("booked", result["result"])
+                saved = self.state()
+                self.assertNotIn("run", saved)
+                self.assert_v10_fields(saved)
+                self.assertEqual(result["unresolved_orders"], saved.get("unresolved_orders", []))
+                self.assertEqual(["prior"] if left_open else [], [e["order_id"] for e in result["unresolved_orders"]])
+                self.tracker.all_fillable_orders.clear()
+                if left_open:
+                    order = self.restore_from_tracker_state(order)
+                current = self.ladder()
+                self.cycle(current, 1001)
+                self.assertNotIn("after_crash", current.get_custom_info())
+                self.assertEqual(1, current._purse.fills_seen_total())
+                if left_open:
+                    self.assert_money("0.2", "80.9")
+                    self.assertEqual([], self.proposals(current))
+                    self.fill(order, "next", "0.8", "0.4")
+                    self.end(order)
+                    self.cycle(current, 1002)
+                    self.assertEqual(2, current._purse.fills_seen_total())
+                self.assert_money(1, "0.5")
+                self.assertEqual([(TradeType.SELL, 110, 1)], self.proposals(current))
+                self.assertEqual("nothing_to_book", current.finish([], [])["result"])
 
     def test_previous_state_without_an_order_and_back_again(self):
         before = self.write_previous_state([])
@@ -905,13 +979,22 @@ class TestLadderPurse(_Harness):
         for value in running["booked_fill_progress"].values():
             for key in ("base", "quote", "fees"):
                 self.assertGreaterEqual(D(value[key]), 0)
-        ctrl.finish(ctrl.executors_info, [])
+        self.assertEqual("nothing_to_book", ctrl.finish(ctrl.executors_info, [])["result"])
         rollback = self.state()
         self.assertNotIn("run", rollback)
         self.assertTrue(before.keys() <= rollback.keys())
+        self.assertEqual(D("-0.1"), D(rollback["booked_fill_progress"]["buy"]["native_fees"]["USDT"]))
+        previous = self.start_v10()
+        self.assert_money("0.5", "51.1")
+        self.assertEqual(1, previous._purse.fills_seen_total())
         sale = _filled_exec("sell_111", TradeType.SELL, 111, "sale", filled_base="0.25",
                             filled_quote="27.75", fees="0.25", close_ts=1000)
-        self.book_with_previous_schema(sale)
+        previous.executors_info = [sale]
+        self.cycle(previous)
+        self.assert_money("0.25", "78.6")
+        self.assertEqual("nothing_to_book", previous.finish([sale], [])["result"])
+        self.assertNotIn("run", self.state())
+        self.assert_v10_fields(self.state())
         self.assert_money("0.25", "78.6")
         current = self.ladder()
         self.cycle(current)
@@ -930,29 +1013,57 @@ class TestLadderPurse(_Harness):
         self.assertEqual("booked", ctrl.finish([self.buy("0.2", {"USDT": "0.1"})], [entry])["result"])
         self.assertNotIn("run", self.state())
         self.assert_money("0.2", "80.9")
+        order = self.restore_from_tracker_state(order)
+        previous = self.start_v10()
+        self.assertEqual([], self.proposals(previous))
+        self.assertEqual([("buy", order)], previous.get_earlier_orders())
+        self.assertEqual(1, previous._purse.fills_seen_total())
+        self.assert_money("0.2", "80.9")
+        before, = self.state()["unresolved_orders"]
+        self.assertEqual(["before"], before["trade_ids"])
+        # Only the tracker knows this fill. It arrives after the last priced
+        # cycle, so the stop has to book it and carry the still-open order.
         self.fill(order, "rollback", "0.3", "0.15")
-        cumulative = _filled_exec("buy_100", TradeType.BUY, 100, "buy", filled_base=order.executed_amount_base,
-                                  filled_quote=order.executed_amount_quote, fees="0.25", close_ts=1000)
-        self.book_with_previous_schema(cumulative, open_order=order)
+        self.assertTrue(set(before["trade_ids"]) < set(order.order_fills))
+        result = previous.finish([], [])
+        self.assertEqual("booked", result["result"])
+        saved = self.state()
+        self.assertNotIn("run", saved)
+        self.assert_v10_fields(saved)
+        self.assertEqual(result["unresolved_orders"], saved["unresolved_orders"])
+        carried, = saved["unresolved_orders"]
+        self.assertEqual(["before", "rollback"], carried["trade_ids"])
+        for key, expected in (("base", "0.5"), ("quote", "50"), ("fees", "0.25")):
+            self.assertEqual(D(expected), D(carried["booked_" + key]))
+            self.assertEqual(D(expected), D(saved["booked_fill_progress"]["buy"][key]))
         self.assert_money("0.5", "50.75")
+        order = self.restore_from_tracker_state(order)
         current = self.ladder()
         self.cycle(current, 1001)
         self.assertNotIn("after_crash", current.get_custom_info())
         self.assertEqual([], self.proposals(current))
         self.assert_money("0.5", "50.75")
+        self.assertEqual(2, current._purse.fills_seen_total())
         self.fill(order, "forward", "0.5", "0.25")
         self.end(order)
         self.cycle(current, 1002)
         self.assert_money(1, "0.5")
         self.assertEqual(3, current._purse.fills_seen_total())
         self.assertEqual([(TradeType.SELL, 110, 1)], self.proposals(current))
+        self.assertEqual("nothing_to_book", current.finish([], [])["result"])
+        self.assertEqual([], self.state()["unresolved_orders"])
+        self.assert_money(1, "0.5")
 
     def test_rollback_preserving_an_interrupted_run_still_needs_its_answer(self):
         self.cycle(self.ladder())
         marker = self.state()["run"]
+        previous = self.start_v10()
+        self.assertEqual([(TradeType.BUY, 100, 1)], self.proposals(previous))
+        self.assertEqual(marker, self.state()["run"])
         purchase = _filled_exec("buy_100", TradeType.BUY, 100, "rollback", filled_base="0.4",
                                 filled_quote="40", fees="0.2", close_ts=1000)
-        self.book_with_previous_schema(purchase)
+        self.assertEqual("booked", previous.finish([purchase], [])["result"])
+        self.assert_v10_fields(self.state())
         self.assertEqual(marker, self.state()["run"])
         self.assert_money("0.4", "60.8")
         current = self.ladder()
