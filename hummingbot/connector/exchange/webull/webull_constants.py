@@ -77,8 +77,10 @@ WEBULL_MAX_SYMBOLS_PER_SNAPSHOT = 20
 
 # A complete read has its own endpoint budget and runs independently of the order polls.
 WEBULL_HISTORY_POLL_INTERVAL = 300.0
+WEBULL_HISTORY_RETRY_INTERVAL = 30.0
 WEBULL_HISTORY_MAX_PAGES = 10
 WEBULL_HISTORY_TIMEOUT = 30.0
+WEBULL_GTC_DAYS = 60  # Documented typical lifetime, see W-6 and W-17.
 
 # The first of these two can mean the second one: question 19 of docs/webull/trade-api_faq.md.
 WEBULL_REFUSED_CREDENTIALS_MESSAGE = (

@@ -1,7 +1,7 @@
 """The limit is for the whole crypto account. All requests go to the signed Webull stand-in."""
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from test.hummingbot.connector.exchange.webull.test_webull_orders import PLACE, WebullOrdersTestCase
 from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import ORDER, WebullConnectorTestCase
@@ -84,10 +84,103 @@ class TestSpendingBalances(WebullConnectorTestCase):
             await asyncio.wait_for(self.one_status_pass(), 5)
             self.assertEqual(1, self.number_of_requests(HISTORY))
             self.check_usd(0)
+            self.assertTrue(self.connector.is_balance_settling)
+            self.assertFalse(self.connector.status_dict["account_balance"])
+            self.assertFalse(self.connector.ready)
         finally:
             release.set()
         await self.until(lambda: self.connector.get_balance("USD") == Decimal("7.9"))
         self.check_usd("7.9")
+        await self.until(lambda: self.connector.ready)
+        self.assertFalse(self.connector.is_balance_settling)
+
+    async def test_failed_history_stays_unsettled_across_polls_and_retries_early(self):
+        await self.start_until_ready()
+        self.check_usd(10)
+        self.assertFalse(self.connector.is_balance_settling)
+        self.stand_in.refuse_next(HISTORY, 503, "MADE_UP_UNAVAILABLE")
+        with patch.object(CONSTANTS, "WEBULL_HISTORY_POLL_INTERVAL", 0):
+            await self.one_status_pass()
+            await self.until(lambda: self.connector.get_balance("USD") == 0)
+        self.assertTrue(self.connector.is_balance_settling)
+        await self.one_status_pass()
+        self.assertEqual(2, self.number_of_requests(HISTORY))
+        self.check_usd(0)
+        self.assertTrue(self.connector.is_balance_settling)
+        self.manual("purchase", fee="0.1")
+        with patch.object(CONSTANTS, "WEBULL_HISTORY_RETRY_INTERVAL", 0):
+            await self.one_status_pass()
+            await self.until(lambda: self.connector.get_balance("USD") == Decimal("7.9"))
+        self.assertEqual(3, self.number_of_requests(HISTORY))
+        self.check_usd("7.9")
+        self.assertTrue(self.connector.ready)
+        self.assertFalse(self.connector.is_balance_settling)
+
+    async def test_stop_during_a_single_balance_read_reports_a_connection_error(self):
+        waiting, release = self.hold_back(HISTORY)
+        balances = asyncio.create_task(self.connector._update_balances())
+        try:
+            await asyncio.wait_for(waiting.wait(), 5)
+            await self.connector.stop_network()
+            with self.assertRaises(ConnectionError):
+                await asyncio.wait_for(balances, 5)
+            self.assertFalse(balances.cancelled())
+            self.check_usd(0)
+        finally:
+            release.set()
+
+    async def test_cancelling_the_balance_caller_leaves_the_shared_history_read_running(self):
+        waiting, release = self.hold_back(HISTORY)
+        balances = asyncio.create_task(self.connector._update_balances())
+        try:
+            await asyncio.wait_for(waiting.wait(), 5)
+            balances.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await balances
+        finally:
+            release.set()
+        await self.until(lambda: self.connector.get_balance("USD") == 10)
+        self.assertEqual(1, self.number_of_requests(HISTORY))
+
+    async def test_placement_date_filter_includes_a_resting_gtc_order_filled_at_the_cutoff(self):
+        self.dialect.history_by_placement = True
+        cutoff = datetime.fromisoformat(SINCE)
+        resting = self.manual("resting", price="4", fee="0.10")
+        resting.created_at = (cutoff - timedelta(days=60)).timestamp()
+        resting.updated_at = cutoff.timestamp()
+        old = self.manual("already-filled", price="99")
+        old.created_at = resting.created_at
+        old.updated_at = cutoff.timestamp() - 1
+        await self.connector._update_balances()
+        self.check_usd("5.90")
+        [request] = self.stand_in.requests_for(HISTORY)
+        self.assertEqual("2025-04-01", request.parameters["start_date"])
+
+    async def test_an_earlier_or_simultaneous_manual_sale_cannot_pay_for_a_new_buy(self):
+        self.dialect.order_page_size = 1
+        cutoff = datetime.fromisoformat(SINCE).timestamp()
+        # The page with the purchase arrives first, even when the sale filled earlier.
+        self.manual("purchase", price="5", fee="0.10").updated_at = cutoff + 2
+        sale = self.manual("sale", side="SELL", price="50", fee="0.50")
+        for seconds, expected in ((1, "4.90"), (2, "4.90"), (3, "10")):
+            with self.subTest(sale_after_start=seconds):
+                sale.updated_at = cutoff + seconds
+                self.connector = self.new_connector(**LIMIT)
+                await self.connector._update_balances()
+                self.check_usd(expected)
+
+    async def test_only_a_priced_full_fill_can_use_total_quantity_in_history(self):
+        order = self.manual("by-hand", price="3", fee="0.05")
+        for change in ({"status": "CANCELLED"}, {"status": "PARTIAL_FILLED"}, {"total_quantity": None},
+                       {"total_quantity": "0"}, {"filled_price": None}, {"filled_price": "0"}, {}):
+            with self.subTest(change=change):
+                group = self.dialect.order_detail(order, **change)
+                del group["orders"][0]["filled_quantity"]
+                self.stand_in.change_next_answer(HISTORY, data=[group])
+                self.connector = self.new_connector(**LIMIT)
+                await self.connector._update_balances()
+                self.check_usd(0 if change else "6.95")
+                self.assertEqual(not change, self.connector.status_dict["account_balance"])
 
     async def test_all_pages_manual_trades_and_the_exact_inclusive_cutoff(self):
         self.dialect.order_page_size = 1
@@ -210,6 +303,10 @@ class TestSpendingOrders(WebullOrdersTestCase):
         await self.fill("0.05", "140", "0.07", TradeType.SELL)
         await self.check_after_balance(10)
         self.assertEqual(4, len(self.sent_orders()))
+        await self.fill("0.05", fee="0.1")
+        await self.check_after_balance("4.90")
+        await self.refused_locally(amount="0.05")
+        self.assertEqual(5, len(self.sent_orders()))
 
     async def test_local_fill_covers_history_lag_then_counts_once_even_after_restart(self):
         order = await self.place(amount="0.06")
@@ -353,6 +450,33 @@ class TestSpendingOrders(WebullOrdersTestCase):
         await self.check_after_balance(10)
         self.assertEqual(OrderState.OPEN, (await self.place(amount="0.02")).current_state)
         self.assertEqual(1, len(self.sent_orders()))
+
+    async def test_buy_during_refresh_uses_the_last_list_and_the_new_local_fill(self):
+        self.dialect.manual_orders.update(("sale", "purchase"))
+        sale = self.stand_in.place_order("sale", self.OTHER_PAIR, "SELL", "LIMIT", "50", "1")
+        self.stand_in.fill("sale", "1", "50", fee="0.50")
+        sale.updated_at = datetime.fromisoformat(SINCE).timestamp()
+        purchase = self.stand_in.place_order("purchase", self.OTHER_PAIR, "BUY", "LIMIT", "2", "1")
+        self.stand_in.fill("purchase", "1", "2", fee="0")
+        purchase.updated_at = sale.updated_at + 1
+        with patch.object(CONSTANTS, "WEBULL_HISTORY_POLL_INTERVAL", 0):
+            await self.check_after_balance(8)
+        order = await self.place(amount="0.04")
+        await self.check_after_balance(8, "3.96")
+        waiting, release = self.hold_back(HISTORY)
+        self.stand_in.fill(order.client_order_id, "0.04", "100", fee="0.10")
+        self.assertTrue(await self.read())
+        try:
+            await asyncio.wait_for(waiting.wait(), 5)
+            self.assertEqual(Decimal("3.90"), self.connector.get_available_balance("USD"))
+            await self.refused_locally(amount="0.039")  # fits only without the fee
+            replacement = await asyncio.wait_for(self.place(amount="0.038"), 5)
+            self.assertEqual(OrderState.OPEN, replacement.current_state)
+            self.assertEqual(2, len(self.sent_orders()))
+        finally:
+            release.set()
+        await self.check_after_balance("3.90", "0.062")
+        self.assertEqual(3, self.number_of_requests(HISTORY))
 
     async def test_history_wait_does_not_delay_a_lookup_or_cancel_and_an_end_requires_a_new_read(self):
         order = await self.place(amount="0.03")

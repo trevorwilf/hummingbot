@@ -25,7 +25,13 @@ This file lists what is assumed, what happens if it is wrong, and how the owner 
 - One app key is used by one bot only. Webull counts the requests per key, and each bot counts only its own.
 - In the stack without a VPN, Webull can be reached only after the owner has allowed it at the gate. That is a decision of its own, and nothing here makes it.
 
-`hbot connect webull` asks for the key, the secret and the token. An empty key or secret is refused. The token stays empty without two-factor authentication. With `--keys-stdin` its field has to be there all the same: `"webull_access_token": ""`. A strategy that needs prices of Webull without trading there gets none, because the connector that `MarketDataProvider` makes for prices only does not get the keys and sends nothing.
+`hbot connect webull` asks for the key, the secret, the token, the spending start time and the USD limit, in that order.
+An empty key or secret is refused. Leave the token empty without two-factor authentication. The last two settings are
+not secret. With `--keys-stdin` supply all five fields. For the usual cash rules and no token, include
+`"webull_access_token": ""`, `"webull_spending_limit_since": ""` and `"webull_spending_limit_usd": 0`.
+A positive limit needs a start time with a time zone. Older saved files without these last two fields use the cash rules.
+
+A strategy that needs prices of Webull without trading there gets none, because the connector that `MarketDataProvider` makes for prices only does not get the keys and sends nothing.
 
 ## The checks
 
@@ -192,14 +198,26 @@ ends. Check the yes or no in the first balance log against the app. Verify the s
 ### W-17 Order history for the spending limit
 
 The connector assumes that `/trading/orders/historical-orders/list` accepts `account_id` and inclusive calendar dates in
-`start_date` and `end_date` and covers the whole requested period. It asks from the preceding date through today in UTC and
-uses the exact `filled_time_at` to count fills. It expects groups in `data` with rows in `orders`, the running amounts,
+`start_date` and `end_date` and covers the whole requested period. It asks from 61 days before the start date through
+today in UTC. If dates refer to placement, that allows the 60 days of W-6 plus one day for the US calendar date.
+The 60 days are typical. A longer-lived order could be missed. Check the maximum lifetime and compare an order placed
+before the start but filled afterwards with the app. Check that Webull accepts the extra days without shortening the range.
+
+The connector uses the exact `filled_time_at` to count fills. It expects groups in `data` with rows in `orders`, the running amounts,
 average price and fees of W-10, a stable `order_id` even for a manual trade, and a `pagination_key` until the final page.
-The stand-in models these assumptions. The connector stops at ten pages or thirty seconds.
+The stand-in models both possible date filters. The connector stops at ten pages or thirty seconds. Even unfilled orders
+and orders from the extra days count towards the page limit. See section 11 of the owner notes if the list grows too long.
 
 The list must cover purchases and sales of every coin, including manual trades, partial fills, cancelled remainders and
-orders from a previous bot. The calculation assigns the whole cumulative fill to the reported fill time. Choose a start
-when no order was partly filled. An order spanning that time could otherwise count earlier fills too.
+orders from a previous bot. The calculation assigns the whole cumulative fill to the reported fill time, using the latest
+known fill time for local totals. Sales come first at a tie. Check how Webull dates multiple fills of one order, especially
+when another trade happens between fills. A single time for the whole order can change how much a sale restores.
+Choose a start when no order was partly filled. An order spanning that time could otherwise count earlier fills too.
+
+If `filled_quantity` is absent, the connector assumes a priced `FILLED` row gives the full amount in `total_quantity`.
+An incorrect total could misstate spending. Check this against the app for both bot and manual orders. Check whether
+unfilled cancellations explicitly show zero. A missing quantity on a cancellation could hide a partial fill, so it
+blocks buys, as does an explicit null quantity on any order.
 
 For the same filled quantity the connector uses a fee reported in history, then the booked fees if history gives no fee.
 It keeps a previously reported history fee through a later omission. Check whether fees in the list agree with W-10

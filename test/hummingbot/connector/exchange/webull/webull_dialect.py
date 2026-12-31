@@ -100,6 +100,7 @@ class WebullDialect:
         self.page_size = 100  # of the instruments
         self.order_page_size = 100
         self.buying_power: Optional[Decimal] = None  # independently of cash and its frozen part
+        self.history_by_placement = False  # Both interpretations of the date filter are unproven.
         self.missing_from_history: Set[str] = set()  # a lag in the list only
         self.manual_orders: Set[str] = set()  # no client order id is given for these
         self.bid_size, self.ask_size = "3.5", "4.25"
@@ -218,7 +219,8 @@ class WebullDialect:
                 return self.refusal(*self.WRONG_PARAMETER)
             orders = []
             for order in stand_in.shown_orders():
-                day = datetime.fromtimestamp(order.updated_at, timezone.utc).date()
+                moment = order.created_at if self.history_by_placement else order.updated_at
+                day = datetime.fromtimestamp(moment, timezone.utc).date()
                 if (not start <= day <= end or order.client_order_id in self.missing_from_history
                         or not (order.is_ended or order.filled_base)):
                     continue
