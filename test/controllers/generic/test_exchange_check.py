@@ -6,7 +6,9 @@ import unittest
 import uuid
 from test.hummingbot.connector.exchange.crypto_com.crypto_com_dialect import CryptoComExchangeTestCase
 from test.hummingbot.connector.exchange.robinhood.robinhood_dialect import RobinhoodExchangeTestCase
-from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import WebullConnectorTestCase
+from test.hummingbot.connector.exchange.webull.test_webull_rules_and_balances import BUDGETS, WebullConnectorTestCase
+from types import SimpleNamespace
+from unittest.mock import PropertyMock
 
 from pydantic import ValidationError
 
@@ -18,6 +20,7 @@ from hummingbot.connector.utilities.polled_exchange import (
     polled_order_book_data_source,
 )
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError, PolledAuthError
+from hummingbot.core.api_throttler import async_request_context_base, async_throttler
 from hummingbot.core.data_type.common import MarketDict
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
@@ -69,6 +72,10 @@ class _Check:
         self.assertEqual([], self.controller.determine_executor_actions())
         self.assertTrue(self.controller.actions_queue.empty())
         text = "\n".join(self.logs.output[start:])
+        self.assert_private(text)
+        return text
+
+    def assert_private(self, text):
         visible = text + str(self.controller.to_format_status()) + str(self.controller.get_custom_info())
         private = [CASH, AVAILABLE, FROZEN, POWER, TOTAL_COINS, FREE_COINS, ORDER_SIZE, *self.stand_in.secrets()]
         for order in self.stand_in.orders.values():
@@ -76,7 +83,7 @@ class _Check:
         for value in private:
             self.assertNotIn(value, visible)
         self.assertNotIn("Traceback", visible)
-        return text
+        self.assertTrue(all(record.exc_info is None for record in self.logs.records))
 
     def assert_read_only(self):
         # Robinhood uses the same path for GET and POST. Crypto.com uses POST even for private reads.
@@ -110,6 +117,16 @@ class _Check:
 
 
 class TestRobinhood(_Check, RobinhoodExchangeTestCase):
+    async def test_controller_starts_before_the_first_connector_pass(self):
+        self.make_check()
+        self.assertIn("robinhood waiting for", await self.tick(0))
+        self.assertEqual([], self.stand_in.requests)
+        await self.start_until_ready()
+        self.assertIn("robinhood ready.", await self.tick(1))
+        self.assertNotIn("robinhood ready.", await self.tick(30))
+        self.assertNotIn("robinhood ready.", await self.tick(60))
+        self.assertEqual(1, "\n".join(self.logs.output).count("robinhood ready."))
+
     async def test_ready_and_order_in_the_app(self):
         await self.start_until_ready()
         # Seed the exchange directly. The connector has never tracked this order.
@@ -133,6 +150,9 @@ class TestRobinhood(_Check, RobinhoodExchangeTestCase):
         clock = self.patch(polled_order_book_data_source, "time")
         clock.monotonic.return_value = quote.asked_at + 8
         fresh = await self.tick(30)
+        self.assertIn("robinhood waiting for", fresh)
+        self.assertIn("account_balance", fresh)
+        self.assertNotIn("trading_rule_initialized", fresh)
         self.assertIn("BTC-USD bid=100.12 ask=101.45 age=8.0s", fresh)
         self.assertEqual(2, fresh.count("price_step="))
         clock.monotonic.return_value = quote.asked_at + polled_constants.PRICE_MAX_AGE + 1
@@ -209,6 +229,49 @@ class TestCryptoCom(_Check, CryptoComExchangeTestCase):
 
 
 class TestWebull(_Check, WebullConnectorTestCase):
+    def make_check(self, pairs=None):
+        super().make_check(pairs)
+        # The connector fixture normally polls on every pass. Start between regular polls.
+        self.patch(self.connector, "BALANCE_POLL_INTERVAL", polled_constants.BALANCE_POLL_INTERVAL)
+        if self.connector._has_read_balances:
+            self.origin = int(self.connector._balances_asked_at) + 7
+        self.patch(exchange_check, "WEBULL_ORDER_SPACING", 0)
+
+    async def test_outer_guard_hides_a_connector_exception_from_the_control_loop(self):
+        await self.read_everything()
+        self.make_check()
+
+        def fail_read():
+            self.controller.stop()
+            raise RuntimeError(f"{CASH} {self.dialect.account_id} {self.dialect.app_key}")
+
+        self.patch(type(self.connector), "trading_rules", new_callable=PropertyMock, side_effect=fail_read)
+        self.controller.update_interval = 0
+        await asyncio.wait_for(self.controller.control_loop(), timeout=2)
+        self.assert_private("\n".join(self.logs.output))
+        self.assertEqual(["Exchange check could not read the connector."],
+                         [r.getMessage() for r in self.logs.records if r.levelname != "INFO"])
+        self.assertTrue(self.controller.actions_queue.empty())
+
+    async def test_deadline_during_an_open_order_read(self):
+        await self.read_everything()
+        arrived, release = self.hold_back(self.dialect.OPEN_ORDERS_PATH)
+        self.make_check([self.PAIR])
+        self.clock.side_effect = time.monotonic
+        self.patch(exchange_check, "CHECK_DURATION", 1)
+        try:
+            output = await asyncio.wait_for(self.tick(0), timeout=3)
+            self.assertTrue(arrived.is_set())
+            self.assertTrue(output.endswith("webull check complete."))
+            self.assertNotIn("open_order=", output)
+            self.assertFalse(any(record.levelname in ("WARNING", "ERROR") for record in self.logs.records))
+            self.assertIn("complete", self.controller.to_format_status()[0])
+        finally:
+            release.set()
+        count = len(self.stand_in.requests)
+        self.assertEqual("", await self.tick(601))
+        self.assertEqual(count, len(self.stand_in.requests))
+
     async def test_linked_buying_power_and_other_positions(self):
         await self.start_until_ready()
         self.stand_in.place_order(uuid.uuid4().hex, self.PAIR, "BUY", "LIMIT", "66", ORDER_SIZE)
@@ -226,6 +289,8 @@ class TestWebull(_Check, WebullConnectorTestCase):
         self.stand_in.set_balance("USD", CASH, CASH)
         await self.read_everything()
         self.make_check([self.PAIR])
+        # Isolate the extra reads for this count. The running poller is exercised separately below.
+        self.patch(self.connector, "BALANCE_POLL_INTERVAL", 900)
         initial = len(self.stand_in.requests)
         for index in range(20):
             output = await self.tick(index * 30)
@@ -245,6 +310,73 @@ class TestWebull(_Check, WebullConnectorTestCase):
         self.assertEqual("", await self.tick(1200))
         self.assertEqual(count, len(self.stand_in.requests))
 
+    async def test_diagnostic_waits_for_the_normal_poll_and_a_minute_from_its_own_answer(self):
+        self.connector.throttler.set_rate_limits(BUDGETS)
+        self.patch(self.connector, "BALANCE_POLL_INTERVAL", polled_constants.BALANCE_POLL_INTERVAL)
+        self.patch(self.connector, "QUOTE_POLL_INTERVAL", polled_constants.QUOTE_POLL_INTERVAL)
+        await self.start_until_ready()
+        self.make_check([self.PAIR])
+        self.origin = int(self.connector._balances_asked_at) + 1
+        # Move the connector and both parts of its real throttler together between requests.
+        self.patch(polled_exchange_base, "time", SimpleNamespace(monotonic=self.clock))
+        wall = SimpleNamespace(time=lambda: time.time() + (self.clock() - self.origin))
+        self.patch(async_request_context_base, "time", wall)
+        self.patch(async_throttler, "time", wall)
+        context = async_request_context_base.AsyncRequestContextBase
+        self.patch(context, "_last_max_cap_warning_ts", 0.0)
+        self.enterContext(self.assertNoLogs(context.logger(), level="INFO"))
+
+        def assert_reads(count):
+            for path in (self.dialect.BALANCES_PATH, self.dialect.POSITIONS_PATH):
+                self.assertEqual(count, len(self.stand_in.requests_for(path)), path)
+            self.assertTrue(self.connector._are_balances_good)
+            self.assertFalse(self.connector.is_balance_settling)
+
+        self.assertIn("balances_read=yes", await self.tick(29.9))
+        assert_reads(1)  # The next status pass starts in 0.1s and will ask for balances.
+        self.clock.return_value = self.origin + 30
+        await self.one_status_pass()
+        self.assertEqual("", await self.tick(30))
+        assert_reads(2)
+
+        arrived, release = self.hold_back(self.dialect.POSITIONS_PATH, is_first_only=True)
+        diagnostic = asyncio.create_task(self.tick(36))
+        try:
+            await asyncio.wait_for(arrived.wait(), timeout=2)
+            self.clock.return_value = self.origin + 37
+        finally:
+            release.set()
+            output = await diagnostic
+        self.assertIn("non_crypto_positions=0", output)
+        assert_reads(3)
+        for seconds, count in [(60, 4), (90, 5)]:
+            self.clock.return_value = self.origin + seconds
+            await self.one_status_pass()
+            self.assertIn("balances_read=yes", await self.tick(seconds))
+            assert_reads(count)
+        self.assertEqual("", await self.tick(96))  # Only 59 seconds since the positions arrived.
+        assert_reads(5)
+        self.assertIn("buying_power=yes", await self.tick(97))
+        assert_reads(6)
+
+    async def test_two_pairs_space_the_webull_lists_outside_the_throttler(self):
+        self.connector.throttler.set_rate_limits(BUDGETS)
+        await self.read_everything()
+        self.stand_in.place_order(uuid.uuid4().hex, self.OTHER_PAIR, "BUY", "LIMIT", "5", ORDER_SIZE)
+        spacing = exchange_check.WEBULL_ORDER_SPACING
+        self.make_check()
+        self.patch(exchange_check, "WEBULL_ORDER_SPACING", spacing)
+        self.origin = self.connector._balances_asked_at
+        context = async_request_context_base.AsyncRequestContextBase
+        self.patch(context, "_last_max_cap_warning_ts", 0.0)
+        with self.assertNoLogs(context.logger(), level="INFO"):
+            output = await self.tick(0)
+        self.assertIn("BTC-USD open_order=no", output)
+        self.assertIn("ETH-USD open_order=yes", output)
+        first, second = [moment for request, moment in zip(self.stand_in.requests, self.stand_in.moments)
+                         if request.path == self.dialect.OPEN_ORDERS_PATH]
+        self.assertGreater(second - first, 2)
+
     async def test_no_crypto_account(self):
         self.dialect.account_classes = ["INDIVIDUAL_CASH"]
         self.assertEqual(NetworkStatus.NOT_CONNECTED, await self.connector.check_network())
@@ -261,6 +393,7 @@ class TestWebull(_Check, WebullConnectorTestCase):
         for _ in range(2):  # the normal poll, then the diagnostic read
             self.stand_in.change_next_answer(self.dialect.BALANCES_PATH, account_currency_assets=[
                 {"currency": "USD", "cash_balance": CASH}])
+        self.patch(polled_exchange_base, "time").monotonic.return_value = self.origin + 54
         with self.assertRaises(PolledAnswerIncompleteError):
             await self.connector._update_balances()
         output = await self.tick(60)
@@ -268,6 +401,33 @@ class TestWebull(_Check, WebullConnectorTestCase):
         self.assertNotIn("USD=yes", output)
         self.assertIn("buying_power=no frozen_amount=no non_crypto_positions=0", output)
         self.assertNotIn("buying_power>cash_balance", output)
+
+    async def test_incomplete_position_keeps_the_cash_flags_without_a_count(self):
+        await self.read_everything()
+        self.make_check([self.PAIR])
+        self.stand_in.change_next_answer(
+            self.dialect.BALANCES_PATH, account_currency_assets=[self.dialect.currency(CASH, FROZEN, POWER)])
+        self.stand_in.change_next_answer(self.dialect.POSITIONS_PATH, instrument_type="")
+        output = await self.tick(0)
+        self.assertIn("buying_power=yes frozen_amount=yes buying_power>cash_balance=yes frozen_amount>0=yes", output)
+        self.assertIn("position answer is incomplete", output)
+        self.assertNotIn("non_crypto_positions=", output)
+
+    async def test_missing_or_ambiguous_usd_keeps_the_position_count(self):
+        await self.read_everything()
+        self.make_check([self.PAIR])
+        row = self.dialect.currency(CASH, FROZEN, POWER)
+        for seconds, rows in [(0, []), (60, [row, row])]:
+            if seconds:
+                self.patch(polled_exchange_base, "time").monotonic.return_value = self.origin + seconds - 6
+                await self.connector._update_balances()
+            self.stand_in.change_next_answer(self.dialect.BALANCES_PATH, account_currency_assets=rows)
+            self.stand_in.change_next_answer(self.dialect.POSITIONS_PATH, instrument_type="EQUITY")
+            output = await self.tick(seconds)
+            self.assertIn("needs exactly one USD row", output)
+            self.assertIn("buying_power=no frozen_amount=no non_crypto_positions=1", output)
+            self.assertNotIn("buying_power>cash_balance", output)
+            self.assertNotIn("frozen_amount>0", output)
 
     async def test_old_exchange_timestamp_and_failed_extra_read(self):
         self.stand_in.set_quote(self.PAIR, 70, 71, age_seconds=120)
