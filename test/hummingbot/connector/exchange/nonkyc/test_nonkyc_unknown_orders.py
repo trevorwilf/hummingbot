@@ -410,6 +410,53 @@ class TestTheHoldOfAnUnknownCreation(_UnknownOrdersTestCase):
             self.assertEqual(NOW + 2, generation("USDT"))
             self.assert_available("899.85")
 
+    async def test_a_late_answer_without_a_creation_hold_cannot_keep_a_newer_generation(self):
+        clock = SimpleNamespace(time=lambda: self.now, monotonic=time.monotonic)
+        for case in ("ordinary", "reconnect", "incomplete", "pre-adjusted"):
+            with self.subTest(case=case), patch("hummingbot.connector.exchange.nonkyc.nonkyc_exchange.time", clock):
+                self.start_over()
+                self.exchange.balances["XMR"] = ("2", "0")
+                await self.ex._update_balances()
+                self.advance(1)
+                started = self.now
+                if case == "incomplete":
+                    del self.exchange.balances["XMR"]
+                release = self.exchange.hold_back_next_balances = asyncio.Event()
+                older = asyncio.create_task(self.ex._update_balances())
+                await self.let_the_tracker_finish()
+                self.assertIsNone(self.exchange.hold_back_next_balances)
+                if case == "pre-adjusted":
+                    self.ex._pre_adjusted_assets["USDT"] = self.now
+                if case != "ordinary":
+                    # Drive the reconnect's balance read ourselves while the first poll is still waiting.
+                    with patch.object(self.ex, "_start_settling"):
+                        self.ex._settle_after_reconnect()
+                self.advance(1)
+                self.exchange.balances = {"USDT": ("999.5", "0"), "XMR": ("2.25", "0")}
+                if case == "ordinary":
+                    await self.ex._update_balances()
+                else:
+                    await self.ex._refresh_balances_after_reconnect()
+                self.assertEqual(Decimal("999.5"), self.ex.get_balance("USDT"))
+                self.assert_available("999.5")
+                for asset in ("USDT", "XMR"):
+                    self.assertEqual(self.now, self.ex.balance_generation(asset))
+
+                release.set()
+                await older
+                self.assertEqual(Decimal("1000"), self.ex.get_balance("USDT"))
+                self.assert_available("999.5" if case == "pre-adjusted" else "1000")
+                expected = started if case == "ordinary" else None
+                self.assertEqual(expected, self.ex.balance_generation("USDT"))
+                if case == "incomplete":
+                    self.assertTrue(self.ex.is_balance_settling)
+                    self.assertEqual({"XMR"}, self.ex._missing_nonzero_balance_assets)
+                    self.assertEqual(Decimal("2.25"), self.ex.get_balance("XMR"))
+                    self.assertEqual(self.now, self.ex.balance_generation("XMR"))
+                else:
+                    self.assertEqual(Decimal("2"), self.ex.get_balance("XMR"))
+                    self.assertEqual(expected, self.ex.balance_generation("XMR"))
+
     async def test_incomplete_and_skipped_balances_do_not_get_a_new_generation(self):
         clock = SimpleNamespace(time=lambda: self.now, monotonic=time.monotonic)
         with patch("hummingbot.connector.exchange.nonkyc.nonkyc_exchange.time", clock):
@@ -427,8 +474,11 @@ class TestTheHoldOfAnUnknownCreation(_UnknownOrdersTestCase):
             self.assertEqual(NOW, self.ex.balance_generation("USDT"))
 
             self.exchange.balances["XMR"] = ("2", "0")
+            self.exchange.balances["USDT"] = ("999", "2")
             self.ex._pre_adjusted_assets["USDT"] = self.now
             await self.ex._update_balances()
+            self.assertEqual(Decimal("1001"), self.ex.get_balance("USDT"))
+            self.assert_available("1000")
             self.assertEqual(NOW, self.ex.balance_generation("USDT"))
             self.assertEqual(self.now, self.ex.balance_generation("XMR"))
             self.advance(1)

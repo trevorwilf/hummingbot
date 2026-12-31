@@ -3240,6 +3240,11 @@ class NonkycExchange(ExchangePyBase):
         """Only REST has a request time. A stream update replaces that asset with an undated balance."""
         return self._balance_generations.get(asset)
 
+    def _discard_newer_balance_generation(self, asset: str, started: float):
+        # A late poll can overwrite even just the total without qualifying to publish its own time.
+        if self._balance_generations.get(asset, started) > started:
+            del self._balance_generations[asset]
+
     async def _update_balances(self):
 
         local_asset_names = set(self._account_balances.keys())
@@ -3296,6 +3301,7 @@ class NonkycExchange(ExchangePyBase):
                     f"is newer than the REST snapshot request start "
                     f"({pre_adjust_ts - poll_start_time:+.3f}s).")
                 self._account_balances[asset_name] = total_balance
+                self._discard_newer_balance_generation(asset_name, poll_start_time)
                 continue
             if request <= self._outdated_balance_requests.get(asset_name, 0):
                 # Such an answer, too, but a message of the stream has replaced the local value since. The total of that
@@ -3317,6 +3323,7 @@ class NonkycExchange(ExchangePyBase):
 
             self._account_available_balances[asset_name] = available_balance
             self._account_balances[asset_name] = total_balance
+            self._discard_newer_balance_generation(asset_name, poll_start_time)
             applied.add(asset_name)
         self._end_creation_holds(request)
 

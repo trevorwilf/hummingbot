@@ -360,6 +360,7 @@ class TestBalances(CryptoComExchangeTestCase):
     async def test_generation_belongs_to_each_applied_balance(self):
         generation = self.connector.balance_generation
         self.assertIsNone(generation("USD"))
+        self.assertIsNone(generation("COIN"))
         clock = self.patch(self.connector, "_time", return_value=30.125)
         await self.connector._update_balances()
         self.assertEqual((30.125, 30.125), (generation("USD"), generation("COIN")))
@@ -369,7 +370,8 @@ class TestBalances(CryptoComExchangeTestCase):
         self.assertEqual((30.125, 30.125), (generation("USD"), generation("COIN")))
         await self.read(self.entry())
         self.assertEqual(40.0, generation("USD"))
-        self.assertIsNone(generation("COIN"))
+        self.assertEqual(0, self.connector.get_balance("COIN"))
+        self.assertEqual(40.0, generation("COIN"))
         self.patch(CryptoComExchange, "BALANCE_POLL_INTERVAL", BALANCE_POLL_INTERVAL)
         clock.return_value = 41.0
         asked = len(self.stand_in.requests)
@@ -428,7 +430,11 @@ class TestBalances(CryptoComExchangeTestCase):
         self.assertEqual({"USD": Decimal(900), "COIN": Decimal(2)}, self.connector.available_balances)
 
     async def test_an_account_without_money_can_be_read(self):
+        self.patch(self.connector, "_time", return_value=12.5)
         self.assertEqual(({}, {}), await self.read())
+        for asset in ("COIN", "USD"):
+            self.assertEqual(0, self.connector.get_balance(asset))
+            self.assertEqual(12.5, self.connector.balance_generation(asset))
         self.assertTrue(self.connector.status_dict["user_stream_initialized"])
 
     async def test_a_key_that_is_refused_makes_the_connector_not_ready(self):

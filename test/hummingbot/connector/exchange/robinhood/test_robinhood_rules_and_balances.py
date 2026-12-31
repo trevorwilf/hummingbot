@@ -748,6 +748,7 @@ class TestBalances(RobinhoodExchangeTestCase):
 
     async def test_the_coins_and_the_buying_power(self):
         self.assertIsNone(self.connector.balance_generation("USD"))
+        self.assertIsNone(self.connector.balance_generation("ETH"))
         self.assertFalse(self.connector.is_total_complete("USD"))
         self.patch(self.connector, "_time", return_value=101.25)
         await self.connector._update_balances()
@@ -757,12 +758,15 @@ class TestBalances(RobinhoodExchangeTestCase):
         for asset in ("BTC", "USD"):
             self.assertEqual(101.25, self.connector.balance_generation(asset))
             self.assertTrue(self.connector.is_total_complete(asset))
-        self.assertIsNone(self.connector.balance_generation("ETH"))
+        self.assertEqual(0, self.connector.get_balance("ETH"))
+        self.assertEqual(101.25, self.connector.balance_generation("ETH"))
         self.assertFalse(getattr(self.connector, "SELL_FEE_CAN_BE_IN_BASE", False))
         self.assertEqual(Decimal("0.0095"), self.connector.buy_reserve_rate("BTC-USD"))
         self.assertEqual(asked, len(self.stand_in.requests))
 
     async def test_the_holdings_of_all_pages_are_read_for_the_one_account(self):
+        self.assertIsNone(self.connector.balance_generation("SOL"))
+        clock = self.patch(self.connector, "_time", return_value=100.0)
         for amount, token in enumerate(("ETH", "DOGE", "SOL", "XRP"), start=1):
             self.stand_in.set_balance(token, amount, 0)
         await self.connector._update_balances()
@@ -772,10 +776,12 @@ class TestBalances(RobinhoodExchangeTestCase):
         self.assertEqual(3, len(requests))
         self.assertEqual({self.dialect.account}, {request.parameters["account_number"] for request in requests})
         # A coin that was sold is no longer in the list.
+        self.assertEqual(100.0, self.connector.balance_generation("SOL"))
         del self.stand_in.balances["SOL"]
+        clock.return_value = 101.0
         await self.connector._update_balances()
         self.assertEqual(0, self.connector.get_balance("SOL"))
-        self.assertIsNone(self.connector.balance_generation("SOL"))
+        self.assertEqual(101.0, self.connector.balance_generation("SOL"))
 
     async def test_the_usd_total_has_what_the_open_buy_orders_can_still_cost(self):
         self.track(OrderState.OPEN, price=100, amount=2)

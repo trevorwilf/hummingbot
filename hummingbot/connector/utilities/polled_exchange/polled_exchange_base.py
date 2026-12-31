@@ -527,7 +527,7 @@ class PolledExchangeBase(ExchangePyBase):
         self._not_looked_up: Set[str] = set()
         self._available_on_exchange: Dict[str, Decimal] = {}  # as the exchange said it last, without the holds
         self._balances_asked_at = -math.inf  # of time.monotonic()
-        self._balance_generations: Dict[str, float] = {}
+        self._balance_generation: Optional[float] = None
         self._balance_lock = asyncio.Lock()  # one request for the balances at a time, see _update_balances
         self._are_balances_good = False  # whether the last one has worked
         self._balance_failures = 0  # to recognize a failed read since buy or sell
@@ -2480,8 +2480,8 @@ class PolledExchangeBase(ExchangePyBase):
     # === Requests ===
 
     def balance_generation(self, asset: str) -> Optional[float]:
-        """Wall time when the last complete balance read for this asset started."""
-        return self._balance_generations.get(asset) if asset in self._account_balances else None
+        """A complete read replaces all spot balances, including zero for every omitted coin."""
+        return self._balance_generation
 
     async def _update_balances(self):
         """
@@ -2513,7 +2513,7 @@ class PolledExchangeBase(ExchangePyBase):
                 self._apply_balances(balances, ending)
                 # Webull can apply positions and then raise because it had to keep an older USD balance.
                 if stops == self._stops:
-                    self._balance_generations = dict.fromkeys(balances, started)
+                    self._balance_generation = started
             except Exception as error:
                 self._are_balances_good = False
                 self._balance_failures += 1

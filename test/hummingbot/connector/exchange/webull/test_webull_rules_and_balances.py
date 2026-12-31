@@ -1098,6 +1098,7 @@ class TestBalances(WebullConnectorTestCase):
     async def test_only_a_complete_read_publishes_its_start_time(self):
         generation = self.connector.balance_generation
         self.assertIsNone(generation("BTC"))
+        self.assertIsNone(generation("ETH"))
         clock = self.patch(self.connector, "_time", return_value=10.25)
         arrived, release = self.hold_back(POSITIONS, is_first_only=True)
         reading = asyncio.create_task(self.connector._update_balances())
@@ -1107,17 +1108,27 @@ class TestBalances(WebullConnectorTestCase):
         release.set()
         await reading
         self.assertEqual((10.25, 10.25), (generation("BTC"), generation("USD")))
+        self.assertEqual(0, self.connector.get_balance("ETH"))
+        self.assertEqual(10.25, generation("ETH"))
         self.stand_in.refuse_next(POSITIONS, 500, "SYSTEM_ERROR")
         with self.assertRaises(PolledRefusalError):
             await self.connector._update_balances()
         self.assertEqual((10.25, 10.25), (generation("BTC"), generation("USD")))
+        self.assertEqual(3, self.connector.get_balance("BTC"))
+        self.assertEqual(10.25, generation("ETH"))
         await self.connector._update_balances()
         self.assertEqual((20.5, 20.5), (generation("BTC"), generation("USD")))
+        self.assertEqual(20.5, generation("ETH"))
         asked = len(self.stand_in.requests)
         self.assertFalse(getattr(self.connector, "SELL_FEE_CAN_BE_IN_BASE", False))
         self.assertEqual(Decimal("0.01"), self.connector.buy_reserve_rate(self.PAIR))
         self.assertIsNone(self.connector.unsellable_amount(self.PAIR))  # no rule or price yet
         self.assertEqual(asked, len(self.stand_in.requests))
+        del self.stand_in.balances["BTC"]
+        clock.return_value = 21.0
+        await self.connector._update_balances()
+        self.assertEqual(0, self.connector.get_balance("BTC"))
+        self.assertEqual(21.0, generation("BTC"))
 
     async def test_the_available_money_is_the_lower_one_of_two_amounts(self):
         for cash, frozen, buying_power, available in (

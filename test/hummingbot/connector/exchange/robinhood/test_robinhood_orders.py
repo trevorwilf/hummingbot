@@ -548,6 +548,7 @@ class TestLookup(RobinhoodOrdersTestCase):
     async def test_the_usd_total_of_an_unknown_buy_waits_for_balances_after_its_report(self):
         order = await self.order_of_unknown_outcome()
         clock = self.patch(self.connector, "_time", return_value=self.now)
+        del self.stand_in.balances["BTC"]
         await self.connector._update_balances()
         self.assertFalse(self.connector.is_total_complete("USD"))
         self.assertTrue(self.connector.is_total_complete("BTC"))
@@ -557,6 +558,9 @@ class TestLookup(RobinhoodOrdersTestCase):
         self.assertEqual(Decimal("0.5"), order.executed_amount_base)
         self.assertFalse(self.connector.is_total_complete("USD"))
         self.assertEqual(self.now, self.connector.balance_generation("USD"))
+        self.assertEqual(0, self.connector.get_balance("BTC"))
+        self.assertEqual(self.now, self.connector.balance_generation("BTC"))
+        self.stand_in.set_balance("BTC", "0.5", "0.5")
         self.stand_in.change_next_answer(CONSTANTS.HOLDINGS_PATH_URL, results=[{}])
         with self.assertRaises(PolledAnswerIncompleteError):
             await self.connector._update_balances()
@@ -564,6 +568,8 @@ class TestLookup(RobinhoodOrdersTestCase):
         self.assertEqual(self.now, self.connector.balance_generation("BTC"))
         await self.connector._update_balances()
         self.assertTrue(self.connector.is_total_complete("USD"))
+        self.assertEqual(Decimal("0.5"), self.connector.get_balance("BTC"))
+        self.assertEqual(self.now + 1, self.connector.balance_generation("BTC"))
         self.assertEqual(self.now + 1, self.connector.balance_generation("USD"))
         self.assertEqual(Decimal("950.975"), self.connector.get_balance("USD"))
         self.assertEqual(1, len(self.sent_orders()))
