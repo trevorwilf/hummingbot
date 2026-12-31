@@ -68,3 +68,6 @@ test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::Test
 test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStateOnFail::test_failed_create_preserves_closed_amount_clamp
 test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStateOnFail::test_failed_create_preserves_rebalance_side
 test/hummingbot/strategy_v2/controllers/test_hbstratfix_p8_lp_arb_price.py::TestLPRebalancerStateOnFail::test_intent_and_clamp_consumed_on_executor_observation
+# The simpler range ladder (docs/range_ladder_design.md): a fee in the coin is booked in the coin (R10), and a reseed waits for a balance after the last end of an order (R11).
+test/hummingbot/strategy_v2/controllers/test_hbpurse_p3_fees_gates.py::TestF6FeeCorrectness::test_base_denominated_fee_debits_quote_at_order_price
+test/hummingbot/strategy_v2/controllers/test_range_inventory_ladder_reseed_guard.py::TestReseedDeferredWhileOrdersRest::test_reseed_applies_once_on_first_flat_book_cycle_same_token
