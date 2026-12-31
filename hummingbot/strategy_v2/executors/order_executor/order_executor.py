@@ -4,7 +4,9 @@ from decimal import Decimal
 from typing import Dict, List, Optional, Tuple, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
+from hummingbot.connector.exchange_py_base import ExactOrder, ExchangePyBase
 from hummingbot.connector.gateway.gateway_base import GatewayBase
+from hummingbot.connector.perpetual_derivative_py_base import PerpetualDerivativePyBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
@@ -22,7 +24,11 @@ from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
 from hummingbot.strategy_v2.executors.gateway_utils import is_slippage_failure, next_slippage_pct
-from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy, OrderExecutorConfig
+from hummingbot.strategy_v2.executors.order_executor.data_types import (
+    ExecutionStrategy,
+    OrderExecutorConfig,
+    SingleOrderEnd,
+)
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
@@ -67,6 +73,23 @@ class OrderExecutor(ExecutorBase):
         # order has a price and a book and nothing to be tolerant about. Widens only on a
         # failure Gateway attributed to slippage, never past max_slippage_pct.
         self._slippage_pct: Decimal = config.slippage_pct
+        # Only with single_order: whether the strategy was asked for the order, and how the executor has ended. The
+        # order itself stays in self._order until the executor is dropped, however it ends.
+        self._was_order_sent: bool = False
+        self._order_end: Optional[SingleOrderEnd] = None
+        self._last_look_taken = False
+
+    async def on_start(self):
+        """Report a failed start as an order that never reached the strategy."""
+        if self.config.single_order and self.is_closed:
+            return
+        try:
+            await super().on_start()
+        except Exception:
+            if not self.config.single_order:
+                raise
+            self.logger().error(f"Executor {self.config.id} failed to start. No order was sent.")
+            self._end_single_order(SingleOrderEnd.NOT_SENT, CloseType.FAILED)
 
     @property
     def current_market_price(self) -> Decimal:
@@ -179,6 +202,9 @@ class OrderExecutor(ExecutorBase):
                 f"Executor {self.config.id}: keep_position=False is not supported by "
                 "OrderExecutor — filled quantity (if any) will be held, not unwound."
             )
+        if self.config.single_order and not self._was_order_sent:
+            self._end_single_order(SingleOrderEnd.STOPPED, CloseType.EARLY_STOP)
+            return
         self._status = RunnableStatus.SHUTTING_DOWN
 
     def _attach_missed_orders(self):
@@ -193,6 +219,37 @@ class OrderExecutor(ExecutorBase):
 
     def _cancel_outstanding_orders(self):
         self.cancel_order()
+
+    def force_stop_with_position_hold(self):
+        """At the bot shutdown deadline keep the ID and known fills, even if cancellation fails."""
+        if not self.config.single_order:
+            super().force_stop_with_position_hold()
+            return
+        if self.is_closed:
+            return
+        for step in (self._attach_missed_orders, self._cancel_outstanding_orders):
+            try:
+                step()
+            except Exception:  # what is known to have filled has to be held all the same
+                self.logger().error(f"Executor {self.config.id} could not look up or cancel its order at forced stop.")
+        self._end_single_order(SingleOrderEnd.STOPPED, CloseType.FAILED)
+
+    def _end_single_order(self, how: SingleOrderEnd, close_type: CloseType):
+        """
+        Keep the order for reporting and late fills. Only a confirmed end or the bot's forced stop
+        releases a submitted order. _hold_late_fill replaces the same record if a fill arrives later.
+
+        :param close_type: what it ends as if nothing has filled. POSITION_HOLD if the exchange has called the order
+            filled: that counts also if its fills are not known yet.
+        """
+        if self.is_closed:
+            return
+        self._order_end = how
+        if self._order and (close_type == CloseType.POSITION_HOLD or self._executed_base(self._order) > Decimal("0")):
+            self._held_position_orders = [self._order_json_safe(self._order)]
+            close_type = CloseType.POSITION_HOLD
+        self.close_type = close_type
+        self.stop()
 
     def _collect_held_position_orders(self) -> List[Dict]:
         """Snapshot residual exposure for a forced stop at the shutdown deadline.
@@ -231,12 +288,14 @@ class OrderExecutor(ExecutorBase):
             if self._order.is_open:
                 self.cancel_order()
             elif self._order.is_filled and self._is_finished(self._order):
-                self._hold_completed_order(self._order_json_safe(self._order))
+                self._hold_completed_order()
             # else: neither open nor finished (usually the created event never arrived).
             # Owner decision D2: during normal trading the executor keeps such an order and
             # stays in SHUTTING_DOWN, repeating the warning below; it is never force-stopped
             # here. Only the bot-level stop in ExecutorOrchestrator.stop() bounds the wait and
             # then calls force_stop_with_position_hold(), which records the known fills.
+        elif self.config.single_order:
+            self._end_single_order(SingleOrderEnd.STOPPED, CloseType.EARLY_STOP)
         else:
             if self._partial_filled_orders:
                 self._held_position_orders.extend([self._order_json_safe(order) for order in self._partial_filled_orders])
@@ -278,6 +337,9 @@ class OrderExecutor(ExecutorBase):
         Place the order based on the execution strategy.
         Accounts for previously filled amounts so renewals only order the remaining quantity.
         """
+        if self.config.single_order:
+            self._place_single_order()
+            return
         remaining = self.config.amount - self.executed_amount_base
         if self._is_complete(self.config.amount, self.executed_amount_base):
             self.logger().info(
@@ -319,6 +381,62 @@ class OrderExecutor(ExecutorBase):
             f"(remaining: {remaining}, filled: {self.executed_amount_base}/{self.config.amount})"
         )
 
+    def _place_single_order(self):
+        """
+        Ask the strategy for the one order of an executor with single_order, if its controller still wants it. That is
+        noted before the call: whatever comes of the call, there is no second one.
+        """
+        if self._last_look_taken or self.status != RunnableStatus.RUNNING:
+            return
+        connector = self.connectors.get(self.config.connector_name)
+        if not isinstance(connector, ExchangePyBase) or isinstance(connector, (GatewayBase, PerpetualDerivativePyBase)):
+            self.logger().error(
+                f"Executor {self.config.id} requires a spot connector that supports exact orders.")
+            self._end_single_order(SingleOrderEnd.NOT_SENT, CloseType.FAILED)
+            return
+        self._last_look_taken = True
+        wanted = self._is_order_still_wanted()
+        if self.status != RunnableStatus.RUNNING:
+            self._end_single_order(SingleOrderEnd.STOPPED, CloseType.EARLY_STOP)
+            return
+        if not wanted or self.is_paused:
+            self._end_single_order(SingleOrderEnd.NOT_SENT, CloseType.EARLY_STOP)
+            return
+        try:
+            with ExactOrder(self.config.price, self.config.amount) as request:
+                self._was_order_sent = True
+                order_id = self.place_order(
+                    connector_name=self.config.connector_name,
+                    trading_pair=self.config.trading_pair,
+                    order_type=self.get_order_type(),
+                    amount=self.config.amount,
+                    price=self.config.price,
+                    side=self.config.side,
+                    position_action=self.config.position_action,
+                )
+                if not order_id:
+                    raise ValueError("No client order ID returned")
+                self._order = TrackedOrder(order_id=order_id)
+                if not self.is_closed:
+                    request.order_id = order_id
+        except Exception:
+            # The connector cannot submit a queued order without the ID above.
+            self.logger().error(f"Executor {self.config.id} received no order ID from the strategy.")
+            self._end_single_order(SingleOrderEnd.REFUSED, CloseType.FAILED)
+            return
+        # The connector needs a moment to confirm a new order: no warning about it until then.
+        self._last_warning_timestamp = self._strategy.current_timestamp
+
+    def _is_order_still_wanted(self) -> bool:
+        """The last look (see ControllerBase.may_send_order). Without a controller there is nobody to ask."""
+        try:
+            controller = (getattr(self._strategy, "controllers", None) or {}).get(self.config.controller_id)
+            may_send = getattr(controller, "may_send_order", None)
+            return may_send is None or may_send(self.config) is True
+        except Exception:
+            self.logger().error(f"Executor {self.config.id} could not confirm the order with its controller.")
+            return False
+
     def get_order_type(self) -> OrderType:
         """
         Get the order type based on the execution strategy.
@@ -345,7 +463,7 @@ class OrderExecutor(ExecutorBase):
                 return self.current_market_price * (Decimal("1") - self.config.chaser_config.distance)
             else:
                 return self.current_market_price * (Decimal("1") + self.config.chaser_config.distance)
-        elif self.config.execution_strategy == ExecutionStrategy.LIMIT_MAKER:
+        elif self.config.execution_strategy == ExecutionStrategy.LIMIT_MAKER and not self.config.single_order:
             if self.config.side == TradeType.BUY:
                 return min(self.config.price, self.current_market_price)
             else:
@@ -486,6 +604,13 @@ class OrderExecutor(ExecutorBase):
                     self._partial_filled_orders.append(tracked)
                     return
 
+    def _is_order_complete(self, tracked: TrackedOrder, connector_name: Optional[str] = None) -> bool:
+        # The retry path treats a remainder below today's step as complete. It cannot
+        # establish an end for a single order, especially while the tracker has lost it.
+        if self.config.single_order:
+            return self._is_called_filled(tracked, connector_name)
+        return super()._is_order_complete(tracked, connector_name)
+
     def process_order_completed_event(self, _, market, event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
         """
         Process the order completed event.
@@ -510,14 +635,17 @@ class OrderExecutor(ExecutorBase):
                 # answer "filled" that was waiting for the fills all the while does that.
                 self._record_failed_order()
                 return
-            self._hold_completed_order(self._order_json_safe(self._order))
+            self._hold_completed_order()
 
-    def _hold_completed_order(self, held_order: Dict):
+    def _hold_completed_order(self):
         """
         Hold the completed order AND every earlier partial fill from renewals —
         the position store must see the executor's full exposure.
         """
-        self._held_position_orders.append(held_order)
+        if self.config.single_order:
+            self._end_single_order(SingleOrderEnd.FILLED, CloseType.POSITION_HOLD)
+            return
+        self._held_position_orders.append(self._order_json_safe(self._order))
         self._held_position_orders.extend(
             [self._order_json_safe(order) for order in self._partial_filled_orders])
         self.close_type = CloseType.POSITION_HOLD
@@ -532,6 +660,9 @@ class OrderExecutor(ExecutorBase):
             self._record_cancelled_order()
 
     def _record_cancelled_order(self):
+        if self.config.single_order:
+            self._end_single_order(SingleOrderEnd.CANCELLED, CloseType.EARLY_STOP)
+            return
         if self._executed_base(self._order) > Decimal("0"):
             self._partial_filled_orders.append(self._order)
         else:
@@ -565,6 +696,8 @@ class OrderExecutor(ExecutorBase):
         tracker = self._connector_order_tracker
         if self.is_closed or self._order is None or tracker is None:
             return
+        if self.config.single_order:
+            self._attach_order(self._order)
         order = self._order.order
         if order is not None and self._order.order_id in tracker.active_orders:
             return
@@ -578,12 +711,16 @@ class OrderExecutor(ExecutorBase):
         elif order.is_cancelled:
             self._record_cancelled_order()
         elif self._is_order_complete(self._order):
-            self._hold_completed_order(self._order_json_safe(self._order))
+            self._hold_completed_order()
         else:
             self._record_failed_order()
 
     def _record_failed_order(self):
         order_id = self._order.order_id
+        if self.config.single_order:
+            how = SingleOrderEnd.DROPPED if self._was_lost(order_id) else SingleOrderEnd.REFUSED
+            self._end_single_order(how, CloseType.FAILED)
+            return
         self.logger().error(f"Order failed {order_id}. Retrying {self._current_retries}/{self._max_retries}")
         # Count the failure before the order is cleared: a cleared order that was not
         # counted would be replaced on the next tick without using up a retry.
@@ -679,7 +816,7 @@ class OrderExecutor(ExecutorBase):
         afterwards. The second call cannot stop an executor that has just placed an order,
         nor change the close type of one that has already stopped.
         """
-        if self._current_retries <= self._max_retries or self.status != RunnableStatus.RUNNING:
+        if self.config.single_order or self._current_retries <= self._max_retries or self.status != RunnableStatus.RUNNING:
             return
         if self._order and (self._order.order is None or self._order.order.current_state != OrderState.FILLED
                             or self._is_lost(self._order.order_id)):
@@ -701,7 +838,7 @@ class OrderExecutor(ExecutorBase):
         """
         filled_base, filled_quote, cum_fees_quote = self._aggregate_fills()
         connector = self.connectors.get(self.config.connector_name)
-        return {
+        info = {
             "side": self.config.side,
             "level_id": self.config.level_id,
             "current_retries": self._current_retries,
@@ -741,6 +878,13 @@ class OrderExecutor(ExecutorBase):
             "swap_provider": getattr(connector, "swap_provider", None),
             "wallet_address": getattr(connector, "address", None),
         }
+        if self.config.single_order:
+            # One of the values of SingleOrderEnd, None until the end.
+            info["order_end"] = self._order_end.value if self._order_end else None
+            # True once the strategy was asked for the order, so also if the connector has refused it. order_id then
+            # keeps the client order id, also after the end.
+            info["order_was_sent"] = self._was_order_sent
+        return info
 
     def to_format_status(self, scale=1.0):
         """
@@ -790,7 +934,12 @@ class OrderExecutor(ExecutorBase):
                 price=price_for_validation,
             )
         adjusted_order_candidates = self.adjust_order_candidates(self.config.connector_name, [order_candidate])
-        if adjusted_order_candidates[0].amount == Decimal("0"):
+        adjusted_amount = adjusted_order_candidates[0].amount
+        if adjusted_amount == Decimal("0") or (self.config.single_order and adjusted_amount != self.config.amount):
+            if self.config.single_order:
+                self.logger().error("Not enough budget to open position.")
+                self._end_single_order(SingleOrderEnd.NOT_SENT, CloseType.INSUFFICIENT_BALANCE)
+                return
             self.close_type = CloseType.INSUFFICIENT_BALANCE
             self.logger().error("Not enough budget to open position.")
             self.stop()

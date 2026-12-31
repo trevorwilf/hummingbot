@@ -23,6 +23,16 @@ class ExecutionStrategy(Enum):
     LIMIT_CHASER = "LIMIT_CHASER"
 
 
+class SingleOrderEnd(Enum):
+    """How an executor with single_order has ended. custom_info has the value."""
+    FILLED = "filled"
+    CANCELLED = "cancelled"
+    REFUSED = "refused"  # reported as failed: by the exchange, or by the connector before it has sent anything
+    DROPPED = "dropped"  # the connector had lost the order, and no longer follows it
+    STOPPED = "stopped"  # before there was an order, or by force
+    NOT_SENT = "not_sent"  # the executor itself has not asked for the order
+
+
 class LimitChaserConfig(BaseModel):
     distance: Decimal
     refresh_threshold: Decimal
@@ -46,6 +56,9 @@ class OrderExecutorConfig(ExecutorConfigBase):
     execution_strategy: ExecutionStrategy
     leverage: int = 1
     level_id: Optional[str] = None
+    # True: at most one order in the life of the executor, with exactly this price and this amount. Only for spot with
+    # LIMIT or LIMIT_MAKER, and not for Gateway (rule R1 of docs/range_ladder_design.md).
+    single_order: bool = False
 
     # Slippage, and how far this executor may widen it across retries. Gateway swaps
     # only: a CEX order has a price and a book, and nothing to be tolerant about. On a
@@ -84,4 +97,10 @@ class OrderExecutorConfig(ExecutorConfigBase):
         elif self.execution_strategy == ExecutionStrategy.LIMIT_CHASER:
             if self.chaser_config is None:
                 raise ValueError("chaser_config is required for LIMIT_CHASER execution strategy")
+        if self.single_order:
+            if self.execution_strategy not in [ExecutionStrategy.LIMIT, ExecutionStrategy.LIMIT_MAKER]:
+                raise ValueError("single_order needs a fixed price: LIMIT or LIMIT_MAKER")
+            if "perpetual" in self.connector_name.lower():
+                raise ValueError("single_order is for spot only")
+            # The name does not always tell a Gateway connector. The executor refuses each one before it sends.
         return self
