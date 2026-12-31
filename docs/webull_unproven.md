@@ -205,14 +205,23 @@ before the start but filled afterwards with the app. Check that Webull accepts t
 
 The connector uses the exact `filled_time_at` to count fills. It expects groups in `data` with rows in `orders`, the running amounts,
 average price and fees of W-10, a stable `order_id` even for a manual trade, and a `pagination_key` until the final page.
-The stand-in models both possible date filters. The connector stops at ten pages or thirty seconds. Even unfilled orders
-and orders from the extra days count towards the page limit. See section 11 of the owner notes if the list grows too long.
+The stand-in models both possible date filters. **Webull's page size is unknown.** Check the number of orders and groups
+on full pages, whether it varies, and whether the last page has no key. Compare the complete count with the app.
+The connector reads at most 100 pages in four minutes and allows 30 seconds per page, including the wait for the request
+budget. A smaller page size could block buys sooner. Even unfilled orders and orders from the extra 61 days count
+towards the page limit, including when the start is today. See section 11 of the owner notes if the list grows too long.
 
 The list must cover purchases and sales of every coin, including manual trades, partial fills, cancelled remainders and
-orders from a previous bot. The calculation assigns the whole cumulative fill to the reported fill time, using the latest
-known fill time for local totals. Sales come first at a tie. Check how Webull dates multiple fills of one order, especially
-when another trade happens between fills. A single time for the whole order can change how much a sale restores.
-Choose a start when no order was partly filled. An order spanning that time could otherwise count earlier fills too.
+orders from a previous bot. Check whether `filled_time_at` is the last execution and `place_time_at` is the original
+placement, including on cancelled orders. Compare both times with the app when a purchase falls between two parts of
+a sale. A wrong time can put proceeds on the wrong side of a purchase. Choose a start when no order was partly filled.
+An order spanning that time could otherwise count earlier fills too.
+
+The connector uses the time of each booked fill, also after restoring saved fills. Sales come first at a tie. A single
+lookup can still combine several executions since the previous lookup. If their times differ, the reported time for
+that group can change how much a sale restores. History adds only the amount beyond the booked fills. For proceeds
+seen only in history the connector counts the sale at the earlier of placement and fill, giving no credit without a
+placement time. This can leave less room after a restart that loses the separate fill times.
 
 If `filled_quantity` is absent, the connector assumes a priced `FILLED` row gives the full amount in `total_quantity`.
 An incorrect total could misstate spending. Check this against the app for both bot and manual orders. Check whether
@@ -220,8 +229,9 @@ unfilled cancellations explicitly show zero. A missing quantity on a cancellatio
 blocks buys, as does an explicit null quantity on any order.
 
 For the same filled quantity the connector uses a fee reported in history, then the booked fees if history gives no fee.
-It keeps a previously reported history fee through a later omission. Check whether fees in the list agree with W-10
-and whether an initially missing fee appears on later reads.
+It keeps a previously reported history fee through a later omission. For a larger quantity with no fee it estimates the
+fee on the additional value only. Check whether fees in the list agree with W-10 and whether an initially missing fee
+appears on later reads.
 
 An unreadable page or row blocks buys. A silent date restriction, a missing order with no indication of a further page,
 or a lag just after a restart can make spending look too low. A new bot cannot see fills known only to the previous one.

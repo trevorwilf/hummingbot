@@ -394,30 +394,46 @@ The bot takes the higher of buying power and cash left after Webull freezes mone
 limit. Open buys also set money aside.
 
 Every purchase in this crypto account since that instant counts, including other coins and orders placed by hand. Fees
-count too. A missing fee is estimated at 1 percent. The bot counts orders in fill time order, sales first if times match.
+count too. A missing fee is estimated at 1 percent. The bot counts the fills it has recorded in time order, sales first
+if times match.
 Selling restores only what you have used so far. If you spend 6 USD including fees and get 5 USD back, a 10 USD limit
 leaves 9 USD. Getting 7 USD back instead restores the full 10 USD. The extra dollar is gone from the calculation.
 Your next 5 USD purchase including fees would leave 5 USD.
+
+If the bot records two parts of a sale separately and you buy between them, only the second part can restore that
+purchase. If Webull combines both parts in one order update, the bot sees one time. That can make too much look
+available for a later buy. For proceeds known only from the history, the bot restores only purchases made before
+you placed the sell order. If the placement time is missing, those proceeds restore nothing. A new bot with less
+detail can therefore show less money left.
 
 Keep the same start time and limit when restarting or replacing the bot. Moving the start forward leaves older spending
 out. Run one bot at a time. Before switching, check the app for open orders and make sure recent fills appear in Webull's
 history. A new bot with an empty folder relies on that history. A running bot also counts fills it has seen while the
 list catches up.
 
-The bot waits for a complete history before it is ready. It checks again when orders end and otherwise about every five
-minutes. During a refresh it uses the last complete list and its own fills. A manual trade can take five minutes or longer
-to show up. Avoid trading by hand while the bot is buying. If a read fails or looks incomplete, the bot shows zero USD,
-marks the balance as unsettled and blocks buys until a complete read succeeds. It normally retries after about 30 seconds.
-Order checks and cancels continue. Look for the warning about Webull order history.
+**At startup and after a reconnect**, the strategy waits for the first complete history. If that read keeps failing,
+the strategy cannot manage or cancel open orders, including orders from before the restart. They can still fill.
+Check the Webull app and cancel any unwanted orders there. Other strategies in the same bot may also be waiting.
 
-**If the list exceeds ten pages, retrying alone will not fix it.** Even cancelled orders take space. The bot asks for
-61 extra days before the start in case Webull lists orders by the day you placed them. This allows for an order that
-stayed open for 60 days and a difference in calendar dates. Check with Webull that this covers your orders.
+After that first read the bot checks again when orders end and otherwise about every five minutes. During a refresh
+it uses the last complete list and its own fills. A manual trade can take five minutes or longer to show up. Avoid
+trading by hand while the bot is buying. If a refresh fails or looks incomplete, the bot shows zero USD, marks the
+balance as unsettled and blocks buys until a complete read succeeds. A history failure alone leaves the running
+strategy able to check and cancel orders. Look for the warning about Webull order history. The bot normally retries
+about 30 seconds after a failure.
 
-To shorten the period safely, stop the bot and make sure there are no open orders or missing fills. Use the complete
-account history to work out how much of the old limit remains, counting each purchase, sale and fee as above. Pick a
-new start after those fills and before any further trade. Set the new limit to **only the amount left** at that time.
-For example, if 4 USD of a 10 USD limit is still used up, enter 6 USD. This smaller limit also caps later sale proceeds.
-If nothing remains, you cannot verify the amount, or the shorter period still exceeds ten pages, keep the bot stopped.
-Setting the limit to zero would let it spend the crypto account's own cash.
+**If the list exceeds 100 pages, retrying with the same start time will not shorten it.** Even cancelled orders take
+space. The bot asks for 61 extra days before the start in case Webull lists orders by the day you placed them. This
+allows for an order that stayed open for 60 days and a difference in calendar dates. Check with Webull that this covers
+your orders. A complete read can take up to four minutes.
+
+To shorten the period safely, stop the bot and make sure there are no open orders or missing fills. **Even a start
+today still includes the last 61 days.** If those orders alone exceed 100 pages, keep the bot stopped and wait until
+enough of them are older than 61 days before choosing a new start. Allow room for new orders too.
+
+Use the complete account history to work out how much of the old limit remains, counting each purchase, sale and fee
+as above. Pick a new start after those fills and before any further trade. Set the new limit to **only the amount
+left** at that time. For example, if 4 USD of a 10 USD limit is still used up, enter 6 USD. This smaller limit also
+caps later sale proceeds. If nothing remains, you cannot verify the amount, or the shorter list still cannot be read
+in full, keep the bot stopped. Setting the limit to zero would let it spend the crypto account's own cash.
 See [the checks for a real account](webull_unproven.md#w-16-linked-buying-power).

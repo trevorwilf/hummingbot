@@ -42,7 +42,10 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 _EXACT = Context(prec=60, traps=[])
 _LAST_DECIMAL_PLACE = Decimal("1E-18")  # the base class uses no report about an order that has more of them
 
-_PastFill = NamedTuple("_PastFill", [("quantity", Decimal), ("cost", Decimal), ("when", float), ("estimated_fee", bool)])
+# Value is positive for a buy and negative for a sale. Only a history row can lack a fee. Booked
+# fills already include the estimate or correction applied by the order tracker.
+_PastFill = NamedTuple("_PastFill", [
+    ("quantity", Decimal), ("value", Decimal), ("fee", Optional[Decimal]), ("when", float), ("placed", Optional[float])])
 
 # How often the network had stopped when the order was placed that this task sends. None in every other task.
 _STOPS_AT_PLACING: ContextVar[Optional[int]] = ContextVar("stops_at_placing", default=None)
@@ -179,9 +182,10 @@ class WebullExchange(PolledExchangeBase):
         self._spending_since = spending_since(webull_spending_limit_since, self._spending_limit)
         self._usable_usd = self._usable_before_request = s_decimal_0
         self._remaining_usd = s_decimal_0
-        # Exchange order id -> cumulative filled quantity and USD spent (negative for net proceeds).
+        # Same exchange order id in both sources. History gives one total, the tracker can give several fills.
         self._history: Dict[str, _PastFill] = {}
-        self._own_fills: Dict[str, _PastFill] = {}
+        self._own_fills: Dict[str, List[_PastFill]] = {}
+        self._has_read_history = False
         self._history_complete = False
         self._history_read_at = -math.inf
         self._history_task: Optional[asyncio.Task] = None
@@ -233,8 +237,9 @@ class WebullExchange(PolledExchangeBase):
     @property
     def status_dict(self) -> Dict[str, bool]:
         status = super().status_dict
+        # Wait to initialize the strategy until USD is known. Later failures must leave it able to cancel.
         status["account_balance"] = (status["account_balance"] and self._is_account_confirmed
-                                     and (not self.is_trading_required or not self._spending_limit or self._history_complete))
+                                     and (not self.is_trading_required or not self._spending_limit or self._has_read_history))
         return status
 
     @property
@@ -277,6 +282,7 @@ class WebullExchange(PolledExchangeBase):
             if self._history_task is not None:
                 self._history_task.cancel()
                 self._history_task = None
+            self._has_read_history = False
             self._history_complete, self._history_read_at = False, -math.inf
             self._usable_usd = s_decimal_0
             self._update_limited_usd()
@@ -325,7 +331,11 @@ class WebullExchange(PolledExchangeBase):
         """
         pages, keys = [], set()
         while True:
-            answer = await self._signed_get(path_url, **params)
+            request = self._signed_get(path_url, **params)
+            if max_pages is None:
+                answer = await request
+            else:
+                answer = await self._answer_within(CONSTANTS.WEBULL_HISTORY_PAGE_TIMEOUT, request)
             pages.append(_rows_in(answer, "data"))
             if max_pages is not None and not pages[-1] and (keys or "pagination_key" in answer):
                 raise PolledAnswerIncompleteError("An expected page of the order history is empty.")
@@ -635,14 +645,18 @@ class WebullExchange(PolledExchangeBase):
                     current = history.get(key)
                     if current is None or current.quantity < previous.quantity:
                         raise PolledAnswerIncompleteError("Previously listed fills are missing.")
-                    if current.quantity == previous.quantity and current.estimated_fee and not previous.estimated_fee:
+                    if current.quantity == previous.quantity and current.fee is None and previous.fee is not None:
                         history[key] = previous
                 self._history = history
+                self._has_read_history = True
                 self._history_complete, self._warned_history = True, False
             except Exception as error:
                 if stops != self._stops:
                     return
                 self._history_complete = False
+                # A long read can outlast the retry interval. Wait from the failure unless an order ended.
+                if self._history_read_at != -math.inf:
+                    self._history_read_at = time.monotonic()
                 if not self._warned_history:
                     if isinstance(error, PolledAnswerIncompleteError):
                         reason = str(error)
@@ -670,6 +684,8 @@ class WebullExchange(PolledExchangeBase):
             account_id=self._account_id, start_date=start.isoformat(), end_date=now.date().isoformat())
         history = {}
         for page in pages:
+            # Give lookups and cancels a turn between pages of a long history.
+            await asyncio.sleep(0)
             for group in page:
                 orders = _rows_in(group, "orders")
                 if not orders:
@@ -704,51 +720,79 @@ class WebullExchange(PolledExchangeBase):
             return None
         value = _EXACT.multiply(quantity, price)
         fee = _reported_fee(row)
-        estimated = fee is None
-        if estimated:
-            if self._default_fee_percent is None:
-                raise PolledAnswerIncompleteError("There is no estimate for a missing fee.")
-            fee = _EXACT.multiply(value, self._default_fee_percent)
-        return _PastFill(quantity, _EXACT.add(fee, value if side == "BUY" else value.copy_negate()), when, estimated)
+        if fee is None and self._default_fee_percent is None:
+            raise PolledAnswerIncompleteError("There is no estimate for a missing fee.")
+        # Keep the reported time even for sales so two pages must agree about the fill.
+        if side == "SELL":
+            return _PastFill(quantity, value.copy_negate(), fee, when, _seconds(row.get("place_time_at")))
+        return _PastFill(quantity, value, fee, when, None)
 
     def _remember_fills(self, order: InFlightOrder):
         """Keep the actual booked fills beyond the lifetime of the tracker's cache, including its fee estimates."""
         if not order.order_fills:
             return
-        amount, cost = s_decimal_0, s_decimal_0
-        latest = None
+        fills = []
         for fill in order.order_fills.values():
             if fill.fill_timestamp >= self._spending_since.timestamp():
-                if latest is None or fill.fill_timestamp >= latest.fill_timestamp:
-                    latest = fill
-                amount = _EXACT.add(amount, fill.fill_base_amount)
                 value = fill.fill_quote_amount
-                cost = _EXACT.add(cost, value if order.trade_type is TradeType.BUY else value.copy_negate())
+                if order.trade_type is TradeType.SELL:
+                    value = value.copy_negate()
+                charge = s_decimal_0
                 for fee in fill.fee.flat_fees:
-                    cost = _EXACT.add(cost, fee.amount)
-        if latest is not None:
-            self._own_fills[order.exchange_order_id] = _PastFill(
-                amount, cost, latest.fill_timestamp, latest.source_channel == self._FILL_SOURCE_WITH_ESTIMATED_FEE)
+                    charge = _EXACT.add(charge, fee.amount)
+                fills.append(_PastFill(fill.fill_base_amount, value, charge, fill.fill_timestamp, None))
+        if fills:
+            self._own_fills[order.exchange_order_id] = sorted(fills, key=lambda fill: fill.when)
             self._update_limited_usd()
 
+    def _costs_of_order(self, key: str) -> List[Tuple[float, Decimal]]:
+        """Keep the times of all booked parts. History supplies only the difference from their total."""
+        costs = []
+        quantity = value = fees = s_decimal_0
+        for fill in self._own_fills.get(key, ()):
+            costs.append((fill.when, _EXACT.add(fill.value, fill.fee)))
+            quantity = _EXACT.add(quantity, fill.quantity)
+            value = _EXACT.add(value, fill.value)
+            fees = _EXACT.add(fees, fill.fee)
+
+        past = self._history.get(key)
+        if past is None or past.quantity < quantity or (past.quantity == quantity and past.fee is None):
+            return costs
+        extra_value = _EXACT.subtract(past.value, value)
+        if past.fee is None:
+            # An estimate on the whole order could erase a known fee on a booked part.
+            extra_fee = _EXACT.multiply(extra_value.copy_abs(), self._default_fee_percent)
+            if not self._logged_history_estimate:
+                self.logger().info("Webull order history lacks a fee. The spending limit uses an estimate for it.")
+                self._logged_history_estimate = True
+        else:
+            extra_fee = _EXACT.subtract(past.fee, fees)
+        difference = _EXACT.add(extra_value, extra_fee)
+        if past.quantity > quantity:
+            when = past.when
+            if difference < 0:
+                # History can put several executions at the last fill time. Only restore spending that
+                # predates placement, since even the first execution could have produced a surplus.
+                when = min(when, past.placed) if past.placed is not None else self._spending_since.timestamp()
+            costs.append((when, difference))
+        elif difference:
+            # A corrected total at the same quantity changes no fill time. Apply a credit to the
+            # earliest part and a charge to the last, so a correction cannot carry a surplus forward.
+            index = 0 if difference < 0 else -1
+            when, cost = costs[index]
+            costs[index] = when, _EXACT.add(cost, difference)
+        return costs
+
     def _update_limited_usd(self):
-        """Use the most complete cumulative report per order, preferring Webull's history when it has caught up."""
+        """Replay fills across all orders, discarding any surplus proceeds before the next purchase."""
         self._remaining_usd = s_decimal_0
         if self._history_complete:
-            orders = self._own_fills.copy()
-            for key, past in self._history.items():
-                # At equal quantity keep the booked fees until the list gives an actual total.
-                own = self._own_fills.get(key)
-                if (own is None or past.quantity > own.quantity
-                        or (past.quantity == own.quantity and not past.estimated_fee)):
-                    orders[key] = past
-                    if past.estimated_fee and not self._logged_history_estimate:
-                        self.logger().info("Webull order history lacks a fee. The spending limit uses an estimate for it.")
-                        self._logged_history_estimate = True
+            costs = []
+            for key in self._own_fills.keys() | self._history.keys():
+                costs.extend(self._costs_of_order(key))
             spent = s_decimal_0
-            # Never carry surplus proceeds into a later buy. At equal times apply proceeds first.
-            for fill in sorted(orders.values(), key=lambda item: (item.when, item.cost)):
-                spent = max(s_decimal_0, _EXACT.add(spent, fill.cost))
+            for _, cost in sorted(costs):  # time first, then proceeds before purchases at a tie
+                spent = max(s_decimal_0, _EXACT.add(spent, cost))
             self._remaining_usd = max(s_decimal_0, _EXACT.subtract(self._spending_limit, spent))
         usd = CONSTANTS.WEBULL_CURRENCY
         if usd in self._available_on_exchange:
