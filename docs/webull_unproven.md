@@ -25,7 +25,13 @@ This file lists what is assumed, what happens if it is wrong, and how the owner 
 - One app key is used by one bot only. Webull counts the requests per key, and each bot counts only its own.
 - In the stack without a VPN, Webull can be reached only after the owner has allowed it at the gate. That is a decision of its own, and nothing here makes it.
 
-`hbot connect webull` asks for the key, the secret and the token. An empty key or secret is refused. The token stays empty without two-factor authentication. With `--keys-stdin` its field has to be there all the same: `"webull_access_token": ""`. A strategy that needs prices of Webull without trading there gets none, because the connector that `MarketDataProvider` makes for prices only does not get the keys and sends nothing.
+`hbot connect webull` asks for the key, the secret, the token, the spending start time and the USD limit, in that order.
+An empty key or secret is refused. Leave the token empty without two-factor authentication. The last two settings are
+not secret. With `--keys-stdin` supply all five fields. For the usual cash rules and no token, include
+`"webull_access_token": ""`, `"webull_spending_limit_since": ""` and `"webull_spending_limit_usd": 0`.
+A positive limit needs a start time with a time zone. Older saved files without these last two fields use the cash rules.
+
+A strategy that needs prices of Webull without trading there gets none, because the connector that `MarketDataProvider` makes for prices only does not get the keys and sends nothing.
 
 ## The checks
 
@@ -160,11 +166,11 @@ End each of the two after ten minutes at the latest, and note that as the result
 
 ## Found while the connector was written
 
-These two are not in the plan. The code relies on them all the same.
+These checks cover the balance, order refusals and the optional spending limit.
 
 ### W-14 The available money
 
-**Assumed:** `frozen_amount` and `buying_power` both take open buys into account. Available is the lower of `cash_balance` less `frozen_amount` and `buying_power`. If Webull omits `frozen_amount`, the connector infers it from cash less buying power. If Webull omits cash or buying power, the connector updates positions, keeps the previous USD amounts and holds, and blocks buys until a complete read.
+**Assumed:** `frozen_amount` and `buying_power` both take open buys into account. With the spending limit off, available is the lower of `cash_balance` less `frozen_amount` and `buying_power`. If Webull omits `frozen_amount`, the connector infers it from cash less buying power. If Webull omits cash or buying power, the connector updates positions, keeps the previous USD amounts and holds, and blocks buys until a complete read.
 
 **If it is wrong:** The available money is too high while a buy is open, and Webull refuses the next one: see W-6.
 
@@ -177,3 +183,67 @@ These two are not in the plan. The code relies on them all the same.
 **If it is wrong:** The bot reports an order as failed that Webull has. Nobody cancels it, and it can fill.
 
 **How to check:** This cannot be brought about on purpose with a few orders. If the log ever shows one of these refusals for an order, look into the app at once whether the order is there.
+
+### W-16 Linked buying power
+
+The limit assumes the crypto account's USD `buying_power` is spendable for spot crypto without borrowing. With a positive
+limit the connector takes the higher of that figure and `cash_balance` less `frozen_amount`, capped by the remaining limit.
+It assumes Webull already deducts confirmed open buys from spendable funds. The connector also reserves their open part
+against the limit.
+
+If those meanings differ, the bot could overstate usable money or refuse a possible buy. Before enabling a limit, compare
+the app's cash available for spot crypto with the balance read in W-14, including while the W-6 order is open and after it
+ends. Check the yes or no in the first balance log against the app. Verify the source of the buying power with Webull.
+
+### W-17 Order history for the spending limit
+
+The connector assumes that `/trading/orders/historical-orders/list` accepts `account_id` and inclusive calendar dates in
+`start_date` and `end_date` and covers the whole requested period. It asks from 61 days before the start date through
+today in UTC. If dates refer to placement, that allows the 60 days of W-6 plus one day for the US calendar date.
+The 60 days are typical. A longer-lived order could be missed. Check the maximum lifetime and compare an order placed
+before the start but filled afterwards with the app. Check that Webull accepts the extra days without shortening the range.
+
+The connector uses the exact `filled_time_at` to count fills. It expects groups in `data` with rows in `orders`, the running amounts,
+average price and fees of W-10, a stable `order_id` even for a manual trade, and a `pagination_key` until the final page.
+The stand-in models both possible date filters. **Webull's page size is unknown.** Check the number of orders and groups
+on full pages, whether it varies, and whether the last page has no key. Compare the complete count with the app.
+The connector reads at most 100 pages in four minutes and allows 30 seconds per page, including the wait for the request
+budget. A smaller page size could block buys sooner. Even unfilled orders and orders from the extra 61 days count
+towards the page limit, including when the start is today. See section 12 of the owner notes if the list grows too long.
+
+The list must cover purchases and sales of every coin, including manual trades, partial fills, cancelled remainders and
+orders from a previous bot. Check whether `filled_time_at` is the last execution and `place_time_at` is the original
+placement, including on cancelled orders. Compare both times with the app when a purchase falls between two parts of
+a sale. A wrong time can put proceeds on the wrong side of a purchase. Choose a start when no order was partly filled.
+An order spanning that time could otherwise count earlier fills too.
+
+One order lookup can combine several executions at the time of the last one. The connector counts proceeds at the
+earlier of placement and fill, including for saved fills and the part seen only in history. With neither placement
+nor a previous lookup, proceeds restore nothing. Sales come first at a tie. The running bot can also credit an
+increase to purchases it had already seen before a successful lookup showed the smaller amount. It uses Webull's
+purchase times for this, without comparing the bot's clock with Webull's. These observations are lost on a restart,
+so the remaining limit can be lower afterwards.
+
+This assumes order detail shows all executions up to the request and the times are comparable across pairs. A
+stale detail answer could make earlier proceeds look new and restore too much. Check the running quantity against
+the app before and after a partial sale, including when a purchase in another pair falls between executions.
+Compare the result when both parts first appear together after a pause and when a lookup separates them.
+
+If `filled_quantity` is absent, the connector assumes a priced `FILLED` row gives the full amount in `total_quantity`.
+An incorrect total could misstate spending. Check this against the app for both bot and manual orders. Check whether
+unfilled cancellations explicitly show zero. A missing quantity on a cancellation could hide a partial fill, so it
+blocks buys, as does an explicit null quantity on any order.
+
+For the same filled quantity the connector uses a fee reported in history, then the booked fees if history gives no fee.
+It keeps a previously reported history fee through a later omission. For a larger quantity with no fee it estimates the
+fee on the additional value only. Check whether fees in the list agree with W-10 and whether an initially missing fee
+appears on later reads.
+
+An unreadable page or row blocks buys. A silent date restriction, a missing order with no indication of a further page,
+or a lag just after a restart can make spending look too low. A new bot cannot see fills known only to the previous one.
+An unreported fee above the estimate has the same risk.
+
+After approval, compare the list with the app for the W-10 purchase and an existing manual trade. Check both sides of
+the start time, older dates, all pages and the delay until the last fill and fee appear. Compare the remaining limit
+after a fresh start with no saved orders. Verify the history retention period and whether dates apply to placement or
+execution before relying on it across restarts.

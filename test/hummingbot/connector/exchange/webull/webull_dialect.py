@@ -17,8 +17,8 @@ without any, and the code for a wrong category or a wrong key of a page. For an 
 whose client_order_id is there already, the codes are made up. So is that the average price of the fills has eight decimal
 places, and that an order whose fee nobody knows has no commission in it.
 
-Not here is the list of the past orders. A request for its path gets HTTP 501 with a made-up code. So does a read with a
-parameter that is not in READ_PARAMETERS: the documentation does not have it for this path, or no test needs it. A test can
+The history uses the same pages and order rows as the open orders. Its date coverage and visibility of manual orders and
+partial fills are assumptions, see docs/webull_unproven.md. A parameter outside READ_PARAMETERS gets HTTP 501. A test can
 also put an order into the stand-in with place_order. The answer about one order has only its two ids, unless a test sets
 shows_details: then it has the documented fields. The list of the open orders always has them.
 """
@@ -61,7 +61,8 @@ class WebullDialect:
     READ_PARAMETERS = {
         ACCOUNTS_PATH: set(), BALANCES_PATH: {"account_id"}, POSITIONS_PATH: {"account_id"},
         INSTRUMENTS_PATH: {"category", "pagination_key"}, SNAPSHOTS_PATH: {"category", "symbols"},
-        OPEN_ORDERS_PATH: {"account_id", "pagination_key"}}
+        OPEN_ORDERS_PATH: {"account_id", "pagination_key"},
+        PAST_ORDERS_PATH: {"account_id", "start_date", "end_date", "pagination_key"}}
     CATEGORY = "US_CRYPTO"
     MAX_SYMBOLS = 20
     # Of an order that is placed: the only values that a limit order for an amount of a coin can have, and its other fields.
@@ -97,7 +98,11 @@ class WebullDialect:
         self.account_classes = ["INDIVIDUAL_CASH", "CRYPTO"]  # of the accounts that the key gives access to
         self.instruments = [self.instrument("BTCUSD"), self.instrument("ETHUSD")]
         self.page_size = 100  # of the instruments
-        self.order_page_size = 100  # of the open orders
+        self.order_page_size = 100
+        self.buying_power: Optional[Decimal] = None  # independently of cash and its frozen part
+        self.history_by_placement = False  # Both interpretations of the date filter are unproven.
+        self.missing_from_history: Set[str] = set()  # a lag in the list only
+        self.manual_orders: Set[str] = set()  # no client order id is given for these
         self.bid_size, self.ask_size = "3.5", "4.25"
         self.shows_details = False  # of an order that is asked for: all documented fields instead of its two ids
         self.only_accepts_cancels_of: Set[str] = set()  # client order ids: the answer is good, but the order stays open
@@ -207,6 +212,24 @@ class WebullDialect:
         if path == self.OPEN_ORDERS_PATH:
             orders = [self.order_detail(order) for order in stand_in.shown_orders() if not order.is_ended]
             return self._page_of(orders, self.order_page_size, sent.get("pagination_key"))
+        if path == self.PAST_ORDERS_PATH:
+            try:
+                start, end = (datetime.strptime(sent[name], "%Y-%m-%d").date() for name in ("start_date", "end_date"))
+            except (KeyError, ValueError):
+                return self.refusal(*self.WRONG_PARAMETER)
+            orders = []
+            for order in stand_in.shown_orders():
+                moment = order.created_at if self.history_by_placement else order.updated_at
+                day = datetime.fromtimestamp(moment, timezone.utc).date()
+                if (not start <= day <= end or order.client_order_id in self.missing_from_history
+                        or not (order.is_ended or order.filled_base)):
+                    continue
+                group = self.order_detail(order)
+                if order.client_order_id in self.manual_orders:
+                    del group["client_order_id"]
+                    del group["orders"][0]["client_order_id"]
+                orders.append(group)
+            return self._page_of(orders, self.order_page_size, sent.get("pagination_key"))
         symbols = sent.get("symbols", "").split(",")
         if len(symbols) > self.MAX_SYMBOLS:
             return self.refusal(*self.WRONG_PARAMETER)
@@ -227,13 +250,13 @@ class WebullDialect:
                 "account_class": account_class})
         return rows
 
-    @staticmethod
-    def _balances(stand_in: PolledStandIn) -> Dict[str, Any]:
+    def _balances(self, stand_in: PolledStandIn) -> Dict[str, Any]:
         total, available = stand_in.balances["USD"]
+        power = available if self.buying_power is None else self.buying_power
         return {
             "total_asset_currency": "USD", "total_cash_balance": f"{total:f}", "total_market_value": "0.0",
             "total_unrealized_profit_loss": "0.0", "total_net_liquidation_value": f"{total:f}", "total_day_profit_loss": "0.0",
-            "account_currency_assets": [WebullDialect.currency(total, total - available, available)]}
+            "account_currency_assets": [self.currency(total, total - available, power)]}
 
     @staticmethod
     def currency(cash_balance, frozen_amount, buying_power, **changes) -> Dict[str, Any]:

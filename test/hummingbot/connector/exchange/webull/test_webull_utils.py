@@ -49,6 +49,7 @@ from hummingbot.data_feed.market_data_provider import MarketDataProvider
 
 APP_KEY, APP_SECRET, TOKEN = "FAKE-KEY-made-up", "FAKE-SECRET-made-up", "FAKE-TOKEN-made-up"
 KEYS = {"webull_app_key": APP_KEY, "webull_app_secret": APP_SECRET}
+LIMIT_DEFAULTS = {"webull_spending_limit_since": "", "webull_spending_limit_usd": Decimal(0)}
 
 
 class WebullUtilsTestCase(IsolatedAsyncioWrapperTestCase):
@@ -107,12 +108,17 @@ class TestTheEntryInTheSettings(WebullUtilsTestCase):
 
 
 class TestTheKeys(WebullUtilsTestCase):
-    def test_there_are_three_settings_and_all_of_them_are_secret(self):
+    def test_only_the_three_credentials_are_secret(self):
         items = {item.attr: item for item in ClientConfigAdapter(webull_utils.KEYS).traverse()}
-        self.assertEqual(["connector", "webull_app_key", "webull_app_secret", "webull_access_token"], list(items))
+        self.assertEqual(["connector", *KEYS, "webull_access_token", *LIMIT_DEFAULTS], list(items))
         connector = items.pop("connector")
         self.assertEqual(("webull", False, False), (  # nobody is asked for it
             connector.value, connector.client_field_data.prompt_on_new, connector.client_field_data.is_connect_key))
+        for name, default in LIMIT_DEFAULTS.items():
+            item = items.pop(name)
+            self.assertEqual(default, item.value)
+            data = item.client_field_data
+            self.assertEqual((False, True, False), (data.is_secure, data.is_connect_key, data.prompt_on_new))
         for name, item in items.items():
             with self.subTest(name=name):
                 self.assertIs(SecretStr, item.type_)
@@ -149,12 +155,26 @@ class TestTheKeys(WebullUtilsTestCase):
         answers = {**KEYS, "webull_access_token": ""}
         for name, value in answers.items():
             setattr(config, name, value)
-        self.assertEqual(answers, api_keys_from_connector_config_map(config))
+        self.assertEqual({**answers, **LIMIT_DEFAULTS}, api_keys_from_connector_config_map(config))
+
+    def test_connect_accepts_a_positive_limit_in_prompt_order_and_cannot_then_clear_the_start(self):
+        config = ClientConfigAdapter(webull_utils.WebullConfigMap.model_construct())
+        since = "2026-01-01T00:00:00Z"
+        answers = {**KEYS, "webull_access_token": "", "webull_spending_limit_usd": "10",
+                   "webull_spending_limit_since": since}
+        for item in list(config.traverse(secure=False)):
+            if item.client_field_data.is_connect_key:
+                setattr(config, item.attr, answers[item.attr])
+        self.assertEqual({**answers, "webull_spending_limit_usd": Decimal(10)},
+                         api_keys_from_connector_config_map(config))
+        with self.assertRaisesRegex(ConfigValidationError, "webull_spending_limit_since"):
+            config.webull_spending_limit_since = ""
+        self.assertEqual(since, config.webull_spending_limit_since)
 
     def test_the_json_schema_can_be_made(self):
         schema = webull_utils.WebullConfigMap.model_json_schema()
         self.assertEqual(
-            ["connector", "webull_app_key", "webull_app_secret", "webull_access_token"], list(schema["properties"]))
+            ["connector", *KEYS, "webull_access_token", *LIMIT_DEFAULTS], list(schema["properties"]))
         self.assertEqual("webull", schema["properties"]["connector"]["default"])
         self.assertEqual(["webull_app_key", "webull_app_secret"], schema["required"])
 
@@ -193,12 +213,47 @@ class TestTheKeys(WebullUtilsTestCase):
                 for secret in (APP_KEY, APP_SECRET, TOKEN):
                     self.assertNotIn(secret, text)
                 api_keys = api_keys_from_connector_config_map(loaded)
-                self.assertEqual({**KEYS, "webull_access_token": token}, api_keys)
+                self.assertEqual({**KEYS, "webull_access_token": token, **LIMIT_DEFAULTS}, api_keys)
                 connector = WebullExchange(**self.setting.conn_init_parameters(
                     trading_pairs=["BTC-USD"], trading_required=True, api_keys=api_keys))
                 headers = await self.signed_headers(connector)
                 self.assertEqual((APP_KEY, token or None), (headers["x-app-key"], headers.get("x-access-token")))
                 self.assertNotIn(APP_SECRET, str(headers))
+
+    async def test_files_from_before_the_limit_and_with_a_limit_reach_the_connector(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Security, "secrets_manager", None):
+            path = Path(folder) / "webull.yml"
+            old = {"connector": "webull", **KEYS, "webull_access_token": ""}
+            since = "2026-01-01T01:30:00-07:00"
+            for fields, expected in (({}, 0), ({"webull_spending_limit_usd": "10.25",
+                                                "webull_spending_limit_since": since}, Decimal("10.25"))):
+                path.write_text(yaml.safe_dump({**old, **fields}), encoding="utf-8")
+                loaded = load_connector_config_map_from_file(path)
+                connector = WebullExchange(**self.setting.conn_init_parameters(
+                    trading_required=True, api_keys=api_keys_from_connector_config_map(loaded)))
+                self.assertEqual(expected, connector._spending_limit)
+                if expected:
+                    self.assertEqual("2026-01-01T08:30:00+00:00", connector._spending_since.isoformat())
+                else:
+                    self.assertIsNone(connector._spending_since)
+            path.write_text(yaml.safe_dump({**old, "webull_spending_limit_usd": 10}), encoding="utf-8")
+            with self.assertRaisesRegex(ValidationError, "webull_spending_limit_since"):
+                load_connector_config_map_from_file(path)
+
+    async def test_a_positive_limit_requires_a_time_and_zone_also_on_direct_construction(self):
+        for since in ("", None, "2026-01-01", "2026-01-01T00:00:00", "yesterday"):
+            for factory in (webull_utils.WebullConfigMap, WebullExchange):
+                with self.subTest(since=since, factory=factory), self.assertRaisesRegex(
+                        ValueError, "webull_spending_limit_since.*time zone"):
+                    factory(**KEYS, webull_spending_limit_usd="10", webull_spending_limit_since=since)
+        for value in ("-1", "Infinity", "NaN", "bad"):
+            for factory in (webull_utils.WebullConfigMap, WebullExchange):
+                with self.subTest(value=value, factory=factory), self.assertRaises(ValueError):
+                    factory(**KEYS, webull_spending_limit_usd=value, webull_spending_limit_since="2026-01-01T00:00:00Z")
+        config = ClientConfigAdapter(webull_utils.WebullConfigMap(**KEYS))
+        with self.assertRaisesRegex(ConfigValidationError, "webull_spending_limit_since"):
+            config.webull_spending_limit_usd = 10
+        self.assertEqual(0, config.webull_spending_limit_usd)
 
 
 class TestTheFees(WebullUtilsTestCase):
