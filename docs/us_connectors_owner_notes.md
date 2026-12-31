@@ -366,3 +366,44 @@ Everything else in the file stays as it is.
 
 The file is `api/data/bots/credentials/master_account/conf_client.yml` in the folder of the stack. A new bot starts with what is
 in there. A bot that is running does not notice the change.
+
+## 11. Webull when the crypto account shares buying power
+
+Webull can let the crypto account spend money from the investment account. At the first balance read the log says whether
+crypto buying power is greater than cash. It gives only a yes or a no. If cash is zero, the bot shows zero USD and buys
+nothing unless you choose a limit.
+
+The two settings go in the Webull connector file `webull.yml`. Neither is secret. Leave the encrypted entries alone.
+Older files still work. With `webull_spending_limit_usd` at zero, the bot uses the usual cash rules and skips the history
+check. **Zero still allows spending cash held in the crypto account.**
+
+When setting up Webull with `hbot connect webull`, enter the start time first and the limit next. To keep the usual cash
+rules, leave the time blank and enter `0`. If you use `--keys-stdin`, include both fields even when using those defaults.
+
+For example, to allow up to 10 USD in all, put both lines in the file before starting the bot. Replace the example time
+with yours. Use `Z` for UTC or include the offset from UTC. Choose a time when no order was partly filled. Webull can
+show all the fills of one order together under one time.
+
+```yaml
+webull_spending_limit_since: "2026-12-01T00:00:00-07:00"
+webull_spending_limit_usd: 10
+```
+
+A positive limit needs a date, time and time zone. It caps all USD the bot can use, even if the account has cash of its own.
+The bot takes the higher of buying power and cash left after Webull freezes money. It shows at most what remains of the
+limit. Open buys also set money aside.
+
+Every purchase in this crypto account since that instant counts, including other coins and orders placed by hand. Fees
+count too. A missing fee is estimated at 1 percent. Selling puts the proceeds after fees back towards the limit. If you
+spend 6 USD including fees and get 5 USD back, a 10 USD limit leaves 9 USD. Getting 7 USD back instead leaves at most 10 USD.
+
+Keep the same start time and limit when restarting or replacing the bot. Moving the start forward leaves older spending
+out. Run one bot at a time. Before switching, check the app for open orders and make sure recent fills appear in Webull's
+history. A new bot with an empty folder relies on that history. A running bot also counts fills it has seen while the
+list catches up.
+
+The bot checks history at the start, when orders end and otherwise about every five minutes. A manual trade can take that
+long or longer to show up. Avoid trading by hand while the bot is buying. If the list fails, looks incomplete or has too
+many pages, the bot shows zero USD and blocks buys. Look for the warning about Webull order history. Check the dates,
+orders and fees in the app before changing anything. A complete read clears the block. Order checks and cancels continue.
+See [the checks for a real account](webull_unproven.md#w-16-linked-buying-power).

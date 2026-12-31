@@ -2,10 +2,10 @@ import asyncio
 import math
 import re
 import time
-from contextvars import ContextVar
-from datetime import datetime
+from contextvars import Context as TaskContext, ContextVar
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Context, Decimal, InvalidOperation
-from typing import AbstractSet, Any, Awaitable, Dict, List, Optional, Tuple
+from typing import AbstractSet, Any, Awaitable, Dict, List, NamedTuple, Optional, Tuple
 
 from bidict import bidict
 
@@ -16,6 +16,7 @@ from hummingbot.connector.exchange.webull.webull_api_order_book_data_source impo
     has_old_quote_time,
 )
 from hummingbot.connector.exchange.webull.webull_auth import WebullAuth
+from hummingbot.connector.exchange.webull.webull_utils import spending_limit, spending_since
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utilities.polled_exchange import polled_constants, polled_exchange_base
 from hummingbot.connector.utilities.polled_exchange.polled_errors import (
@@ -40,6 +41,8 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 # into this either becomes a NaN and no error: see _snapshot_of.
 _EXACT = Context(prec=60, traps=[])
 _LAST_DECIMAL_PLACE = Decimal("1E-18")  # the base class uses no report about an order that has more of them
+
+_PastFill = NamedTuple("_PastFill", [("quantity", Decimal), ("cost", Decimal), ("estimated_fee", bool)])
 
 # How often the network had stopped when the order was placed that this task sends. None in every other task.
 _STOPS_AT_PLACING: ContextVar[Optional[int]] = ContextVar("stops_at_placing", default=None)
@@ -152,7 +155,9 @@ class WebullExchange(PolledExchangeBase):
                  balance_asset_limit: Optional[Dict[str, Dict[str, Decimal]]] = None,
                  rate_limits_share_pct: Decimal = Decimal("100"),
                  trading_pairs: Optional[List[str]] = None,
-                 trading_required: bool = True):
+                 trading_required: bool = True,
+                 webull_spending_limit_usd: Decimal = s_decimal_0,
+                 webull_spending_limit_since: str = ""):
         self._app_key = webull_app_key
         self._app_secret = webull_app_secret
         self._access_token = webull_access_token
@@ -169,6 +174,19 @@ class WebullExchange(PolledExchangeBase):
         self._filled_in_balances: Dict[str, Decimal] = {}  # what the last balances know of each sell: see _request_balances
         self._filled_before_request: Dict[str, Decimal] = {}  # the same for the last request, whatever comes of it
         self._is_usd_missing = False
+        self._logged_buying_power = False
+        self._spending_limit = spending_limit(webull_spending_limit_usd)
+        self._spending_since = spending_since(webull_spending_limit_since, self._spending_limit)
+        self._usable_usd = self._usable_before_request = s_decimal_0
+        self._remaining_usd = s_decimal_0
+        # Exchange order id -> cumulative filled quantity and USD spent (negative for net proceeds).
+        self._history: Dict[str, _PastFill] = {}
+        self._own_fills: Dict[str, Tuple[Decimal, Decimal]] = {}
+        self._history_complete = False
+        self._history_read_at = -math.inf
+        self._history_task: Optional[asyncio.Task] = None
+        self._warned_history = False
+        self._logged_history_estimate = False
         self._logged_problem = ""  # of the network check
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -249,6 +267,13 @@ class WebullExchange(PolledExchangeBase):
         self._stops += 1
         self._is_account_confirmed, self._account_checked_at = False, -math.inf
         self._has_read_balances, self._balances_asked_at = False, -math.inf
+        if self._spending_limit:
+            if self._history_task is not None:
+                self._history_task.cancel()
+                self._history_task = None
+            self._history_complete, self._history_read_at = False, -math.inf
+            self._usable_usd = s_decimal_0
+            self._update_limited_usd()
         await super().stop_network()
 
     # === Requests ===
@@ -285,7 +310,8 @@ class WebullExchange(PolledExchangeBase):
         self._drop_after_a_stop(stops)
         return answer
 
-    async def _read_pages(self, path_url: str, **params: str) -> List[List[Dict[str, Any]]]:
+    async def _read_pages(self, path_url: str, *, max_pages: Optional[int] = None,
+                          **params: str) -> List[List[Dict[str, Any]]]:
         """
         Asks for all pages of a list, for each one once. If one is missing it raises, so nobody gets a part of the list. By the
         documentation only an answer without the key is the last page. A key that is there and says nothing, also a null, can be
@@ -295,10 +321,14 @@ class WebullExchange(PolledExchangeBase):
         while True:
             answer = await self._signed_get(path_url, **params)
             pages.append(_rows_in(answer, "data"))
+            if max_pages is not None and not pages[-1] and (keys or "pagination_key" in answer):
+                raise PolledAnswerIncompleteError("An expected page of the order history is empty.")
             if "pagination_key" not in answer:
                 return pages
+            if max_pages is not None and len(pages) >= max_pages:
+                raise PolledAnswerIncompleteError("The order history has more pages than the connector can read.")
             key = answer["pagination_key"]
-            if not isinstance(key, str) or not key or key in keys:
+            if not isinstance(key, str) or not key or key in keys or (max_pages is not None and not key.strip()):
                 raise PolledAnswerIncompleteError(
                     "The pagination_key in a list of Webull is no text, is empty or came before.")
             keys.add(key)
@@ -448,6 +478,13 @@ class WebullExchange(PolledExchangeBase):
         async with self._balances_turn:
             self._drop_after_a_stop(stops)
             await super()._update_balances()
+        if self._spending_limit:
+            self._start_history_read()
+            # A caller reading balances once needs the result. The running bot must go straight on to its next
+            # order poll even if the history has many pages. Until the first complete read it shows zero USD.
+            if self._status_polling_task is None and self._history_task is not None:
+                await asyncio.shield(self._history_task)
+                self._drop_after_a_stop(stops)
 
     async def _request_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
         """
@@ -469,10 +506,23 @@ class WebullExchange(PolledExchangeBase):
         currency, balances = currencies[0], {}
         if "cash_balance" in currency and "buying_power" in currency:
             cash, buying_power = _number(currency, "cash_balance"), _number(currency, "buying_power")
-            frozen = _number(currency, "frozen_amount") if "frozen_amount" in currency else cash - buying_power
+            if not self._logged_buying_power:
+                self.logger().info(
+                    f"Is Webull crypto buying power greater than cash? {'yes' if buying_power > cash else 'no'}")
+                self._logged_buying_power = True
+            frozen = cash - buying_power
+            if "frozen_amount" in currency:
+                frozen = _number(currency, "frozen_amount")
+            elif self._spending_limit:
+                frozen = max(frozen, s_decimal_0)
             if frozen < 0:  # it would add to the cash that is there
                 raise PolledAnswerIncompleteError("The frozen_amount in the balances of Webull is below zero.")
-            balances[CONSTANTS.WEBULL_CURRENCY] = cash, min(cash - frozen, buying_power)
+            if self._spending_limit:
+                self._usable_before_request = max(s_decimal_0, cash - frozen, buying_power)
+                capped = min(self._usable_before_request, self._remaining_usd)
+                balances[CONSTANTS.WEBULL_CURRENCY] = capped, capped
+            else:
+                balances[CONSTANTS.WEBULL_CURRENCY] = cash, min(cash - frozen, buying_power)
         for row in positions:
             # Of a coin without its type or its name an amount would be missing in the balances, and nobody would notice.
             if row.get("instrument_type") in CONSTANTS.WEBULL_OTHER_POSITION_TYPES:
@@ -487,13 +537,18 @@ class WebullExchange(PolledExchangeBase):
         return balances
 
     def _apply_balances(self, balances: Dict[str, Tuple[Decimal, Decimal]], ending: List[str]):
-        """A missing cash figure leaves USD and its holds untouched. The positions still cover the sells."""
+        """Missing cash preserves holds and blocks buys. With a limit it also hides any previous buying power."""
         usd = CONSTANTS.WEBULL_CURRENCY
         self._is_usd_missing = usd not in balances
         if self._is_usd_missing:
             if usd in self._available_on_exchange:
                 balances[usd] = self._account_balances[usd], self._available_on_exchange[usd]
             ending = [order_id for order_id in ending if self._holds[order_id][0] != usd]
+        if self._spending_limit:
+            self._usable_usd = s_decimal_0 if self._is_usd_missing else self._usable_before_request
+            # A fill or a history read can have arrived while positions were being read.
+            capped = min(self._usable_usd, self._remaining_usd)
+            balances[usd] = capped, capped
         self._filled_in_balances = self._filled_before_request
         super()._apply_balances(balances, ending)
         if self._is_usd_missing:
@@ -519,6 +574,16 @@ class WebullExchange(PolledExchangeBase):
         holds = {
             order_id: (token, max(s_decimal_0, amount - self._filled_in_balances.get(order_id, s_decimal_0)))
             for order_id, (token, amount) in super()._holds_of_today.items()}
+        if self._spending_limit:
+            # After the balance releases a buy's hold, buying power already excludes the open part. The owner's
+            # limit still has to cover it. Only hold the difference, so an exchange freeze never counts twice.
+            usd = CONSTANTS.WEBULL_CURRENCY
+            open_cost = sum(self._cost_of_open_part(order) for order_id, order in self.in_flight_orders.items()
+                            if order.trade_type is TradeType.BUY and order_id not in holds
+                            and order_id not in self._refused_orders and order_id in self._ids_of_orders)
+            extra = self._available_on_exchange.get(usd, s_decimal_0) - (self._remaining_usd - open_cost)
+            if extra > 0:
+                holds["open Webull buys"] = usd, extra
         for token, quantity in self._available_on_exchange.items():
             if token != CONSTANTS.WEBULL_CURRENCY:
                 holds[f"reserve of {token}"] = token, self._reserve(token, quantity)
@@ -533,6 +598,164 @@ class WebullExchange(PolledExchangeBase):
         best_bid, step = quote.book.bids[0][0], rule.min_base_amount_increment
         reserve = (CONSTANTS.WEBULL_MIN_REMAINING_USD + CONSTANTS.WEBULL_RESIDUAL_MARGIN) / best_bid
         return (reserve / step).to_integral_value(rounding=ROUND_CEILING) * step
+
+    # === The owner's spending limit ===
+
+    def _start_history_read(self):
+        """Share one read between balance requests and order ends. Never wait under an order or balance lock."""
+        if (self._is_account_confirmed
+                and time.monotonic() - self._history_read_at >= CONSTANTS.WEBULL_HISTORY_POLL_INTERVAL
+                and (self._history_task is None or self._history_task.done())):
+            # An order update can originate in a placing or a lookup. History has its own endpoint budget and
+            # must inherit neither the placing's request checks nor the lookup's wait on a 429.
+            self._history_task = asyncio.create_task(self._refresh_history(), context=TaskContext())
+
+    async def _refresh_history(self):
+        stops = self._stops
+        while stops == self._stops:
+            self._history_read_at = time.monotonic()
+            try:
+                history = await self._answer_within(CONSTANTS.WEBULL_HISTORY_TIMEOUT, self._read_history())
+                if stops != self._stops:
+                    return
+                # An apparently complete answer which loses a previously listed fill is unsafe too.
+                for key, previous in self._history.items():
+                    current = history.get(key)
+                    if current is None or current.quantity < previous.quantity:
+                        raise PolledAnswerIncompleteError("Previously listed fills are missing.")
+                    if current.quantity == previous.quantity and current.estimated_fee and not previous.estimated_fee:
+                        history[key] = previous
+                self._history = history
+                self._history_complete, self._warned_history = True, False
+            except Exception as error:
+                if stops != self._stops:
+                    return
+                self._history_complete = False
+                if not self._warned_history:
+                    if isinstance(error, PolledAnswerIncompleteError):
+                        reason = str(error)
+                    elif isinstance(error, PolledRefusalError):
+                        reason = f"Webull refused the request (HTTP {error.status})."
+                    elif isinstance(error, asyncio.TimeoutError):
+                        reason = "The history request timed out."
+                    else:
+                        reason = f"The history request failed ({type(error).__name__})."
+                    self.logger().warning(f"Webull order history is incomplete. Buys are blocked. {reason}")
+                    self._warned_history = True
+            self._update_limited_usd()
+            if self._history_read_at != -math.inf:  # otherwise another order ended during this read
+                return
+
+    async def _read_history(self) -> Dict[str, _PastFill]:
+        """All pairs of the crypto account, including orders with no bot client id. No row changes order state."""
+        now = datetime.now(timezone.utc)
+        if self._spending_since > now:
+            raise PolledAnswerIncompleteError("The start of the spending limit is still in the future.")
+        # Ask for whole dates, allowing for the preceding US calendar date. Filter by the zoned fill time below.
+        pages = await self._read_pages(
+            CONSTANTS.PAST_ORDERS_PATH_URL, max_pages=CONSTANTS.WEBULL_HISTORY_MAX_PAGES,
+            account_id=self._account_id, start_date=(self._spending_since.date() - timedelta(days=1)).isoformat(),
+            end_date=now.date().isoformat())
+        history = {}
+        for page in pages:
+            for group in page:
+                orders = _rows_in(group, "orders")
+                if not orders:
+                    raise PolledAnswerIncompleteError("An entry in the order history has no orders.")
+                for row in orders:
+                    key = self._usable_id(row.get("order_id"))
+                    if not key:
+                        raise PolledAnswerIncompleteError("A past order has no usable order id.")
+                    filled = self._past_fill(row)
+                    if filled is not None and history.setdefault(key, filled) != filled:
+                        raise PolledAnswerIncompleteError("Two entries disagree about the same past order.")
+        return history
+
+    def _past_fill(self, row: Dict[str, Any]) -> Optional[_PastFill]:
+        side = row.get("side")
+        if side not in ("BUY", "SELL"):
+            raise PolledAnswerIncompleteError("The side of a past order is unclear.")
+        quantity = _number(row, "filled_quantity")
+        if quantity == 0 and row.get("status") in ("CANCELLED", "FAILED", "PENDING", "SUBMITTED"):
+            return None
+        if quantity <= 0 or not polled_exchange_base._has_few_digits(quantity):
+            raise PolledAnswerIncompleteError("The filled amount of a past order is unclear.")
+        price = _number(row, "filled_price")
+        if price <= 0 or not polled_exchange_base._has_few_digits(price):
+            raise PolledAnswerIncompleteError("The filled price of a past order is unclear.")
+        when = _seconds(row.get("filled_time_at"))
+        if when is None:
+            raise PolledAnswerIncompleteError("The fill time of a past order is unclear.")
+        if when < self._spending_since.timestamp():
+            return None
+        value = _EXACT.multiply(quantity, price)
+        fee = _reported_fee(row)
+        estimated = fee is None
+        if estimated:
+            if self._default_fee_percent is None:
+                raise PolledAnswerIncompleteError("There is no estimate for a missing fee.")
+            fee = _EXACT.multiply(value, self._default_fee_percent)
+        return _PastFill(quantity, _EXACT.add(fee, value if side == "BUY" else value.copy_negate()), estimated)
+
+    def _remember_fills(self, order: InFlightOrder):
+        """Keep the actual booked fills beyond the lifetime of the tracker's cache, including its fee estimates."""
+        if not order.order_fills:
+            return
+        amount, cost = s_decimal_0, s_decimal_0
+        for fill in order.order_fills.values():
+            if fill.fill_timestamp >= self._spending_since.timestamp():
+                amount = _EXACT.add(amount, fill.fill_base_amount)
+                value = fill.fill_quote_amount
+                cost = _EXACT.add(cost, value if order.trade_type is TradeType.BUY else value.copy_negate())
+                for fee in fill.fee.flat_fees:
+                    cost = _EXACT.add(cost, fee.amount)
+        if amount:
+            self._own_fills[order.exchange_order_id] = amount, cost
+            self._update_limited_usd()
+
+    def _update_limited_usd(self):
+        """Use the most complete cumulative report per order, preferring Webull's history when it has caught up."""
+        self._remaining_usd = s_decimal_0
+        if self._history_complete:
+            orders = self._own_fills.copy()
+            for key, past in self._history.items():
+                # At equal quantity keep the booked fees until the list gives an actual total.
+                own = self._own_fills.get(key)
+                if (own is None or past.quantity > own[0]
+                        or (past.quantity == own[0] and not past.estimated_fee)):
+                    orders[key] = past.quantity, past.cost
+                    if past.estimated_fee and not self._logged_history_estimate:
+                        self.logger().info("Webull order history lacks a fee. The spending limit uses an estimate for it.")
+                        self._logged_history_estimate = True
+            spent = s_decimal_0
+            for _, cost in orders.values():
+                spent = _EXACT.add(spent, cost)
+            self._remaining_usd = max(s_decimal_0, _EXACT.subtract(self._spending_limit, max(spent, s_decimal_0)))
+        usd = CONSTANTS.WEBULL_CURRENCY
+        if usd in self._available_on_exchange:
+            self._account_balances[usd] = self._available_on_exchange[usd] = min(self._usable_usd, self._remaining_usd)
+
+    def _register_order(self, order: InFlightOrder):
+        # The recorder's last write can include an ended order. Its fills still count while history catches up,
+        # even though the base never puts that order back into the active tracker.
+        super()._register_order(order)
+        if self._spending_limit:
+            self._remember_fills(order)
+
+    def _apply_snapshot(self, order: InFlightOrder, snapshot: PolledOrderSnapshot):
+        previous = order.executed_amount_base
+        try:
+            super()._apply_snapshot(order, snapshot)
+        finally:
+            # The base can book a partial fill and then raise because a final report lacks the rest.
+            if self._spending_limit and order.executed_amount_base > previous:
+                self._remember_fills(order)
+
+    def _note_end(self, order: InFlightOrder):
+        super()._note_end(order)
+        if self._spending_limit and (order.client_order_id in self._ids_of_orders or order.client_order_id in self._holds):
+            self._history_read_at = -math.inf
+            self._start_history_read()
 
     # === Prices ===
 
@@ -648,6 +871,12 @@ class WebullExchange(PolledExchangeBase):
     def _check_funds(self, order_id: str, hold: Tuple[str, Decimal], not_counted: AbstractSet[str] = frozenset()):
         if self._is_usd_missing and hold[0] == CONSTANTS.WEBULL_CURRENCY:
             raise OrderNotSentError("The last request for the USD balance of Webull lacked cash_balance or buying_power.")
+        if self._spending_limit and hold[0] == CONSTANTS.WEBULL_CURRENCY:
+            # Called before saving and again by the connection just before sending, with the fee in the hold.
+            if not self._are_balances_good:
+                raise OrderNotSentError("A complete Webull balance is needed before buying.")
+            if not self._history_complete or (self._history_task is not None and not self._history_task.done()):
+                raise OrderNotSentError("A complete Webull order history is needed before buying.")
         super()._check_funds(order_id, hold, not_counted)
 
     def _check_price(self, trading_pair: str):

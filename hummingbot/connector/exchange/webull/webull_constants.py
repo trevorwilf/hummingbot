@@ -75,6 +75,11 @@ WEBULL_COST_WITHOUT_FEE = Decimal("1E+12")
 WEBULL_QUOTE_MAX_AGE = 60.0
 WEBULL_MAX_SYMBOLS_PER_SNAPSHOT = 20
 
+# A complete read has its own endpoint budget and runs independently of the order polls.
+WEBULL_HISTORY_POLL_INTERVAL = 300.0
+WEBULL_HISTORY_MAX_PAGES = 10
+WEBULL_HISTORY_TIMEOUT = 30.0
+
 # The first of these two can mean the second one: question 19 of docs/webull/trade-api_faq.md.
 WEBULL_REFUSED_CREDENTIALS_MESSAGE = (
     "Webull refused the credentials of a request (HTTP 401). There are two possible causes, and the answer does not tell"
