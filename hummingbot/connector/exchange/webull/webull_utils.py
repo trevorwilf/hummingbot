@@ -93,7 +93,8 @@ class WebullConfigMap(BaseConnectorConfigMap):
     webull_spending_limit_usd: Decimal = Field(
         default=Decimal(0),
         json_schema_extra={
-            "prompt": "Webull spending limit in USD (enter 0 to keep the cash balance rules)",
+            "prompt": "Webull spending limit in USD (0 for cash only, a positive limit permits linked buys even when "
+                      "the crypto account reports zero cash and zero buying power)",
             "is_connect_key": True,
             "prompt_on_new": False,
         }

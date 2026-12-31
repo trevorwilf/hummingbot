@@ -12,7 +12,7 @@ from unittest.mock import patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS
+from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS, webull_exchange
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -43,7 +43,7 @@ class TestSpendingBalances(WebullConnectorTestCase):
 
     async def test_zero_limit_uses_cash_only_and_logs_the_comparison_once(self):
         for cash, free, power, available, answer in (
-            (0, 0, "9876.54", 0, "yes"), (428, 385, "324.25", "324.25", "no")
+            (0, 0, "0", 0, "no"), (0, 0, "9876.54", 0, "yes"), (428, 385, "324.25", "324.25", "no")
         ):
             self.stand_in.set_balance("USD", cash, free)
             self.dialect.buying_power = Decimal(power)
@@ -63,6 +63,7 @@ class TestSpendingBalances(WebullConnectorTestCase):
     async def test_positive_limit_caps_cash_less_frozen_or_buying_power_whichever_is_higher(self):
         for cash, free, power, expected in (
             (0, 0, "9876.54", 10), (0, 0, "4.25", "4.25"), (9, 7, "5", 7), (12, 11, "11", 10),
+            (9, 7, "0", 7), (9, 0, "0", 0), (0, 0, "-1", 0), (0, 0, "0", 10),
         ):
             self.stand_in.set_balance("USD", cash, free)
             self.dialect.buying_power = Decimal(power)
@@ -73,6 +74,25 @@ class TestSpendingBalances(WebullConnectorTestCase):
         self.assertEqual("GET", request.method)
         self.assertEqual(self.dialect.account_id, request.parameters["account_id"])
         self.assertLessEqual(request.parameters["start_date"], "2025-06-01")
+
+    async def test_two_zeroes_without_frozen_amount_need_the_whole_crypto_history(self):
+        self.dialect.order_page_size = 1
+        self.manual("one", fee="0.05")
+        self.manual("two", price="3", fee="0.10")
+        self.stand_in.truncate_next_list(HISTORY)
+        self.patch(CONSTANTS, "WEBULL_HISTORY_RETRY_INTERVAL", 0)
+        for expected in (0, "4.85"):
+            self.stand_in.change_next_answer(WebullDialect.BALANCES_PATH, account_currency_assets=[
+                {"currency": "USD", "cash_balance": "0.00", "buying_power": 0}])
+            await self.connector._update_balances()
+            self.check_usd(expected)
+        self.assertEqual(3, self.number_of_requests(HISTORY))
+        self.assertEqual(
+            {WebullDialect.ACCOUNTS_PATH, WebullDialect.BALANCES_PATH, WebullDialect.POSITIONS_PATH, HISTORY},
+            {request.path for request in self.stand_in.requests})
+        for request in self.stand_in.requests:
+            if request.path != WebullDialect.ACCOUNTS_PATH:
+                self.assertEqual(self.dialect.account_id, request.parameters["account_id"])
 
     async def test_first_history_read_does_not_hold_up_the_running_status_loop_or_show_unchecked_usd(self):
         self.manual("purchase", fee="0.1")
@@ -349,12 +369,7 @@ class TestSpendingBalances(WebullConnectorTestCase):
         self.check_usd("7.98", 0)
 
 
-class TestSpendingOrders(WebullOrdersTestCase):
-    async def start_anew(self):
-        self.stand_in.set_balance("USD", 0, 0)
-        self.dialect.buying_power = Decimal("9876.54")
-        await super().start_anew()
-
+class SpendingOrdersTestCase(WebullOrdersTestCase):
     def new_connector(self, **kwargs):
         return super().new_connector(**LIMIT, **kwargs)
 
@@ -374,10 +389,7 @@ class TestSpendingOrders(WebullOrdersTestCase):
         self.assertEqual(OrderState.FILLED, order.current_state)
         return order
 
-    async def test_spent_in_steps_then_another_bot_with_an_empty_database(self):
-        await self.fill("0.04", fee="0.05")
-        await self.check_after_balance("5.95")
-        self.assertEqual(2, self.number_of_requests(HISTORY))
+    async def restart_with_empty_database(self):
         await self.connector.stop_network()
         # No recorder rows, orders or fills from the first bot. Only Webull's account history survives.
         engine = create_engine("sqlite:///:memory:")
@@ -387,6 +399,19 @@ class TestSpendingOrders(WebullOrdersTestCase):
         self.CONFIG_FILE = "another-bot.yml"
         await self.start_anew()
         self.assertEqual({}, self.connector.tracking_states)
+
+
+class TestSpendingOrders(SpendingOrdersTestCase):
+    async def start_anew(self):
+        self.stand_in.set_balance("USD", 0, 0)
+        self.dialect.buying_power = Decimal("9876.54")
+        await super().start_anew()
+
+    async def test_spent_in_steps_then_another_bot_with_an_empty_database(self):
+        await self.fill("0.04", fee="0.05")
+        await self.check_after_balance("5.95")
+        self.assertEqual(2, self.number_of_requests(HISTORY))
+        await self.restart_with_empty_database()
         await self.check_after_balance("5.95")
         await self.refused_locally(amount="0.059")  # 5.90 fits only without the fee
         await self.fill("0.058", fee="0.15")
@@ -813,3 +838,147 @@ class TestSpendingOrders(WebullOrdersTestCase):
             await balances
         self.assertEqual(3, self.number_of_requests(HISTORY))
         self.assertEqual(OrderState.CANCELED, order.current_state)
+
+
+class TestLinkedBuyingPower(SpendingOrdersTestCase):
+    async def start_anew(self):
+        self.stand_in.set_balance("USD", 0, 0)
+        await super().start_anew()
+
+    async def test_only_the_unspent_limit_survives_an_empty_database(self):
+        await self.check_after_balance(10)
+        await self.fill("0.04", fee="0.07")
+        await self.check_after_balance("5.93")
+        await self.restart_with_empty_database()
+        await self.check_after_balance("5.93")
+        await self.refused_locally(amount="0.059")  # would fit without the fee
+        await self.fill("0.058", fee="0.13")
+        await self.check_after_balance(0)
+        await self.refused_locally(amount="0.02")
+        self.assertEqual(2, len(self.sent_orders()))
+        self.assertEqual(4, self.number_of_requests(HISTORY))
+
+    async def test_neither_a_missing_nor_an_unreadable_figure_can_stand_for_zero(self):
+        for field in ("cash_balance", "buying_power"):
+            for change in ({}, {field: None}, {field: "NaN"}, {field: "unreadable"}, {field: False}):
+                with self.subTest(field=field, change=change):
+                    await self.check_after_balance(10)
+                    currency = self.dialect.currency(0, 0, 0)
+                    del currency[field]
+                    self.stand_in.change_next_answer(
+                        WebullDialect.BALANCES_PATH, account_currency_assets=[{**currency, **change}])
+                    with self.assertRaises(PolledAnswerIncompleteError):
+                        await self.connector._update_balances()
+                    self.assertEqual(0, self.connector.get_available_balance("USD"))
+                    await self.refused_locally(amount="0.02")
+        self.assertEqual([], self.sent_orders())
+
+    async def test_refusal_pauses_only_linked_buys_for_ten_minutes(self):
+        now = 1000.0
+        self.patch(webull_exchange, "time", SimpleNamespace(monotonic=lambda: now))
+        self.stand_in.refuse_next(PLACE, 417, "TRADING_SESSION_MUST_BE_CORE")
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            refused = await self.place(amount="0.03")
+            self.assertEqual(OrderState.FAILED, refused.current_state)
+            self.assertEqual("PolledRefusalError", self.failure_of(refused.client_order_id)[0])
+            self.assertEqual(0, self.connector.get_available_balance("USD"))
+            await self.check_after_balance(10, 0)
+            await self.refused_locally(amount="0.02")
+
+            sale = await self.place(TradeType.SELL, "0.05")
+            self.assertEqual(OrderState.OPEN, sale.current_state)
+            self.assertTrue(await self.read())
+            key = sale.client_order_id
+            self.assertEqual(key, await self.connector._execute_cancel(self.PAIR, key))
+            self.assertEqual(OrderState.CANCELED, sale.current_state)
+            self.assertEqual(2, self.number_of_requests(ORDER))
+            self.assertEqual(1, self.number_of_requests(WebullDialect.CANCEL_PATH))
+
+            now += 599
+            await self.check_after_balance(10, 0)
+            await self.refused_locally(amount="0.02")
+            self.assertEqual(["BUY", "SELL"], [order["side"] for order in self.sent_orders()])
+        [warning] = [line for line in logs.output if "linked money" in line]
+        self.assertIn("Webull refused a buy", warning)
+        self.assertIn("Webull app", warning)
+        self.assertNotRegex(warning, r"\d")
+        for secret in self.stand_in.secrets():
+            if secret:
+                self.assertNotIn(secret, warning)
+        now += 1
+        self.assertEqual(10, self.connector.get_available_balance("USD"))
+        self.assertEqual(OrderState.OPEN, (await self.place(amount="0.02")).current_state)
+        self.assertEqual(["BUY", "SELL", "BUY"], [order["side"] for order in self.sent_orders()])
+
+    async def test_refusals_after_acceptance_stop_a_queued_buy_and_warn_once(self):
+        orders = [await self.place(amount="0.02") for _ in range(2)]
+        await self.check_after_balance(10, "5.96")
+        waiting, release = self.hold_back_the_placing()
+        queued = self.start_order(amount="0.03")
+        await asyncio.wait_for(waiting.wait(), 5)
+        try:
+            for order in orders:
+                self.stand_in.end_order(order.client_order_id, self.dialect.FAILED)
+            with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+                self.assertTrue(await self.read())
+                self.assertTrue(all(order.current_state is OrderState.FAILED for order in orders))
+                await self.check_after_balance(10, 0)
+            self.assertEqual(1, sum("linked money" in line for line in logs.output))
+        finally:
+            release.set()
+        self.assertEqual(OrderState.FAILED, (await self.outcome_of(queued)).current_state)
+        self.assertEqual("OrderNotSentError", self.failure_of(queued)[0])
+        self.assertEqual(2, len(self.sent_orders()))
+        self.assertEqual([], self.sent_orders(queued))
+
+    async def test_only_linked_money_is_paused_when_a_buy_switches_to_it_before_sending(self):
+        self.stand_in.set_balance("USD", 6, 4)
+        await self.check_after_balance(4)
+        waiting, release = self.hold_back_the_placing()
+        key = self.start_order(amount="0.03")
+        await asyncio.wait_for(waiting.wait(), 5)
+        try:
+            self.stand_in.set_balance("USD", 0, 0)
+            await self.check_after_balance(10, "6.97")
+            self.stand_in.refuse_next(PLACE, 429, "TOO_MANY_REQUESTS")
+        finally:
+            release.set()
+        self.assertEqual(OrderState.FAILED, (await self.outcome_of(key)).current_state)
+        self.assertEqual(1, len(self.sent_orders(key)))
+        await self.check_after_balance(10, 0)
+        self.stand_in.set_balance("USD", 6, 4)
+        await self.check_after_balance(4)
+        self.assertEqual(OrderState.OPEN, (await self.place(amount="0.03")).current_state)
+        self.stand_in.set_balance("USD", 0, 0)
+        await self.check_after_balance(10, 0)
+        await self.refused_locally(amount="0.02")
+        self.assertEqual(2, len(self.sent_orders()))
+
+    async def test_unknown_answer_keeps_just_the_order_hold_until_lookup(self):
+        self.stand_in.refuse_next(PLACE, 417, "OPENAPI_DAY_BUYING_POWER_INSUFFICIENT", is_carried_out=True)
+        order = await self.place(amount="0.06")
+        key = order.client_order_id
+        await self.check_after_balance(10, "3.94")
+        self.assertEqual((OrderState.OPEN, "UNKNOWN"), (order.current_state, order.exchange_order_id))
+        self.assertIs(order, self.connector.in_flight_orders[key])
+        await self.refused_locally(amount="0.04")
+        self.stand_in.fill(key, "0.06", "100", fee="0.07")
+        self.assertTrue(await self.read())
+        self.assertEqual(OrderState.FILLED, order.current_state)
+        self.assertEqual([key], [request.parameters["client_order_id"] for request in self.stand_in.requests_for(ORDER)])
+        await self.check_after_balance("3.93")
+        self.assertEqual(1, len(self.sent_orders()))
+
+    async def test_a_cash_buy_or_a_sell_cannot_start_a_linked_pause(self):
+        self.stand_in.set_balance("USD", 7, 4)
+        await self.check_after_balance(4)
+        self.stand_in.refuse_next(PLACE, 429, "TOO_MANY_REQUESTS")
+        self.assertEqual(OrderState.FAILED, (await self.place(amount="0.03")).current_state)
+        await self.check_after_balance(4)
+        self.stand_in.set_balance("USD", 0, 0)
+        await self.check_after_balance(10)
+        self.stand_in.refuse_next(PLACE, 417, "TRADING_SESSION_MUST_BE_CORE")
+        self.assertEqual(OrderState.FAILED, (await self.place(TradeType.SELL, "0.03")).current_state)
+        await self.check_after_balance(10)
+        self.assertEqual(OrderState.OPEN, (await self.place(amount="0.04")).current_state)
+        self.assertEqual(["BUY", "SELL", "BUY"], [order["side"] for order in self.sent_orders()])

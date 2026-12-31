@@ -30,7 +30,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_sourc
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.web_assistant.auth import AuthBase
@@ -50,6 +50,9 @@ _PastFill = NamedTuple("_PastFill", [
 # Only a lookup that the base accepts can establish a lower bound for the next part of a sale.
 _SaleLookup = NamedTuple("_SaleLookup", [
     ("snapshot", PolledOrderSnapshot), ("placed", Optional[float]), ("last_purchase", float)])
+
+# Keep the source with the balance. Fully frozen cash can also leave zero usable USD.
+_UsdFunds = NamedTuple("_UsdFunds", [("reported", Decimal), ("linked", bool)])
 
 # How often the network had stopped when the order was placed that this task sends. None in every other task.
 _STOPS_AT_PLACING: ContextVar[Optional[int]] = ContextVar("stops_at_placing", default=None)
@@ -184,9 +187,11 @@ class WebullExchange(PolledExchangeBase):
         self._logged_buying_power = False
         self._spending_limit = spending_limit(webull_spending_limit_usd)
         self._spending_since = spending_since(webull_spending_limit_since, self._spending_limit)
-        self._usable_usd: Optional[Decimal] = None
-        self._usable_before_request = s_decimal_0
+        self._usable_usd: Optional[_UsdFunds] = None
+        self._usable_before_request: Optional[_UsdFunds] = None
         self._remaining_usd = s_decimal_0
+        self._linked_buys: set[str] = set()
+        self._linked_buys_paused_until = -math.inf
         # Same exchange order id in both sources. History gives one total, the tracker can give several fills.
         self._history: Dict[str, _PastFill] = {}
         self._own_fills: Dict[str, Dict[str, _PastFill]] = {}
@@ -544,7 +549,8 @@ class WebullExchange(PolledExchangeBase):
             if frozen < 0:  # it would add to the cash that is there
                 raise PolledAnswerIncompleteError("The frozen_amount in the balances of Webull is below zero.")
             if self._spending_limit:
-                self._usable_before_request = max(s_decimal_0, cash - frozen, buying_power)
+                self._usable_before_request = _UsdFunds(
+                    reported=max(s_decimal_0, cash - frozen, buying_power), linked=cash == buying_power == 0)
                 balances[CONSTANTS.WEBULL_CURRENCY] = self._limited_usd(self._usable_before_request)
             else:
                 balances[CONSTANTS.WEBULL_CURRENCY] = cash, min(cash - frozen, buying_power)
@@ -561,12 +567,12 @@ class WebullExchange(PolledExchangeBase):
             balances[token] = quantity, quantity
         return balances
 
-    def _limited_usd(self, usable: Optional[Decimal]) -> Tuple[Decimal, Decimal]:
+    def _limited_usd(self, usable: Optional[_UsdFunds]) -> Tuple[Decimal, Decimal]:
         # Keep the last known total unavailable while the answer is uncertain. A new controller can
         # otherwise initialize its fund from a false zero even though the balance is still settling.
         if not self._history_complete or usable is None:
             return self.get_balance(CONSTANTS.WEBULL_CURRENCY), s_decimal_0
-        capped = min(usable, self._remaining_usd)
+        capped = self._remaining_usd if usable.linked else min(usable.reported, self._remaining_usd)
         return capped, capped
 
     def _apply_balances(self, balances: Dict[str, Tuple[Decimal, Decimal]], ending: List[str]):
@@ -607,14 +613,20 @@ class WebullExchange(PolledExchangeBase):
             order_id: (token, max(s_decimal_0, amount - self._filled_in_balances.get(order_id, s_decimal_0)))
             for order_id, (token, amount) in super()._holds_of_today.items()}
         if self._spending_limit:
-            # After the balance releases a buy's hold, buying power already excludes the open part. The owner's
-            # limit still has to cover it. Only hold the difference, so an exchange freeze never counts twice.
+            # Count the open part against the limit after the balance releases a buy's hold.
+            # Deduct only what reported funds do not already exclude. Linked funds need the full hold.
             usd = CONSTANTS.WEBULL_CURRENCY
+            available = self._available_on_exchange.get(usd, s_decimal_0)
             open_cost = sum(self._cost_of_open_part(order) for order_id, order in self.in_flight_orders.items()
                             if order.trade_type is TradeType.BUY and order_id not in holds
                             and order_id not in self._refused_orders and order_id in self._ids_of_orders)
-            extra = self._available_on_exchange.get(usd, s_decimal_0) - (self._remaining_usd - open_cost)
-            if extra > 0:
+            extra = available - (self._remaining_usd - open_cost)
+            # Both the displayed availability and the final check before sending use these holds.
+            # A failed read cannot leave an earlier pair of zeroes available for spending.
+            if (self._usable_usd is not None and self._usable_usd.linked
+                    and (not self._are_balances_good or time.monotonic() < self._linked_buys_paused_until)):
+                holds["unavailable linked USD"] = usd, available
+            elif extra > 0:
                 holds["open Webull buys"] = usd, extra
         for token, quantity in self._available_on_exchange.items():
             if token != CONSTANTS.WEBULL_CURRENCY:
@@ -840,6 +852,7 @@ class WebullExchange(PolledExchangeBase):
     def _apply_snapshot(self, order: InFlightOrder, snapshot: PolledOrderSnapshot):
         previous = order.executed_amount_base
         key = order.client_order_id
+        was_linked = key in self._linked_buys
         lookup = self._sale_lookups.pop(key, None)
         if lookup is not None and lookup.snapshot is not snapshot:
             lookup = None
@@ -854,6 +867,9 @@ class WebullExchange(PolledExchangeBase):
                 if order.trade_type is TradeType.BUY and snapshot.update_time is not None:
                     self._last_purchase = max(self._last_purchase, snapshot.update_time)
                 self._remember_fills(order, earliest)
+        # Webull can also refuse after acceptance. Only an applied failure with no fills counts.
+        if was_linked and order.current_state is OrderState.FAILED:
+            self._pause_linked_buys()
         if lookup is not None and not order.is_done and lookup.last_purchase != -math.inf:
             past = self._history.get(order.exchange_order_id)
             if past is None or past.quantity <= order.executed_amount_base:
@@ -863,6 +879,7 @@ class WebullExchange(PolledExchangeBase):
 
     def _note_end(self, order: InFlightOrder):
         super()._note_end(order)
+        self._linked_buys.discard(order.client_order_id)
         self._sale_lookups.pop(order.client_order_id, None)
         self._sale_checked_after.pop(order.client_order_id, None)
         if self._spending_limit and (order.client_order_id in self._ids_of_orders or order.client_order_id in self._holds):
@@ -991,6 +1008,19 @@ class WebullExchange(PolledExchangeBase):
             if not self._history_complete:
                 raise OrderNotSentError("A complete Webull order history is needed before buying.")
         super()._check_funds(order_id, hold, not_counted)
+        # The balance can change while waiting for the placing budget or for the answer.
+        # Remember the source only at the final check, immediately before the request leaves.
+        if (order_id in self._waiting_to_be_sent and hold[0] == CONSTANTS.WEBULL_CURRENCY
+                and self._usable_usd is not None and self._usable_usd.linked):
+            self._linked_buys.add(order_id)
+
+    def _pause_linked_buys(self):
+        now = time.monotonic()
+        if now >= self._linked_buys_paused_until:
+            self.logger().warning(
+                "Webull refused a buy with linked money. Check buying power and orders in the Webull app. "
+                "Linked buys are paused for ten minutes.")
+        self._linked_buys_paused_until = now + CONSTANTS.WEBULL_LINKED_BUY_PAUSE
 
     def _check_price(self, trading_pair: str):
         """The quote_time can be too long ago before the quote itself is too old. The order book shows no price then either."""
@@ -1079,6 +1109,10 @@ class WebullExchange(PolledExchangeBase):
             answer = await self._api_post(path_url=CONSTANTS.PLACE_ORDER_PATH_URL, data=data, is_auth_required=True)
         except PolledAuthError:
             self._note_refused_account()  # the signer can refuse here, before there is an HTTP status
+            raise
+        except PolledRefusalError as error:
+            if order.client_order_id in self._linked_buys and self._is_place_refusal(error):
+                self._pause_linked_buys()
             raise
         finally:
             _STOPS_AT_PLACING.reset(context)

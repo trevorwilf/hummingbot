@@ -1,5 +1,4 @@
-"""Webull, crypto on the spot market only. The paths, words and limits are the documented ones (docs/webull). Nobody has called
-this interface yet, so none of them is proven. Times are in seconds."""
+"""Webull, crypto on the spot market only. See docs/webull and docs/webull_unproven.md. Times are in seconds."""
 from decimal import Decimal
 
 from hummingbot.core.api_throttler.data_types import RateLimit
@@ -84,6 +83,7 @@ WEBULL_HISTORY_MAX_PAGES = 100
 WEBULL_HISTORY_TIMEOUT = 240.0
 WEBULL_HISTORY_PAGE_TIMEOUT = 30.0
 WEBULL_GTC_DAYS = 60  # Documented typical lifetime, see W-6 and W-17.
+WEBULL_LINKED_BUY_PAUSE = 600.0
 
 # The first of these two can mean the second one: question 19 of docs/webull/trade-api_faq.md.
 WEBULL_REFUSED_CREDENTIALS_MESSAGE = (
