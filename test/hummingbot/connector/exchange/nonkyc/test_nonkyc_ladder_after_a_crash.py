@@ -52,10 +52,15 @@ class TestTheLadderAfterACrash(_LadderTestCase):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def a_cycle(self):
+    async def a_cycle(self, *, legacy_report=False):
         """What the strategy and the ladders do again and again while the bot runs."""
         self.strategy.update_executors_info()
         for ladder in self.strategy.controllers.values():
+            if legacy_report:
+                # Reproduce the pre-R10 run that wrote the ambiguous ledger.
+                # Without native totals it sampled the live replacement alone.
+                for executor in ladder.executors_info:
+                    executor.custom_info.pop("native_fees")
             await ladder.update_processed_data()
 
     def fill(self, order_id, trade_id, quantity, status="Filled", executed="10", exchange_id="EX-1", amount="10",
@@ -368,6 +373,30 @@ class TestTheLadderAfterACrash(_LadderTestCase):
                               and executor._order.is_open)
         return executor._order.order_id
 
+    async def test_native_report_books_both_orders_before_the_kill(self):
+        await self.start_ladder("first.yml", usdt="1000", xmr="0")
+        first = await self.place_the_order()
+        self.fill(first, "t-1", "4", status="Active", executed="4")
+        await self.status_cycle()
+        await self.a_cycle()
+        self.assert_ledger("4", "259.98")
+        second = await self.replace_the_order(first, "4")
+        self.fill(second, "t-2", "4", status="Active", executed="4", exchange_id="EX-2", amount="6")
+        await self.status_cycle()
+        for _ in range(2):
+            await self.a_cycle()
+            self.assert_ledger("8", "219.96")
+        await self.kill()
+        self.advance(HOUR)
+        self.set_order_status("Cancelled", "4", client_id=second, exchange_id="EX-2", amount="6")
+        await self.start_ladder("first.yml", usdt="919.96", xmr="8")
+        self.assert_waiting()
+        self.assert_ledger("8", "219.96", [second])
+        await self.status_cycle()
+        await self.stop_with("nothing_to_book")
+        self.assert_ledger("8", "219.96")
+        self.assert_in_the_database(["t-1", "t-2"])
+
     async def test_no_reconstruction_even_when_the_old_sums_fit(self):
         """A second order's old fills are for review, even when the progress appears to match."""
         await self.start_ladder("first.yml", usdt="1000", xmr="0")
@@ -378,7 +407,7 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         second = await self.replace_the_order(first, "4")
         self.fill(second, "t-2", "4", status="Active", executed="4", exchange_id="EX-2", amount="6")
         await self.status_cycle()
-        await self.a_cycle()
+        await self.a_cycle(legacy_report=True)
         self.assert_ledger("4", "259.98")
         await self.kill()
         self.advance(HOUR)
@@ -408,7 +437,7 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         for trade_id, executed in (("t-2", "1"), ("t-3", "2")):
             self.fill(second, trade_id, "1", status="Active", executed=executed, exchange_id="EX-2", amount="9")
             await self.status_cycle()
-            await self.a_cycle()
+            await self.a_cycle(legacy_report=True)
         self.assert_ledger("2", "279.96")
         await self.kill()
         self.advance(HOUR)

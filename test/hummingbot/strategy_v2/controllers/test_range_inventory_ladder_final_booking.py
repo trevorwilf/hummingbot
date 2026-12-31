@@ -459,14 +459,13 @@ class TestWhatTheLadderBooks(LadderStopTestCase):
         self.assertEqual(before, self.files())
 
     async def test_a_fee_that_cannot_be_converted_is_named(self):
-        """The books need a number. It is the estimate of the ladder, but not less than the known part of the fee. The
-        state goes on saying which numbers are not the whole fee, also after the next run."""
-        unknown, known = TokenAmount("SOL", Decimal("0.001")), TokenAmount("USDT", Decimal("0.04"))
+        """R10 keeps SOL in the report even without an exchange rate. Only USDT reduces quote."""
+        sol, usdt = TokenAmount("SOL", Decimal("0.001")), TokenAmount("USDT", Decimal("0.04"))
         for ladder_id, fee_rate, fee, quote, booked_fee in (
-                ("nothing-is-known", "0.01", [unknown], "259.6", "0.4"),
-                ("a-part-is-known", "0.01", [unknown, known], "259.6", "0.4"),
-                ("there-is-no-estimate", "0", [unknown, known], "259.96", "0.04"),
-                ("nothing-is-known-or-estimated", "0", [unknown], "260", "0"),
+                ("nothing-is-known", "0.01", [sol], "260", "0"),
+                ("a-part-is-known", "0.01", [sol, usdt], "259.96", "0.04"),
+                ("there-is-no-estimate", "0", [sol, usdt], "259.96", "0.04"),
+                ("nothing-is-known-or-estimated", "0", [sol], "260", "0"),
         ):
             with self.subTest(ladder_id), \
                     patch.object(TradeFeeBase, "_get_exchange_rate", side_effect=ValueError("no rate")):
@@ -479,20 +478,22 @@ class TestWhatTheLadderBooks(LadderStopTestCase):
 
                 await self.strategy.on_stop()
 
-                self.assertEqual(
-                    {ladder_id: {**BOOKED, "unavailable_fees": [executor.config.id]}},
-                    self.strategy.controller_bookings)
+                self.assertEqual({ladder_id: BOOKED}, self.strategy.controller_bookings)
+                self.assertEqual({item.token: str(item.amount) for item in fee},
+                                 executor.get_custom_info()["native_fees"])
+                progress = self.read(ladder_id)[0]["booked_fill_progress"][executor.config.id]
+                self.assertEqual({"SOL": "0.001", "USDT": booked_fee}, progress["native_fees"])
+                self.assertEqual(Decimal(booked_fee), Decimal(progress["fees"]))
                 self.assert_on_disk("0.4", quote, fills=1, ladder_id=ladder_id)
                 before = self.files(ladder_id)
                 self.assertEqual(
-                    {**NOTHING_TO_BOOK, "unavailable_fees": [executor.config.id]},
+                    NOTHING_TO_BOOK,
                     ladder.book_late_fills(ladder.executors_info, ladder.unresolved_orders))
                 self.assertEqual(before, self.files(ladder_id))
 
                 for _ in range(2):
-                    fees = self.read(ladder_id)[0]["unavailable_fees"]
-                    self.assertEqual(
-                        {executor.config.id: Decimal(booked_fee)}, {key: Decimal(value) for key, value in fees.items()})
+                    self.assertNotIn("unavailable_fees", self.read(ladder_id)[0])
+                    self.assert_on_disk("0.4", quote, fills=1, ladder_id=ladder_id)
                     await self.start_bot(ladder_id)
                     await self.strategy.on_stop()
                     self.assertEqual({ladder_id: NOTHING_TO_BOOK}, self.strategy.controller_bookings)
@@ -594,12 +595,11 @@ class TestWhatTheLadderBooks(LadderStopTestCase):
                 self.assert_in_the_database(ladder_id, "0.4")
 
     async def test_a_fee_that_cannot_be_converted_outlasts_the_executor(self):
-        """The bot goes on after the executor is archived. The last booking still takes the known part of its fee, if
-        the estimate from before is less, and names it."""
-        unknown, known = TokenAmount("SOL", Decimal("0.001")), TokenAmount("USDT", Decimal("0.04"))
-        for ladder_id, fee, result, quote, booked_fee, fills in (
-                ("a-part-is-known", [unknown, known], BOOKED, "259.96", "0.04", 2),
-                ("nothing-is-known", [unknown], NOTHING_TO_BOOK, "260", "0", 1),
+        """Archival and final booking must leave the single native booking intact."""
+        sol, usdt = TokenAmount("SOL", Decimal("0.001")), TokenAmount("USDT", Decimal("0.04"))
+        for ladder_id, fee, quote, booked_fee in (
+                ("a-part-is-known", [sol, usdt], "259.96", "0.04"),
+                ("nothing-is-known", [sol], "260", "0"),
         ):
             with self.subTest(ladder_id), \
                     patch.object(TradeFeeBase, "_get_exchange_rate", side_effect=ValueError("no rate")):
@@ -612,7 +612,10 @@ class TestWhatTheLadderBooks(LadderStopTestCase):
                 executor.early_stop()
                 await self.wait_until(lambda: executor.is_closed)
                 await self.a_cycle(ladder)
-                self.assert_on_disk("0.4", "260", fills=1, ladder_id=ladder_id)
+                self.assert_on_disk("0.4", quote, fills=1, ladder_id=ladder_id)
+                progress = self.read(ladder_id)[0]["booked_fill_progress"][executor.config.id]
+                self.assertEqual({"SOL": "0.001", "USDT": booked_fee}, progress["native_fees"])
+                self.assertEqual(Decimal(booked_fee), Decimal(progress["fees"]))
                 self.strategy.closed_executors_buffer = 0
                 self.strategy._set_current_timestamp(2000.0)  # it does not wait for a late fill any more
                 orchestrator = self.strategy.executor_orchestrator
@@ -623,16 +626,38 @@ class TestWhatTheLadderBooks(LadderStopTestCase):
 
                 await self.strategy.on_stop()
 
-                self.assertEqual(
-                    {ladder_id: {**result, "unavailable_fees": [executor.config.id]}},
-                    self.strategy.controller_bookings)
-                self.assert_on_disk("0.4", quote, fills=fills, ladder_id=ladder_id)
-                self.assertEqual({executor.config.id: Decimal(booked_fee)}, {
-                    key: Decimal(value) for key, value in self.read(ladder_id)[0]["unavailable_fees"].items()})
+                self.assertEqual({ladder_id: NOTHING_TO_BOOK}, self.strategy.controller_bookings)
+                self.assert_on_disk("0.4", quote, fills=1, ladder_id=ladder_id)
+                self.assertNotIn("unavailable_fees", self.read(ladder_id)[0])
                 before = self.files(ladder_id)
-                self.assertEqual(
-                    {**NOTHING_TO_BOOK, "unavailable_fees": [executor.config.id]}, ladder.book_late_fills([], []))
+                self.assertEqual(NOTHING_TO_BOOK, ladder.book_late_fills([], []))
                 self.assertEqual(before, self.files(ladder_id))
+
+    async def test_only_a_missing_native_fee_needs_an_estimate(self):
+        for archived in (False, True):
+            ladder_id = f"unknown-{archived}"
+            with self.subTest(archived=archived):
+                self.refill_wallet()
+                ladder = await self.start_bot(ladder_id)
+                executor = await self.a_rung(ladder_id)
+                self.exchange.fee = []
+                self.exchange.fill("OID-1", "0.4")
+                executor.early_stop()
+                await self.wait_until(lambda: executor.is_closed)
+                self.assertIsNone(executor.get_custom_info()["native_fees"])
+                if archived:
+                    await self.a_cycle(ladder)
+                    self.strategy.closed_executors_buffer = 0
+                    self.strategy._set_current_timestamp(2000.0)
+                    orchestrator = self.strategy.executor_orchestrator
+                    orchestrator.execute_actions(self.strategy.store_actions_proposal())
+                    self.assertEqual([], orchestrator.active_executors[ladder_id])
+                    await self.a_cycle(ladder)
+                    self.assertEqual({}, self.read(ladder_id)[0]["booked_fill_progress"])
+                await self.strategy.on_stop()
+                self.assert_on_disk("0.4", "259.6", fills=1, ladder_id=ladder_id)
+                self.assertEqual([executor.config.id], self.strategy.controller_bookings[ladder_id]["unavailable_fees"])
+                self.assertEqual(Decimal("0.4"), Decimal(self.read(ladder_id)[0]["unavailable_fees"][executor.config.id]))
 
 
 class TestAnOrderThatIsLeftOpen(LadderStopTestCase):
@@ -759,7 +784,7 @@ class TestAnOrderThatIsLeftOpen(LadderStopTestCase):
         self.assert_on_disk("0", "300", fills=0)
 
     async def test_the_fills_of_the_order_before_it_are_booked_too(self):
-        """While the bot runs, the ladder reads the live order first. That one knows only its own fills."""
+        """A legacy executor's final report covers both the failed order and its replacement."""
         executor = await self.a_rung_with_a_replacement()
 
         await self.stop_without_an_answer()
@@ -829,6 +854,24 @@ class TestAnOrderOfTheRunBefore(LadderStopTestCase):
         self.assert_on_disk("0.6", "239.96", fills=2)
         progress = self.read()[0]["booked_fill_progress"]["rung of ladder"]
         self.assertEqual("0.001", progress["native_fees"]["SOL"])
+
+    async def test_first_fill_after_restart_without_a_fee_is_marked_as_an_estimate(self):
+        await self.start_bot()
+        executor = await self.a_rung()
+        await self.stop_without_an_answer()
+        ladder = await self.restart_bot()
+        self.exchange.fee = []
+        self.exchange.fill("OID-1", "0.2")
+        for _ in range(2):
+            await self.a_cycle(ladder)
+            self.assert_on_disk("0.2", "279.8", fills=1)
+            self.assertEqual([], ladder.create_actions_proposal())
+        await self.strategy.on_stop()
+        booking = self.strategy.controller_bookings["ladder"]
+        self.assertEqual("nothing_to_book", booking["result"])
+        self.assertEqual([executor.config.id], booking["unavailable_fees"])
+        self.assertEqual(Decimal("0.2"), Decimal(self.read()[0]["unavailable_fees"][executor.config.id]))
+        self.assert_on_disk("0.2", "279.8", fills=1)
 
     async def test_a_loss_that_the_ledger_has_taken_from_the_wallet_is_not_booked_again(self):
         """A live booking must precede any cut of the purse."""

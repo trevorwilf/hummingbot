@@ -278,7 +278,7 @@ class TestLedgerInvariance(_ControllerHarness):
         ctrl._state_loaded = True
         ctrl.executors_info = []
 
-        ctrl._update_ledger_from_completed_executors()  # no fills -> no change
+        ctrl._book_fills_from_orders()  # no fills -> no change
 
         self.assertEqual(D(ctrl._state["owned_quote"]), D(100))
         self.assertEqual(D(ctrl._state["owned_base"]), D("0.5"))

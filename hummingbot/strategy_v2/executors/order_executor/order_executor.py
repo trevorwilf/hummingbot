@@ -81,13 +81,9 @@ class OrderExecutor(ExecutorBase):
         # order itself stays in self._order until the executor is dropped, however it ends.
         self._was_order_sent: bool = False
         self._order_end: Optional[SingleOrderEnd] = None
-<<<<<<< HEAD
         self._last_look_taken = False
-||||||| parent of debaea361 (The ladder places by one plan (B1-P30))
-=======
         self._cancel_was_accepted: bool = False
         self._last_single_cancel: Optional[float] = None
->>>>>>> debaea361 (The ladder places by one plan (B1-P30))
 
     async def on_start(self):
         """Report a failed start as an order that never reached the strategy."""

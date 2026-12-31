@@ -455,7 +455,10 @@ class TestIssue4StatusIndexMapping(_Harness):
         self._init_state(ctrl, owned_quote=170, owned_base="0.5", seed_value=500)
         asyncio.run(ctrl.update_processed_data())
         # Force every level into the blocked set; the comprehensions must still index safely.
-        ctrl.processed_data["blocked_level_ids"] = set(ctrl._desired_level_ids())
+        ctrl.processed_data["blocked_level_ids"] = {
+            *(ctrl._buy_level_id(i) for i in range(len(ctrl.config.buy_prices))),
+            *(ctrl._sell_level_id(i) for i in range(len(ctrl.config.sell_prices))),
+        }
         lines = ctrl.to_format_status()
         buy_line = next(l for l in lines if l.startswith("Eligible buy prices:"))
         self.assertEqual(buy_line, "Eligible buy prices: none")

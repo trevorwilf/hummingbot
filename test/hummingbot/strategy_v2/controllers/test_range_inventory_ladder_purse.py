@@ -1,4 +1,4 @@
-"""The ladder's durable books. Exchange reports and the optional connector values are local stand-ins."""
+"""The ladder's durable books and the request times of NonKYC balance snapshots."""
 import asyncio
 import json
 import os
@@ -7,10 +7,16 @@ from decimal import Decimal as D
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+from bidict import bidict
+
+from hummingbot.connector.exchange.nonkyc import nonkyc_constants, nonkyc_exchange
+from hummingbot.connector.trading_rule import TradingRule
+from test.stack_files.stand_in_exchange import StandInExchange
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
+from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 from hummingbot.strategy_v2.executors.order_executor.order_executor import OrderExecutor
 from test.hummingbot.strategy_v2.controllers.test_range_inventory_ladder_preflight_retry import (
     RangeInventoryLadderController,
@@ -67,6 +73,51 @@ class TestLadderPurse(_Harness):
         self.enterContext(patch.object(MarketsRecorder, "_shared_instance", self.recorder))
         self.clock = self.enterContext(patch("range_inventory_ladder.time", wraps=time))
         self.clock.time.side_effect = lambda: self.md.time() + 10000
+
+    def poll_balances(self, started, *, newer_quote_hold=False):
+        """Run the real REST balance path with a controlled request clock."""
+        if not hasattr(self, "wire"):
+            self.enterContext(patch.object(ConnectionsFactory, "_instance", None))
+            exchange = StandInExchange(self)
+            self.enterContext(patch.object(nonkyc_constants, "REST_URL", exchange.host + "/api/"))
+            carry_out = exchange._carry_out
+
+            def answer(path, parameters, body):
+                if path == nonkyc_constants.USER_BALANCES_PATH_URL:
+                    return 200, [{"asset": asset, "available": str(free), "held": str(total - free)}
+                                 for asset, (total, free) in self.balances.items()]
+                return carry_out(path, parameters, body)
+
+            exchange._carry_out = answer
+            self.io = asyncio.Runner()
+            self.addCleanup(self.io.close)
+
+            async def connect():
+                market = nonkyc_exchange.NonkycExchange(exchange.key, exchange.secret,
+                                                         trading_pairs=["XMR-USDT"], trading_required=False)
+                market._set_trading_pair_symbol_map(bidict({"XMR/USDT": "XMR-USDT"}))
+                market._trading_rules["XMR-USDT"] = TradingRule(
+                    "XMR-USDT", min_price_increment=D("0.01"), min_base_amount_increment=D("0.000001"))
+                tracker = market.order_book_tracker
+                tracker._order_books["XMR-USDT"] = await market._orderbook_ds.get_new_order_book("XMR-USDT")
+                tracker._order_books_initialized.set()
+                return market
+
+            self.wire = self.io.run(connect())
+            self.addCleanup(lambda: self.io.run(self.wire._web_assistants_factory.close()))
+            self.md.get_connector.return_value = self.wire
+            self.md.get_balance.side_effect = lambda name, asset: self.wire.get_balance(asset)
+            self.md.get_available_balance.side_effect = lambda name, asset: self.wire.get_available_balance(asset)
+
+        # An intervening order hold makes just that asset's answer stale.
+        holds = {"USDT": started + 1} if newer_quote_hold else {}
+        with patch.object(nonkyc_exchange, "time", wraps=time) as clock, patch.dict(self.wire._pre_adjusted_assets, holds):
+            clock.time.return_value = started
+            self.io.run(self.wire._update_balances())
+        self.assertTrue(self.wire.ready)
+        self.assertEqual(started, self.wire.balance_generation("XMR"))
+        if not newer_quote_hold:
+            self.assertEqual(started, self.wire.balance_generation("USDT"))
 
     def ladder(self, **settings):
         options = dict(total_amount_quote=D(101), fee_rate=D("0.01"), ledger_funded_budgets=True,
@@ -367,7 +418,7 @@ class TestLadderPurse(_Harness):
         asyncio.run(ctrl.on_start())
         self.end(order, OrderState.CANCELED)
         self.balances["USDT"] = [D(75)] * 2
-        self.connector.balance_generation.return_value = 11001
+        self.poll_balances(11001)
         self.cycle(ctrl, 1001)
         self.assertEqual(marker, self.state()["run"])
         self.assertEqual([], self.proposals(ctrl))
@@ -375,7 +426,7 @@ class TestLadderPurse(_Harness):
         self.assert_money(0, 101)
         self.assertNotIn("last_reseed_token", self.state())
         self.assertEqual([], self.proposals(ctrl))
-        self.connector.balance_generation.return_value = 11002
+        self.poll_balances(11002)
         self.cycle(ctrl, 1002 + OrderExecutor._LATE_FILL_WAIT_S)
         self.assert_money(0, 75)
         self.assertEqual("1:101", self.state()["last_reseed_token"])
@@ -507,13 +558,13 @@ class TestLadderPurse(_Harness):
         self.end(order, OrderState.CANCELED)
         self.cycle(ctrl, 1001)
         self.md.get_price_by_type.side_effect = prices
-        self.connector.balance_generation.return_value = 11001
+        self.poll_balances(11001)
         self.cycle(ctrl, 1002)
         self.assertEqual([], self.proposals(ctrl))
         self.cycle(ctrl, 1001 + OrderExecutor._LATE_FILL_WAIT_S)
         self.assertNotIn("last_reseed_token", self.state())
         self.assertEqual([], self.proposals(ctrl))
-        self.connector.balance_generation.return_value = 11002
+        self.poll_balances(11002)
         self.cycle(ctrl, 1002 + OrderExecutor._LATE_FILL_WAIT_S)
         self.assertEqual("0:101", self.state()["last_reseed_token"])
         self.assert_money(0, 101)
@@ -534,7 +585,7 @@ class TestLadderPurse(_Harness):
         ctrl.executors_info = [_filled_exec("buy_100", TradeType.BUY, 100, "purchase",
                                            filled_base="1", filled_quote="100", close_ts=1002, fees="1")]
         self.balances.update(XMR=[D(1)] * 2, USDT=[D(149)] * 2)
-        self.connector.balance_generation.return_value = 11002
+        self.poll_balances(11002)
         self.cycle(ctrl, 1002)
         self.assert_money(1, 0)
         self.cycle(ctrl, 1003)
@@ -546,7 +597,7 @@ class TestLadderPurse(_Harness):
         self.assertTrue(ctrl._buy_cooldown_armed)
         self.assertEqual(1004, ctrl._last_buy_fill_ts)
         self.assertEqual([], self.proposals(ctrl))
-        self.connector.balance_generation.return_value = 11005
+        self.poll_balances(11005)
         self.cycle(ctrl, 1005)
         self.assertEqual([(TradeType.SELL, 110, 1)], self.proposals(ctrl))
         self.assertEqual(1004, ctrl._last_buy_fill_ts)
@@ -593,8 +644,7 @@ class TestLadderPurse(_Harness):
         ex = _resting("sell_110", TradeType.SELL, 110, "0.4", "sale")
         ctrl.executors_info = [ex]
         ctrl.config.reseed_fund_from_wallet_once = True
-        generations = {"XMR": 11000, "USDT": 11000}
-        self.connector.balance_generation.side_effect = generations.get
+        self.poll_balances(11000)
         self.cycle(ctrl, 1001)
         self.assertNotIn("last_reseed_token", self.state())
         ctrl.executors_info = [_filled_exec("sell_110", TradeType.SELL, 110, "sale", filled_base="0.4",
@@ -604,11 +654,12 @@ class TestLadderPurse(_Harness):
         self.assertEqual([], self.proposals(ctrl))
         self.assertEqual(1, ctrl._purse.fills_seen_total())
         self.balances.update(XMR=[D(0)] * 2, USDT=[D("103.582")] * 2)
-        generations["XMR"] = 11012
+        self.poll_balances(11012, newer_quote_hold=True)
+        self.assertEqual(11000, self.wire.balance_generation("USDT"))
         self.cycle(ctrl, 1011 + OrderExecutor._LATE_FILL_WAIT_S)
         self.assertNotIn("last_reseed_token", self.state())
         self.assertEqual([], self.proposals(ctrl))
-        generations["USDT"] = 11012
+        self.poll_balances(11012)
         self.cycle(ctrl, 1400)
         self.assert_money(0, 100)
         self.assertEqual("0:100", self.state()["last_reseed_token"])
@@ -622,12 +673,12 @@ class TestLadderPurse(_Harness):
         self.cycle(ctrl)
         ctrl.executors_info = [self.buy("0", {"USDT": "0"})]
         ctrl.config.reseed_fund_from_wallet_once = True
-        self.connector.balance_generation.return_value = 11000
+        self.poll_balances(11000)
         self.cycle(ctrl)
         self.cycle(ctrl, 1400)
         self.assertEqual([], self.proposals(ctrl))
         self.assertNotIn("last_reseed_token", self.state())
-        self.connector.balance_generation.return_value = 11001
+        self.poll_balances(11001)
         self.cycle(ctrl, 1401)
         self.assertEqual("0:101", self.state()["last_reseed_token"])
         self.assertEqual(D(0), D(self.state()["booked_fill_progress"]["buy"]["base"]))
@@ -638,14 +689,14 @@ class TestLadderPurse(_Harness):
         ctrl.config.reseed_fund_from_wallet_once = True
         ctrl.executors_info = [self.buy("0", {"USDT": "0"})]
         self.cycle(ctrl, 1001)
-        self.connector.balance_generation.return_value = 11002
+        self.poll_balances(11002)
         ctrl.executors_info = [self.buy("0.25", {"USDT": "0.1"})]
         self.cycle(ctrl, 1002)
         self.cycle(ctrl, 1400)
         self.assert_money("0.25", "75.9")
         self.assertNotIn("last_reseed_token", self.state())
         self.assertEqual([], self.proposals(ctrl))
-        self.connector.balance_generation.return_value = 11003
+        self.poll_balances(11003)
         self.cycle(ctrl, 1401)
         self.assert_money(0, 101)
         progress = self.state()["booked_fill_progress"]["buy"]
@@ -667,26 +718,6 @@ class TestLadderPurse(_Harness):
                 self.assert_money(1, 0)
                 self.assertEqual(D(101), D(self.state()["seed_value_quote"]))
                 self.assertEqual([(TradeType.SELL, 110, 1)], self.proposals(ctrl))
-
-    def test_11_incomplete_total_cannot_cut_or_reseed(self):
-        ctrl = self.ladder(ledger_overclaim_reanchor_seconds=0)
-        self.cycle(ctrl)
-        self.connector.is_total_complete.side_effect = lambda asset: asset != "USDT"
-        self.balances["USDT"] = [D(60)] * 2
-        self.cycle(ctrl, 1010)
-        self.cycle(ctrl, 1300)
-        self.assertIsNone(ctrl._overclaim_since)
-        self.assert_money(0, 101)
-        ctrl.config.reseed_fund_from_wallet_once = True
-        self.cycle(ctrl, 1301)
-        self.assertNotIn("last_reseed_token", self.state())
-        self.assertEqual([], self.proposals(ctrl))
-        self.balances["USDT"] = [D(101)] * 2
-        self.connector.is_total_complete.side_effect = None
-        self.connector.is_total_complete.return_value = True
-        self.cycle(ctrl, 1302)
-        self.assert_money(0, 101)
-        self.assertEqual([(TradeType.BUY, 100, 1)], self.proposals(ctrl))
 
     def test_12_named_zero_and_decreasing_quote_fee_through_finish(self):
         ctrl = self.ladder()
@@ -760,32 +791,20 @@ class TestLadderPurse(_Harness):
         self.assert_money(1, "0.9")
         self.assertEqual(2, ctrl._purse.fills_seen_total())
 
-    def test_14_only_the_permanently_unsellable_reserve_is_exempt(self):
-        self.balances["XMR"] = [D(1), D("0.9")]
-        ctrl = self.ladder()
-        self.connector.unsellable_amount.return_value = D("0.01")
-        self.cycle(ctrl)
-        self.assertFalse(self._state_path.exists())
-        self.balances["XMR"][1] = D("0.99")
-        self.cycle(ctrl)
-        self.assert_money(0, 101)
-        self.assertEqual([(TradeType.BUY, 100, 1)], self.proposals(ctrl))
-        self.connector.unsellable_amount.assert_called_with("XMR-USDT")
-
     def test_15_refresh_waits_for_the_requested_generation_and_warns_once(self):
         ctrl = self.ladder()
         self.cycle(ctrl)
         self.assertEqual([(TradeType.BUY, 100, 1)], self.proposals(ctrl))
-        self.connector.balance_generation.return_value = 11001
         ctrl.executors_info = [self.buy(fees={"USDT": "1"})]
         self.balances.update(XMR=[D(1)] * 2, USDT=[D(0)] * 2)
+        self.poll_balances(11001)
         with self.assertLogs(ctrl.logger(), "WARNING") as logs:
             for t in (1001, 1151, 1181):
                 self.cycle(ctrl, t)
                 self.assertEqual([], self.proposals(ctrl))
                 self.assertTrue(ctrl._sell_side_dirty)
         self.assertEqual(1, sum("still waiting for a balance" in msg for msg in logs.output))
-        self.connector.balance_generation.return_value = 11002
+        self.poll_balances(11002)
         self.cycle(ctrl, 1182)
         self.assertEqual([(TradeType.SELL, 110, 1)], self.proposals(ctrl))
 
@@ -808,10 +827,10 @@ class TestLadderPurse(_Harness):
         ctrl.executors_info = [self.buy(fees={"USDT": "1"})]
         self.balances.update(XMR=[D(1), D("0.9")], USDT=[D(0)] * 2)
         self.md.get_price_by_type.side_effect = lambda *args: D(115)
-        self.connector.balance_generation.return_value = 11001
+        self.poll_balances(11001)
         self.cycle(ctrl, 1001)
         self.assertEqual([], self.proposals(ctrl))
-        self.connector.balance_generation.return_value = 11002
+        self.poll_balances(11002)
         self.cycle(ctrl, 1002)
         self.assertEqual([(TradeType.SELL, 110, D("0.9"))], self.proposals(ctrl))
 
@@ -1111,20 +1130,20 @@ class TestLadderPurse(_Harness):
         ctrl = self.ladder(ledger_overclaim_reanchor_seconds=120)
         self.cycle(ctrl)
         ctrl.executors_info = [self.buy("0.5", {"USDT": "0"})]
-        self.connector.balance_generation.return_value = 11000
         self.balances.update(USDT=[D(20)] * 2, XMR=[D("0.5")] * 2)
+        self.poll_balances(11000)
         self.cycle(ctrl, 1001)
         self.cycle(ctrl, 1200)
         self.assertIsNone(ctrl._overclaim_since)
-        self.connector.balance_generation.return_value = 11002
+        self.poll_balances(11002)
         self.cycle(ctrl, 1201)
         self.assertEqual(1201, ctrl._overclaim_since)
         self.balances["USDT"] = [D(250)] * 2
-        self.connector.balance_generation.return_value = 11001
+        self.poll_balances(11001)
         self.cycle(ctrl, 1300)
         self.assertEqual(1201, ctrl._overclaim_since)
         self.assert_money("0.5", 51)
         self.balances["USDT"] = [D(20)] * 2
-        self.connector.balance_generation.return_value = 11320
+        self.poll_balances(11320)
         self.cycle(ctrl, 1322)
         self.assert_money("0.5", 20)

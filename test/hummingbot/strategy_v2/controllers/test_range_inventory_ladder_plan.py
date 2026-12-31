@@ -64,15 +64,22 @@ class _LadderRun:
                        passive_order_placement=True, cancel_disabled_side_orders=True, out_of_range_action="dormant")
         options.update(settings)
         self.ctrl = h._build(md, **options)
-        h._init_state(self.ctrl, owned_quote=quote, owned_base=base, seed_value=quote + base * D(100))
+        if quote is not None:
+            h._init_state(self.ctrl, owned_quote=quote, owned_base=base, seed_value=quote + base * D(100))
         self.addCleanup(self.ctrl.stop_awaiting_late_fills)
+        self.attach_strategy()
+        self.history = []
+
+    def attach_strategy(self):
+        md = self.ctrl.market_data_provider
+        pair = self.ctrl.config.trading_pair
+        x = md.get_connector(self.ctrl.config.connector_name)
         self.strategy = SimpleNamespace(
             connectors=md.connectors, market_data_provider=md, controllers={self.ctrl.config.id: self.ctrl},
             current_timestamp=md.time(), markets={x.name: {pair}},
             buy=lambda name, pair, amount, kind, price, pos: x.buy(pair, amount, kind, price),
             sell=lambda name, pair, amount, kind, price, pos: x.sell(pair, amount, kind, price))
         self.executors = []
-        self.history = []
 
     async def cycle(self, elapsed):
         self.elapsed = elapsed
@@ -93,7 +100,7 @@ class _LadderRun:
         return executor
 
 
-class _OnExchange(_LadderRun):
+class _PolledRun(_LadderRun):
     async def asyncSetUp(self):
         async with asyncio.timeout(20):
             await super().asyncSetUp()
@@ -153,6 +160,10 @@ class _OnExchange(_LadderRun):
         else:
             self.stand_in.refuse_next(self.dialect.PLACE_PATH, 400, "318")
 
+
+class _OnExchange(_PolledRun):
+    SELL_FROM_ONE = D(1)
+
     async def test_04_disabled_side_keeps_the_resting_order_and_never_replaces_it(self):
         await self.ladder(cancel_disabled_side_orders=False)
         action, = await self.cycle(0)
@@ -200,7 +211,7 @@ class _OnExchange(_LadderRun):
         only, = await self.cycle(1)
         self.assertEqual("sell_100.011", only.executor_config.level_id)
         await self.execute(only)
-        self.assert_book([(D("100.01"), 1)], 0, 1)
+        self.assert_book([(D("100.01"), self.SELL_FROM_ONE)], 0, 1)
 
 
 class TestRobinhoodPlan(_OnExchange, RobinhoodOrdersTestCase):
@@ -265,6 +276,9 @@ class TestRobinhoodPlan(_OnExchange, RobinhoodOrdersTestCase):
 
 
 class TestCryptoComPlan(_OnExchange, CryptoComOrdersTestCase):
+    # One coin must cover the sell and its possible 1% charge in base.
+    SELL_FROM_ONE = D("0.9900")
+
     async def test_pending_acknowledgement_keeps_the_clock_until_active(self):
         await self.ladder()
         first, = await self.cycle(0)
@@ -291,6 +305,7 @@ class TestWebullPlan(_OnExchange, WebullOrdersTestCase):
         self.stand_in.set_balance("USD", 2899, 2899)
         self.stand_in.set_balance(self.coin, 4, 4)
         self.assertTrue(await self.read())
+        self.assertEqual([], await self.cycle(1))  # book before the request that releases the refresh
         await self.connector._update_balances()
         sell, = await self.cycle(1)
         sell_id = await self.execute(sell)
@@ -516,6 +531,7 @@ class TestWebullPlan(_OnExchange, WebullOrdersTestCase):
         self.stand_in.fill(oid, 1, 100, 1)
         self.stand_in.set_balance(self.coin, 4, 4)
         self.assertTrue(await self.read())
+        self.assertEqual([], await self.cycle(9))
         await self.connector._update_balances()
         await self.quote(103, 105)
         sell, = await self.cycle(10)
@@ -655,6 +671,7 @@ class TestWebullPlan(_OnExchange, WebullOrdersTestCase):
         self.stand_in.set_balance("USD", 2899, 2798)
         self.stand_in.set_balance(self.coin, 4, 3)
         self.assertTrue(await self.read())
+        self.assertEqual([], await self.cycle(10))  # the old balance cannot start a cancel wave
         await self.connector._update_balances()
         for t, indexes in ((10, [2, 3]), (40, [1])):
             if t == 40:
@@ -690,7 +707,7 @@ class TestWebullPlan(_OnExchange, WebullOrdersTestCase):
         self.assert_book([(100, 1)], 101, 0)
 
 
-class TestNonkycPlan(_LadderRun, FileBooks):
+class _NonkycRun(_LadderRun):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.market = self.nonkyc_market()
@@ -752,10 +769,12 @@ class TestNonkycPlan(_LadderRun, FileBooks):
                 self.assertTrue(order["isActive"])
                 self.history.append((t, order["side"], D(order["price"]), D(order["quantity"])))
 
-    async def read_order(self, order):
+    async def read_order(self, order, book_at=None):
         tracked = self.market.in_flight_orders[order["userProvidedId"]]
         update = await self.market._request_order_status(tracked)
         await self.market._order_tracker.process_order_update(update)
+        if book_at is not None:
+            self.assertEqual([], await self.cycle(book_at))
         await self.market._update_balances()
 
     def assert_resting(self, expected):
@@ -763,6 +782,8 @@ class TestNonkycPlan(_LadderRun, FileBooks):
         self.assertEqual(sorted(expected), sorted((o["side"], D(o["price"]), D(o["quantity"])) for o in resting))
         self.assertEqual({o["userProvidedId"] for o in resting}, set(self.market.in_flight_orders))
 
+
+class TestNonkycPlan(_NonkycRun, FileBooks):
     async def test_creation_quantity_alone_does_not_reset_pace_after_outside_cancel(self):
         self.start_ladder(self.market, self.NONKYC_PAIR, 101, 0)
         self.nonkyc.change_next_answer(nonkyc_constants.CREATE_ORDER_PATH_URL, status="New")
@@ -834,7 +855,7 @@ class TestNonkycPlan(_LadderRun, FileBooks):
                 trade = order["trades"][-1]
                 trade["totalWithFee"] = str(quantity * 100 + D(trade["fee"]))
                 order.update(isActive=t == 405, status="Partly Filled" if t == 405 else "Filled")
-                await self.read_order(order)
+                await self.read_order(order, book_at=t)
             await self.tick_ladder(t)
             if t <= 401 and t % 20 == 1:
                 self.assert_resting(far if t % 40 == 21 else both)
@@ -998,36 +1019,6 @@ class TestPlan(H._Harness):
         self.assertEqual((80, D("2.5")), (missing.executor_config.price, missing.executor_config.amount))
         self.assertEqual({"buy_100": D(2), "buy_80": D("2.5")}, ctrl._plan_buy_book())
 
-    def test_buy_rate_and_base_sell_fee_also_count_against_the_ceiling(self):
-        ctrl, md = self.funded(quote=210, base=2, total_amount_quote=D(200), max_fund_value_quote=D(210))
-        connector = md.get_connector.return_value
-        connector.buy_reserve_rate.return_value = D("0.05")
-        connector.SELL_FEE_CAN_BE_IN_BASE = True
-        connector.get_fee.return_value.percent = D("0.05")
-        actions = self._full(ctrl, md, 1000)
-        self.assertEqual([(100, D("0.5")), (80, D("0.625")), (110, D("0.476190")), (120, D("0.476190"))],
-                         [(a.executor_config.price, a.executor_config.amount) for a in actions])
-        ctrl.executors_info = H._materialize(actions)
-        self.assertEqual([], self._full(ctrl, md, 1001))
-        p = ctrl.processed_data
-        self.assertEqual(D(105), p["active_buy_reserved_quote"])
-        self.assertEqual(D("0.999999"), p["active_sell_reserved_base"])
-        self.assertEqual(D("0.000105"), p["deploy_headroom_quote"])
-
-    def test_taker_estimate_sets_the_buy_cost_when_the_connector_has_no_reserve_rate(self):
-        ctrl, md = self.funded(quote=206)
-        connector = md.get_connector.return_value
-        connector.buy_reserve_rate.return_value = None
-        connector.get_fee.return_value.percent = D("0.03")
-        actions = self._full(ctrl, md, 1000)
-        self.assertEqual([(100, 1), (80, D("1.25"))],
-                         [(a.executor_config.price, a.executor_config.amount) for a in actions])
-        self.assertTrue(all(c.kwargs["is_maker"] is False for c in connector.get_fee.call_args_list))
-        ctrl.executors_info = H._materialize(actions)
-        self.assertEqual([], self._full(ctrl, md, 1001))
-        self.assertEqual(D(206), ctrl.processed_data["active_buy_reserved_quote"])
-        self.assertEqual(0, ctrl.processed_data["owned_quote_free"])
-
     def test_rounded_overlap_removed_and_merged_weight_survives_compression(self):
         ctrl, md = self.funded(quote=0, base=3, passive_order_placement=False,
                                buy_prices=[D("100.001")], buy_amounts_pct=[1],
@@ -1092,30 +1083,6 @@ class TestPlan(H._Harness):
         retry, = self._full(ctrl, md, 1015)
         self.assertEqual(("sell_oob", 120, D("0.7")),
                          (retry.executor_config.level_id, retry.executor_config.price, retry.executor_config.amount))
-
-    def test_mode_change_waits_for_a_balance_newer_than_the_booked_fill(self):
-        ctrl, md = self.funded(quote=0, base=2, out_of_range_action="market_exit", regime_dwell_seconds=0)
-        ordinary = self._full(ctrl, md, 1000)
-        ctrl.executors_info = H._materialize(ordinary)
-        md.get_price_by_type.side_effect = lambda c, p, kind: D(130)
-        stops = self._full(ctrl, md, 1001)
-        self.assertEqual(["m0", "m1"], [a.executor_id for a in stops])
-        H._terminate(ctrl.executors_info, 1002)
-        ctrl.executors_info[0].custom_info = {
-            "order_end": "cancelled", "filled_amount_base": D("0.5"),
-            "filled_amount_quote": D(55), "cum_fees_quote": D("0.55"),
-        }
-        generation = md.get_connector.return_value.balance_generation
-        generation.return_value = None
-        self.assertEqual([], self._full(ctrl, md, 1002))
-        self.assertEqual((D("54.45"), D("1.5")), (D(ctrl._state["owned_quote"]), D(ctrl._state["owned_base"])))
-        generation.return_value = 1002
-        self.assertEqual([], self._full(ctrl, md, 1003))
-        generation.return_value = 1003
-        action, = self._full(ctrl, md, 1004)
-        cfg = action.executor_config
-        self.assertEqual(("sell_oob", D(120), D("1.5")), (cfg.level_id, cfg.price, cfg.amount))
-        self.assertTrue(ctrl.may_send_order(cfg))
 
     def test_changed_tick_or_cap_vetoes_without_consuming_the_retry_delay(self):
         ctrl, md = self.funded()

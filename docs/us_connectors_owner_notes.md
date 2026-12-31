@@ -234,9 +234,9 @@ itself counts them correctly. Check the app before you use the money or the coin
   `cancel_orders_on_market_data_hard_pause` is on. Such a cancel can fail. It has worked only when the log says
   `Successfully canceled order …`. Until then the order can still be open, and can fill. When the price is back and the old
   orders are gone, the ladder places new ones.
-- **Not for orders from before a new start of the bot.** If the bot was started again and still has open orders from before, the ladder
-  asks for no cancel of these when the price is missing. The bot still looks after them, but they stay open and can fill. Cancel them
-  in the app if you do not want that.
+- **Orders from a previous run.** The price timeout applies to the current run's executors. After a clean stop the ladder
+  waits for any remaining orders and books their new fills. After an interrupted run it also asks to cancel the orders
+  it took over, even while prices are missing (section 11).
 - What to do: mostly nothing. `BTC-USD has a price again.` says that it is over. If it does not come, look whether the exchange
   is allowed at the gate (section 4) and whether its app works. If you want to know which orders are still open, look in the app.
 
@@ -245,11 +245,9 @@ itself counts them correctly. Check the app before you use the money or the coin
 - How it shows: mostly by `Network status has changed to NetworkStatus.NOT_CONNECTED. Stopping networking...` The line about the
   missing price does not always come then. `Network status has changed to NetworkStatus.CONNECTED. Starting networking...` says
   that the connection is back.
-- What it means: do not count on the ladder to cancel anything. Mostly it stands still until the connection is back, and asks for
-  no cancel in that time, however long it lasts. If there is a price as soon as the connection is back, it goes on with the
-  orders that are still there, and cancels none because of the interruption. Sometimes the ladder does not stand still, and asks
-  for the cancels after 15 minutes. Then too a cancel has worked only when the log says `Successfully canceled order …`. So your
-  orders can stay on the exchange the whole time, and can fill.
+- The ladder watches for missing prices even while the connector is unready. At the timeout it asks each active
+  executor to stop. While prices are missing, the executor retries cancellation at most once a minute. Until the
+  exchange confirms an end, the order can still fill.
 - What to do: if an order has to go, cancel it in the app. A stop of the bot cannot cancel it either as long as there is no
   connection. Look whether the exchange is allowed at the gate (section 4) and whether its app works. When the connection is
   back, the bot asks for its orders by itself and books what has filled. The ladder can then place new orders. If you do not want
@@ -303,14 +301,14 @@ away more than your profit. An example with a step of 0.01: you write a buy at 0
 sell goes out at 0.61, and that is only 1.67 % apart: a loss at Robinhood. So write prices that fit the step, and look in the app
 at what the first orders really say.
 
-**What `fee_rate` does, and what it does not do.** The ladder keeps this part of the money back for the fee of its buys.
-**It does not change the fee that is booked.** If one of these three exchanges does not name the fee of a fill, the bot books a fixed
-estimate that is in the program, see below. If the real fee of Webull is another one than 1 %, this estimate has to be changed in the
-program too. Tell whoever looks after the program. **It does not change your prices.** The ladder buys and sells at the prices that you
-write into `buy_prices` and `sell_prices`, also at a loss. It does not check the distance. You have to do that.
+**How much the ladder reserves.** For a buy the ladder uses the higher of `fee_rate` and the connector's limit buy
+reserve rate. The connector's floor still applies if you leave `fee_rate` at 0.002. On Crypto.com a sell can cost a fee
+in the coin sold, so the ladder also reserves coin using the higher of `fee_rate` and the taker rate.
 
-**If `fee_rate` stays at its default of 0.002.** The ladder keeps back too little. Its last buys can then be refused with
-`The available balance of USD is lower than what the order can cost.`
+**How the ladder books a fee.** A fee in either asset reduces that asset. A named zero costs nothing. A fee in a
+third token stays in the record and leaves both sides of the purse unchanged, even if the bot can convert it to USD.
+When one of these three exchanges omits a fee, the connector supplies the estimate below. The ladder uses `fee_rate`
+for booking only when it has no fee at all. Your price spacing is still up to you.
 
 **The Webull fee is a guess.** Webull publishes no figure. After the first real fill look in the app what it has cost, and correct
 `fee_rate` and your distances.

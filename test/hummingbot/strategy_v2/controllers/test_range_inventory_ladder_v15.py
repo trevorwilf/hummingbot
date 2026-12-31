@@ -39,6 +39,7 @@ from hummingbot.strategy_v2.executors.order_executor.data_types import Execution
 from range_inventory_ladder import (  # noqa: E402
     RangeInventoryLadderConfig,
     RangeInventoryLadderController,
+    _Rung,
 )
 
 D = lambda v: Decimal(str(v))  # noqa: E731
@@ -282,8 +283,7 @@ class TestKrakenMinSizeIncident(_Harness):
         reach the executor. Before the fix this returned a CreateExecutorAction."""
         ctrl = self._build(self._mdp_with_rule())
         action, notional = ctrl._build_buy_executor_action(
-            idx=0, level_id="buy_0", price=D("306.26"),
-            order_quote=D("1.4017"),  # -> 0.00457... XMR, below ordermin 0.015
+            level_id="buy_0", planned=_Rung(0, D("306.26"), D("0.00457721")),
             remaining_quote_before=D("6.6586"),
             kept_buy_indexes=[0],
             passive_execution_strategy=ExecutionStrategy.LIMIT_MAKER,
@@ -297,8 +297,7 @@ class TestKrakenMinSizeIncident(_Harness):
     def test_build_sell_action_refuses_sub_minimum_order(self):
         ctrl = self._build(self._mdp_with_rule())
         action, amount = ctrl._build_sell_executor_action(
-            idx=0, level_id="sell_0", price=D("334.41"),
-            order_base=D("0.00517254"),  # the failing production sell amount
+            level_id="sell_0", planned=_Rung(0, D("334.41"), D("0.00517254")),
             remaining_base_before=D("0.07085676"),
             kept_sell_indexes=[0],
             passive_execution_strategy=ExecutionStrategy.LIMIT_MAKER,
@@ -312,8 +311,7 @@ class TestKrakenMinSizeIncident(_Harness):
     def test_build_buy_action_places_feasible_order(self):
         ctrl = self._build(self._mdp_with_rule())
         action, notional = ctrl._build_buy_executor_action(
-            idx=0, level_id="buy_0", price=D("306.26"),
-            order_quote=D("6.6586"),  # -> 0.0217 XMR, above ordermin
+            level_id="buy_0", planned=_Rung(0, D("306.26"), D("0.02174166")),
             remaining_quote_before=D("6.6586"),
             kept_buy_indexes=[0],
             passive_execution_strategy=ExecutionStrategy.LIMIT_MAKER,
@@ -322,12 +320,18 @@ class TestKrakenMinSizeIncident(_Harness):
         self.assertGreaterEqual(action.executor_config.amount, D("0.015"))
 
     def test_planner_mirrors_create_gate(self):
-        """The planner quantizers must apply the same exchange-minimum gate as the create path."""
-        ctrl = self._build(self._mdp_with_rule())
-        self.assertIsNone(ctrl._quantize_buy_level(D("306.26"), D("1.4017")))
-        self.assertIsNotNone(ctrl._quantize_buy_level(D("306.26"), D("6.6586")))
-        self.assertIsNone(ctrl._quantize_sell_level(D("334.41"), D("0.00517254")))
-        self.assertIsNotNone(ctrl._quantize_sell_level(D("334.41"), D("0.0177")))
+        """Exercise the actual planner at both sides of the exchange minimum."""
+        ctrl = self._build(self._mdp_with_rule(), buy_prices=[D("306.26")], buy_amounts_pct=[1],
+                           sell_prices=[D("334.41")], sell_amounts_pct=[1])
+        ctrl.processed_data = dict(best_bid=D(307), best_ask=D(308), deployable_quote_total=D("1.4017"),
+                                   deployable_base_total=D("0.00517254"))
+        self.assertEqual({}, ctrl._plan_buy_book())
+        self.assertEqual({}, ctrl._plan_sell_book())
+        ctrl._plans.clear()
+        ctrl.processed_data.update(deployable_quote_total=D("6.6586"), deployable_base_total=D("0.0177"))
+        self.assertEqual({"buy_306.26": (D("6.6586") / D("306.26")).quantize(D("1e-8"), rounding=ROUND_DOWN)},
+                         ctrl._plan_buy_book())
+        self.assertEqual({"sell_334.41": D("0.0177")}, ctrl._plan_sell_book())
 
 
 # =================================================== fill-settle grace (over-claim deferral)
