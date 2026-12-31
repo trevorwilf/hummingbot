@@ -1516,20 +1516,6 @@ class RangeInventoryLadderConfig(ControllerConfigBase):
         else the legacy cooldown_time default (backward compatible)."""
         return int(self.sell_cooldown_time if self.sell_cooldown_time is not None else self.cooldown_time)
 
-    @property
-    def normalized_buy_weights(self) -> List[Decimal]:
-        total = sum(self.buy_amounts_pct)
-        if total <= Decimal("0"):
-            return [Decimal("0") for _ in self.buy_amounts_pct]
-        return [Decimal(x) / Decimal(total) for x in self.buy_amounts_pct]
-
-    @property
-    def normalized_sell_weights(self) -> List[Decimal]:
-        total = sum(self.sell_amounts_pct)
-        if total <= Decimal("0"):
-            return [Decimal("0") for _ in self.sell_amounts_pct]
-        return [Decimal(x) / Decimal(total) for x in self.sell_amounts_pct]
-
 
 @dataclass
 class RungPace:
@@ -1580,17 +1566,12 @@ class _Execution(NamedTuple):
     estimated: bool
 
 
-def _allocate(controller, buy: bool, indexes: List[int], budget: Decimal,
-              rounded=None, weights=None) -> Dict[int, _Rung]:
+def _allocate(controller, buy: bool, budget: Decimal, rounded: List[Decimal],
+              weights: Dict[int, Decimal]) -> Dict[int, _Rung]:
     """Compress from the far end until every remaining share can fund its order."""
     cfg = controller.config
     prices = cfg.buy_prices if buy else cfg.sell_prices
-    if rounded is None:
-        rounded = [Decimal(controller.market_data_provider.quantize_order_price(
-            cfg.connector_name, cfg.trading_pair, price)) for price in prices]
-    if weights is None:
-        weights = cfg.normalized_buy_weights if buy else cfg.normalized_sell_weights
-    kept = list(indexes)
+    kept = list(weights)
     while kept and budget > 0:
         total_weight = sum(weights[i] for i in kept)
         if total_weight <= 0:
@@ -1607,8 +1588,7 @@ def _allocate(controller, buy: bool, indexes: List[int], budget: Decimal,
             # budget check at configured prices for a multi-order buy ladder.
             unit = max(price, prices[i]) if buy and len(kept) > 1 else price
             target = min(share / price, remaining / unit) if buy else min(share, remaining)
-            amount = RangeInventoryLadderController._capped_amount(
-                controller, target, price)
+            amount = controller._capped_amount(target, price)
             if controller._level_quantization_failure(amount, price) is not None:
                 break
             plan[i] = _Rung(i, price, amount)
@@ -1619,7 +1599,8 @@ def _allocate(controller, buy: bool, indexes: List[int], budget: Decimal,
     return {}
 
 
-def _creation_candidates(controller, name: str, *, blocked_event: str, passive_event: str) -> List[int]:
+def _creation_candidates(controller, name: str, plan: Dict[str, _Rung], *,
+                         blocked_event: str, passive_event: str) -> List[int]:
     """Report changes in eligibility and select unblocked indexes for issuance."""
     buy = name == "buy"
     data = controller.processed_data
@@ -1638,7 +1619,8 @@ def _creation_candidates(controller, name: str, *, blocked_event: str, passive_e
             reason = "not_passive"
         else:
             reason = None
-            candidates.append(i)
+            if level in plan:
+                candidates.append(i)
         current[level] = reason
         if reason == reasons.get(level):
             continue
@@ -1810,6 +1792,8 @@ class RangeInventoryLadderController(ControllerBase):
         self._balance_wait_since: Optional[float] = None
         self._balance_wait_warned = False
         self._balance_wait_sides: Set[str] = set()
+        self._stream_balance_retry_at = 0.0
+        self._balance_requested_cycle = -1
         self._startup_logged = False
         self._cycles_seen = 0
         self._last_drift_warning_time: float = 0.0
@@ -5721,6 +5705,39 @@ class RangeInventoryLadderController(ControllerBase):
             return False
         return value > moment if isinstance(value, (int, float)) else None
 
+    async def _refresh_stream_balance(self, now: float, base: str, quote: str) -> None:
+        """A stream push can remove the request time even after the cancels.
+
+        Ask once for both assets before taking the wallet snapshot. A failed or
+        superseded read leaves R8 closed and retries at the short polling interval.
+        """
+        sides = self._fill_refresh_pending | self._balance_wait_sides
+        if self._last_fill_wall is None or now < self._stream_balance_retry_at:
+            return
+        connector = self.market_data_provider.get_connector(self.config.connector_name)
+        stream = getattr(connector, "_user_stream_tracker", None)
+        if stream is None or self._is_balance_settling():
+            return
+        needed = [asset for name, asset in (("buy", quote), ("sell", base))
+                  if name in sides and self._side_enabled(name) and not self._wave_cancels_in_flight(name)
+                  and self._balance_after(asset, self._last_fill_wall) is False]
+        # Before the stream starts, dated snapshots already poll at the
+        # short interval. An undated replacement always needs a new request.
+        if not needed or (not stream.last_recv_time
+                          and all(connector.balance_generation(a) is not None for a in needed)):
+            return
+        interval = connector.SHORT_POLL_INTERVAL
+        self._stream_balance_retry_at = now + interval
+        self._balance_requested_cycle = self._action_cycle
+        try:
+            async with asyncio.timeout(interval):
+                await connector._update_balances()
+        except Exception as exc:
+            self.logger().debug(f"{self.config.id}: balance refresh after fill failed ({type(exc).__name__})")
+            return
+        if all(self._balance_after(asset, self._last_fill_wall) for asset in needed):
+            self._stream_balance_retry_at = 0.0
+
     def _wallet_is_current(self, now: float, reseed: bool = False) -> bool:
         if self._is_balance_settling():
             return False
@@ -6303,8 +6320,8 @@ class RangeInventoryLadderController(ControllerBase):
             unowned.append(order)
         return unowned
 
-    def _refresh_unowned_order_guard(self) -> bool:
-        """Refresh ownership diagnostics and return True when creates must be blocked."""
+    def _refresh_unowned_order_guard(self) -> None:
+        """Update the ownership summary used by _waiting_reason."""
         orders = self._same_pair_unowned_connector_orders()
         buy_quote = Decimal("0")
         sell_base = Decimal("0")
@@ -6364,7 +6381,6 @@ class RangeInventoryLadderController(ControllerBase):
             )
             self._emit_structured("range_ladder_unowned_connector_orders_cleared")
         self._unowned_order_signature = signature or None
-        return bool(signature)
 
     def _remaining_open_order_amounts(self, executor: ExecutorInfo):
         configured_price = self._d(getattr(executor.config, "price", "0") or "0")
@@ -6372,7 +6388,7 @@ class RangeInventoryLadderController(ControllerBase):
         order = self._get_executor_in_flight_order(executor)
 
         if order is None:
-            return configured_price, configured_amount, max(Decimal("0"), configured_price * configured_amount), "config_fallback"
+            return configured_price, configured_amount, "config_fallback"
 
         try:
             live_amount = _safe_decimal(getattr(order, "amount", configured_amount), "live order amount")
@@ -6385,7 +6401,7 @@ class RangeInventoryLadderController(ControllerBase):
             live_price = configured_price
 
         if self._has_order_ended(order):
-            return live_price, Decimal("0"), Decimal("0"), "in_flight_done"
+            return live_price, Decimal("0"), "in_flight_done"
 
         try:
             executed_base = _safe_decimal(getattr(order, "executed_amount_base", Decimal("0")), "executed_amount_base", default="0")
@@ -6393,8 +6409,7 @@ class RangeInventoryLadderController(ControllerBase):
             executed_base = Decimal("0")
 
         remaining_base = max(Decimal("0"), live_amount - executed_base)
-        remaining_quote = max(Decimal("0"), remaining_base * live_price)
-        return live_price, remaining_base, remaining_quote, "in_flight"
+        return live_price, remaining_base, "in_flight"
 
     def _active_reserved_quote_for_buys(self) -> Decimal:
         total = Decimal("0")
@@ -6403,7 +6418,7 @@ class RangeInventoryLadderController(ControllerBase):
         # the exchange until the cancel settles.
         for executor in self._order_executors_active_or_shutting_down():
             if self._executor_side(executor) == TradeType.BUY:
-                price, amount, _, source = self._remaining_open_order_amounts(executor)
+                price, amount, source = self._remaining_open_order_amounts(executor)
                 total += self._order_cost(TradeType.BUY, amount, price)
                 counts[source] = counts.get(source, 0) + 1
         self._buy_reservation_sources = counts
@@ -6416,7 +6431,7 @@ class RangeInventoryLadderController(ControllerBase):
         # the exchange until the cancel settles.
         for executor in self._order_executors_active_or_shutting_down():
             if self._executor_side(executor) == TradeType.SELL:
-                price, amount, _, source = self._remaining_open_order_amounts(executor)
+                price, amount, source = self._remaining_open_order_amounts(executor)
                 total += self._order_cost(TradeType.SELL, amount, price)
                 counts[source] = counts.get(source, 0) + 1
         self._sell_reservation_sources = counts
@@ -6445,7 +6460,7 @@ class RangeInventoryLadderController(ControllerBase):
         return (amount * price if buy else amount) * (1 + rate)
 
     def _wave_reservation_of(self, executor: ExecutorInfo, side: TradeType) -> Decimal:
-        price, amount, _, _ = self._remaining_open_order_amounts(executor)
+        price, amount, _ = self._remaining_open_order_amounts(executor)
         return self._order_cost(side, amount, price)
 
     def _record_refresh_wave_cancels(self, side: TradeType, executors: List[ExecutorInfo],
@@ -6516,6 +6531,8 @@ class RangeInventoryLadderController(ControllerBase):
         record["balance_refresh_ts"] = now
         if int(self.config.post_cancel_balance_timeout_seconds) <= 0:
             record["balance_gate_done"] = True  # gate disabled; the refresh below still fires
+        if self._balance_requested_cycle == self._action_cycle:
+            return  # This cycle already asked for the balance after the cancels.
         try:
             connector = self.market_data_provider.get_connector(self.config.connector_name)
             updater = getattr(connector, "_update_balances", None)
@@ -7476,11 +7493,6 @@ class RangeInventoryLadderController(ControllerBase):
                     reason=self._config_rebuild_reason,
                 )
 
-        total_quote_balance = self._safe_get_balance(quote_asset)
-        total_base_balance = self._safe_get_balance(base_asset)
-        available_quote_balance = self._safe_get_available_balance(quote_asset)
-        available_base_balance = self._safe_get_available_balance(base_asset)
-
         # Both normal operation and shutdown book the orders of earlier runs.
         # A reseed can only snapshot amounts that have been booked successfully.
         try:
@@ -7503,6 +7515,15 @@ class RangeInventoryLadderController(ControllerBase):
         if self._review_marker is None:
             self._refresh_unowned_order_guard()
         waiting = self._waiting_reason()
+        if not waiting and (self._fill_refresh_pending or self._balance_wait_sides):
+            await self._refresh_stream_balance(now, base_asset, quote_asset)
+            # A fill may have arrived during the read. Check booking again before
+            # consuming the triggers, planning or making an overclaim decision.
+            waiting = self._waiting_reason()
+        total_quote_balance = self._safe_get_balance(quote_asset)
+        total_base_balance = self._safe_get_balance(base_asset)
+        available_quote_balance = self._safe_get_available_balance(quote_asset)
+        available_base_balance = self._safe_get_available_balance(base_asset)
         self._booked_buy_fill_this_cycle = TradeType.BUY in self._pending_fill_triggers
         self._booked_sell_fill_this_cycle = TradeType.SELL in self._pending_fill_triggers
         # Keep committed fills pending while earlier orders or review block trading.
@@ -8343,21 +8364,6 @@ class RangeInventoryLadderController(ControllerBase):
             return "below_exchange_min_notional"
         return None
 
-    def _compress_buy_level_indexes_for_min_notional(
-        self, candidate_indexes: List[int], total_quote_budget: Decimal = Decimal(0), plan=None,
-    ) -> List[int]:
-        """Select the proposed levels that survived full-side compression."""
-        if plan is None:
-            plan = _allocate(self, True, candidate_indexes, total_quote_budget)
-        return [idx for idx in candidate_indexes if idx in plan]
-
-    def _compress_sell_level_indexes_for_min_notional(
-        self, candidate_indexes: List[int], total_base_budget: Decimal = Decimal(0), plan=None,
-    ) -> List[int]:
-        if plan is None:
-            plan = _allocate(self, False, candidate_indexes, total_base_budget)
-        return [idx for idx in candidate_indexes if idx in plan]
-
     def _build_buy_executor_action(
         self,
         *,
@@ -8624,7 +8630,7 @@ class RangeInventoryLadderController(ControllerBase):
                 if not passive(price) or (not dirty and level_id(i) in self._filled_levels):
                     continue
                 weights[i] = sum(raw_weights[j] for j in group)
-            allocation = _allocate(self, buy, list(weights), budget, prices, weights)
+            allocation = _allocate(self, buy, budget, prices, weights)
             self._emit_compression_event_if_changed(name, list(weights), list(allocation), budget)
             plan = {level_id(i): rung for i, rung in allocation.items()}
         self._plans[name] = plan
@@ -8675,24 +8681,18 @@ class RangeInventoryLadderController(ControllerBase):
         if not self.config.enable_buys or self._defer_buy_creates_this_cycle or "buy" in self._balance_wait_sides:
             return []
         plan = self._plan_side("buy")
-        candidates = self._compress_buy_level_indexes_for_min_notional(
-            candidate_indexes=_creation_candidates(
-                self, "buy", blocked_event="range_ladder_buy_level_filtered_blocked",
-                passive_event="range_ladder_buy_level_filtered_not_passive"),
-            plan={r.index for r in plan.values()},
-        )
+        candidates = _creation_candidates(
+            self, "buy", plan, blocked_event="range_ladder_buy_level_filtered_blocked",
+            passive_event="range_ladder_buy_level_filtered_not_passive")
         return self._issue_side("buy", plan, candidates)
 
     def _create_sell_actions(self) -> List[CreateExecutorAction]:
         if not self.config.enable_sells or self._defer_sell_creates_this_cycle or "sell" in self._balance_wait_sides:
             return []
         plan = self._plan_side("sell")
-        candidates = self._compress_sell_level_indexes_for_min_notional(
-            candidate_indexes=_creation_candidates(
-                self, "sell", blocked_event="range_ladder_sell_level_filtered_blocked",
-                passive_event="range_ladder_sell_level_filtered_not_passive"),
-            plan={r.index for r in plan.values()},
-        )
+        candidates = _creation_candidates(
+            self, "sell", plan, blocked_event="range_ladder_sell_level_filtered_blocked",
+            passive_event="range_ladder_sell_level_filtered_not_passive")
         return self._issue_side("sell", plan, candidates)
 
     def _finish_side_refresh(self, name: str):

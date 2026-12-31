@@ -2,7 +2,7 @@
 import asyncio
 import json
 import time
-from decimal import ROUND_DOWN, Decimal as D
+from decimal import Decimal as D
 from pathlib import Path
 from unittest.mock import patch
 
@@ -392,14 +392,6 @@ class TestNoReserveRate(_PolledRun, CryptoComOrdersTestCase):
 
 
 class TestNonkycTogether(_NonkycRun, FileBooks):
-    async def push_balance(self):
-        async def messages():
-            yield {"method": "balanceUpdate", "params": {"ticker": "XMR", "available": "11", "held": "0"}}
-
-        with patch.object(self.market, "_iter_user_event_queue", messages):
-            await self.market._user_stream_event_listener()
-        self.assertIsNone(self.market.balance_generation("XMR"))
-
     async def test_balance_replaced_between_proposal_and_send(self):
         self.start_ladder(self.market, self.NONKYC_PAIR, D("100.2"), 0, fee_rate=D("0.002"))
         await self.tick_ladder(0)
@@ -407,56 +399,57 @@ class TestNonkycTogether(_NonkycRun, FileBooks):
         self.nonkyc.add_trade(buy, D(1), self.nonkyc._now_ms())
         buy["trades"][0]["totalWithFee"] = "100.2"
         buy.update(isActive=False, status="Filled")
-        await self.read_order(buy, book_at=20)
+        await self.read_order(buy)
         sale, = await self.cycle(21)
         self.assertEqual(("sell_110", 1), (sale.executor_config.level_id, sale.executor_config.amount))
-        await self.push_balance()
+        await self.push_balances("XMR")
         vetoed = await self.send(sale)
         self.assertEqual("not_sent", vetoed.get_custom_info()["order_end"])
         self.assertEqual(0, self.ctrl._pace["sell_110"].attempts)
+        self.patch(self.market, "SHORT_POLL_INTERVAL", 1.0)
+        self.nonkyc.refuse_next(nonkyc_constants.USER_BALANCES_PATH_URL, 503, "unavailable")
+        requests = self.balance_requests()
         self.assertEqual([], await self.cycle(22))
+        self.assertEqual(requests + 1, self.balance_requests())
+        self.assertIsNone(self.market.balance_generation("XMR"))
         self.assert_resting([])
-        await self.market._update_balances()
         await self.tick_ladder(23)
+        self.assertEqual(requests + 2, self.balance_requests())
+        self.assertGreater(self.market.balance_generation("XMR"), self.ctrl._last_fill_wall)
         self.assertEqual([(0, "buy", 100, 1), (23, "sell", 110, 1)], self.history)
         self.assert_resting([("sell", 110, 1)])
         self.assertEqual(2, len(self.nonkyc.bodies(nonkyc_constants.CREATE_ORDER_PATH_URL)))
 
     async def test_a_stream_update_during_the_refresh_invalidates_the_balance(self):
-        self.start_ladder(self.market, self.NONKYC_PAIR, D("100.2"), 1, fee_rate=D("0.002"))
+        self.start_ladder(self.market, self.NONKYC_PAIR, D("100.2"), 1, fee_rate=D("0.002"),
+                          post_refresh_settle_seconds=2)
         await self.tick_ladder(0)
         self.assert_resting([("buy", 100, 1), ("sell", 110, 1)])
         buy, = (o for o in self.nonkyc.orders.values() if o["side"] == "buy")
         self.nonkyc.add_trade(buy, D(1), self.nonkyc._now_ms())
         buy["trades"][0]["totalWithFee"] = "100.2"
         buy.update(isActive=False, status="Filled")
-        await self.read_order(buy, book_at=20)
+        await self.read_order(buy)
+        requests = self.balance_requests()
         await self.tick_ladder(20)
         self.assertEqual((20, "cancel", 110, 1), self.history[-1])
         self.assert_resting([])
-        self.assertIsNotNone(self.market.balance_generation("XMR"))
+        self.assertEqual(requests + 1, self.balance_requests())
+        self.assertIsNone(self.market.balance_generation("XMR"))
 
-        await self.push_balance()
         self.assertEqual([], await self.cycle(21))
         self.assertTrue(self.ctrl._sell_side_dirty)
-        await self.market._update_balances()
+        self.assertEqual(requests + 2, self.balance_requests())
+        self.assertGreater(self.market.balance_generation("XMR"), self.ctrl._last_fill_wall)
+        self.assertIsNotNone(self.ctrl._refresh_wave["sell"]["balance_refresh_ts"])
+        # Another push arrives after the wave's one post-cancel request.
+        await self.push_balances("XMR")
         await self.tick_ladder(22)
+        self.assertEqual(requests + 3, self.balance_requests())
+        self.assertEqual([0], self.polls)
         self.assertEqual((22, "sell", 110, 2), self.history[-1])
         self.assert_resting([("sell", 110, 2)])
         self.assertEqual((0, 2), (D(self.ctrl._state["owned_quote"]), D(self.ctrl._state["owned_base"])))
-
-    @staticmethod
-    def previous_orders(side, collateral, prices, weights):
-        # The previous event ladder on this path has no compression or
-        # overlapping ticks. Divide principal by weight, then floor to lot size.
-        principal = collateral / D("1.002") if side == "buy" else collateral
-        orders = []
-        for price, weight in zip(prices, weights, strict=True):
-            amount = principal * (weight / sum(weights))
-            if side == "buy":
-                amount /= price
-            orders.append((side, price, amount.quantize(D("0.0001"), rounding=ROUND_DOWN)))
-        return orders
 
     async def test_one_day_of_the_nonkyc_ladder(self):
         path = Path(__file__).resolve().parents[4] / "controllers/market_making/conf_range_inventory_ladder.yml"
@@ -473,19 +466,22 @@ class TestNonkycTogether(_NonkycRun, FileBooks):
         self.start_ladder(self.market, self.NONKYC_PAIR, None, None, **settings,
                           buy_cooldown_time=None, sell_cooldown_time=None, fee_rate=D("0.002"))
         self.assertEqual(D("0.0015"), self.market.buy_reserve_rate(self.NONKYC_PAIR))
-        buys = list(map(D, ("327", "324", "321", "318", "315", "312", "305")))
-        sells = list(map(D, ("331.5", "337", "340", "345", "350", "355", "360", "370", "380")))
-        bw = list(map(D, ("0.5", "1", "1", "4", "3.5", "1", "0.5")))
-        sw = list(map(D, ("0.5", "1", "1", "2", "2", "1", "1", "1", "1")))
-        base = (D(300) / 329).quantize(D("0.0001"), rounding=ROUND_DOWN)
-        quote = 600 - base * 329
-        opening_buys = self.previous_orders("buy", quote, buys, bw)
-        opening_sells = self.previous_orders("sell", base, sells, sw)
-        filled = opening_buys[0][2]
-        paid = filled * buys[0] * D("1.002")
-        after_buy = self.previous_orders("sell", base + filled, sells, sw)
-        after_cooldown = self.previous_orders("buy", quote - paid, buys, bw)
-        after_timer = self.previous_orders("buy", quote - paid, buys[1:], bw[1:])
+        # Freeze the previous event policy's expected orders in lot units.
+        # These are the reference vectors from the original replay calculation,
+        # not a capture of a live account or of an earlier binary.
+        def orders(side, prices, lots):
+            return [(side, D(price), D(count) / 10000) for price, count in zip(prices, lots, strict=True)]
+
+        buys = [327, 324, 321, 318, 315, 312, 305]
+        sells = ["331.5", 337, 340, 345, 350, 355, 360, 370, 380]
+        opening_buys = orders("buy", buys, [398, 803, 811, 3275, 2892, 834, 426])
+        opening_sells = orders("sell", sells, [434, 868, 868, 1736, 1736, 868, 868, 868, 868])
+        after_buy = orders("sell", sells, [453, 906, 906, 1812, 1812, 906, 906, 906, 906])
+        after_cooldown = orders("buy", buys, [380, 768, 775, 3132, 2767, 798, 408])
+        after_timer = orders("buy", buys[1:], [803, 811, 3275, 2892, 834, 426])
+        filled, paid = D("0.0398"), D("13.0406292")
+        opening_purse = (D("300.0178"), D("0.9118"))
+        after_fill = (D("286.9771708"), D("0.9516"))
         # Incorporate a fill, its opposite refresh, the hour cooldown and the
         # two 12-hour timers. With an unchanged book the second timer is quiet.
         expected = {
@@ -498,21 +494,33 @@ class TestNonkycTogether(_NonkycRun, FileBooks):
             43201: after_timer,
         }
         ticks = set(range(0, 86401, 60)) | {t + dt for t in expected for dt in (-1, 0, 1) if t + dt >= 0}
+        # The connector clock starts 40 seconds into a 120-second bucket.
+        scheduled = list(range(80, 86401, 120))
+        ticks.update(scheduled)
         for t in sorted(ticks):
             if t == 7200:
                 first = next(iter(self.nonkyc.orders.values()))
                 self.nonkyc.add_trade(first, filled, self.nonkyc._now_ms())
                 first["trades"][0]["totalWithFee"] = str(paid)
                 first.update(isActive=False, status="Filled")
-                await self.read_order(first, book_at=t)
+                await self.read_order(first)
             if t == 43200:
                 await self.book_at(327, 331)
             start = len(self.history)
+            requests = self.balance_requests()
             await self.tick_ladder(t)
+            if t in (7200, 7201):
+                self.assertNotIn(t, self.polls)
+                self.assertEqual(requests + 1, self.balance_requests())
+                if t == 7200:
+                    self.assertIsNone(self.market.balance_generation("XMR"))
+                else:
+                    self.assertGreater(self.market.balance_generation("XMR"), self.ctrl._last_fill_wall)
             self.assertEqual([(t, *order) for order in expected.get(t, [])], self.history[start:], t)
             state = self.ctrl._state
-            self.assertEqual((quote, base) if t < 7200 else (quote - paid, base + filled),
+            self.assertEqual(opening_purse if t < 7200 else after_fill,
                              (D(state["owned_quote"]), D(state["owned_base"])), t)
+        self.assertEqual([0, *scheduled], self.polls)
         self.assert_resting(after_timer + after_buy)
         self.assertEqual([(side, p, q) for orders in expected.values() for side, p, q in orders if side != "cancel"],
                          [(body["side"], D(body["price"]), D(body["quantity"]))

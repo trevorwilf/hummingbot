@@ -106,7 +106,9 @@ class TestAnOpenOrderThatIsNearlyFilled(_ReconnectTestCase):
                 ("199999.99995", OrderState.PARTIALLY_FILLED, "0")):
             with self.subTest(executed=executed, state=state):
                 order = self.an_order(executed, state)
-                _, base, quote, _ = self.ctrl._remaining_open_order_amounts(executor)
+                price, base, _ = self.ctrl._remaining_open_order_amounts(executor)
+                quote = self.ctrl._wave_reservation_of(executor, TradeType.BUY)
+                self.assertEqual(D("0.001"), price)
                 self.assertEqual((D(remaining), D(remaining) * D("0.001")), (base, quote))
                 self.assertEqual([order] if D(remaining) else [], self.ctrl._same_pair_unowned_connector_orders())
 

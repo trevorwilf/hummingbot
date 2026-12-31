@@ -244,39 +244,29 @@ class TestKrakenMinSizeIncident(_Harness):
         ctrl = self._build(self._mdp_with_rule())
         # Equal thirds of 6.6586 are ~2.22 USD -> ~0.0072 XMR each: below 0.015. The old gate
         # kept all three (notional 2.22 >= 1) and every order failed on the exchange.
-        kept = ctrl._compress_buy_level_indexes_for_min_notional(
-            candidate_indexes=[0, 1, 2],
-            total_quote_budget=D("6.6586324285"),
-        )
+        ctrl.processed_data = dict(best_bid=D(307), deployable_quote_total=D("6.6586324285"))
+        plan = ctrl._plan_side("buy")
+        kept = [r.index for r in plan.values()]
         self.assertEqual([0], kept)  # concentrated into the nearest level: 6.6586/306.26 = 0.0217 XMR
         # And the surviving level really is placeable on Kraken.
-        w_total = sum(ctrl.config.normalized_buy_weights[i] for i in kept)
-        for idx in kept:
-            level_quote = D("6.6586324285") * ctrl.config.normalized_buy_weights[idx] / w_total
-            amount = (level_quote / D("306.26")).quantize(D("0.00000001"), rounding=ROUND_DOWN)
-            self.assertGreaterEqual(amount, D("0.015"))
+        rung, = plan.values()
+        self.assertEqual((D("6.6586324285") / D("306.26")).quantize(D("1e-8"), rounding=ROUND_DOWN), rung.amount)
+        self.assertGreaterEqual(rung.amount, D("0.015"))
 
     def test_sell_compression_concentrates_above_exchange_minimum(self):
         ctrl = self._build(self._mdp_with_rule())
         # 0.07085676 XMR over 4 levels = 0.0177 each (feasible); over 5+ would be below min.
-        kept = ctrl._compress_sell_level_indexes_for_min_notional(
-            candidate_indexes=[0, 1, 2, 3],
-            total_base_budget=D("0.0708567600"),
-        )
+        ctrl.processed_data = dict(best_ask=D(307), deployable_base_total=D("0.0708567600"))
+        kept = [r.index for r in ctrl._plan_side("sell").values()]
         self.assertEqual([0, 1, 2, 3], kept)
         # Shrink the budget so 4 ways is below the exchange minimum: must drop levels, and
         # every kept level must clear 0.015.
-        kept_small = ctrl._compress_sell_level_indexes_for_min_notional(
-            candidate_indexes=[0, 1, 2, 3],
-            total_base_budget=D("0.045"),
-        )
-        self.assertTrue(kept_small)  # 0.045 funds up to 3 levels of 0.015
-        self.assertLess(len(kept_small), 4)
-        w_total = sum(ctrl.config.normalized_sell_weights[i] for i in kept_small)
-        for idx in kept_small:
-            level_base = D("0.045") * ctrl.config.normalized_sell_weights[idx] / w_total
-            self.assertGreaterEqual(
-                level_base.quantize(D("0.00000001"), rounding=ROUND_DOWN), D("0.015"))
+        ctrl._plans.clear()
+        ctrl.processed_data["deployable_base_total"] = D("0.045")
+        smaller = ctrl._plan_side("sell")
+        self.assertEqual([0, 1, 2], [r.index for r in smaller.values()])
+        for rung in smaller.values():
+            self.assertEqual(D("0.015"), rung.amount)
 
     def test_build_buy_action_refuses_sub_minimum_order(self):
         """REGRESSION: the exact failing production order (0.00457721 XMR @ 306.26) must never

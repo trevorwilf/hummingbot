@@ -1,5 +1,6 @@
 """One order per rung, checked against the orders held by the loopback exchanges."""
 import asyncio
+import time
 import unittest
 from decimal import Decimal as D
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from test.hummingbot.connector.test_books_after_a_crash import FileBooks
 from test.hummingbot.strategy_v2.controllers import test_range_inventory_ladder_preflight_retry as H
 
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants
-from hummingbot.core.data_type.common import PriceType
+from hummingbot.core.data_type.common import PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy
@@ -712,6 +713,12 @@ class _NonkycRun(_LadderRun):
         await super().asyncSetUp()
         self.market = self.nonkyc_market()
         self.start_recorder(self.market)
+        # Booking and the following HTTP request can share a coarse Windows
+        # clock tick. Give both components the same high-resolution wall clock.
+        epoch = time.time() - time.perf_counter()
+        wall = self.enterContext(patch("range_inventory_ladder.time", wraps=time))
+        wall.time.side_effect = lambda: epoch + time.perf_counter()
+        self.enterContext(patch("hummingbot.connector.exchange.nonkyc.nonkyc_exchange.time", wall))
         # The loopback NonKYC exchange has orders and trades. Add the balance
         # snapshot requested after cancels, with the holds of its active orders.
         carry_out = self.nonkyc._carry_out
@@ -719,27 +726,66 @@ class _NonkycRun(_LadderRun):
         def with_balances(path, parameters, body):
             if path != nonkyc_constants.USER_BALANCES_PATH_URL:
                 return carry_out(path, parameters, body)
-            quote, base = D(1000), D(10)
-            held_quote = held_base = D(0)
-            for order in list(self.nonkyc.orders.values()):
-                # Only buys fill in this replay.
-                for trade in order["trades"]:
-                    base += D(trade["quantity"])
-                    quote -= D(trade["totalWithFee"])
-                if order["isActive"]:
-                    remaining = D(self.nonkyc._with_amounts(order)["remainQuantity"])
-                    if order["side"] == "buy":
-                        held_quote += remaining * D(order["price"]) * D("1.002")
-                    else:
-                        held_base += remaining
-            return 200, [
-                {"asset": "USDT", "available": str(quote - held_quote), "held": str(held_quote)},
-                {"asset": "XMR", "available": str(base - held_base), "held": str(held_base)},
-            ]
+            return 200, self.wallet_rows()
 
         self.patch(self.nonkyc, "_carry_out", with_balances)
+        # Run a day on the strategy clock, with a live user stream and the
+        # connector's normal long polling interval. Only the HTTP throttler's
+        # windows use the much shorter real elapsed time of the test.
+        for limit in self.market._throttler._rate_limits:
+            self.patch(limit, "time_interval", 0.05)
+        self.patch(type(self.market._user_stream_tracker), "last_recv_time",
+                   property(lambda tracker: self.market.current_timestamp))
+        self.polls = []
         await self.bid(101)
-        await self.market._update_balances()
+        await self.poll_if_due(0)
+
+    def wallet_rows(self):
+        quote, base = D(1000), D(10)
+        held_quote = held_base = D(0)
+        for order in list(self.nonkyc.orders.values()):
+            # Only buys fill in this replay.
+            for trade in order["trades"]:
+                base += D(trade["quantity"])
+                quote -= D(trade["totalWithFee"])
+            if order["isActive"]:
+                remaining = D(self.nonkyc._with_amounts(order)["remainQuantity"])
+                if order["side"] == "buy":
+                    held_quote += remaining * D(order["price"]) * D("1.002")
+                else:
+                    held_base += remaining
+        return [
+            {"asset": "USDT", "available": str(quote - held_quote), "held": str(held_quote)},
+            {"asset": "XMR", "available": str(base - held_base), "held": str(held_base)},
+        ]
+
+    async def poll_if_due(self, t):
+        timestamp = self.now + t
+        self.market._set_current_timestamp(timestamp)
+        self.market.tick(timestamp)
+        if self.market._poll_notifier.is_set():
+            # Drive the balance leg of ExchangePyBase's polling loop. Order
+            # changes are delivered separately through real per-order reads.
+            self.market._poll_notifier.clear()
+            self.polls.append(t)
+            await self.market._update_all_balances()
+            self.assertIsNotNone(self.market.balance_generation("XMR"))
+            self.assertIsNotNone(self.market.balance_generation("USDT"))
+
+    async def push_balances(self, *assets):
+        async def messages():
+            for row in self.wallet_rows():
+                if row["asset"] in assets:
+                    yield {"method": "balanceUpdate", "params": {
+                        "ticker": row["asset"], "available": row["available"], "held": row["held"]}}
+
+        with patch.object(self.market, "_iter_user_event_queue", messages):
+            await self.market._user_stream_event_listener()
+        for asset in assets:
+            self.assertIsNone(self.market.balance_generation(asset))
+
+    def balance_requests(self):
+        return sum(path == nonkyc_constants.USER_BALANCES_PATH_URL for _, path, _, _ in self.nonkyc.requests)
 
     async def bid(self, price):
         self.nonkyc.prices.update(bids=D(price), asks=D(102))
@@ -748,7 +794,7 @@ class _NonkycRun(_LadderRun):
         tracker._order_books_initialized.set()
 
     async def tick_ladder(self, t):
-        self.market._set_current_timestamp(self.now + t)
+        await self.poll_if_due(t)
         actions = await self.cycle(t)
         for action in actions:
             if isinstance(action, StopExecutorAction):
@@ -759,6 +805,7 @@ class _NonkycRun(_LadderRun):
                 await self.until(lambda: executor.is_closed)
                 self.assertEqual("cancelled", executor.get_custom_info()["order_end"])
                 self.history.append((t, "cancel", executor.config.price, executor.config.amount))
+                await self.push_balances("USDT" if executor.config.side == TradeType.BUY else "XMR")
             else:
                 executor = await self.send(action)
                 oid = executor.get_custom_info()["order_id"]
@@ -769,13 +816,11 @@ class _NonkycRun(_LadderRun):
                 self.assertTrue(order["isActive"])
                 self.history.append((t, order["side"], D(order["price"]), D(order["quantity"])))
 
-    async def read_order(self, order, book_at=None):
+    async def read_order(self, order):
         tracked = self.market.in_flight_orders[order["userProvidedId"]]
         update = await self.market._request_order_status(tracked)
         await self.market._order_tracker.process_order_update(update)
-        if book_at is not None:
-            self.assertEqual([], await self.cycle(book_at))
-        await self.market._update_balances()
+        await self.push_balances("USDT", "XMR")
 
     def assert_resting(self, expected):
         resting = [o for o in self.nonkyc.orders.values() if o["isActive"]]
@@ -855,8 +900,14 @@ class TestNonkycPlan(_NonkycRun, FileBooks):
                 trade = order["trades"][-1]
                 trade["totalWithFee"] = str(quantity * 100 + D(trade["fee"]))
                 order.update(isActive=t == 405, status="Partly Filled" if t == 405 else "Filled")
-                await self.read_order(order, book_at=t)
+                await self.read_order(order)
             await self.tick_ladder(t)
+            if t in (405, 410, 411):
+                self.assertNotIn(t, self.polls)
+                if t == 410:
+                    self.assertIsNone(self.market.balance_generation("XMR"))
+                else:
+                    self.assertGreater(self.market.balance_generation("XMR"), self.ctrl._last_fill_wall)
             if t <= 401 and t % 20 == 1:
                 self.assert_resting(far if t % 40 == 21 else both)
         self.assertEqual(before, self.history)
