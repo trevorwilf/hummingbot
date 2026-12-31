@@ -357,6 +357,26 @@ class TestBalances(CryptoComExchangeTestCase):
         amounts = {"CRO": Decimal("24422.72427884"), "USD": Decimal("3113.50747209")}
         self.assertEqual((amounts, amounts), await self.read(*DOCUMENTED_BALANCE["position_balances"]))
 
+    async def test_generation_belongs_to_each_applied_balance(self):
+        generation = self.connector.balance_generation
+        self.assertIsNone(generation("USD"))
+        clock = self.patch(self.connector, "_time", return_value=30.125)
+        await self.connector._update_balances()
+        self.assertEqual((30.125, 30.125), (generation("USD"), generation("COIN")))
+        clock.return_value = 40.0
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.read(self.entry(), self.entry("COIN", reserved=None))
+        self.assertEqual((30.125, 30.125), (generation("USD"), generation("COIN")))
+        await self.read(self.entry())
+        self.assertEqual(40.0, generation("USD"))
+        self.assertIsNone(generation("COIN"))
+        self.patch(CryptoComExchange, "BALANCE_POLL_INTERVAL", BALANCE_POLL_INTERVAL)
+        clock.return_value = 41.0
+        asked = len(self.stand_in.requests)
+        await self.connector._update_balances()
+        self.assertEqual(40.0, generation("USD"))
+        self.assertEqual(asked, len(self.stand_in.requests))
+
     async def test_the_available_amount_is_the_quantity_less_the_reserved_one(self):
         self.stand_in.set_balance("USD", "1000.50", "900.25")
         await self.connector._update_balances()
@@ -479,14 +499,20 @@ class TestBalances(CryptoComExchangeTestCase):
             return balances
 
         self.patch(self.connector, "_request_balances", request_balances_and_wait)
+        clock = self.patch(self.connector, "_time", return_value=100.0)
         for is_refused in (False, True):
             with self.subTest(is_refused=is_refused):
+                previous = self.connector.balance_generation("USD")
+                clock.return_value += 1
+                first_start = clock.return_value
                 answered.clear()
                 may_go_on.clear()
                 self.stand_in.set_balance("USD", 1000, 900)
                 before = len(self.stand_in.requests_for(BALANCES_PATH))
                 one = asyncio.ensure_future(self.connector._update_balances())
                 await self.until(lambda: answered)
+                self.assertEqual(previous, self.connector.balance_generation("USD"))
+                clock.return_value += 1
                 self.stand_in.set_balance("USD", 1000, 800)
                 if is_refused:
                     self.stand_in.refuse_next(BALANCES_PATH, 500, "50001")
@@ -497,12 +523,16 @@ class TestBalances(CryptoComExchangeTestCase):
                     (len(self.stand_in.requests_for(BALANCES_PATH)), one.done(), passing.done()))
                 may_go_on.set()
                 await asyncio.gather(one, passing)
+                self.assertEqual(first_start if is_refused else first_start + 1, self.connector.balance_generation("USD"))
                 self.assertEqual(before + 2, len(self.stand_in.requests_for(BALANCES_PATH)))
                 self.assertIs(is_refused, self.connector.is_balance_settling)
                 self.assertEqual(Decimal(900 if is_refused else 800), self.connector.get_available_balance("USD"))
 
     async def test_the_request_is_signed_and_has_no_parameters(self):
+        before = time.time()
         await self.connector._update_balances()
+        self.assertLessEqual(before, self.connector.balance_generation("USD"))
+        self.assertLessEqual(self.connector.balance_generation("USD"), time.time())
         request, = self.stand_in.requests
         self.assertEqual(("POST", BALANCES_PATH), (request.method, request.path))
         self.assertTrue(self.dialect.is_signed(request))
@@ -512,6 +542,7 @@ class TestBalances(CryptoComExchangeTestCase):
         self.connector = self.new_connector([self.PAIR], crypto_com_api_key="", crypto_com_secret_key="")
         with self.assertRaises(PolledAuthError):
             await self.connector._update_balances()
+        self.assertIsNone(self.connector.balance_generation("USD"))
         self.assertEqual([], self.stand_in.requests)
 
 

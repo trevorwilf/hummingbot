@@ -9,13 +9,17 @@ from hummingbot.core.data_type.in_flight_order import OrderState
 
 class TestWebullGuardedRules(WebullOrdersTestCase):
     async def test_new_positions_after_a_reported_fill_still_reserve_the_unsold_part(self):
+        clock = self.patch(self.connector, "_time", return_value=100.0)
         await self.set_position("2")
         order = await self.place(TradeType.SELL, "1.2")
         order_id = order.client_order_id
         self.assertEqual(OrderState.OPEN, order.current_state)
         self.assertEqual("SELL", self.stand_in.orders[order_id].side)
+        clock.return_value = 101.0
         self.stand_in.fill(order_id, "0.4", "100", fee="0.1")
         self.assertTrue(await self.read())
+        self.assertEqual(100.0, self.connector.balance_generation("BTC"))
+        self.assertEqual(Decimal("0.0225"), self.connector.unsellable_amount(self.PAIR))
         self.assertEqual(OrderState.PARTIALLY_FILLED, order.current_state)
         self.assertEqual([(Decimal("0.4"), Decimal(100))], self.fills_of(order))
         self.assertEqual([order_id], [
@@ -24,6 +28,8 @@ class TestWebullGuardedRules(WebullOrdersTestCase):
 
         positions = self.number_of_requests(self.dialect.POSITIONS_PATH)
         await self.set_position("1.6")
+        self.assertEqual(101.0, self.connector.balance_generation("BTC"))
+        self.assertEqual(Decimal("0.0225"), self.connector.unsellable_amount(self.PAIR))
         self.assertEqual(positions + 1, self.number_of_requests(self.dialect.POSITIONS_PATH))
         self.assertEqual(Decimal("1.6"), self.connector.get_balance("BTC"))
         # Of the new position, 0.8 is still for this sell and 2.25 USD at the bid reserves another 0.0225.

@@ -106,6 +106,7 @@ class RobinhoodExchange(PolledExchangeBase):
         self._good_start: Optional[int] = None  # the last one in which the balances were asked for with a good answer
         self._orders_start: Optional[int] = None  # the last one with a complete list of orders
         self._orders_of_unknown_account = set()  # their client order ids: see restore_tracking_states
+        self._usd_total_complete = False
         self._network_problem = ""  # what the log says already
         self._has_logged_estimate = False
         self._account_task: Optional[asyncio.Task] = None  # only without trading: see start_network
@@ -390,6 +391,20 @@ class RobinhoodExchange(PolledExchangeBase):
 
     # === Balances ===
 
+    def is_total_complete(self, asset: str) -> bool:
+        return asset != "USD" or self._usd_total_complete
+
+    def _buys_in_total(self) -> Optional[Dict[str, Optional[Decimal]]]:
+        """None if any buy could be holding USD that _request_balances leaves out."""
+        # A buy can both start and end during the read. Its hold lasts until the next read.
+        buys = {order_id: None for order_id, (asset, _) in self._holds.items() if asset == "USD"}
+        for order_id, order in self.in_flight_orders.items():
+            if order.trade_type is TradeType.BUY:
+                if not self._is_open_buy(order) or order_id in self._orders_of_unknown_account:
+                    return None
+                buys[order_id] = order.executed_amount_base
+        return buys
+
     async def _read_balances(self) -> Dict[str, Tuple[Decimal, Decimal]]:
         """
         Only an answer that the base class finds good decides which account this connector belongs to, and counts for a start.
@@ -397,8 +412,12 @@ class RobinhoodExchange(PolledExchangeBase):
         And only the total of such an answer is one that the log has to call an estimate.
         """
         start = self._starts
+        buys = self._buys_in_total()
         balances = await super()._read_balances()
         self._account_number, self._good_start = self._answered_account, start
+        # Buying power can predate a fill, a cancellation or a new order. Only the next read can settle that.
+        self._usd_total_complete = (
+            start == self._starts and buys is not None and buys == self._buys_in_total() and not self._damaged_orders)
         total, buying_power = balances["USD"]
         if total != buying_power and not self._has_logged_estimate:
             self._has_logged_estimate = True

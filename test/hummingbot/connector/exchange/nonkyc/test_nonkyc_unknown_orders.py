@@ -5,6 +5,7 @@ order that is live. The connector under test is the real one, with the fake exch
 """
 import asyncio
 import json
+import time
 from collections import deque
 from decimal import Decimal
 from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_fill_recovery import (
@@ -380,6 +381,83 @@ class TestTheHoldOfAnUnknownCreation(_UnknownOrdersTestCase):
                 {"method": "currentBalances", "result": [entry]},
                 {"id": 8, "result": [entry]})  # the answer to the subscription
 
+    async def test_balance_generation_is_the_start_of_the_applied_request(self):
+        clock = SimpleNamespace(time=lambda: self.now, monotonic=time.monotonic)
+        with patch("hummingbot.connector.exchange.nonkyc.nonkyc_exchange.time", clock):
+            generation = self.ex.balance_generation
+            release = self.exchange.hold_back_next_balances = asyncio.Event()
+            reading = asyncio.create_task(self.ex._update_balances())
+            await self.let_the_tracker_finish()
+            self.assertIsNone(self.exchange.hold_back_next_balances)
+            self.assertIsNone(generation("USDT"))
+            self.advance(1)
+            release.set()
+            await reading
+            self.assertEqual(NOW, generation("USDT"))
+
+            # The later answer ends a hold. The connector discards the earlier answer altogether.
+            await self.create_unknown()
+            release = self.exchange.hold_back_next_balances = asyncio.Event()
+            older = asyncio.create_task(self.ex._update_balances())
+            await self.let_the_tracker_finish()
+            self.assertIsNone(self.exchange.hold_back_next_balances)
+            await self.receive(self.report("Active", "0"))
+            self.advance(1)
+            self.exchange.balances["USDT"] = ("899.85", "100.15")
+            await self.ex._update_balances()
+            release.set()
+            await older
+            self.assertEqual(NOW + 2, generation("USDT"))
+            self.assert_available("899.85")
+
+    async def test_incomplete_and_skipped_balances_do_not_get_a_new_generation(self):
+        clock = SimpleNamespace(time=lambda: self.now, monotonic=time.monotonic)
+        with patch("hummingbot.connector.exchange.nonkyc.nonkyc_exchange.time", clock):
+            self.exchange.balances["XMR"] = ("2", "0")
+            await self.ex._update_balances()
+            self.advance(1)
+            self.exchange.balances["XMR"] = ("NaN", "0")
+            with self.assertRaises(ValueError):
+                await self.ex._update_balances()
+            self.assertEqual(NOW, self.ex.balance_generation("USDT"))
+            del self.exchange.balances["XMR"]
+            await self.ex._update_balances()
+            self.assertTrue(self.ex.is_balance_settling)
+            self.assertEqual(NOW, self.ex.balance_generation("XMR"))
+            self.assertEqual(NOW, self.ex.balance_generation("USDT"))
+
+            self.exchange.balances["XMR"] = ("2", "0")
+            self.ex._pre_adjusted_assets["USDT"] = self.now
+            await self.ex._update_balances()
+            self.assertEqual(NOW, self.ex.balance_generation("USDT"))
+            self.assertEqual(self.now, self.ex.balance_generation("XMR"))
+            self.advance(1)
+            self.ex._outdated_balance_requests["XMR"] = self.ex._balance_requests + 1
+            await self.ex._update_balances()
+            self.assertEqual(self.now, self.ex.balance_generation("USDT"))
+            self.assertEqual(NOW + 1, self.ex.balance_generation("XMR"))
+
+    async def test_a_stream_balance_has_no_request_time(self):
+        for message in self.balance_messages("930", "20"):
+            await self.ex._update_balances()
+            self.assertIsNotNone(self.ex.balance_generation("USDT"))
+            await self.receive(message)
+            self.assert_available("930")
+            self.assertIsNone(self.ex.balance_generation("USDT"))
+
+    async def test_the_buy_reserve_uses_the_rate_of_the_creation_hold(self):
+        self.assertFalse(getattr(self.ex, "SELL_FEE_CAN_BE_IN_BASE", False))
+        self.assertEqual(Decimal("0.0015"), self.ex.buy_reserve_rate(PAIR))
+        with patch.object(self.ex, "estimate_fee_pct", side_effect=LookupError()):
+            self.assertIsNone(self.ex.buy_reserve_rate(PAIR))
+            for rate in (Decimal("0"), Decimal("0.003")):
+                self.ex._trading_fees = {"maker_fee": Decimal("0.001"), "taker_fee": rate}
+                hold = self.ex._new_creation_hold(PAIR, TradeType.BUY, Decimal(10), Decimal(10))
+                self.assertEqual(rate, self.ex.buy_reserve_rate(PAIR))
+                self.assertEqual(hold.amount, 100 * (1 + self.ex.buy_reserve_rate(PAIR)))
+        self.assertEqual(0, self.ex._balance_requests)
+        self.assertEqual([], self.exchange.creations)
+
     async def test_no_balance_answer_ends_it(self):
         await self.create_unknown()
         await self.look()
@@ -592,7 +670,10 @@ class TestTheHoldOfAnUnknownCreation(_UnknownOrdersTestCase):
         await self.ex._update_balances()
         self.assert_available("899.8")
 
+        before = self.ex.balance_generation("USDT")
+        self.assertIsNotNone(before)
         await self.receive(self.report("Filled", "10", trade_id="t-1", quantity="10"))
+        self.assertEqual(before, self.ex.balance_generation("USDT"))
         self.assert_available("899.8")
         pending.set_result({"id": "EX-1", "createdAt": 1})
         await creation

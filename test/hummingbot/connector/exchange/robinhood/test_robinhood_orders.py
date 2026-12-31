@@ -545,6 +545,53 @@ class TestLookup(RobinhoodOrdersTestCase):
                 self.assertEqual(is_good, not self.connector.is_balance_settling)
                 self.assertEqual(1, len(self.connector.in_flight_orders))
 
+    async def test_the_usd_total_of_an_unknown_buy_waits_for_balances_after_its_report(self):
+        order = await self.order_of_unknown_outcome()
+        clock = self.patch(self.connector, "_time", return_value=self.now)
+        await self.connector._update_balances()
+        self.assertFalse(self.connector.is_total_complete("USD"))
+        self.assertTrue(self.connector.is_total_complete("BTC"))
+        self.fill(order, "0.5", "100", fee="0.4")
+        clock.return_value += 1
+        self.assertTrue(await self.read())
+        self.assertEqual(Decimal("0.5"), order.executed_amount_base)
+        self.assertFalse(self.connector.is_total_complete("USD"))
+        self.assertEqual(self.now, self.connector.balance_generation("USD"))
+        self.stand_in.change_next_answer(CONSTANTS.HOLDINGS_PATH_URL, results=[{}])
+        with self.assertRaises(PolledAnswerIncompleteError):
+            await self.connector._update_balances()
+        self.assertFalse(self.connector.is_total_complete("USD"))
+        self.assertEqual(self.now, self.connector.balance_generation("BTC"))
+        await self.connector._update_balances()
+        self.assertTrue(self.connector.is_total_complete("USD"))
+        self.assertEqual(self.now + 1, self.connector.balance_generation("USD"))
+        self.assertEqual(Decimal("950.975"), self.connector.get_balance("USD"))
+        self.assertEqual(1, len(self.sent_orders()))
+
+    async def test_a_buy_can_start_and_fill_while_the_holdings_are_on_the_way(self):
+        request = self.connector._request_all_rows
+        clock = self.patch(self.connector, "_time", return_value=self.now)
+
+        async def request_and_fill(path_url, **parameters):
+            rows = await request(path_url, **parameters)
+            if path_url == CONSTANTS.HOLDINGS_PATH_URL:
+                clock.return_value += 1
+                order = await self.new_order()
+                self.fill(order, "1", "100", fee="0.4")
+                self.assertTrue(await self.read())
+                self.assertIs(OrderState.FILLED, order.current_state)
+            return rows
+
+        with patch.object(self.connector, "_request_all_rows", request_and_fill):
+            await self.connector._update_balances()
+        self.assertEqual({}, self.connector.in_flight_orders)
+        self.assertFalse(self.connector.is_total_complete("USD"))
+        self.assertEqual(self.now, self.connector.balance_generation("USD"))
+        await self.connector._update_balances()
+        self.assertTrue(self.connector.is_total_complete("USD"))
+        self.assertEqual(self.now + 1, self.connector.balance_generation("USD"))
+        self.assertEqual(1, len(self.sent_orders()))
+
     async def test_a_restored_order_counts_in_the_usd_total_once_a_list_has_shown_it(self):
         """Only that proves that it belongs to the account of this key."""
         await self.new_order(amount="2", price="100")
@@ -552,9 +599,11 @@ class TestLookup(RobinhoodOrdersTestCase):
         self.restore()
         await self.prepare()
         self.assertEqual(Decimal("900.5"), self.connector.get_balance("USD"))
+        self.assertFalse(self.connector.is_total_complete("USD"))
         self.assertTrue(await self.read())
         await self.connector._update_balances()
         self.assertEqual(Decimal("900.5") + Decimal("201.9"), self.connector.get_balance("USD"))
+        self.assertFalse(self.connector.is_total_complete("USD"))  # the hidden buy still lacks an account
 
     async def test_a_report_that_is_not_used_does_not_tell_whose_a_restored_order_is(self):
         order = await self.new_order(amount="2", price="100")
@@ -566,9 +615,12 @@ class TestLookup(RobinhoodOrdersTestCase):
                 self.assertFalse(await self.read())
                 await self.connector._update_balances()
                 self.assertEqual(Decimal("900.5"), self.connector.get_balance("USD"))
+                self.assertFalse(self.connector.is_total_complete("USD"))
         self.assertTrue(await self.read())
+        self.assertFalse(self.connector.is_total_complete("USD"))
         await self.connector._update_balances()
         self.assertEqual(Decimal("900.5") + Decimal("201.9"), self.connector.get_balance("USD"))
+        self.assertTrue(self.connector.is_total_complete("USD"))
 
 
 class TestFills(RobinhoodOrdersTestCase):

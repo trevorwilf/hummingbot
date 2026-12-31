@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from decimal import Decimal
+from decimal import Context, Decimal
 from typing import Dict, List, Optional, Tuple, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
@@ -13,6 +13,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledO
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
+from hummingbot.core.data_type.trade_fee import TokenAmount
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
@@ -850,6 +851,29 @@ class OrderExecutor(ExecutorBase):
             self.close_type = CloseType.FAILED
         self.stop()
 
+    def _native_fees(self) -> Optional[Dict[str, str]]:
+        """Count each fill once, including late events and fills kept only in the held order."""
+        charges = {}
+        for tracked in self._orders_with_fills:
+            if tracked.order is not None:
+                for trade_id, fill in tracked.order.order_fills.items():
+                    charges[tracked.order_id, trade_id] = getattr(fill.fee, "flat_fees", None) or []
+        for record in self._held_position_orders:
+            for trade_id, fill in record.get("order_fills", {}).items():
+                key = record["client_order_id"], trade_id
+                if key not in charges:
+                    fee = fill.get("fee") or {}
+                    charges[key] = [TokenAmount.from_json(item) for item in fee.get("flat_fees", [])]
+
+        # The polled connectors can book a difference with more than 28 digits.
+        exact = Context(prec=60)
+        totals = {}
+        for fees in charges.values():
+            for token, amount in fees:
+                if token and isinstance(amount, Decimal) and amount.is_finite():
+                    totals[token] = exact.add(totals.get(token, Decimal(0)), amount)
+        return {token: str(total) for token, total in totals.items()} or None
+
     def get_custom_info(self) -> Dict:
         """
         Get custom information about the executor.
@@ -874,6 +898,7 @@ class OrderExecutor(ExecutorBase):
             "filled_amount_quote": filled_quote,
             # None when the fee of a fill cannot be converted: it is not known, and not zero.
             "cum_fees_quote": cum_fees_quote if self._is_fee_available() else None,
+            "native_fees": self._native_fees(),
             "executed_amount_base": self.executed_amount_base,
             "average_executed_price": self.average_executed_price,
             # The LIVE tolerance, not the configured one. A value above

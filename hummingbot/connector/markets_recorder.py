@@ -672,6 +672,14 @@ class MarketsRecorder:
                            .all())
         return trades
 
+    def get_trades_of_controller(self, controller_id: str, since: float) -> List[TradeFill]:
+        """Recorded trades in time order, starting at since (seconds)."""
+        with self._sql_manager.get_new_session() as session:
+            return (session.query(TradeFill)
+                    .filter(TradeFill.controller_id == controller_id, TradeFill.timestamp >= since * 1000)
+                    .order_by(TradeFill.timestamp, TradeFill.order_id, TradeFill.exchange_trade_id)
+                    .all())
+
     def get_trades_for_config(self, config_file_path: str, number_of_rows: Optional[int] = None) -> List[TradeFill]:
         with self._sql_manager.get_new_session() as session:
             query: Query = (session

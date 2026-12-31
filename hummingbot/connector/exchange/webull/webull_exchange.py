@@ -524,7 +524,16 @@ class WebullExchange(PolledExchangeBase):
                 holds[f"reserve of {token}"] = token, self._reserve(token, quantity)
         return holds
 
-    def _reserve(self, token: str, quantity: Decimal) -> Decimal:
+    def unsellable_amount(self, trading_pair: str) -> Optional[Decimal]:
+        """Only the mandatory remainder, independent of what open sells hold."""
+        token, _, quote = trading_pair.partition("-")
+        total = self._account_balances.get(token)
+        if quote != CONSTANTS.WEBULL_CURRENCY or total is None or total < 0:
+            return None
+        reserve = self._reserve(token, None)
+        return min(total, reserve) if reserve is not None else None
+
+    def _reserve(self, token: str, quantity: Optional[Decimal]) -> Optional[Decimal]:
         """All of the coin if nobody can say how much it is, because there is no trading rule or no good price now."""
         trading_pair = combine_to_hb_trading_pair(token, CONSTANTS.WEBULL_CURRENCY)
         rule, quote = self._trading_rules.get(trading_pair), self._orderbook_ds.quote_to_show(trading_pair)

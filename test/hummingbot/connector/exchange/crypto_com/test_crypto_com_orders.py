@@ -134,9 +134,22 @@ class TestPlacing(CryptoComOrdersTestCase):
                     fee = self.connector.get_fee("COIN", "USD", order_type, side, Decimal("0.1"), Decimal(99), is_maker)
                     self.assertEqual((percent, []), (fee.percent, fee.flat_fees))
 
+    async def test_buy_reserve_uses_the_taker_rate_with_the_default_as_a_floor(self):
+        asked = len(self.stand_in.requests)
+        self.assertTrue(self.connector.SELL_FEE_CAN_BE_IN_BASE)
+        self.assertEqual(self.TAKER_FEE, self.connector.buy_reserve_rate(self.PAIR))
+        settings = TradeFeeSchemaLoader.configured_schema_for_exchange("crypto_com")
+        self.patch(settings, "taker_percent_fee_decimal", Decimal("0.001"))
+        self.assertEqual(self.DEFAULT_TAKER_FEE, self.connector.buy_reserve_rate(self.PAIR))
+        self.assertEqual(asked, len(self.stand_in.requests))
+        order = await self.place_order()
+        self.assertEqual({"USD": Decimal(99) * (1 + self.DEFAULT_TAKER_FEE)},
+                         self.connector.in_flight_asset_balances({order.client_order_id: order}))
+
     async def test_without_a_fee_no_order_is_sent(self):
         """The shared base needs one for each fill. A sell order could be placed without it, but its fills not be booked."""
         self.patch(TradeFeeSchemaLoader, "configured_schema_for_exchange", side_effect=LookupError("made up by this test"))
+        self.assertIsNone(self.connector.buy_reserve_rate(self.PAIR))
         for trade_type, price in ((BUY, "99"), (SELL, "102")):
             for order_type in self.connector.supported_order_types():
                 with self.subTest(trade_type=trade_type, order_type=order_type):
@@ -151,6 +164,7 @@ class TestPlacing(CryptoComOrdersTestCase):
         """As long as the settings of the bot do not know this exchange. A fill whose fee is not named could not be booked."""
         AllConnectorSettings.get_connector_settings().pop("crypto_com")  # until the end of the test
         await self.restart()
+        self.assertIsNone(self.connector.buy_reserve_rate(self.PAIR))
         for trade_type, price in ((BUY, "99"), (SELL, "102")):
             with self.subTest(trade_type=trade_type):
                 order = await self.place_order(trade_type, "0.5", price)
@@ -321,9 +335,17 @@ class TestFills(CryptoComOrdersTestCase):
     async def test_each_look_books_what_is_new_in_the_running_totals(self):
         order = await self.place_order()
         order_id = order.client_order_id
+        before = self.connector.balance_generation("USD")
+        self.assertIsNotNone(before)
+        self.patch(self.connector, "_time", return_value=before + 1)
         self.stand_in.fill(order_id, "0.2", 99, "0.05")
         self.stand_in.fill(order_id, "0.1", 90, "0.01")
         self.assertTrue(await self.read())
+        self.assertEqual(before, self.connector.balance_generation("USD"))
+        self.assertEqual(self.TAKER_FEE, self.connector.buy_reserve_rate(self.PAIR))
+        self.assertTrue(self.connector.SELL_FEE_CAN_BE_IN_BASE)
+        await self.connector._update_balances()
+        self.assertEqual(before + 1, self.connector.balance_generation("USD"))
         self.stand_in.fill(order_id, "0.7", 95, "0.04")
         self.assertTrue(await self.read())
         self.assertEqual([

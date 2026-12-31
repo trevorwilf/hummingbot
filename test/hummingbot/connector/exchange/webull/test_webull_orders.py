@@ -266,6 +266,9 @@ class TestTheStandIn(WebullOrdersTestCase):
 
 class TestPlacing(WebullOrdersTestCase):
     async def test_missing_cash_or_buying_power_keeps_usd_and_buy_holds_but_updates_positions(self):
+        generation = self.connector.balance_generation("USD")
+        self.assertIsNotNone(generation)
+        self.patch(self.connector, "_time", return_value=generation + 1)
         existing = await self.place()
         held = self.connector.get_available_balance("USD")
         self.assertLess(held, Decimal(100_000))
@@ -283,6 +286,8 @@ class TestPlacing(WebullOrdersTestCase):
                     await self.connector._update_balances()
                 self.assertEqual(Decimal(quantity), self.connector.get_balance("BTC"))
                 self.assertEqual(Decimal(100_000), self.connector.get_balance("USD"))
+                self.assertEqual(generation, self.connector.balance_generation("USD"))
+                self.assertEqual(generation, self.connector.balance_generation("BTC"))
                 self.assertFalse(self.connector._are_balances_good)
                 self.assertTrue(self.connector.is_balance_settling)
                 self.assertIn(existing.client_order_id, self.connector._holds)
@@ -294,6 +299,7 @@ class TestPlacing(WebullOrdersTestCase):
         self.assertIs(OrderState.OPEN, (await self.place(TradeType.SELL, "4")).current_state)
         self.stand_in.set_balance("USD", 2000, 1900)
         await self.connector._update_balances()
+        self.assertEqual(generation + 1, self.connector.balance_generation("USD"))
         self.assertEqual(Decimal(1900), self.connector.get_available_balance("USD"))
         self.assertIs(OrderState.OPEN, (await self.place()).current_state)
         self.assertEqual(3, len(self.sent_orders()))

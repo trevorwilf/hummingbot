@@ -77,6 +77,36 @@ class MarketsRecorderExchangeOrderIdTests(IsolatedAsyncioWrapperTestCase):
             session.get(Order, client_id).exchange_order_id = exchange_id
             session.commit()
 
+    def test_controller_trades_since_a_time_in_seconds(self):
+        read = self.recorder.get_trades_of_controller
+        self.assertEqual([], read("ladder", 2.125))
+        for order_id, controller in (("OID1", "ladder"), ("OID2", "other"), ("OID3", None)):
+            self._tracked(order_id)
+            self.market._order_tracker.all_orders[order_id].controller_id = controller
+            self._create(order_id)
+
+        def fill(order_id, trade_id, timestamp):
+            event = OrderFilledEvent(
+                timestamp=timestamp, order_id=order_id, trading_pair="XPL-USD",
+                trade_type=TradeType.BUY, order_type=OrderType.LIMIT, price=Decimal("0.1"),
+                amount=Decimal("1"), trade_fee=AddedToCostTradeFee(), exchange_trade_id=trade_id)
+            self.recorder._did_fill_order(MarketEvent.OrderFilled.value, self.market, event)
+
+        fill("OID1", "later", 3)
+        self.assertEqual(["later"], [row.exchange_trade_id for row in read("ladder", 2.125)])
+        fill("OID2", "unrelated", 4)
+        fill("OID3", "unassigned", 5)
+        fill("OID1", "before", 2.124)
+        fill("OID1", "at", 2.125)
+        fill("OID1", "at", 2.125)
+        trades = read("ladder", 2.125)
+        self.assertEqual([("at", 2125), ("later", 3000)], [(t.exchange_trade_id, t.timestamp) for t in trades])
+        self.assertTrue(all(isinstance(t, TradeFill) and t.controller_id == "ladder" for t in trades))
+        self.assertEqual([], read("ladder", 3.001))
+        with patch.object(self.manager, "get_new_session", side_effect=RuntimeError("unavailable")):
+            with self.assertRaises(RuntimeError):
+                read("ladder", 0)
+
     def test_creation_resolves_id_from_exact_tracked_order(self):
         self._tracked()
         self._create()

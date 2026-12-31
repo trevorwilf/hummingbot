@@ -392,6 +392,9 @@ class TestTheAccount(WebullConnectorTestCase):
         balances stay what they were until an answer comes that was asked for after the start.
         """
         await self.start_until_ready()
+        before = self.connector.balance_generation("BTC")
+        self.assertIsNotNone(before)
+        self.patch(self.connector, "_time", return_value=before + 1)
         asked = self.number_of_requests(POSITIONS)
         self.stand_in.set_balance("BTC", 9, 9)
         has_come, may_go_on = self.hold_back(POSITIONS)
@@ -407,10 +410,12 @@ class TestTheAccount(WebullConnectorTestCase):
         await self.until(lambda: self.connector.order_book_tracker.ready)
         self.assertEqual(["user_stream_initialized"], self.what_is_not_ready())
         self.assertEqual(Decimal(3), self.connector.get_balance("BTC"))
+        self.assertEqual(before, self.connector.balance_generation("BTC"))
         self.assertEqual(asked + 1, self.number_of_requests(POSITIONS))
         await self.one_status_pass()
         await self.until(lambda: self.connector.ready)
         self.assertEqual(Decimal(1), self.connector.get_balance("BTC"))
+        self.assertEqual(before + 1, self.connector.balance_generation("BTC"))
 
     async def test_a_list_of_accounts_that_was_asked_for_before_a_stop_confirms_nothing_after_it(self):
         has_come, may_go_on = self.hold_back(ACCOUNTS)
@@ -1090,6 +1095,30 @@ class TestBalances(WebullConnectorTestCase):
     def balance(self, token: str) -> tuple:
         return self.connector.get_balance(token), self.connector.get_available_balance(token)
 
+    async def test_only_a_complete_read_publishes_its_start_time(self):
+        generation = self.connector.balance_generation
+        self.assertIsNone(generation("BTC"))
+        clock = self.patch(self.connector, "_time", return_value=10.25)
+        arrived, release = self.hold_back(POSITIONS, is_first_only=True)
+        reading = asyncio.create_task(self.connector._update_balances())
+        await asyncio.wait_for(arrived.wait(), timeout=5)
+        clock.return_value = 20.5
+        self.assertIsNone(generation("USD"))
+        release.set()
+        await reading
+        self.assertEqual((10.25, 10.25), (generation("BTC"), generation("USD")))
+        self.stand_in.refuse_next(POSITIONS, 500, "SYSTEM_ERROR")
+        with self.assertRaises(PolledRefusalError):
+            await self.connector._update_balances()
+        self.assertEqual((10.25, 10.25), (generation("BTC"), generation("USD")))
+        await self.connector._update_balances()
+        self.assertEqual((20.5, 20.5), (generation("BTC"), generation("USD")))
+        asked = len(self.stand_in.requests)
+        self.assertFalse(getattr(self.connector, "SELL_FEE_CAN_BE_IN_BASE", False))
+        self.assertEqual(Decimal("0.01"), self.connector.buy_reserve_rate(self.PAIR))
+        self.assertIsNone(self.connector.unsellable_amount(self.PAIR))  # no rule or price yet
+        self.assertEqual(asked, len(self.stand_in.requests))
+
     async def test_the_available_money_is_the_lower_one_of_two_amounts(self):
         for cash, frozen, buying_power, available in (
             ("1000.5", "100", "950", "900.5"), ("1000.5", "100", "850.25", "850.25"), ("10", "0", "10", "10"),
@@ -1120,11 +1149,13 @@ class TestBalances(WebullConnectorTestCase):
                 self.stand_in.set_balance("BTC", quantity, quantity)
                 await self.read_everything()
                 self.assertEqual((Decimal(quantity), Decimal(available)), self.balance("BTC"))
+                self.assertEqual(Decimal(quantity) - Decimal(available), self.connector.unsellable_amount(self.PAIR))
         # At another bid it is another amount: 2.25 USD at 75 are exactly 0.03.
         self.stand_in.set_balance("BTC", 3, 3)
         self.stand_in.set_quote(self.PAIR, 75, 76)
         await self.read_everything()
         self.assertEqual(Decimal("2.97"), self.connector.get_available_balance("BTC"))
+        self.assertEqual(Decimal("0.03"), self.connector.unsellable_amount(self.PAIR))
 
     async def test_the_reserve_follows_the_best_bid_without_a_new_answer_about_the_balances(self):
         def assert_available(amount: str):
@@ -1144,6 +1175,7 @@ class TestBalances(WebullConnectorTestCase):
             with self.subTest(name):
                 with patch.object(module, name, -1.0):  # each price is too old
                     assert_available("0")
+                    self.assertIsNone(self.connector.unsellable_amount(self.PAIR))
                 assert_available("2.967")
         self.dialect.instruments[0]["status"] = "CO"
         await self.connector._update_trading_rules()
@@ -1381,6 +1413,7 @@ class TestBalances(WebullConnectorTestCase):
                         await self.connector._update_balances()
                     with self.assertRaisesRegex(Exception, "webull does not exist"):  # nobody gets a made-up fee
                         self.connector.get_fee("BTC", "USD", OrderType.LIMIT, TradeType.BUY, Decimal(1), Decimal(70))
+                    self.assertIsNone(self.connector.buy_reserve_rate(self.PAIR))
                     # No new order is accepted before that. The answer is that Webull does not have it, which ends nothing.
                     await self.connector._update_order_status()
                     self.assertEqual([order_id], list(self.connector.in_flight_orders))

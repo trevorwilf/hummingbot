@@ -31,6 +31,7 @@ from hummingbot.connector.utilities.polled_exchange import polled_constants
 from hummingbot.connector.utilities.polled_exchange.polled_constants import UNKNOWN_EXCHANGE_ORDER_ID
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase
 from hummingbot.core.event.event_forwarder import EventForwarder
 from hummingbot.core.event.events import MarketEvent
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
@@ -374,9 +375,11 @@ class TestEachEnd(SingleOrderTestCase):
         with patch.object(self.tracker, "TRADE_FILLS_WAIT_TIMEOUT", 0.01):
             await self.update(ORDER_ID, OrderState.FILLED)
         await self.assert_ended(executor, "filled", CloseType.POSITION_HOLD, held="0")
+        self.assertIsNone(executor.get_custom_info()["native_fees"])
 
         self.fill(ORDER_ID, Decimal("1"))
         await self.assert_ended(executor, "filled", CloseType.POSITION_HOLD, held="1")
+        self.assertEqual({"USDT": "0.04"}, executor.get_custom_info()["native_fees"])
 
     async def test_a_cancel_and_a_refusal(self):
         for state, end, close_type in (
@@ -434,6 +437,45 @@ class TestEachEnd(SingleOrderTestCase):
         self.assertEqual(1, executor._current_retries)
         self.assertEqual(set(), {"order_end", "order_was_sent"} & set(executor.get_custom_info()))
         self.controller.may_send_order.assert_not_called()
+
+
+class TestNativeFees(SingleOrderTestCase):
+    async def test_live_and_held_fills_keep_signed_amounts_in_their_own_tokens(self):
+        executor = await self.with_an_open_order()
+        self.assertIsNone(executor.get_custom_info()["native_fees"])
+        with patch.object(TradeFeeBase, "_get_exchange_rate", side_effect=ValueError("no rate")):
+            self.fill(ORDER_ID, Decimal("0.2"), flat_fees=[
+                TokenAmount("USDT", Decimal("0")), TokenAmount("ETH", Decimal("0.003")),
+                TokenAmount("SOL", Decimal("0.12"))])
+            first = executor.get_custom_info()
+            self.assertIsNone(first["cum_fees_quote"])
+            self.assertEqual({"USDT": "0", "ETH": "0.003", "SOL": "0.12"}, first["native_fees"])
+            self.fill(ORDER_ID, Decimal("0.3"), trade="second", flat_fees=[
+                TokenAmount("ETH", Decimal("-0.005")), TokenAmount("SOL", Decimal("-0.04"))])
+            expected = {"USDT": "0", "ETH": "-0.002", "SOL": "0.08"}
+            self.assertEqual(expected, executor.get_custom_info()["native_fees"])
+            await self.update(ORDER_ID, OrderState.CANCELED)
+        self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
+        self.assertEqual(expected, executor.executor_info.custom_info["native_fees"])
+        # Only the serialized order remains. It must give the same totals without a conversion.
+        executor._order.order = None
+        self.assertEqual(expected, executor.get_custom_info()["native_fees"])
+        self.assertEqual("0.003", first["native_fees"]["ETH"])
+
+    async def test_a_refusal_without_fills_has_no_fee_and_a_late_fill_counts_once(self):
+        executor = await self.with_an_open_order()
+        await self.update(ORDER_ID, OrderState.FAILED)
+        self.assertIsNone(executor.get_custom_info()["native_fees"])
+        for _ in range(2):
+            self.fill_from_history(ORDER_ID, Decimal("0.4"))
+            self.assertEqual({"USDT": "0.04"}, executor.get_custom_info()["native_fees"])
+
+    async def test_a_reported_zero_is_known_before_and_after_the_end(self):
+        executor = await self.with_an_open_order()
+        self.fill(ORDER_ID, Decimal("1"), flat_fees=[TokenAmount("USDT", Decimal("0"))])
+        self.assertEqual({"USDT": "0"}, executor.get_custom_info()["native_fees"])
+        await self.update(ORDER_ID, OrderState.FILLED)
+        self.assertEqual({"USDT": "0"}, executor.get_custom_info()["native_fees"])
 
 
 class TestLateFills(SingleOrderTestCase):
