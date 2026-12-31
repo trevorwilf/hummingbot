@@ -1,10 +1,8 @@
 """The contract between the order executor and the range inventory ladder.
 
-The ladder reads what an order executed from the connector's live order, if it can still find it by
-the executor's order_id, and otherwise from the executor's custom_info. What it books only ever goes
-up, so an amount that is too high once stays in its ledger. The other ladder tests make up both
-sources. Here both are real: an OrderExecutor on a connector with a real order tracker, read by the
-ladder's own sampling function. The ladder itself is not changed by these tests, only read.
+The executor reports amounts and native fees together, both while the tracker has
+the order and after it ends. Exercise that report with a real order tracker and
+check the ladder's sampling and repeated booking of the same fill.
 """
 import sys
 import tempfile
@@ -145,29 +143,28 @@ class TestTheLadderReadsARealOrderExecutor(ExecutorOnAConnectorTestCase):
         self.assert_sampled(executor, "0.4", "40", "0.04", from_live_order=False)
         self.assert_booked(executor, "0.4", quote_spent="40.04")
 
-    async def test_a_cancel_after_a_partial_fill_and_the_completion_of_the_replacement(self):
-        executor = await self.a_rung()
+    async def test_a_cancel_after_a_partial_fill_ends_the_single_order(self):
+        config = a_config(id="rung", execution_strategy=ExecutionStrategy.LIMIT, price=Decimal("100"),
+                          level_id="buy_100", single_order=True)
+        last_look = self.strategy.controllers[config.controller_id].may_send_order
+        last_look.return_value = True
+        executor = OrderExecutor(self.strategy, config, update_interval=0)
+        executor._status = RunnableStatus.RUNNING
+        executor.register_events()
+        await self.poll(executor)
+        self.track("OID-BUY-1")
+        await self.update("OID-BUY-1", OrderState.OPEN)
         self.fill("OID-BUY-1", Decimal("0.4"))
         self.assert_booked(executor, "0.4", quote_spent="40.04")
         await self.update("OID-BUY-1", OrderState.CANCELED)
-        await self.poll(executor)
-        self.assertEqual({"OID-BUY-1": Decimal("1"), "OID-BUY-2": Decimal("0.6")}, self.placed)
-        self.assert_sampled(executor, "0.4", "40", "0.04", from_live_order=False)
-
-        # The ladder prefers the live order, which is now the replacement. Without the fills of the
-        # first order its sample is too low, never too high, and what is booked stays booked. Only
-        # the fee is complete: a live order without one sends the ladder to custom_info for it.
-        self.track("OID-BUY-2")
-        self.assert_sampled(executor, "0", "0", "0.04", from_live_order=True)
-        self.assert_booked(executor, "0.4", quote_spent="40.04")
-
-        self.fill("OID-BUY-2", Decimal("0.6"))
-        self.assert_sampled(executor, "0.6", "60", "0.04", from_live_order=True)
-        await self.update("OID-BUY-2", OrderState.FILLED)
-
+        await executor.control_task()
+        last_look.assert_called_once_with(config)
+        self.assertEqual({"OID-BUY-1": Decimal("1")}, self.placed)
+        self.assertEqual("OID-BUY-1", executor.get_custom_info()["order_id"])
+        self.assertEqual("cancelled", executor.get_custom_info()["order_end"])
         self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
-        self.assert_sampled(executor, "1", "100", "0.08", from_live_order=False)
-        self.assert_booked(executor, "1", quote_spent="100.08")
+        self.assert_sampled(executor, "0.4", "40", "0.04", from_live_order=False)
+        self.assert_booked(executor, "0.4", quote_spent="40.04")
 
     async def test_a_forced_stop_with_the_order_still_open(self):
         executor = await self.a_rung()
@@ -182,7 +179,7 @@ class TestTheLadderReadsARealOrderExecutor(ExecutorOnAConnectorTestCase):
         self.assert_booked(executor, "0.4", quote_spent="40.04")
 
     async def test_a_fee_that_cannot_be_converted(self):
-        """custom_info then names no fee, and the ladder makes its own estimate of the whole of it."""
+        """A missing conversion rate leaves the SOL charge in its own token."""
         executor = await self.a_rung()
         self.fill("OID-BUY-1", Decimal("0.4"))
         with patch.object(TradeFeeBase, "_get_exchange_rate", side_effect=ValueError("no rate")):
@@ -190,12 +187,15 @@ class TestTheLadderReadsARealOrderExecutor(ExecutorOnAConnectorTestCase):
             await self.update("OID-BUY-1", OrderState.FILLED)
 
             self.assertIsNone(executor.get_custom_info()["cum_fees_quote"])
-            self.assert_sampled(executor, "1", "100", "1", from_live_order=False)
+            self.assertEqual({"USDT": "0.04", "SOL": "0.04"}, executor.get_custom_info()["native_fees"])
+            self.assert_sampled(executor, "1", "100", "0.04", from_live_order=False)
+            self.assert_booked(executor, "1", quote_spent="100.04")
 
         # The position has counted the order without that fee, so a rate that is back changes nothing.
         with patch.object(TradeFeeBase, "_get_exchange_rate", return_value=Decimal("1")):
             self.assertIsNone(executor.get_custom_info()["cum_fees_quote"])
-            self.assert_sampled(executor, "1", "100", "1", from_live_order=False)
+            self.assert_sampled(executor, "1", "100", "0.04", from_live_order=False)
+            self.assert_booked(executor, "1", quote_spent="100.04")
 
     async def test_a_rate_that_changes_after_the_completion(self):
         """The fee was converted when the order filled. The ladder never takes a higher one back."""
@@ -204,14 +204,16 @@ class TestTheLadderReadsARealOrderExecutor(ExecutorOnAConnectorTestCase):
         with patch.object(TradeFeeBase, "_get_exchange_rate", return_value=Decimal("1")):
             self.fill("OID-BUY-1", Decimal("0.6"), trade="T2", fee_token="SOL")
             await self.update("OID-BUY-1", OrderState.FILLED)
-            self.assert_sampled(executor, "1", "100", "0.08", from_live_order=False)
-            self.assert_booked(executor, "1", quote_spent="100.08")
+            self.assertEqual(Decimal("0.08"), executor.get_custom_info()["cum_fees_quote"])
+            self.assert_sampled(executor, "1", "100", "0.04", from_live_order=False)
+            self.assert_booked(executor, "1", quote_spent="100.04")
 
         no_rate = dict(side_effect=ValueError("no rate"))
         for rate in (no_rate, dict(return_value=Decimal("5")), no_rate, dict(return_value=Decimal("1"))):
             with self.subTest(rate), patch.object(TradeFeeBase, "_get_exchange_rate", **rate):
-                self.assert_sampled(executor, "1", "100", "0.08", from_live_order=False)
-                self.assert_booked(executor, "1", quote_spent="100.08")
+                self.assertEqual(Decimal("0.08"), executor.get_custom_info()["cum_fees_quote"])
+                self.assert_sampled(executor, "1", "100", "0.04", from_live_order=False)
+                self.assert_booked(executor, "1", quote_spent="100.04")
 
     async def test_a_fill_that_is_reported_after_the_executor_ended(self):
         executor = await self.a_rung()

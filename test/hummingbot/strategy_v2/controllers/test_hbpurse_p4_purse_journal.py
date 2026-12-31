@@ -412,9 +412,13 @@ class TestScriptedSequenceDerivedMetrics(_Harness):
         pre_reseed_records = self._persisted_purse()["records"]
         self.assertEqual(2, len(pre_reseed_records))
 
-        # t=1200: grace elapsed -> reseed applies; epoch-3 opens; prior records survive
-        # byte-for-byte (append-only: nothing compacted, edited or removed).
+        # The wallet grace has elapsed at t=1200, but the late-fill wait has not.
         self._cycle(ctrl, mdp, 1200.0)
+        self.assertNotIn("last_reseed_token", ctrl._state)
+        self.assertEqual([], ctrl.create_actions_proposal())
+        # t=1312: late-fill wait elapsed -> reseed applies; epoch-3 opens; prior records survive
+        # byte-for-byte (append-only: nothing compacted, edited or removed).
+        self._cycle(ctrl, mdp, 1312.0)
         self.assertEqual("1:800", ctrl._state["last_reseed_token"])
         self.assertEqual(D("650"), D(ctrl._state["owned_quote"]))
         self.assertEqual(D("0.5"), D(ctrl._state["owned_base"]))
@@ -432,10 +436,10 @@ class TestScriptedSequenceDerivedMetrics(_Harness):
         self.assertEqual(D("0.5"), D(reseed["new_owned_base"]))
         self.assertEqual(D("800"), D(reseed["new_seed_value_quote"]))
 
-        # t=1210/1225: wallet quote drops to 600 (undeclared outflow) -> re-anchor cuts to 600.
+        # t=1322/1337: wallet quote drops to 600 (undeclared outflow) -> re-anchor cuts to 600.
         balances["USDT"] = (D("600"), D("600"))
-        self._cycle(ctrl, mdp, 1210.0)   # over-claim observed, grace arms
-        self._cycle(ctrl, mdp, 1225.0)   # 15s > 10s grace -> cut + journal record
+        self._cycle(ctrl, mdp, 1322.0)   # over-claim observed, grace arms
+        self._cycle(ctrl, mdp, 1337.0)   # 15s > 10s grace -> cut + journal record
         self.assertEqual(D("600"), D(ctrl._state["owned_quote"]))
         # hbpurse P5: a checkpoint is appended immediately after every reseed/re-anchor event, so
         # the reanchor is no longer at a fixed index -- locate it by kind (its VALUE assertions are
@@ -451,13 +455,13 @@ class TestScriptedSequenceDerivedMetrics(_Harness):
         self.assertEqual("undeclared_outflow", reanchor["classification"])
         self.assertEqual(D("600"), D(reanchor["wallet_quote_total"]))
 
-        # t=1230: SELL fill in epoch-3 (0.2 XMR, quote 62, fees 0.062) -> owned (661.938, 0.3).
+        # t=1342: SELL fill in epoch-3 (0.2 XMR, quote 62, fees 0.062) -> owned (661.938, 0.3).
         exec_c = _filling_executor("sell_311", TradeType.SELL, 311, "exec-c",
                                    filled_base="0.2", filled_quote="62", fees="0.062")
         ctrl.executors_info = [exec_c]
         balances["USDT"] = (D("662"), D("662"))
         balances["XMR"] = (D("1.3"), D("1.3"))
-        self._cycle(ctrl, mdp, 1230.0)
+        self._cycle(ctrl, mdp, 1342.0)
         self.assertEqual(D("661.938"), D(ctrl._state["owned_quote"]))
         self.assertEqual(D("0.3"), D(ctrl._state["owned_base"]))
         doc = self._persisted_purse()

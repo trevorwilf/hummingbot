@@ -8,9 +8,10 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent, OrderCancelledEvent, OrderFilledEvent
 from hummingbot.model import HummingbotBase
@@ -76,6 +77,63 @@ class MarketsRecorderExchangeOrderIdTests(IsolatedAsyncioWrapperTestCase):
         with self.manager.get_new_session() as session:
             session.get(Order, client_id).exchange_order_id = exchange_id
             session.commit()
+
+    def test_controller_trades_since_a_time_in_seconds(self):
+        read = self.recorder.get_trades_of_controller
+        self.assertEqual([], read("ladder", 2.125))
+        for order_id, controller in (("OID1", "ladder"), ("OID2", "other"), ("OID3", None)):
+            self._tracked(order_id)
+            self.market._order_tracker.all_orders[order_id].controller_id = controller
+            self._create(order_id)
+
+        def fill(order_id, trade_id, timestamp):
+            event = OrderFilledEvent(
+                timestamp=timestamp, order_id=order_id, trading_pair="XPL-USD",
+                trade_type=TradeType.BUY, order_type=OrderType.LIMIT, price=Decimal("0.1"),
+                amount=Decimal("1"), trade_fee=AddedToCostTradeFee(), exchange_trade_id=trade_id)
+            self.recorder._did_fill_order(MarketEvent.OrderFilled.value, self.market, event)
+
+        fill("OID1", "later", 3)
+        self.assertEqual(["later"], [row.exchange_trade_id for row in read("ladder", 2.125)])
+        fill("OID2", "unrelated", 4)
+        fill("OID3", "unassigned", 5)
+        fill("OID1", "before", 2.124)
+        fill("OID1", "at", 2.125)
+        fill("OID1", "at", 2.125)
+        trades = read("ladder", 2.125)
+        self.assertEqual([("at", 2125), ("later", 3000)], [(t.exchange_trade_id, t.timestamp) for t in trades])
+        self.assertTrue(all(isinstance(t, TradeFill) and t.controller_id == "ladder" for t in trades))
+        self.assertEqual([], read("ladder", 3.001))
+        with patch.object(self.manager, "get_new_session", side_effect=RuntimeError("unavailable")):
+            with self.assertRaises(RuntimeError):
+                read("ladder", 0)
+
+    def test_controller_trades_between_clock_ticks_use_the_fill_time(self):
+        self._tracked()
+        order = self.market._order_tracker.all_orders["OID1"]
+        order.controller_id = "ladder"
+        self.market.current_timestamp = 100
+        self.market.trigger_event = lambda tag, event: self.recorder._did_fill_order(tag.value, self.market, event)
+        tracker = self.market._order_tracker = ClientOrderTracker(self.market)
+        tracker.start_tracking_order(order)
+        self._create()
+
+        # All events have the same clock tick. The exchange reports one earlier trade late.
+        since = 100.7009
+        for trade_id, filled, received in (
+                ("later", 100.8, 100810), ("before", 100.699, 100820),
+                ("on-boundary", since, 100830), ("no-exchange-time", 0, 100850)):
+            tracker.process_trade_update(TradeUpdate(
+                trade_id=trade_id, client_order_id=order.client_order_id, exchange_order_id=order.exchange_order_id,
+                trading_pair=order.trading_pair, fill_timestamp=filled, received_timestamp_ms=received,
+                fill_price=order.price, fill_base_amount=Decimal(1), fill_quote_amount=order.price,
+                fee=AddedToCostTradeFee()))
+
+        read = self.recorder.get_trades_of_controller
+        self.assertEqual([100000] * 4, [row.timestamp for row in read("ladder", 0)])
+        self.assertEqual([("on-boundary", 100700), ("later", 100800), ("no-exchange-time", None)],
+                         [(row.exchange_trade_id, row.exchange_timestamp_ms) for row in read("ladder", since)])
+        self.assertEqual([], read("ladder", 100.851))
 
     def test_creation_resolves_id_from_exact_tracked_order(self):
         self._tracked()

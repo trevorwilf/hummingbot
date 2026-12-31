@@ -408,6 +408,9 @@ class TestStart(RobinhoodExchangeTestCase):
     async def test_a_read_from_before_a_restart_does_not_make_the_next_start_ready(self):
         """Others than the poll ask for the balances too, and no stop ends their read. The account can be refused by now."""
         await self.start_until_ready()
+        before = self.connector.balance_generation("USD")
+        self.assertIsNotNone(before)
+        self.patch(self.connector, "_time", return_value=before + 1)
         request_all_rows, may_go_on, answered = self.connector._request_all_rows, asyncio.Event(), []
 
         async def slow_request(path_url, **parameters):
@@ -430,6 +433,7 @@ class TestStart(RobinhoodExchangeTestCase):
             await self.connector.start_network()
             may_go_on.set()
             await read
+        self.assertEqual(before, self.connector.balance_generation("USD"))
         self.assertIn("user_stream_initialized", self.not_ready())
         # The first poll looks at the account, although the balances are young.
         asked = reads_of_the_account()
@@ -743,11 +747,26 @@ class TestBalances(RobinhoodExchangeTestCase):
             "quantity_available_for_trading": "6", **changes}
 
     async def test_the_coins_and_the_buying_power(self):
+        self.assertIsNone(self.connector.balance_generation("USD"))
+        self.assertIsNone(self.connector.balance_generation("ETH"))
+        self.assertFalse(self.connector.is_total_complete("USD"))
+        self.patch(self.connector, "_time", return_value=101.25)
         await self.connector._update_balances()
         self.assertEqual({"BTC": Decimal(3), "USD": Decimal("900.5")}, self.connector.get_all_balances())
         self.assertEqual({"BTC": Decimal(2), "USD": Decimal("900.5")}, self.connector.available_balances)
+        asked = len(self.stand_in.requests)
+        for asset in ("BTC", "USD"):
+            self.assertEqual(101.25, self.connector.balance_generation(asset))
+            self.assertTrue(self.connector.is_total_complete(asset))
+        self.assertEqual(0, self.connector.get_balance("ETH"))
+        self.assertEqual(101.25, self.connector.balance_generation("ETH"))
+        self.assertFalse(getattr(self.connector, "SELL_FEE_CAN_BE_IN_BASE", False))
+        self.assertEqual(Decimal("0.0095"), self.connector.buy_reserve_rate("BTC-USD"))
+        self.assertEqual(asked, len(self.stand_in.requests))
 
     async def test_the_holdings_of_all_pages_are_read_for_the_one_account(self):
+        self.assertIsNone(self.connector.balance_generation("SOL"))
+        clock = self.patch(self.connector, "_time", return_value=100.0)
         for amount, token in enumerate(("ETH", "DOGE", "SOL", "XRP"), start=1):
             self.stand_in.set_balance(token, amount, 0)
         await self.connector._update_balances()
@@ -757,9 +776,12 @@ class TestBalances(RobinhoodExchangeTestCase):
         self.assertEqual(3, len(requests))
         self.assertEqual({self.dialect.account}, {request.parameters["account_number"] for request in requests})
         # A coin that was sold is no longer in the list.
+        self.assertEqual(100.0, self.connector.balance_generation("SOL"))
         del self.stand_in.balances["SOL"]
+        clock.return_value = 101.0
         await self.connector._update_balances()
         self.assertEqual(0, self.connector.get_balance("SOL"))
+        self.assertEqual(101.0, self.connector.balance_generation("SOL"))
 
     async def test_the_usd_total_has_what_the_open_buy_orders_can_still_cost(self):
         self.track(OrderState.OPEN, price=100, amount=2)
@@ -809,14 +831,17 @@ class TestBalances(RobinhoodExchangeTestCase):
 
     async def test_an_order_that_changes_during_a_request_does_not_make_the_total_too_high(self):
         request_all_rows = self.connector._request_all_rows
+        clock = self.patch(self.connector, "_time", return_value=100.0)
         for changes_during in (CONSTANTS.ACCOUNTS_PATH_URL, CONSTANTS.HOLDINGS_PATH_URL):
             with self.subTest(changes_during):
+                started = clock.return_value
                 ended, bought, partly_bought, opened = orders = [self.track(state) for state in (
                     OrderState.OPEN, OrderState.OPEN, OrderState.OPEN, OrderState.PENDING_CREATE)]
 
                 async def slow_request(path_url, **parameters):
                     rows = await request_all_rows(path_url, **parameters)
                     if path_url == changes_during:
+                        clock.return_value += 1
                         ended.current_state, opened.current_state = OrderState.CANCELED, OrderState.OPEN
                         bought.current_state, bought.executed_amount_base = OrderState.FILLED, Decimal(2)
                         partly_bought.current_state = OrderState.PARTIALLY_FILLED
@@ -826,9 +851,13 @@ class TestBalances(RobinhoodExchangeTestCase):
                 with patch.object(self.connector, "_request_all_rows", slow_request):
                     await self.connector._update_balances()
                 self.assertEqual(Decimal("900.5") + Decimal("100.95"), self.connector.get_balance("USD"))
+                self.assertEqual(started, self.connector.balance_generation("USD"))
+                self.assertFalse(self.connector.is_total_complete("USD"))
+                self.assertTrue(self.connector.is_total_complete("BTC"))
                 # With the next answer the new order counts too.
                 await self.connector._update_balances()
                 self.assertEqual(Decimal("900.5") + Decimal("302.85"), self.connector.get_balance("USD"))
+                self.assertEqual(started + 1, self.connector.balance_generation("USD"))
                 for order in orders:
                     self.connector.stop_tracking_order(order.client_order_id)
 

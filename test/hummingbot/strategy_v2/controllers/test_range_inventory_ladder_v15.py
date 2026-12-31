@@ -39,6 +39,7 @@ from hummingbot.strategy_v2.executors.order_executor.data_types import Execution
 from range_inventory_ladder import (  # noqa: E402
     RangeInventoryLadderConfig,
     RangeInventoryLadderController,
+    _Rung,
 )
 
 D = lambda v: Decimal(str(v))  # noqa: E731
@@ -243,47 +244,36 @@ class TestKrakenMinSizeIncident(_Harness):
         ctrl = self._build(self._mdp_with_rule())
         # Equal thirds of 6.6586 are ~2.22 USD -> ~0.0072 XMR each: below 0.015. The old gate
         # kept all three (notional 2.22 >= 1) and every order failed on the exchange.
-        kept = ctrl._compress_buy_level_indexes_for_min_notional(
-            candidate_indexes=[0, 1, 2],
-            total_quote_budget=D("6.6586324285"),
-        )
+        ctrl.processed_data = dict(best_bid=D(307), deployable_quote_total=D("6.6586324285"))
+        plan = ctrl._plan_side("buy")
+        kept = [r.index for r in plan.values()]
         self.assertEqual([0], kept)  # concentrated into the nearest level: 6.6586/306.26 = 0.0217 XMR
         # And the surviving level really is placeable on Kraken.
-        w_total = sum(ctrl.config.normalized_buy_weights[i] for i in kept)
-        for idx in kept:
-            level_quote = D("6.6586324285") * ctrl.config.normalized_buy_weights[idx] / w_total
-            amount = (level_quote / D("306.26")).quantize(D("0.00000001"), rounding=ROUND_DOWN)
-            self.assertGreaterEqual(amount, D("0.015"))
+        rung, = plan.values()
+        self.assertEqual((D("6.6586324285") / D("306.26")).quantize(D("1e-8"), rounding=ROUND_DOWN), rung.amount)
+        self.assertGreaterEqual(rung.amount, D("0.015"))
 
     def test_sell_compression_concentrates_above_exchange_minimum(self):
         ctrl = self._build(self._mdp_with_rule())
         # 0.07085676 XMR over 4 levels = 0.0177 each (feasible); over 5+ would be below min.
-        kept = ctrl._compress_sell_level_indexes_for_min_notional(
-            candidate_indexes=[0, 1, 2, 3],
-            total_base_budget=D("0.0708567600"),
-        )
+        ctrl.processed_data = dict(best_ask=D(307), deployable_base_total=D("0.0708567600"))
+        kept = [r.index for r in ctrl._plan_side("sell").values()]
         self.assertEqual([0, 1, 2, 3], kept)
         # Shrink the budget so 4 ways is below the exchange minimum: must drop levels, and
         # every kept level must clear 0.015.
-        kept_small = ctrl._compress_sell_level_indexes_for_min_notional(
-            candidate_indexes=[0, 1, 2, 3],
-            total_base_budget=D("0.045"),
-        )
-        self.assertTrue(kept_small)  # 0.045 funds up to 3 levels of 0.015
-        self.assertLess(len(kept_small), 4)
-        w_total = sum(ctrl.config.normalized_sell_weights[i] for i in kept_small)
-        for idx in kept_small:
-            level_base = D("0.045") * ctrl.config.normalized_sell_weights[idx] / w_total
-            self.assertGreaterEqual(
-                level_base.quantize(D("0.00000001"), rounding=ROUND_DOWN), D("0.015"))
+        ctrl._plans.clear()
+        ctrl.processed_data["deployable_base_total"] = D("0.045")
+        smaller = ctrl._plan_side("sell")
+        self.assertEqual([0, 1, 2], [r.index for r in smaller.values()])
+        for rung in smaller.values():
+            self.assertEqual(D("0.015"), rung.amount)
 
     def test_build_buy_action_refuses_sub_minimum_order(self):
         """REGRESSION: the exact failing production order (0.00457721 XMR @ 306.26) must never
         reach the executor. Before the fix this returned a CreateExecutorAction."""
         ctrl = self._build(self._mdp_with_rule())
         action, notional = ctrl._build_buy_executor_action(
-            idx=0, level_id="buy_0", price=D("306.26"),
-            order_quote=D("1.4017"),  # -> 0.00457... XMR, below ordermin 0.015
+            level_id="buy_0", planned=_Rung(0, D("306.26"), D("0.00457721")),
             remaining_quote_before=D("6.6586"),
             kept_buy_indexes=[0],
             passive_execution_strategy=ExecutionStrategy.LIMIT_MAKER,
@@ -297,8 +287,7 @@ class TestKrakenMinSizeIncident(_Harness):
     def test_build_sell_action_refuses_sub_minimum_order(self):
         ctrl = self._build(self._mdp_with_rule())
         action, amount = ctrl._build_sell_executor_action(
-            idx=0, level_id="sell_0", price=D("334.41"),
-            order_base=D("0.00517254"),  # the failing production sell amount
+            level_id="sell_0", planned=_Rung(0, D("334.41"), D("0.00517254")),
             remaining_base_before=D("0.07085676"),
             kept_sell_indexes=[0],
             passive_execution_strategy=ExecutionStrategy.LIMIT_MAKER,
@@ -312,8 +301,7 @@ class TestKrakenMinSizeIncident(_Harness):
     def test_build_buy_action_places_feasible_order(self):
         ctrl = self._build(self._mdp_with_rule())
         action, notional = ctrl._build_buy_executor_action(
-            idx=0, level_id="buy_0", price=D("306.26"),
-            order_quote=D("6.6586"),  # -> 0.0217 XMR, above ordermin
+            level_id="buy_0", planned=_Rung(0, D("306.26"), D("0.02174166")),
             remaining_quote_before=D("6.6586"),
             kept_buy_indexes=[0],
             passive_execution_strategy=ExecutionStrategy.LIMIT_MAKER,
@@ -322,12 +310,18 @@ class TestKrakenMinSizeIncident(_Harness):
         self.assertGreaterEqual(action.executor_config.amount, D("0.015"))
 
     def test_planner_mirrors_create_gate(self):
-        """The planner quantizers must apply the same exchange-minimum gate as the create path."""
-        ctrl = self._build(self._mdp_with_rule())
-        self.assertIsNone(ctrl._quantize_buy_level(D("306.26"), D("1.4017")))
-        self.assertIsNotNone(ctrl._quantize_buy_level(D("306.26"), D("6.6586")))
-        self.assertIsNone(ctrl._quantize_sell_level(D("334.41"), D("0.00517254")))
-        self.assertIsNotNone(ctrl._quantize_sell_level(D("334.41"), D("0.0177")))
+        """Exercise the actual planner at both sides of the exchange minimum."""
+        ctrl = self._build(self._mdp_with_rule(), buy_prices=[D("306.26")], buy_amounts_pct=[1],
+                           sell_prices=[D("334.41")], sell_amounts_pct=[1])
+        ctrl.processed_data = dict(best_bid=D(307), best_ask=D(308), deployable_quote_total=D("1.4017"),
+                                   deployable_base_total=D("0.00517254"))
+        self.assertEqual({}, ctrl._plan_buy_book())
+        self.assertEqual({}, ctrl._plan_sell_book())
+        ctrl._plans.clear()
+        ctrl.processed_data.update(deployable_quote_total=D("6.6586"), deployable_base_total=D("0.0177"))
+        self.assertEqual({"buy_306.26": (D("6.6586") / D("306.26")).quantize(D("1e-8"), rounding=ROUND_DOWN)},
+                         ctrl._plan_buy_book())
+        self.assertEqual({"sell_334.41": D("0.0177")}, ctrl._plan_sell_book())
 
 
 # =================================================== fill-settle grace (over-claim deferral)

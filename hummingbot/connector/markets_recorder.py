@@ -672,6 +672,17 @@ class MarketsRecorder:
                            .all())
         return trades
 
+    def get_trades_of_controller(self, controller_id: str, since: float) -> List[TradeFill]:
+        """Recorded trades from since (seconds), inclusive at the recorder's millisecond precision."""
+        # The tracker's event timestamp can be the preceding clock tick. Prefer the fill's own time,
+        # then its local receipt time, falling back to the event for rows without either.
+        trade_time = func.coalesce(TradeFill.exchange_timestamp_ms, TradeFill.received_timestamp_ms, TradeFill.timestamp)
+        with self._sql_manager.get_new_session() as session:
+            return (session.query(TradeFill)
+                    .filter(TradeFill.controller_id == controller_id, trade_time >= int(since * 1000))
+                    .order_by(trade_time, TradeFill.order_id, TradeFill.exchange_trade_id)
+                    .all())
+
     def get_trades_for_config(self, config_file_path: str, number_of_rows: Optional[int] = None) -> List[TradeFill]:
         with self._sql_manager.get_new_session() as session:
             query: Query = (session

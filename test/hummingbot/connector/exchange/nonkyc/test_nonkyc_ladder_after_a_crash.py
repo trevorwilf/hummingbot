@@ -1,27 +1,23 @@
 """HB-10.1: the books of the ladder after a crash.
 
-A run that is killed writes no list of the orders that it leaves open. The connector of the next run takes them over, and
-the ladder has to book what they have filled, each fill once. The recorder with its database, the connector, the strategy,
-the ladder, the order executor and the trading core are the real ones, with the fake exchange of test_nonkyc_cancelling.
+A run that is killed leaves a run id. The next ladder waits, books new fills of restored orders and leaves the
+owner to assess earlier trades. The recorder with its database, the connector, the strategy, the ladder, the order
+executor and the trading core are the real ones, with the fake exchange of test_nonkyc_cancelling.
 """
 import asyncio
 import json
 import uuid
 from decimal import Decimal
-from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_fill_recovery import PAIR
 from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_resume import _LadderTestCase
 from test.hummingbot.connector.exchange.nonkyc.test_nonkyc_unknown_orders import http_error
 from types import SimpleNamespace
-from unittest import TestCase
 from unittest.mock import patch
 
 from range_inventory_ladder import RangeInventoryLadderController  # test_nonkyc_resume has added its folder
 
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants as CONSTANTS
-from hummingbot.connector.markets_recorder import OrderOrigin
-from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, TradeUpdate
-from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount, TradeFeeBase
+from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
@@ -56,10 +52,15 @@ class TestTheLadderAfterACrash(_LadderTestCase):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def a_cycle(self):
+    async def a_cycle(self, *, legacy_report=False):
         """What the strategy and the ladders do again and again while the bot runs."""
         self.strategy.update_executors_info()
         for ladder in self.strategy.controllers.values():
+            if legacy_report:
+                # Reproduce the pre-R10 run that wrote the ambiguous ledger.
+                # Without native totals it sampled the live replacement alone.
+                for executor in ladder.executors_info:
+                    executor.custom_info.pop("native_fees")
             await ladder.update_processed_data()
 
     def fill(self, order_id, trade_id, quantity, status="Filled", executed="10", exchange_id="EX-1", amount="10",
@@ -122,13 +123,6 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         self.assertEqual((result, None, []), (booking["result"], booking["reason"], stop["errors"]))
         return booking
 
-    async def stop_without_booking(self, order_id):
-        """The core stops the bot. The ladder says that it cannot book what this order has filled."""
-        booking = (await self.stop_ladder())["bookings"]["ladder"]
-        self.assertEqual("failed", booking["result"])
-        self.assertIn(order_id, booking["reason"])
-        return booking
-
     async def assert_that_another_run_changes_nothing(self, config, xmr, usdt, resumed_from=None):
         recorded_trades = self.recorded_trades()
         self.advance(HOUR)
@@ -140,10 +134,15 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         self.assert_ledger(xmr, usdt)
         self.assertEqual(recorded_trades, self.recorded_trades())
 
+    def assert_waiting(self, ladder_id="ladder"):
+        ladder = self.strategy.controllers[ladder_id]
+        marker = self.state(ladder_id)["run"]
+        self.assertIn(f"go_on {marker['id']}", ladder.to_format_status()[0])
+        self.assertEqual([], ladder.create_actions_proposal())
+
     def assert_took_nothing_over(self):
         for ladder in self.strategy.controllers.values():
-            events = [call.args[0] for call in ladder._emit_structured.call_args_list]
-            self.assertNotIn("range_ladder_orders_of_a_killed_run", events)
+            self.assertNotIn("after_crash", ladder.get_custom_info())
 
     async def leave_a_partly_filled_order(self):
         """A run that is killed. Of its order, 4 XMR have filled and are booked."""
@@ -168,13 +167,15 @@ class TestTheLadderAfterACrash(_LadderTestCase):
 
         await self.start_ladder(config, usdt="899.98", xmr="10", resumed_from=resumed_from)
         self.assertEqual([order_id], list(self.ex.in_flight_orders))
-        self.assert_ledger("0", "300", [order_id])  # it is named at once, and booked by the stop
+        self.assert_ledger("0", "300", [order_id])
+        self.assert_waiting()
         await self.status_cycle()
         await self.a_cycle()
         self.assert_recorded_once(["t-1"])
-        self.assert_ledger("0", "300", [order_id])
+        self.assert_ledger("10", "199.98", [order_id])
+        self.assert_waiting()
 
-        booking = await self.stop_with("booked")
+        booking = await self.stop_with("nothing_to_book")
         self.assertEqual([], booking["unresolved_orders"])
         self.assert_ledger("10", "199.98")
         self.assert_in_the_database([], ["t-1"])
@@ -197,6 +198,7 @@ class TestTheLadderAfterACrash(_LadderTestCase):
             [Decimal("4"), Decimal("40"), Decimal("4"), Decimal("40"), Decimal("0.02")],
             [Decimal(entry[key]) for key in (
                 "filled_base", "filled_quote", "booked_base", "booked_quote", "booked_fees")])
+        self.assert_waiting()
         await self.status_cycle()
         self.assert_recorded_once(["t-2"])
         await self.stop_with("booked")
@@ -219,11 +221,12 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         await self.start_ladder("first.yml", usdt="959.98", xmr="4")
         await self.status_cycle()
         self.assert_recorded_once([])
-        await self.stop_with("booked")
+        self.assert_waiting()
+        await self.stop_with("nothing_to_book")
 
-        self.assert_ledger("4", "259.98")
+        self.assert_ledger("0", "300")
         self.assert_in_the_database(["t-1"])
-        await self.assert_that_another_run_changes_nothing("first.yml", "4", "259.98")
+        await self.assert_that_another_run_changes_nothing("first.yml", "0", "300")
 
     async def test_killed_again_while_the_order_is_open(self):
         order_id = await self.leave_a_partly_filled_order()
@@ -244,7 +247,7 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         await self.assert_that_another_run_changes_nothing("first.yml", "10", "199.96")
 
     async def test_killed_again_after_the_order_has_ended(self):
-        """The third run does not get the order any more. Its trades are in the database."""
+        """The third run has only recorder evidence for the second fill."""
         order_id = await self.leave_a_partly_filled_order()
         self.fill(order_id, "t-2", "6")
         await self.start_ladder("first.yml", usdt="899.96", xmr="10")
@@ -256,14 +259,17 @@ class TestTheLadderAfterACrash(_LadderTestCase):
 
         await self.start_ladder("first.yml", usdt="899.96", xmr="10")
         self.assertEqual({}, self.ex._order_tracker.all_fillable_orders)
-        await self.stop_with("booked")
+        self.assert_waiting()
+        marker = self.state()["run"]
+        await self.stop_with("nothing_to_book")
 
-        self.assert_ledger("10", "199.96")
+        self.assertEqual(marker, self.state()["run"])
+        self.assert_ledger("4", "259.98")
         self.assert_in_the_database(["t-1"], ["t-2"])
-        await self.assert_that_another_run_changes_nothing("first.yml", "10", "199.96")
+        await self.assert_that_another_run_changes_nothing("first.yml", "4", "259.98")
 
     async def test_the_trades_of_an_order_that_has_ended_cannot_be_read(self):
-        """The order stays in the state until a stop has read them. Nothing else would say that they are not booked."""
+        """Neither a bad fee record nor its repair can change the durable booking."""
         order_id = await self.leave_a_partly_filled_order()
         self.fill(order_id, "t-2", "6")
         await self.start_ladder("first.yml", usdt="899.96", xmr="10")
@@ -272,18 +278,24 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         fee = self.set_recorded_fee("t-2", {})
         self.advance(HOUR)
 
+        marker = self.state()["run"]
         with self.assertLogs(RangeInventoryLadderController.logger(), "ERROR") as logs:
             await self.start_ladder("first.yml", usdt="899.96", xmr="10")
-            await self.stop_without_booking(order_id)
-        self.assertEqual(1, sum(order_id in line and "cannot be read" in line for line in logs.output))
-        self.assert_ledger("4", "259.98", [order_id])
+            self.assert_waiting()
+            await self.stop_with("nothing_to_book")
+        self.assertEqual(1, sum(marker["id"] in line and "may be incomplete" in line for line in logs.output))
+        self.assertEqual(marker, self.state()["run"])
+        self.assert_ledger("4", "259.98")
 
         self.set_recorded_fee("t-2", fee)
         self.advance(HOUR)
         await self.start_ladder("first.yml", usdt="899.96", xmr="10")
-        await self.stop_with("booked")
-        self.assert_ledger("10", "199.96")
-        await self.assert_that_another_run_changes_nothing("first.yml", "10", "199.96")
+        self.assert_waiting()
+        await self.stop_with("nothing_to_book")
+        self.assertEqual(marker, self.state()["run"])
+        self.assert_ledger("4", "259.98")
+        self.assert_in_the_database(["t-1"], ["t-2"])
+        await self.assert_that_another_run_changes_nothing("first.yml", "4", "259.98")
 
     async def leave_an_order_without_an_answer(self):
         """A run that is killed before the exchange has answered the creation of its order. The database has no row of
@@ -321,8 +333,18 @@ class TestTheLadderAfterACrash(_LadderTestCase):
     async def test_killed_twice_after_a_creation_that_was_not_answered(self):
         """Once before the exchange has named the order, and once after its trade was recorded."""
         order_id = await self.leave_an_order_without_an_answer()
+        # The restored order is cancelled on startup. Hold that request across
+        # the kill so its status lookup cannot record the trade in this run.
+        answer = asyncio.get_running_loop().create_future()
+        self.exchange.on_cancel = lambda _: answer
         await self.start_ladder("first.yml", usdt="899.98", xmr="10")
+        await self.wait_until(lambda: self.exchange.cancels)
+        self.assertEqual([order_id], self.exchange.cancels)
         await self.kill()
+        answer.cancel()
+        self.exchange.on_cancel = None
+        await self.let_the_tracker_finish()
+        self.assert_in_the_database([])
         self.assert_ledger("0", "300", [order_id])
         self.advance(HOUR)
         await self.start_ladder("first.yml", usdt="899.98", xmr="10")
@@ -334,11 +356,12 @@ class TestTheLadderAfterACrash(_LadderTestCase):
 
         await self.start_ladder("first.yml", usdt="899.98", xmr="10")
         self.assertEqual({}, self.ex._order_tracker.all_fillable_orders)
-        await self.stop_with("booked")
+        self.assert_waiting()
+        await self.stop_with("nothing_to_book")
 
-        self.assert_ledger("10", "199.98")
+        self.assert_ledger("0", "300")
         self.assert_in_the_database([], [], ["t-1"])
-        await self.assert_that_another_run_changes_nothing("first.yml", "10", "199.98")
+        await self.assert_that_another_run_changes_nothing("first.yml", "0", "300")
 
     async def replace_the_order(self, order_id, executed):
         """The exchange cancels the order, and its executor places another one for the rest. Returns the id of that."""
@@ -350,9 +373,32 @@ class TestTheLadderAfterACrash(_LadderTestCase):
                               and executor._order.is_open)
         return executor._order.order_id
 
-    async def test_two_orders_of_an_executor_whose_trades_add_up(self):
-        """While the bot runs, the ladder has the larger one of the two orders, not their sum. So the 4 XMR that are
-        booked can be those of the first order, and the second one has not added anything yet."""
+    async def test_native_report_books_both_orders_before_the_kill(self):
+        await self.start_ladder("first.yml", usdt="1000", xmr="0")
+        first = await self.place_the_order()
+        self.fill(first, "t-1", "4", status="Active", executed="4")
+        await self.status_cycle()
+        await self.a_cycle()
+        self.assert_ledger("4", "259.98")
+        second = await self.replace_the_order(first, "4")
+        self.fill(second, "t-2", "4", status="Active", executed="4", exchange_id="EX-2", amount="6")
+        await self.status_cycle()
+        for _ in range(2):
+            await self.a_cycle()
+            self.assert_ledger("8", "219.96")
+        await self.kill()
+        self.advance(HOUR)
+        self.set_order_status("Cancelled", "4", client_id=second, exchange_id="EX-2", amount="6")
+        await self.start_ladder("first.yml", usdt="919.96", xmr="8")
+        self.assert_waiting()
+        self.assert_ledger("8", "219.96", [second])
+        await self.status_cycle()
+        await self.stop_with("nothing_to_book")
+        self.assert_ledger("8", "219.96")
+        self.assert_in_the_database(["t-1", "t-2"])
+
+    async def test_no_reconstruction_even_when_the_old_sums_fit(self):
+        """A second order's old fills are for review, even when the progress appears to match."""
         await self.start_ladder("first.yml", usdt="1000", xmr="0")
         first = await self.place_the_order()
         self.fill(first, "t-1", "4", status="Active", executed="4")
@@ -361,21 +407,22 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         second = await self.replace_the_order(first, "4")
         self.fill(second, "t-2", "4", status="Active", executed="4", exchange_id="EX-2", amount="6")
         await self.status_cycle()
-        await self.a_cycle()
+        await self.a_cycle(legacy_report=True)
         self.assert_ledger("4", "259.98")
         await self.kill()
         self.advance(HOUR)
         self.set_order_status("Cancelled", "4", client_id=second, exchange_id="EX-2", amount="6")
 
         await self.start_ladder("first.yml", usdt="919.96", xmr="8")
-        self.assertEqual([[]], [entry["trade_ids"] for entry in self.state()["unresolved_orders"]])
+        self.assert_waiting()
+        self.assertEqual([["t-2"]], [entry["trade_ids"] for entry in self.state()["unresolved_orders"]])
         self.assert_ledger("4", "259.98", [second])
         await self.status_cycle()
-        await self.stop_with("booked")
+        await self.stop_with("nothing_to_book")
 
-        self.assert_ledger("8", "219.96")
+        self.assert_ledger("4", "259.98")
         self.assert_in_the_database(["t-1", "t-2"])
-        await self.assert_that_another_run_changes_nothing("first.yml", "8", "219.96")
+        await self.assert_that_another_run_changes_nothing("first.yml", "4", "259.98")
 
     async def test_two_orders_of_an_executor_whose_trades_do_not_add_up(self):
         """The ledger has 2 XMR for 20 USDT, which are the two trades of the second order. The trade of the first one
@@ -390,7 +437,7 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         for trade_id, executed in (("t-2", "1"), ("t-3", "2")):
             self.fill(second, trade_id, "1", status="Active", executed=executed, exchange_id="EX-2", amount="9")
             await self.status_cycle()
-            await self.a_cycle()
+            await self.a_cycle(legacy_report=True)
         self.assert_ledger("2", "279.96")
         await self.kill()
         self.advance(HOUR)
@@ -398,17 +445,17 @@ class TestTheLadderAfterACrash(_LadderTestCase):
 
         await self.start_ladder("first.yml", usdt="970.94", xmr="3")
         entry, = self.state()["unresolved_orders"]
-        self.assertEqual((second, True, False), (entry["order_id"], entry["is_booking_unknown"], "trade_ids" in entry))
+        self.assert_waiting()
+        self.assertEqual((second, ["t-2", "t-3"]), (entry["order_id"], entry["trade_ids"]))
         await self.status_cycle()
-        await self.stop_without_booking(second)
+        await self.stop_with("nothing_to_book")
 
         self.assert_ledger("2", "279.96")
         self.assert_in_the_database(["t-1", "t-2", "t-3"])
         await self.assert_that_another_run_changes_nothing("first.yml", "2", "279.96")
 
     async def test_an_order_was_replaced_before_the_ladder_had_all_of_it(self):
-        """Of the 2 XMR of the first order, the ladder has booked one when the run is killed. The second order never
-        fills. The stop has to say all the same that the ledger lacks something."""
+        """The second order never fills. The ladder reports the interrupted run and leaves the books alone."""
         await self.start_ladder("first.yml", usdt="1000", xmr="0")
         first = await self.place_the_order()
         self.fill(first, "t-1", "1", status="Active", executed="1")
@@ -424,10 +471,10 @@ class TestTheLadderAfterACrash(_LadderTestCase):
 
         await self.start_ladder("first.yml", usdt="979.96", xmr="2")
         entry, = self.state()["unresolved_orders"]
-        self.assertEqual((second, True, True, False), (
-            entry["order_id"], entry["is_booking_unknown"], entry["can_lack_trades"], "trade_ids" in entry))
+        self.assert_waiting()
+        self.assertEqual((second, []), (entry["order_id"], entry["trade_ids"]))
         await self.status_cycle()
-        booking = await self.stop_without_booking(second)
+        booking = await self.stop_with("nothing_to_book")
 
         self.assertEqual([], booking["unresolved_orders"])
         self.assert_ledger("1", "289.98")
@@ -435,8 +482,7 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         await self.assert_that_another_run_changes_nothing("first.yml", "1", "289.98")
 
     async def test_an_order_was_replaced_before_the_ladder_had_anything_of_it(self):
-        """The ladder has booked nothing of the executor. So what the second order fills is new and gets booked, but the
-        trade of the first one is in the database only, and the stop says so."""
+        """Only the trade seen after takeover is new. The earlier trade stays in the recorder."""
         await self.start_ladder("first.yml", usdt="1000", xmr="0")
         first = await self.place_the_order()
         self.fill(first, "t-1", "1", status="Active", executed="1")
@@ -449,21 +495,20 @@ class TestTheLadderAfterACrash(_LadderTestCase):
 
         await self.start_ladder("first.yml", usdt="899.96", xmr="10")
         entry, = self.state()["unresolved_orders"]
-        self.assertEqual((second, [], True), (entry["order_id"], entry["trade_ids"], entry["can_lack_trades"]))
+        self.assert_waiting()
+        self.assertEqual((second, []), (entry["order_id"], entry["trade_ids"]))
         await self.status_cycle()
         self.assert_recorded_once(["t-2"])
         booking = (await self.stop_ladder())["bookings"]["ladder"]
 
-        self.assertEqual(("failed", []), (booking["result"], booking["unresolved_orders"]))
-        self.assertIn(f"can lack trades of the orders that the executors of these orders had before, because the sums "
-                      f"do not come out even: {second}", booking["reason"])
+        self.assertEqual(("booked", [], None),
+                         (booking["result"], booking["unresolved_orders"], booking["reason"]))
         self.assert_ledger("9", "209.98")
         self.assert_in_the_database(["t-1"], ["t-2"])
         await self.assert_that_another_run_changes_nothing("first.yml", "9", "209.98")
 
     async def book_a_fee_in_another_asset(self, usdt, **rate_at_the_fill):
-        """The fee of the trade is 0.01 SOL. The run is killed before the ladder has booked it, and when the next one
-        does, the rate is 5 USDT. Returns the booking."""
+        """The earlier trade stays in the recorder whatever rate is available after the kill."""
         await self.start_ladder("first.yml", usdt="1000", xmr="0")
         order_id = await self.place_the_order()
         self.fill(order_id, "t-1", "4", status="Active", executed="4", alternateFeeAsset="SOL", alternateFee="0.01")
@@ -477,22 +522,21 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         with patch.object(TradeFeeBase, "_get_exchange_rate", return_value=Decimal("5")):
             await self.start_ladder("first.yml", usdt="960", xmr="4")
             await self.status_cycle()
-            booking = await self.stop_with("booked")
-        self.assert_ledger("4", usdt)
+            self.assert_waiting()
+            booking = await self.stop_with("nothing_to_book")
+        self.assert_ledger("0", usdt)
         return booking
 
     async def test_a_fee_in_another_asset_costs_what_it_did_at_the_fill(self):
-        booking = await self.book_a_fee_in_another_asset("259.98", return_value=Decimal("2"))
+        booking = await self.book_a_fee_in_another_asset("300", return_value=Decimal("2"))
         self.assertNotIn("unavailable_fees", booking)
         self.assert_in_the_database(["t-1"], fee="0.02")
 
     async def test_a_fee_in_another_asset_that_had_no_rate_at_the_fill(self):
-        """It stays unavailable. The ledger gets the estimate of the ladder, which is one percent here."""
-        booking = await self.book_a_fee_in_another_asset("259.6", side_effect=ValueError("no rate"))
-        self.assertEqual(["rung"], booking["unavailable_fees"])
-        self.assertEqual(
-            {"rung": Decimal("0.4")},
-            {executor_id: Decimal(fee) for executor_id, fee in self.state()["unavailable_fees"].items()})
+        """An old record without a rate is no reason to estimate a debit after a kill."""
+        booking = await self.book_a_fee_in_another_asset("300", side_effect=ValueError("no rate"))
+        self.assertNotIn("unavailable_fees", booking)
+        self.assertNotIn("unavailable_fees", self.state())
         self.assert_in_the_database(["t-1"], fee=None)
 
     async def fill_orders_of_both_sides(self, is_killed_again):
@@ -522,6 +566,8 @@ class TestTheLadderAfterACrash(_LadderTestCase):
 
         await self.start_ladder("first.yml", usdt="981.42", xmr="3")
         self.assertEqual([[], [], []], [entry["trade_ids"] for entry in self.state()["unresolved_orders"]])
+        await self.let_the_tracker_finish()
+        self.assertCountEqual(["EX-2", "EX-3", "EX-4"], self.exchange.cancels)
         await self.status_cycle()
         self.assert_recorded_once(["t-2", "t-3", "t-4"])
         self.assert_ledger("10", "199.98", order_ids)
@@ -530,21 +576,25 @@ class TestTheLadderAfterACrash(_LadderTestCase):
             self.advance(HOUR)
             await self.start_ladder("first.yml", usdt="981.42", xmr="3")
             self.assertEqual([purchase], list(self.ex._order_tracker.all_fillable_orders))
-            self.assert_ledger("10", "199.98", order_ids)
+            self.assert_waiting()
+            # The tracker still has the purchase. Only the recorder has the sales.
+            self.assert_ledger("12", "179.96", order_ids)
         self.exchange.on_cancel = lambda _: self.set_order_status(
             "Cancelled", "2", client_id=purchase, exchange_id="EX-2", amount="4")
-        await self.stop_with("booked")
+        await self.let_the_tracker_finish()
+        await self.stop_with("nothing_to_book" if is_killed_again else "booked")
 
-        self.assertEqual(["EX-2"], self.exchange.cancels)
-        self.assert_ledger("3", "281.42")
+        self.assertEqual(["EX-2"], self.exchange.cancels[3:])
+        expected = ("12", "179.96") if is_killed_again else ("3", "281.42")
+        self.assert_ledger(*expected)
         self.assert_in_the_database(["t-1"], ["t-2", "t-3", "t-4"])
-        await self.assert_that_another_run_changes_nothing("first.yml", "3", "281.42")
+        await self.assert_that_another_run_changes_nothing("first.yml", *expected)
 
     async def test_orders_of_both_sides(self):
         await self.fill_orders_of_both_sides(is_killed_again=False)
 
     async def test_orders_of_both_sides_and_killed_again(self):
-        """The third run gets the open order from the connector, and the trades of the others from the database."""
+        """The third run books the open order's new fill and leaves the two sales for review."""
         await self.fill_orders_of_both_sides(is_killed_again=True)
 
     async def test_two_ladders_and_an_order_of_another_strategy(self):
@@ -600,32 +650,20 @@ class TestTheLadderAfterACrash(_LadderTestCase):
         await self.assert_that_another_run_changes_nothing("first.yml", "4", "259.98")
         self.assert_took_nothing_over()
 
-    async def test_a_state_of_the_build_before_that_has_forgotten_what_was_booked(self):
-        """That build lets go of the progress of the killed run with its first cycle, and names no order. So nobody can
-        tell afterwards how much of the order is booked."""
+    async def test_a_clean_older_state_is_not_a_crash_report(self):
         order_id = await self.leave_a_partly_filled_order()
-        with patch.object(RangeInventoryLadderController, "_take_over_orders_of_a_killed_run"):
-            await self.start_ladder("first.yml", usdt="959.98", xmr="4")
-        await self.kill()
-        self.assertEqual({}, self.state()["booked_fill_progress"])
-        self.assertNotIn("unresolved_orders", self.state())
-        self.advance(HOUR)
-        self.fill(order_id, "t-2", "6")
-
-        with self.assertLogs(RangeInventoryLadderController.logger(), "WARNING") as logs:
-            await self.start_ladder("first.yml", usdt="899.96", xmr="10")
-        self.assertEqual(1, sum(order_id in line and "cannot be told" in line for line in logs.output))
-        self.assert_ledger("4", "259.98", [order_id])
-        entry, = self.state()["unresolved_orders"]
-        self.assertIs(True, entry["is_booking_unknown"])
-        self.assertNotIn("trade_ids", entry)  # the build before reads an entry without it, but not one with null
-        await self.status_cycle()
-        self.assert_recorded_once(["t-2"])
-        booking = await self.stop_without_booking(order_id)
-
-        self.assertEqual([], booking["unresolved_orders"])
+        state = self.state()
+        state.pop("run")
+        state["booked_fill_progress"] = {}
+        self.state_path.write_text(json.dumps(state), encoding="utf-8")
+        await self.start_ladder("first.yml", usdt="959.98", xmr="4")
+        self.assert_took_nothing_over()
         self.assert_ledger("4", "259.98")
-        await self.assert_that_another_run_changes_nothing("first.yml", "4", "259.98")
+        self.assertEqual([], self.strategy.controllers["ladder"].create_actions_proposal())
+        self.set_order_status("Cancelled", "4", client_id=order_id)
+        await self.status_cycle()
+        await self.stop_with("nothing_to_book")
+        self.assertNotIn("run", self.state())
 
     async def test_an_order_whose_row_names_no_controller(self):
         order_id = await self.leave_a_partly_filled_order()
@@ -633,148 +671,32 @@ class TestTheLadderAfterACrash(_LadderTestCase):
             session.query(Order).update({"controller_id": None, "executor_id": None})
         self.fill(order_id, "t-2", "6")
 
-        with self.assertLogs(RangeInventoryLadderController.logger(), "WARNING") as logs:
-            await self.start_ladder("first.yml", usdt="899.96", xmr="10")
-        self.assertEqual(1, sum(order_id in line and "will not be booked" in line for line in logs.output))
+        await self.start_ladder("first.yml", usdt="899.96", xmr="10")
+        self.assert_waiting()
+        self.assertIn(order_id, self.strategy.controllers["ladder"].to_format_status()[0])
         await self.status_cycle()
         self.assert_recorded_once(["t-2"])
-        await self.stop_with("nothing_to_book")
-
-        self.assert_ledger("4", "259.98")
-
-
-def a_fee(amount, token="USDT", percent="0"):
-    return AddedToCostTradeFee(percent=Decimal(percent), flat_fees=[TokenAmount(token, Decimal(amount))])
+        await self.stop_with("booked")
+        self.assert_ledger("10", "199.96")
 
 
-class TestWhichTradesTheLedgerHas(TestCase):
-    """An order with trades of 2, 3 and 5 XMR at a price of 10, and what was booked of its executor."""
+class TestEarlierTradesAreForReview(_LadderTestCase):
+    """Ambiguous amounts cannot be used as a proxy for a durable list of trades."""
 
-    def trades_in_the_ledger(self, booked, others=(), later=(), is_stored=False, next_run_started=None, entries=(),
-                             trades=(("2", "10"), ("3", "10"), ("5", "10")), fee=a_fee("0.02"),
-                             other_fee=a_fee("0.02"), is_exact=True):
-        """`booked` has the base, the quote and the fees. `trades` are those of the order, and `others` those of the
-        other orders of the executor, each with its amount and its price. `fee` is that of each trade of the order, and
-        `other_fee` what the database has as the fee of each of the others."""
-        order = InFlightOrder(
-            client_order_id="c-1", exchange_order_id="EX-1", trading_pair=PAIR, order_type=OrderType.LIMIT,
-            trade_type=TradeType.BUY, amount=Decimal("3000000"), price=Decimal("10"), creation_timestamp=1)
-        for number, (amount, price) in enumerate(trades, start=1):
-            order.update_with_trade_update(TradeUpdate(
-                trade_id=f"t-{number}", client_order_id="c-1", exchange_order_id="EX-1", trading_pair=PAIR,
-                fill_timestamp=number, fill_price=Decimal(price), fill_base_amount=Decimal(amount),
-                fill_quote_amount=Decimal(amount) * Decimal(price), fee=fee))
-        ladder = SimpleNamespace(
-            _d=RangeInventoryLadderController._d, _sum_of_charges=RangeInventoryLadderController._sum_of_charges,
-            _has_another_entry=lambda executor_id: executor_id in entries,
-            _is_state_older_than=lambda run_started: run_started is None, _has_exact_records=lambda: is_exact)
-        other_fills = tuple(
-            (Decimal(amount), Decimal(amount) * Decimal(price), other_fee) for amount, price in others)
-        origin = OrderOrigin("ladder", "rung", other_fills, set(later), is_stored, next_run_started)
-        progress = None if booked is None else dict(zip(("base", "quote", "fees"), booked))
-        return RangeInventoryLadderController._trades_in_the_ledger(ladder, order, origin, progress)
-
-    def test_the_sum_says_it(self):
-        for booked, others, expected in (
-                (("0", "0", "0"), (), []),
-                (("2", "20", "0.02"), (), ["t-1"]),
-                (("5", "50", "0.04"), (), ["t-1", "t-2"]),
-                (("5", "50", "0.5"), (), ["t-1", "t-2"]),  # the ladder can have booked an estimate of the fee
-                (("10", "100", "0.06"), (), ["t-1", "t-2", "t-3"]),
-                (("3", "30", "0.02"), (("3", "10"),), []),  # another order of the executor has all of it
-                (("5", "50", "0.04"), (("3", "10"),), ["t-1"]),
-                (("5", "50", "0.06"), (("1", "10"), ("2", "10")), ["t-1"]),
-                (("3", "29", "0.04"), (("1", "9"),), ["t-1"])):
-            with self.subTest(booked=booked, others=others):
-                self.assertEqual(expected, self.trades_in_the_ledger(booked, others))
-
-    def test_the_sum_does_not_fit(self):
-        for booked, others, later in (
-                (("3", "30", "0.04"), (), ()),
-                (("11", "110", "0.06"), (), ()),
-                (("5", "51", "0.04"), (), ()),
-                (("5", "50", "0.04"), (("6", "10"),), ()),
-                (("5", "50", "0.04"), (("4", "10"),), ()),
-                (("3", "30", "0.04"), (("1", "9"),), ()),  # only the amount in base comes out even
-                (("3", "29", "0.02"), (("1", "9"),), ()),  # only the fees do not
-                (("3", "29", "0.040001"), (("1", "9"),), ()),
-                (("5", "50", "0.04"), (), ("t-2",))):  # the run that has booked it did not have this trade
-            with self.subTest(booked=booked, others=others, later=later):
-                self.assertIsNone(self.trades_in_the_ledger(booked, others, later))
-
-    def test_many_small_trades_hide_no_difference(self):
-        """The others have 2 XMR in 200 trades, and 0.0002 XMR more are booked. That is not nothing in this market."""
-        self.assertIsNone(self.trades_in_the_ledger(("2.0002", "20.002", "4"), (("0.01", "10"),) * 200))
-
-    def test_a_large_order_hides_no_small_trade(self):
-        """The smallest amounts of a market can be a very small part of what is booked."""
-        trades = (("2000000", "10"), ("0.000002", "10"))
-        self.assertEqual(
-            ["t-1"], self.trades_in_the_ledger(("2000000", "20000000", "0.02"), trades=trades))
-        self.assertEqual(
-            ["t-1", "t-2"], self.trades_in_the_ledger(("2000000.000002", "20000000.00002", "0.04"), trades=trades))
-
-    def test_a_large_order_hides_no_small_difference_in_quote(self):
-        """The two trades of the order are booked, 200000 XMR for 200000 USDT. The first one makes as much XMR together
-        with the trade of the order before, but it is 0.0002 USDT less."""
-        others, trades = (("0.2", "0.999"),), (("199999.8", "1"), ("0.2", "1"))
-        self.assertIsNone(self.trades_in_the_ledger(("200000", "200000", "0.04"), others, trades=trades))
-        self.assertEqual(
-            ["t-1"], self.trades_in_the_ledger(("200000", "199999.9998", "0.04"), others, trades=trades))
-
-    def test_the_database_must_have_all_of_the_other_orders(self):
-        others = (("3", "10"),)
-        for changes in (
-                {"is_exact": False},  # it has cut something off
-                {"other_fee": None},  # it cannot be read
-                {"other_fee": a_fee("0.02", token="SOL")},
-                {"other_fee": a_fee("0.02", percent="0.001")}):
-            with self.subTest(**changes):
-                self.assertIsNone(self.trades_in_the_ledger(("5", "50", "0.04"), others, **changes))
-                self.assertIsNone(self.trades_in_the_ledger(("3", "30", "0.02"), others, **changes))
-                # An executor with one order needs nothing from there
-                self.assertEqual(["t-1"], self.trades_in_the_ledger(("2", "20", "0.02"), **changes))
-
-    def test_a_fee_in_another_asset_can_only_be_compared_if_there_is_one_order(self):
-        fee = a_fee("0.01", token="SOL")
-        self.assertIsNone(self.trades_in_the_ledger(("5", "50", "0.04"), (("3", "10"),), fee=fee))
-        self.assertEqual(["t-1"], self.trades_in_the_ledger(("2", "20", "0.02"), fee=fee))
-
-    def test_there_is_no_sum(self):
-        all_trades = ("t-1", "t-2", "t-3")
-        for expected, arguments in (
-                ([], {}),
-                (None, {"is_stored": True}),  # the ladder drops it when the executor is archived
-                ([], {"is_stored": True, "later": all_trades}),
-                (None, {"is_stored": True, "later": all_trades, "others": (("1", "10"),)}),
-                (None, {"next_run_started": 5.0}),  # that run has written the state, so it has dropped it
-                (None, {"next_run_started": 5.0, "later": all_trades})):
-            with self.subTest(**arguments):
-                self.assertEqual(expected, self.trades_in_the_ledger(None, **arguments))
-
-    def test_when_the_ledger_can_lack_trades(self):
-        a_trade = ((Decimal("1"), Decimal("10"), a_fee("0.02")),)
-        booked = {"base": "1", "quote": "10", "fees": "0.02"}
-        for expected, progress, trade_ids, other_fills, entries in (
-                (True, booked, None, a_trade, ()),
-                (True, None, [], a_trade, ()),  # nothing was booked of that trade
-                (False, booked, [], a_trade, ()),  # the sum comes out even
-                (False, None, [], (), ()),
-                (False, None, None, a_trade, ()),  # the executor was archived, so everything was booked before
-                (False, booked, None, a_trade, ("rung",))):  # the entry of its other order has the answer
-            with self.subTest(progress=progress, trade_ids=trade_ids, other_fills=other_fills, entries=entries):
-                ladder = SimpleNamespace(_has_another_entry=lambda executor_id: executor_id in entries)
-                origin = OrderOrigin("ladder", "rung", other_fills, set(), False, None)
-                self.assertIs(expected, RangeInventoryLadderController._can_lack_trades(
-                    ladder, origin, progress, trade_ids))
-
-    def test_a_new_fund_does_not_go_on_from_these_books(self):
-        entry = {"order_id": "c-1", "is_booking_unknown": True, "can_lack_trades": True}
-        ladder = SimpleNamespace(_earlier_orders={"c-1": entry})
-        self.assertEqual(
-            {"unresolved_orders": [{"order_id": "c-1"}]}, RangeInventoryLadderController._without_trade_ids(ladder))
-
-    def test_only_one_order_of_an_executor_is_booked(self):
-        booked = ("2", "20", "0.02")
-        self.assertIsNone(self.trades_in_the_ledger(booked, entries=("rung",)))
-        self.assertEqual(["t-1"], self.trades_in_the_ledger(booked, entries=("other rung",)))
+    async def test_different_old_sums_never_drive_an_automatic_booking(self):
+        await self.start_ladder("old.yml", usdt="1000", xmr="0")
+        await self.stop_ladder()
+        for base, quote in (("2", "20"), ("2", "19"), ("2.00000001", "20"), ("0", "0")):
+            with self.subTest(base=base, quote=quote):
+                state = json.loads(self.state_path.read_text(encoding="utf-8"))
+                state["run"] = {"id": "stopped", "started_at": self.now}
+                state["booked_fill_progress"] = {"rung": {"base": base, "quote": quote, "fees": "0.02"}}
+                self.state_path.write_text(json.dumps(state), encoding="utf-8")
+                await self.start_ladder("old.yml", usdt="980", xmr="2")
+                ladder = self.strategy.controllers["ladder"]
+                self.assertIn("go_on stopped", ladder.to_format_status()[0])
+                self.assertEqual([], ladder.create_actions_proposal())
+                await self.stop_ladder()
+                state = json.loads(self.state_path.read_text(encoding="utf-8"))
+                self.assertEqual((0, 300), (Decimal(state["owned_base"]), Decimal(state["owned_quote"])))
+                self.assertEqual("stopped", state["run"]["id"])

@@ -49,6 +49,7 @@ from hummingbot.connector.utilities.polled_exchange.polled_order_book_data_sourc
     PolledQuote,
     _is_positive,
 )
+from hummingbot.connector.utils import split_hb_trading_pair
 from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
@@ -526,6 +527,7 @@ class PolledExchangeBase(ExchangePyBase):
         self._not_looked_up: Set[str] = set()
         self._available_on_exchange: Dict[str, Decimal] = {}  # as the exchange said it last, without the holds
         self._balances_asked_at = -math.inf  # of time.monotonic()
+        self._balance_generation: Optional[float] = None
         self._balance_lock = asyncio.Lock()  # one request for the balances at a time, see _update_balances
         self._are_balances_good = False  # whether the last one has worked
         self._balance_failures = 0  # to recognize a failed read since buy or sell
@@ -1527,6 +1529,17 @@ class PolledExchangeBase(ExchangePyBase):
         # The owner can have set less than DEFAULT_FEES say, but a fill without a named fee is booked with those.
         return order.price * amount * (1 + max(fee.percent, self._default_fee_percent or 0))
 
+    def buy_reserve_rate(self, trading_pair: str) -> Optional[Decimal]:
+        """The taker percentage with the same floor as a limit buy in _highest_cost."""
+        try:
+            base, quote = split_hb_trading_pair(trading_pair)
+            rate = self.get_fee(base, quote, OrderType.LIMIT, TradeType.BUY, Decimal(1), Decimal(1), is_maker=False).percent
+        except Exception:  # the fee settings can be unavailable
+            return None
+        if not _is_number(rate) or not _is_number(self._default_fee_percent):
+            return None
+        return max(rate, self._default_fee_percent)
+
     def _get_fee(self, base_currency: str, quote_currency: str, order_type: OrderType, order_side: TradeType,
                  amount: Decimal, price: Decimal = s_decimal_NaN, is_maker: Optional[bool] = None) -> TradeFeeBase:
         """The percentage of the settings and nothing else, see __init__. That of a taker, unless somebody knows better."""
@@ -2466,6 +2479,10 @@ class PolledExchangeBase(ExchangePyBase):
 
     # === Requests ===
 
+    def balance_generation(self, asset: str) -> Optional[float]:
+        """A complete read replaces all spot balances, including zero for every omitted coin."""
+        return self._balance_generation
+
     async def _update_balances(self):
         """
         Asks at most once per BALANCE_POLL_INTERVAL, and in between only if a hold waits for its end. The answer ends the
@@ -2490,9 +2507,13 @@ class PolledExchangeBase(ExchangePyBase):
                 return
             self._balances_asked_at = asked_at
             refusals = self._account_refusals
+            stops, started = self._stops, self._time()
             try:
                 balances = await self._read_balances()
                 self._apply_balances(balances, ending)
+                # Webull can apply positions and then raise because it had to keep an older USD balance.
+                if stops == self._stops:
+                    self._balance_generation = started
             except Exception as error:
                 self._are_balances_good = False
                 self._balance_failures += 1

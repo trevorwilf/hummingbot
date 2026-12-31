@@ -660,7 +660,9 @@ class TestManagedFund(_Harness):
         self.assertEqual(ctrl.processed_data["deploy_ceiling_quote"], D(5000))
         free_buy = ctrl.processed_data["free_buy_budget_quote"]
         free_sell = ctrl.processed_data["free_sell_budget_base"]
-        deployed = free_buy + free_sell * D(300)
+        self.assertEqual(D(5000) / D("1.002"), free_buy)
+        self.assertEqual(D(0), free_sell)
+        deployed = free_buy + ctrl.processed_data["buy_fee_headroom_quote"] + free_sell * D(300)
         self.assertLessEqual(deployed, D(5000))
         self.assertEqual(deployed, D(5000))
 

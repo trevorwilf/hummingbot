@@ -225,18 +225,15 @@ class TestF6FeeCorrectness(_Harness):
         ev = self._events(ctrl, "range_ladder_fill_booked")[0]
         self.assertEqual(D(ev.kwargs["d_fees"]), D("0.064"))
 
-    def test_base_denominated_fee_debits_quote_at_order_price(self):
-        """A base-asset (XMR) fee is valued at the order price into quote and debited.
-        MUTATION: dropping the base-fee conversion (base_fee_in_quote stays 0) -> recognized 0,
-        fall through to percent (fee_rate 0) -> fee 0, owned 268 (not 267.679)."""
+    def test_base_denominated_fee_debits_only_base(self):
+        """An explicitly named base fee reduces the coins received."""
         in_flight = {"OID": _fake_order(executed_base="0.1", executed_quote="32",
                                         order_fills={"t1": _trade_update([_flat_fee("XMR", "0.001")])})}
         ctrl = self._ctrl(in_flight=in_flight, owned_quote="300", owned_base="0")
         ctrl.executors_info = [_cust_exec("buy_321", TradeType.BUY, "321", "B1", order_id="OID")]
         ctrl._book_fills_from_orders()
-        # Spec: base fee 0.001 XMR * order_price 321 = 0.321 quote.
-        self.assertEqual(D(ctrl._state["owned_quote"]), D("300") - D("32") - D("0.321"))
-        self.assertEqual(D(ctrl._state["owned_base"]), D("0.1"))  # base fee does NOT touch owned_base
+        self.assertEqual(D(ctrl._state["owned_quote"]), D("268"))
+        self.assertEqual(D(ctrl._state["owned_base"]), D("0.099"))
         ev = self._events(ctrl, "range_ladder_fill_booked")[0]
         self.assertEqual(D(ev.kwargs["alt_fees"]["XMR"]), D("0.001"))  # native amount still visible
 

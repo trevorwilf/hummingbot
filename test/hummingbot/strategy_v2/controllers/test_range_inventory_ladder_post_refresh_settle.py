@@ -41,6 +41,9 @@ def _make_controller(post_refresh_settle_seconds=0, now_ts=1_000.0, executors=No
     controller.config.cancel_orders_on_session_end = False
     controller.config.id = "ctrl_test"
 
+    controller.processed_data = {}
+    controller._balance_wait_sides = set()
+    controller._waiting_reason.return_value = None
     controller.executors_info = executors or []
     controller._market_data_hard_pause = False
     controller._session_expired = False
@@ -58,8 +61,6 @@ def _make_controller(post_refresh_settle_seconds=0, now_ts=1_000.0, executors=No
     controller._active_order_executors = MagicMock(return_value=executors or [])
     controller._mark_bypass_cooldown_for_level = MagicMock()
     controller._emit_structured = MagicMock()
-    # Preflight-retry fix seams: no dust stops queued, no wave records in these tests.
-    controller._reconcile_stop_ids = set()
     controller._refresh_wave = {"buy": None, "sell": None}
 
     # Bind real methods
@@ -180,6 +181,7 @@ class TestPostRefreshSettle(unittest.TestCase):
         """create_actions_proposal returns [] and emits block event during settle window."""
         from range_inventory_ladder import RangeInventoryLadderController
         controller = MagicMock(spec=RangeInventoryLadderController)
+        controller._waiting_reason.return_value = None
         controller.processed_data = {
             "market_data_ready": True,
             "initialization_ready": True,

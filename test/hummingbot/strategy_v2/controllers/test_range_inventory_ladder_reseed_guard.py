@@ -5,7 +5,7 @@ resting orders would be excluded from the new seed; when those orders later canc
 returns to the wallet, but a cancel is not a fill, so the ledger never re-grows -- the
 capital strands outside the fund. The re-seed now defers while any order executor is active
 or shutting down (warning + range_ladder_reseed_deferred_active_orders once per token, token
-NOT consumed) and applies automatically on the first flat-book cycle.
+NOT consumed) and applies automatically after the late-fill wait with a flat book.
 
 Harness mirrors test_range_inventory_ladder_v13.py (the re-seed suite).
 """
@@ -175,7 +175,7 @@ class TestReseedDeferredWhileOrdersRest(_Harness):
         self.assertEqual(self._events(ctrl, "range_ladder_fund_reseeded"), [])
         self.assertEqual(1, len(self._events(ctrl, "range_ladder_reseed_deferred_active_orders")))
 
-    def test_reseed_applies_once_on_first_flat_book_cycle_same_token(self):
+    def test_reseed_applies_once_after_late_fill_wait_same_token(self):
         balances = {"XMR": (D(0), D(0)), "USDT": (D(300), D(300))}
         ctrl, mdp = self._armed_ctrl(balances)
         ctrl.executors_info = [_order_exec("buy_321", TradeType.BUY, "321", "B1")]
@@ -183,7 +183,10 @@ class TestReseedDeferredWhileOrdersRest(_Harness):
         self.assertEqual(self._events(ctrl, "range_ladder_fund_reseeded"), [])
 
         ctrl.executors_info = []                                          # book is now flat
-        self._cycle(ctrl, mdp, 1010.0)                                    # applies
+        self._cycle(ctrl, mdp, 1010.0)
+        self.assertNotIn("last_reseed_token", ctrl._state)
+        self.assertEqual([], ctrl.create_actions_proposal())
+        self._cycle(ctrl, mdp, 1310.0)
 
         self.assertEqual(D(ctrl._state["owned_quote"]), D("300"))
         self.assertEqual(ctrl._state["last_reseed_token"], "0:300")
@@ -191,7 +194,7 @@ class TestReseedDeferredWhileOrdersRest(_Harness):
         self.assertEqual(1, len(reseeded))
         self.assertEqual("0:300", reseeded[0].kwargs["reseed_token"])     # SAME token as deferred
 
-        self._cycle(ctrl, mdp, 1020.0)                                    # idempotent afterwards
+        self._cycle(ctrl, mdp, 1320.0)                                    # idempotent afterwards
         self.assertEqual(1, len(self._events(ctrl, "range_ladder_fund_reseeded")))
 
     def test_terminated_executor_does_not_defer(self):

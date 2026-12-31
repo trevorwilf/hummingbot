@@ -226,6 +226,7 @@ class NonkycExchange(ExchangePyBase):
         self._missing_balances: Dict[str, Decimal] = {}
         # How many balance requests were sent. The number of a request says what its answer can know.
         self._balance_requests: int = 0
+        self._balance_generations: Dict[str, float] = {}
         # The request whose answer has ended such a hold last. An earlier one that is answered after it is ignored.
         self._oldest_usable_balance_request: int = 0
         # By asset, the last balance request that was sent before the creation of an order was answered. Its answer may
@@ -1071,6 +1072,16 @@ class NonkycExchange(ExchangePyBase):
             api_factory=self._web_assistants_factory,
             domain=self.domain,
         )
+
+    def buy_reserve_rate(self, trading_pair: str) -> Optional[Decimal]:
+        """Taker rate of _new_creation_hold, including the estimate until the account has supplied a rate."""
+        try:
+            base, quote = split_hb_trading_pair(trading_pair)
+            rate = self.get_fee(base, quote, OrderType.LIMIT, TradeType.BUY, Decimal(1), Decimal(1), is_maker=False).percent
+            rate = Decimal(str(rate))
+            return rate if rate.is_finite() else None
+        except Exception:
+            return None
 
     def _get_fee(self,
                  base_currency: str,
@@ -2112,6 +2123,7 @@ class NonkycExchange(ExchangePyBase):
                             total_balance = Decimal(balance_entry["available"]) + Decimal(balance_entry["held"])
                             self._account_available_balances[asset_name] = free_balance
                             self._account_balances[asset_name] = total_balance
+                            self._balance_generations.pop(asset_name, None)
                         self.logger().debug(
                             f"Processed {len(result)} assets from subscribeBalances response"
                         )
@@ -2237,6 +2249,7 @@ class NonkycExchange(ExchangePyBase):
                             del self._pre_adjusted_assets[asset_name]
                         self._account_available_balances[asset_name] = free_balance
                         self._account_balances[asset_name] = total_balance
+                        self._balance_generations.pop(asset_name, None)
 
                 elif event_type == "balanceUpdate":
                     balance_entry = event_message.get("params")
@@ -2267,6 +2280,7 @@ class NonkycExchange(ExchangePyBase):
                         del self._pre_adjusted_assets[asset_name]
                     self._account_available_balances[asset_name] = free_balance
                     self._account_balances[asset_name] = total_balance
+                    self._balance_generations.pop(asset_name, None)
 
                 elif event_type == "activeOrders":
                     active_orders = event_message.get("result") or event_message.get("params") or []
@@ -3222,6 +3236,15 @@ class NonkycExchange(ExchangePyBase):
             raise ValueError("the list of active orders may be incomplete")
         return None
 
+    def balance_generation(self, asset: str) -> Optional[float]:
+        """Only REST has a request time. A stream update replaces that asset with an undated balance."""
+        return self._balance_generations.get(asset)
+
+    def _discard_newer_balance_generation(self, asset: str, started: float):
+        # A late poll can overwrite even just the total without qualifying to publish its own time.
+        if self._balance_generations.get(asset, started) > started:
+            del self._balance_generations[asset]
+
     async def _update_balances(self):
 
         local_asset_names = set(self._account_balances.keys())
@@ -3255,6 +3278,7 @@ class NonkycExchange(ExchangePyBase):
                 self._read_finite_number(balance_entry, field)
 
         reconciliation_diffs = []
+        applied = set()
         for balance_entry in balances:
             asset_name = balance_entry["asset"]
             # NonKYC balance fields:
@@ -3277,6 +3301,7 @@ class NonkycExchange(ExchangePyBase):
                     f"is newer than the REST snapshot request start "
                     f"({pre_adjust_ts - poll_start_time:+.3f}s).")
                 self._account_balances[asset_name] = total_balance
+                self._discard_newer_balance_generation(asset_name, poll_start_time)
                 continue
             if request <= self._outdated_balance_requests.get(asset_name, 0):
                 # Such an answer, too, but a message of the stream has replaced the local value since. The total of that
@@ -3298,6 +3323,8 @@ class NonkycExchange(ExchangePyBase):
 
             self._account_available_balances[asset_name] = available_balance
             self._account_balances[asset_name] = total_balance
+            self._discard_newer_balance_generation(asset_name, poll_start_time)
+            applied.add(asset_name)
         self._end_creation_holds(request)
 
         # A successful HTTP response is not necessarily a complete account snapshot. NonKYC has
@@ -3357,6 +3384,8 @@ class NonkycExchange(ExchangePyBase):
                 })
             self._balance_snapshot_incomplete = False
             self._missing_nonzero_balance_assets.clear()
+            if request > self._balance_requests_before_reconnect:
+                self._balance_generations.update(dict.fromkeys(applied, poll_start_time))
 
         if reconciliation_diffs:
             self.logger().info(
@@ -3419,6 +3448,7 @@ class NonkycExchange(ExchangePyBase):
         for asset_name in asset_names_to_remove:
             self._account_available_balances.pop(asset_name, None)
             self._account_balances.pop(asset_name, None)
+            self._balance_generations.pop(asset_name, None)
 
         # Periodic balance health snapshot (throttled to once per 60s)
         now = time.time()

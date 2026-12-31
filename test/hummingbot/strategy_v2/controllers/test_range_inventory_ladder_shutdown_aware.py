@@ -57,7 +57,9 @@ def _make_controller(executors, cooldown_time=30):
 
     mdp = MagicMock()
     mdp.time.return_value = 1_000_000.0
-    mdp.get_connector = MagicMock(side_effect=Exception("no connector in test"))
+    mdp.get_connector.return_value = object()
+    controller.config.fee_rate = Decimal("0")
+    controller._order_cost = RangeInventoryLadderController._order_cost.__get__(controller)
     controller.market_data_provider = mdp
 
     controller._cleanup_cooldown_bypass = MagicMock()

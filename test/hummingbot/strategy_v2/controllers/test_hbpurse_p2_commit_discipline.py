@@ -310,7 +310,8 @@ class TestReseedCommitDiscipline(_Harness):
         self._cycle(ctrl, mdp, 1000.0)
         self.assertNotIn("last_reseed_token", ctrl._state)
         self.assertEqual(D(ctrl._state["owned_quote"]), D(100))
-        self.assertFalse(ctrl._reseed_just_applied)
+        self.assertNotIn("_reseed_just_applied", vars(ctrl))
+        self.assertEqual([], ctrl.create_actions_proposal())
         self.assertTrue(ctrl._accounting_degraded)
 
         # Cycle 2: writer works -> reseed applies exactly once (owned_quote -> min(200, 170)).

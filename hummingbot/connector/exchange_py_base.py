@@ -3,6 +3,7 @@ import copy
 import logging
 import math
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from decimal import Decimal
 from typing import Any, AsyncIterable, Callable, Dict, List, Optional, Tuple
 
@@ -33,6 +34,29 @@ from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.logger import HummingbotLogger
+
+
+_exact_order = ContextVar("exact_order", default=None)
+
+
+class ExactOrder:
+    """The create task inherits this request from the synchronous strategy call.
+
+    Only the order whose ID the caller received may leave. If strategy tracking
+    raises after queuing the task, the request still has no ID and is refused.
+    """
+
+    def __init__(self, price: Decimal, amount: Decimal):
+        self.price = price
+        self.amount = amount
+        self.order_id: Optional[str] = None
+
+    def __enter__(self):
+        self._token = _exact_order.set(self)
+        return self
+
+    def __exit__(self, *args):
+        _exact_order.reset(self._token)
 
 
 class ExchangePyBase(ExchangeBase, ABC):
@@ -456,11 +480,30 @@ class ExchangePyBase(ExchangeBase, ABC):
         :param order_type: the type of order to create (MARKET, LIMIT, LIMIT_MAKER)
         :param price: the order price
         """
-        trading_rule = self._trading_rules[trading_pair]
+        exact = _exact_order.get()
+        if exact is not None:
+            _exact_order.set(None)  # Do not propagate the request to tasks started by the connector.
+        try:
+            trading_rule = self._trading_rules[trading_pair]
+            if order_type in [OrderType.LIMIT, OrderType.LIMIT_MAKER]:
+                price = self.quantize_order_price(trading_pair, price)
+            quantized_amount = self.quantize_order_amount(trading_pair=trading_pair, amount=amount)
+        except Exception:
+            if exact is None:
+                raise
+            # There is no safe rounding without a usable trading rule.
+            quantized_amount = None
 
-        if order_type in [OrderType.LIMIT, OrderType.LIMIT_MAKER]:
-            price = self.quantize_order_price(trading_pair, price)
-        quantized_amount = self.quantize_order_amount(trading_pair=trading_pair, amount=amount)
+        if exact is not None and (order_id, price, quantized_amount) != (exact.order_id, exact.price, exact.amount):
+            self.start_tracking_order(
+                order_id=order_id, exchange_order_id=None, trading_pair=trading_pair, trade_type=trade_type,
+                price=exact.price, amount=exact.amount, order_type=order_type, **kwargs)
+            reason = ("The strategy did not return this order ID." if order_id != exact.order_id else
+                      "The price or amount does not fit the current trading rules and may not be rounded.")
+            self._on_order_failure(
+                order_id=order_id, trading_pair=trading_pair, amount=exact.amount, trade_type=trade_type,
+                order_type=order_type, price=exact.price, exception=ValueError(reason), **kwargs)
+            return
 
         self.start_tracking_order(
             order_id=order_id,

@@ -23,6 +23,8 @@ from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, PropertyMock, patch
 
+from test.hummingbot.strategy_v2.controllers.test_range_inventory_ladder_compression import _CompressionHarness
+
 _CTRL_DIR = Path(__file__).resolve().parents[4] / "controllers" / "market_making"
 if str(_CTRL_DIR) not in sys.path:
     sys.path.insert(0, str(_CTRL_DIR))
@@ -37,17 +39,6 @@ from range_inventory_ladder import (  # noqa: E402
 )
 
 D = lambda v: Decimal(str(v))  # noqa: E731
-
-
-def _bind_exchange_min_gate(controller, cls=RangeInventoryLadderController):
-    """Bind the real v15 exchange-minimum feasibility chain onto a MagicMock controller.
-    The MagicMock provider exposes no dict trading_rules, so exchange minimums resolve to 0
-    and the gate reduces to the original amount>0 + min_order_quote checks."""
-    controller._d = cls._d
-    controller._rule_decimal = cls._rule_decimal
-    for name in ("_exchange_trading_rule", "_exchange_min_order_size",
-                 "_exchange_min_notional", "_level_quantization_failure"):
-        setattr(controller, name, getattr(cls, name).__get__(controller, cls))
 
 
 def _make_mdp(*, balances, mid, bid, ask, now=1_000_000.0):
@@ -278,7 +269,7 @@ class TestLedgerInvariance(_ControllerHarness):
         ctrl._state_loaded = True
         ctrl.executors_info = []
 
-        ctrl._update_ledger_from_completed_executors()  # no fills -> no change
+        ctrl._book_fills_from_orders()  # no fills -> no change
 
         self.assertEqual(D(ctrl._state["owned_quote"]), D(100))
         self.assertEqual(D(ctrl._state["owned_base"]), D("0.5"))
@@ -304,86 +295,42 @@ class TestLedgerInvariance(_ControllerHarness):
 
 # ============================================================ concentrate compression
 
-class _CompressHarness(unittest.TestCase):
-    @staticmethod
-    def _buy(prices, weights, min_order_quote="5"):
-        controller = MagicMock(spec=RangeInventoryLadderController)
-        controller.config = MagicMock()
-        controller.config.buy_prices = [D(p) for p in prices]
-        controller.config.min_order_quote = D(min_order_quote)
-        controller.config.connector_name = "nonkyc"
-        controller.config.trading_pair = "XMR-USDT"
-        total_w = sum(D(w) for w in weights)
-        controller.config.normalized_buy_weights = [D(w) / total_w for w in weights]
-        mdp = MagicMock()
-        mdp.quantize_order_price.side_effect = lambda c, p, price: D(price)
-        mdp.quantize_order_amount.side_effect = lambda c, p, a: D(a).quantize(D("0.001"), rounding=ROUND_DOWN)
-        controller.market_data_provider = mdp
-        controller._compress_buy_level_indexes_for_min_notional = (
-            RangeInventoryLadderController._compress_buy_level_indexes_for_min_notional.__get__(
-                controller, RangeInventoryLadderController)
-        )
-        _bind_exchange_min_gate(controller)
-        return controller
-
-    @staticmethod
-    def _sell(prices, weights, min_order_quote="5"):
-        controller = MagicMock(spec=RangeInventoryLadderController)
-        controller.config = MagicMock()
-        controller.config.sell_prices = [D(p) for p in prices]
-        controller.config.min_order_quote = D(min_order_quote)
-        controller.config.connector_name = "nonkyc"
-        controller.config.trading_pair = "XMR-USDT"
-        total_w = sum(D(w) for w in weights)
-        controller.config.normalized_sell_weights = [D(w) / total_w for w in weights]
-        mdp = MagicMock()
-        mdp.quantize_order_price.side_effect = lambda c, p, price: D(price)
-        mdp.quantize_order_amount.side_effect = lambda c, p, a: D(a).quantize(D("0.001"), rounding=ROUND_DOWN)
-        controller.market_data_provider = mdp
-        controller._compress_sell_level_indexes_for_min_notional = (
-            RangeInventoryLadderController._compress_sell_level_indexes_for_min_notional.__get__(
-                controller, RangeInventoryLadderController)
-        )
-        _bind_exchange_min_gate(controller)
-        return controller
-
-
-class TestConcentrateCompression(_CompressHarness):
+class TestConcentrateCompression(_CompressionHarness):
 
     def test_buy_budget_for_one_level_keeps_exactly_one(self):
-        ctrl = self._buy([320, 315, 310], [1, 1, 1])
-        kept = ctrl._compress_buy_level_indexes_for_min_notional([0, 1, 2], D(7))
+        plan = self.plan("buy", [320, 315, 310], [1, 1, 1], D(7), minimum="5")
+        kept = [r.index for r in plan]
         self.assertEqual(kept, [0])  # 7/2=3.5<5 each for two; one level gets full 7
 
     def test_buy_budget_for_two_keeps_two_nearest(self):
-        ctrl = self._buy([320, 315, 310], [1, 1, 1])
-        kept = ctrl._compress_buy_level_indexes_for_min_notional([0, 1, 2], D(11))
+        plan = self.plan("buy", [320, 315, 310], [1, 1, 1], D(11), minimum="5")
+        kept = [r.index for r in plan]
         self.assertEqual(kept, [0, 1])  # 11/2=5.5>=5 each; 11/3=3.67<5
 
     def test_buy_budget_below_one_level_keeps_none(self):
-        ctrl = self._buy([320, 315, 310], [1, 1, 1])
-        kept = ctrl._compress_buy_level_indexes_for_min_notional([0, 1, 2], D(4))
+        plan = self.plan("buy", [320, 315, 310], [1, 1, 1], D(4), minimum="5")
+        kept = [r.index for r in plan]
         self.assertEqual(kept, [])
 
     def test_buy_concentrates_single_level_when_only_one_fundable(self):
         """A budget that funds exactly one level must KEEP one (never strand to [])."""
-        ctrl = self._buy([320, 315, 310], [1, 1, 1])
-        kept = ctrl._compress_buy_level_indexes_for_min_notional([0, 1, 2], D("5.5"))
+        plan = self.plan("buy", [320, 315, 310], [1, 1, 1], D("5.5"), minimum="5")
+        kept = [r.index for r in plan]
         self.assertEqual(kept, [0])
 
     def test_sell_budget_for_one_level_keeps_exactly_one(self):
-        ctrl = self._sell([350, 355, 360], [1, 1, 1])
-        kept = ctrl._compress_sell_level_indexes_for_min_notional([0, 1, 2], D("0.02"))
+        plan = self.plan("sell", [350, 355, 360], [1, 1, 1], D("0.02"), minimum="5")
+        kept = [r.index for r in plan]
         self.assertEqual(kept, [0])  # 0.02*350=7>=5; 0.01*350=3.5<5
 
     def test_sell_budget_for_two_keeps_two_nearest(self):
-        ctrl = self._sell([350, 355, 360], [1, 1, 1])
-        kept = ctrl._compress_sell_level_indexes_for_min_notional([0, 1, 2], D("0.04"))
+        plan = self.plan("sell", [350, 355, 360], [1, 1, 1], D("0.04"), minimum="5")
+        kept = [r.index for r in plan]
         self.assertEqual(kept, [0, 1])  # 0.02*350=7 each; 0.0133*350=4.67<5
 
     def test_sell_budget_below_one_level_keeps_none(self):
-        ctrl = self._sell([350, 355, 360], [1, 1, 1])
-        kept = ctrl._compress_sell_level_indexes_for_min_notional([0, 1, 2], D("0.01"))
+        plan = self.plan("sell", [350, 355, 360], [1, 1, 1], D("0.01"), minimum="5")
+        kept = [r.index for r in plan]
         self.assertEqual(kept, [])
 
 

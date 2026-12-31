@@ -106,7 +106,9 @@ class TestAnOpenOrderThatIsNearlyFilled(_ReconnectTestCase):
                 ("199999.99995", OrderState.PARTIALLY_FILLED, "0")):
             with self.subTest(executed=executed, state=state):
                 order = self.an_order(executed, state)
-                _, base, quote, _ = self.ctrl._remaining_open_order_amounts(executor)
+                price, base, _ = self.ctrl._remaining_open_order_amounts(executor)
+                quote = self.ctrl._wave_reservation_of(executor, TradeType.BUY)
+                self.assertEqual(D("0.001"), price)
                 self.assertEqual((D(remaining), D(remaining) * D("0.001")), (base, quote))
                 self.assertEqual([order] if D(remaining) else [], self.ctrl._same_pair_unowned_connector_orders())
 
@@ -160,19 +162,17 @@ class TestAnInterruption(_ReconnectTestCase):
         self.mdp.ready = True
         self.assert_same_amounts(missing, self.cycle(3202.0))
 
-    def test_the_time_before_and_after_it_still_counts(self):
+    def test_what_is_owed_survives_wave_expiry_and_settling(self):
         self.a_ladder(reconcile_max_attempts=1)
         missing = self.place_all_but_one(2000.0)
-        self.assert_same_amounts(missing, self.cycle(2001.0))  # the one attempt, and it gets no executor again
-        self.assertEqual({}, self.cycle(2500.0))
+        self.assert_same_amounts(missing, self.cycle(2001.0))
+        self.assert_same_amounts(missing, self.cycle(2500.0))
         self.connector.is_balance_settling = True
         self.assertEqual({}, self.cycle(3500.0))
         self.connector.is_balance_settling = False
-
-        self.assertEqual({}, self.cycle(3890.0))
-        self.assertIsNotNone(self.ctrl._refresh_wave["buy"])
-        self.assertEqual({}, self.cycle(3901.0))
-        self.assertIsNone(self.ctrl._refresh_wave["buy"])
+        self.assert_same_amounts(missing, self.cycle(3890.0))
+        self.assert_same_amounts(missing, self.cycle(3901.0))
+        self.assertEqual(0, self.ctrl._pace["buy_315"].attempts)  # no send or preflight drop
 
     def test_cancelling_goes_on(self):
         self.a_ladder()

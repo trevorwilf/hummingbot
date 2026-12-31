@@ -775,10 +775,12 @@ class TestOneRuleForTheAmounts(FillAccountingTestCase):
         with patch.object(TradeFeeBase, "_get_exchange_rate", side_effect=ValueError("no rate")):
             self.fill("OID-BUY-2", Decimal("0.6"), fee_token="SOL")
             self.assertIsNone(executor.get_custom_info()["cum_fees_quote"])
+            self.assertEqual({"USDT": "0.04", "SOL": "0.04"}, executor.get_custom_info()["native_fees"])
             await self.update("OID-BUY-2", OrderState.FILLED)
             info = executor.get_custom_info()
 
         self.assertIsNone(info["cum_fees_quote"])
+        self.assertEqual({"USDT": "0.04", "SOL": "0.04"}, info["native_fees"])
         self.assertEqual(Decimal("100"), info["filled_amount_quote"])
         without_a_rate, with_a_rate = info["held_position_orders"]
         self.assertEqual("OID-BUY-2", without_a_rate["client_order_id"])

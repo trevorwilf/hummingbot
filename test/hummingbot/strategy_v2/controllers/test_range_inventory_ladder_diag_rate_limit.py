@@ -38,20 +38,13 @@ def _make_buy_controller(buy_prices, blocked=None, best_bid="340"):
         "best_bid": Decimal(str(best_bid)),
     }
     controller._emit_structured = MagicMock()
-    controller._compress_buy_level_indexes_for_min_notional = MagicMock(return_value=[])
+    controller._plan_side.return_value = {f"buy_{price}": MagicMock() for price in buy_prices}
     controller._emit_compression_event_if_changed = MagicMock()
     controller._buy_level_filter_reasons = {}
     # v12 Issue 3: _create_buy_actions checks the side-specific defer flags; False = place.
     controller._defer_buy_creates_this_cycle = False
     controller._defer_sell_creates_this_cycle = False
-    # Per-side refresh model: _create_buy_actions only builds a DIRTY side. Mark it dirty so the
-    # eligibility/filter-event path under test runs (these events are mode-independent).
-    controller._buy_side_dirty = True
-    controller._sell_side_dirty = True
-    # Refresh-wave gates: no wave in flight for these filter-event tests.
-    controller._wave_cancels_in_flight = MagicMock(return_value=False)
-    controller._wave_balance_gate_active = MagicMock(return_value=False)
-    controller._heal_scope_levels = MagicMock(return_value=None)
+    controller._balance_wait_sides = set()
     controller._price_level_token = RangeInventoryLadderController._price_level_token
     for name in ("_create_buy_actions", "_buy_level_id", "_can_place_buy_level"):
         setattr(
@@ -76,20 +69,13 @@ def _make_sell_controller(sell_prices, blocked=None, best_ask="330"):
         "best_ask": Decimal(str(best_ask)),
     }
     controller._emit_structured = MagicMock()
-    controller._compress_sell_level_indexes_for_min_notional = MagicMock(return_value=[])
+    controller._plan_side.return_value = {f"sell_{price}": MagicMock() for price in sell_prices}
     controller._emit_compression_event_if_changed = MagicMock()
     controller._sell_level_filter_reasons = {}
     # v12 Issue 3: _create_sell_actions checks the side-specific defer flags; False = place.
     controller._defer_buy_creates_this_cycle = False
     controller._defer_sell_creates_this_cycle = False
-    # Per-side refresh model: _create_sell_actions only builds a DIRTY side. Mark it dirty so the
-    # eligibility/filter-event path under test runs (these events are mode-independent).
-    controller._buy_side_dirty = True
-    controller._sell_side_dirty = True
-    # Refresh-wave gates: no wave in flight for these filter-event tests.
-    controller._wave_cancels_in_flight = MagicMock(return_value=False)
-    controller._wave_balance_gate_active = MagicMock(return_value=False)
-    controller._heal_scope_levels = MagicMock(return_value=None)
+    controller._balance_wait_sides = set()
     controller._price_level_token = RangeInventoryLadderController._price_level_token
     for name in ("_create_sell_actions", "_sell_level_id", "_can_place_sell_level"):
         setattr(
@@ -144,7 +130,7 @@ class TestBuyFilterEventRateLimit(unittest.TestCase):
         controller.processed_data["blocked_level_ids"] = set()
         controller._create_buy_actions()
         # the level must re-enter eligibility ON the transition cycle itself
-        candidate = controller._compress_buy_level_indexes_for_min_notional.call_args.kwargs["candidate_indexes"]
+        candidate = controller._issue_side.call_args.args[2]
         self.assertEqual([0], candidate)
         controller._create_buy_actions()
         events = _events_of_type(controller, "range_ladder_buy_level_eligible_again")
@@ -177,7 +163,7 @@ class TestBuyFilterEventRateLimit(unittest.TestCase):
         controller = _make_buy_controller([339, 335, 325], blocked={"buy_335"}, best_bid="338")
         controller._create_buy_actions()
         # 339 not passive (>= 338), 335 blocked, 325 eligible
-        candidate = controller._compress_buy_level_indexes_for_min_notional.call_args.kwargs["candidate_indexes"]
+        candidate = controller._issue_side.call_args.args[2]
         self.assertEqual([2], candidate)
 
 
@@ -224,7 +210,7 @@ class TestSellFilterEventRateLimit(unittest.TestCase):
         controller.processed_data["best_ask"] = Decimal("330")
         controller._create_sell_actions()
         # the level must re-enter eligibility ON the transition cycle itself
-        candidate = controller._compress_sell_level_indexes_for_min_notional.call_args.kwargs["candidate_indexes"]
+        candidate = controller._issue_side.call_args.args[2]
         self.assertEqual([0], candidate)
         controller._create_sell_actions()
         events = _events_of_type(controller, "range_ladder_sell_level_eligible_again")
@@ -256,7 +242,7 @@ class TestSellFilterEventRateLimit(unittest.TestCase):
         controller = _make_sell_controller([350, 355, 360], blocked={"sell_355"}, best_ask="352")
         controller._create_sell_actions()
         # 350 not passive (<= 352), 355 blocked, 360 eligible
-        candidate = controller._compress_sell_level_indexes_for_min_notional.call_args.kwargs["candidate_indexes"]
+        candidate = controller._issue_side.call_args.args[2]
         self.assertEqual([2], candidate)
 
 

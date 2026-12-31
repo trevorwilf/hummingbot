@@ -314,6 +314,13 @@ class ControllerBase(RunnableBase):
         """
         return True
 
+    def may_send_order(self, executor_config: OrderExecutorConfig) -> bool:
+        """Check the plan once, immediately before a single-order executor calls the strategy.
+
+        Returning False or raising an exception leaves the order unsent.
+        """
+        return True
+
     def set_startup_gate(self, gate: asyncio.Event):
         self._startup_gate = gate
 

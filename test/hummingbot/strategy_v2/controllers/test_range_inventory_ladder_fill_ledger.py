@@ -2,7 +2,7 @@
 Integration tests for range_inventory_ladder fill accounting.
 
 These tests drive the REAL controller method
-``RangeInventoryLadderController._update_ledger_from_completed_executors()``
+``RangeInventoryLadderController._book_fills_from_orders()``
 with real ``ExecutorInfo`` objects, instead of re-implementing the arithmetic
 inline. This is the test that would have caught the original bug: the ledger
 never moved because ``ExecutorInfo.filled_amount_quote`` is hardcoded to 0 for
@@ -148,7 +148,7 @@ class TestFillLedgerIntegration(unittest.TestCase):
         )
         controller.executors_info = [executor]
 
-        controller._update_ledger_from_completed_executors()
+        controller._book_fills_from_orders()
 
         # owned_quote += (filled_quote - fees); owned_base -= filled_base
         self.assertEqual(self._d(controller._state["owned_quote"]), Decimal("127.67"))
@@ -166,7 +166,7 @@ class TestFillLedgerIntegration(unittest.TestCase):
         )
         controller.executors_info = [executor]
 
-        controller._update_ledger_from_completed_executors()
+        controller._book_fills_from_orders()
 
         # owned_quote -= (filled_quote + fees); owned_base += filled_base
         self.assertEqual(self._d(controller._state["owned_quote"]), Decimal("89.95"))
@@ -184,12 +184,12 @@ class TestFillLedgerIntegration(unittest.TestCase):
         )
         controller.executors_info = [executor]
 
-        controller._update_ledger_from_completed_executors()
+        controller._book_fills_from_orders()
         first_quote = self._d(controller._state["owned_quote"])
         first_base = self._d(controller._state["owned_base"])
 
         # Second pass over the same finished executor must NOT re-book.
-        controller._update_ledger_from_completed_executors()
+        controller._book_fills_from_orders()
 
         self.assertEqual(self._d(controller._state["owned_quote"]), first_quote)
         self.assertEqual(self._d(controller._state["owned_base"]), first_base)
@@ -218,7 +218,7 @@ class TestFillLedgerIntegration(unittest.TestCase):
         )
         controller.executors_info = [executor]
 
-        controller._update_ledger_from_completed_executors()
+        controller._book_fills_from_orders()
 
         self.assertEqual(self._d(controller._state["owned_quote"]), Decimal("127.67"))
         self.assertEqual(self._d(controller._state["owned_base"]), Decimal("0.42"))
@@ -243,7 +243,7 @@ class TestFillLedgerIntegration(unittest.TestCase):
         )
         controller.executors_info = [executor]
 
-        controller._update_ledger_from_completed_executors()
+        controller._book_fills_from_orders()
 
         # Unchanged: the public field is not a v13 booking source (no double-count risk, and no
         # phantom fund growth from OrderExecutor's hardcoded-0 public property).
@@ -261,7 +261,7 @@ class TestFillLedgerIntegration(unittest.TestCase):
         )
         controller.executors_info = [executor]
 
-        controller._update_ledger_from_completed_executors()
+        controller._book_fills_from_orders()
 
         # Untouched: not our level.
         self.assertEqual(self._d(controller._state["owned_quote"]), Decimal("100"))
@@ -283,7 +283,7 @@ class TestFillLedgerIntegration(unittest.TestCase):
         )
         controller.executors_info = [executor]
 
-        controller._update_ledger_from_completed_executors()
+        controller._book_fills_from_orders()
 
         self.assertEqual(self._d(controller._state["owned_quote"]), Decimal("127.67"))
         self.assertEqual(self._d(controller._state["owned_base"]), Decimal("0.42"))
@@ -301,7 +301,7 @@ class TestFillLedgerIntegration(unittest.TestCase):
         )
         controller.executors_info = [executor]
 
-        controller._update_ledger_from_completed_executors()
+        controller._book_fills_from_orders()
 
         self.assertEqual(self._d(controller._state["owned_base"]), Decimal("0"))
         # quote still credited
@@ -316,7 +316,7 @@ class TestFillLedgerIntegration(unittest.TestCase):
         )
         controller.executors_info = [executor]
 
-        controller._update_ledger_from_completed_executors()
+        controller._book_fills_from_orders()
 
         self.assertEqual(self._d(controller._state["owned_quote"]), Decimal("0"))
         self.assertEqual(self._d(controller._state["owned_base"]), Decimal("0.53"))
@@ -331,7 +331,7 @@ class TestFillLedgerIntegration(unittest.TestCase):
         )
         controller.executors_info = [executor]
 
-        controller._update_ledger_from_completed_executors()
+        controller._book_fills_from_orders()
 
         self.assertTrue(self._state_path.exists())
         import json

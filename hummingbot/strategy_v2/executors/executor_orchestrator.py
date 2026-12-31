@@ -1480,8 +1480,13 @@ class ExecutorOrchestrator:
         for connector_name, group_actions in connector_groups.items():
             connector = self.strategy.connectors.get(connector_name)
             if connector is None:
-                # No connector available, let actions through (they'll fail normally)
-                surviving_actions.extend(group_actions)
+                for action in group_actions:
+                    config = action.executor_config
+                    if getattr(config, "single_order", False) is True:
+                        dropped_actions.append(action)
+                        self._notify_controller_preflight(action, "dropped", config.amount, None, "preflight_error")
+                    else:
+                        surviving_actions.append(action)
                 continue
 
             budget_checker = connector.budget_checker
@@ -1494,6 +1499,7 @@ class ExecutorOrchestrator:
                 if not hasattr(config, 'amount'):
                     surviving_actions.append(action)
                     continue
+                is_single_order = getattr(config, "single_order", False) is True
                 # Build an order candidate from the executor config
                 try:
                     # Determine price for validation
@@ -1556,8 +1562,8 @@ class ExecutorOrchestrator:
                             price=price,
                         )
 
-                    # For spot orders, allow partial resize. For perpetual, keep all_or_none.
-                    use_all_or_none = is_perpetual
+                    # A single order must fit in full before the checker locks collateral.
+                    use_all_or_none = is_perpetual or is_single_order
                     adjusted = budget_checker.adjust_candidate_and_lock_available_collateral(
                         candidate, all_or_none=use_all_or_none)
                     # Dust-resize rule: an action may declare a minimum fill ratio; a resize
@@ -1568,7 +1574,8 @@ class ExecutorOrchestrator:
                         min_fill_ratio is not None
                         and Decimal("0") < adjusted.amount < config.amount * min_fill_ratio
                     )
-                    if adjusted.amount == Decimal("0") or dust_resize:
+                    if (adjusted.amount == Decimal("0") or dust_resize
+                            or (is_single_order and adjusted.amount != config.amount)):
                         dropped_actions.append(action)
                         reason = "resize_below_min_fill_ratio" if dust_resize else "insufficient_balance"
                         # Per-level detail at DEBUG only; a single summary WARNING per preflight
@@ -1623,8 +1630,9 @@ class ExecutorOrchestrator:
                     else:
                         surviving_actions.append(action)
                 except Exception as e:
+                    detail = type(e).__name__ if is_single_order else e
                     self.logger().warning(
-                        f"Budget preflight failed for action on {config.trading_pair}: {e}. "
+                        f"Budget preflight failed for action on {config.trading_pair}: {detail}. "
                         f"Dropping action (fail-closed).")
                     dropped_actions.append(action)
                     self._notify_controller_preflight(

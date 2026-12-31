@@ -1,32 +1,8 @@
-"""Reconcile-spin fix tests (the 2026-07-08 12:58 UTC Kraken XMR/USD spin loop).
-
-The round-2 preflight-retry gate timed out against a still-stale balance, then the
-reconciliation retried ~every second, placing one preflight-resized SELL fragment per pass
-and inflating the remaining rungs each re-plan until 88% of sell inventory sat idle for 1.5h+.
-
-Covered here (the scenarios not already pinned in test_range_inventory_ladder_preflight_retry):
- 1. 12:58 replay: stale-for-multiple-attempts then settle -> zero fragments, heal attempts
-    spaced >= reconcile_retry_seconds, forced balance refresh re-requested per attempt, full
-    pinned ladder on settlement, attempt count small.
- 3. Pinned-intent immutability across attempts with a shifting effective budget; pins adjust
-    DOWNWARD only for confirmed fills against those levels during the heal window.
- 4. Fragment healing: 38/40/81% fragments dust-stopped, a 95% order left alone.
- 5. Resize suppression: wave creates go all-or-none (min_fill_ratio=1) until the freed
-    collateral is confirmed visible; normal ratio resumes afterward.
- 6. Under-deployment watchdog backstop: unit behavior PLUS the end-to-end chain (retry cap
-    exhausted -> wave TTL expiry -> balance settles -> watchdog -> full deployment), for both
-    the empty-side and the stranded-fragment shapes.
- 7. Cap semantics: with 15s spacing and cap 10, the cap warning fires only after the retry
-    window genuinely spans >= 150s.
- 8. Fast path no-regression: balance settles inside the gate window (NonKYC-style WS push)
-    -> single placement pass, normal min_fill_ratio, zero heal retries, zero fragments.
- 9. Log volume: the controller emits <=1 feedback INFO summary per heal attempt (per-level
-    feedback is DEBUG); the orchestrator collapses per-level WARNINGs into one summary.
-"""
+"""Stale balances, partial deployment and pacing of a single-order ladder."""
 import asyncio
 import logging
 import unittest
-from decimal import ROUND_DOWN, Decimal
+from decimal import Decimal
 from unittest.mock import MagicMock, PropertyMock, patch
 
 from test.hummingbot.strategy_v2.controllers.test_range_inventory_ladder_preflight_retry import (
@@ -64,151 +40,52 @@ class TestSpinReplay(_Harness):
         self.assertEqual(3, len(issued))
         return ctrl, mdp, balances, issued
 
-    def test_no_fragments_spaced_retries_full_ladder_on_settle(self):
+    def test_a_stale_gate_never_spins_or_resizes_the_order(self):
         ctrl, mdp, balances, issued = self._issue_then_stall()
-        pinned = {a.executor_config.level_id: a.executor_config.amount for a in issued}
+        for action in issued:
+            ctrl.on_budget_preflight_result(action, "dropped")
+        for t in range(2009, 2023):
+            self.assertEqual([], self._full(ctrl, mdp, t))
         connector = mdp.get_connector.return_value
-        refresh_calls_at_issue = connector._update_balances.call_count
-
-        # Balance stays stale across several heal attempts. Assert: every emitted create is at
-        # its PINNED amount (never a fragment), heal ATTEMPTS are spaced >= reconcile_retry_seconds
-        # in wall-clock (no tick-rate spin), and the forced refresh is re-requested per attempt.
-        heal_event_wall_times = []
-        t = 2009.0
-        for _ in range(60):
-            actions = self._full(ctrl, mdp, t)
-            for a in self._creates(actions):
-                self.assertEqual(pinned[a.executor_config.level_id], a.executor_config.amount,
-                                 "a heal must re-propose the pinned amount, never a fragment")
-            heals = self._events(ctrl, "range_ladder_intended_vs_live_heal")
-            while len(heal_event_wall_times) < len(heals):
-                heal_event_wall_times.append(t)                # wall time this attempt fired
-            if len(heals) >= 3:
-                break
-            t += 2.0
-
-        self.assertGreaterEqual(len(heal_event_wall_times), 3)
-        # Heal attempts are spaced by at least the retry backoff (allow the 2s tick grid slack).
-        spacing = [heal_event_wall_times[i] - heal_event_wall_times[i - 1]
-                   for i in range(1, len(heal_event_wall_times))]
-        for gap in spacing:
-            self.assertGreaterEqual(gap, 15.0 - 0.001)
-        # The forced balance refresh was re-requested (not one-shot).
-        self.assertGreater(connector._update_balances.call_count, refresh_calls_at_issue)
-
-        # The cache settles; the FULL pinned ladder places at the pinned amounts and resolves.
+        self.assertEqual([], self._full(ctrl, mdp, 2023))  # recheck the cached balance
+        self.assertEqual(2, connector._update_balances.call_count)
         balances["XMR"] = [D(OWNED), D(OWNED)]
-        t += 16.0
-        placed = []
-        for _ in range(6):
-            actions = self._full(ctrl, mdp, t)
-            placed += self._creates(actions)
-            if ctrl._refresh_wave["sell"] is None:
-                break
-            if self._creates(actions):
-                ctrl.executors_info = _materialize(self._creates(actions))
-            t += 1.0
-        placed_amt = {a.executor_config.level_id: a.executor_config.amount for a in placed}
-        self.assertEqual(pinned, placed_amt)                   # full ladder, pinned amounts
+        placed = self._full(ctrl, mdp, 2024)
+        self.assertEqual([(D(p), D("0.353453")) for p in (350, 355, 360)],
+                         [(a.executor_config.price, a.executor_config.amount) for a in placed])
+        ctrl.executors_info = _materialize(placed)
+        self.assertEqual([], self._full(ctrl, mdp, 2025))
         self.assertIsNone(ctrl._refresh_wave["sell"])
 
+    def test_repair_recomputes_shares_after_the_purse_changes(self):
+        ctrl, mdp, balances, issued = self._issue_then_stall()
+        for action in issued:
+            ctrl.on_budget_preflight_result(action, "dropped")
+        ctrl._state["owned_base"] = "1.5"
+        balances["XMR"] = [D("1.5"), D("1.5")]
+        actions = self._full(ctrl, mdp, 2023)
+        self.assertEqual([(D(p), D("0.5")) for p in (350, 355, 360)],
+                         [(a.executor_config.price, a.executor_config.amount) for a in actions])
 
-# ================================ 3: pinned-intent immutability across a shifting budget
-
-class TestPinnedImmutability(_Harness):
-
-    def test_reproposed_amounts_never_reinflate(self):
-        ctrl, mdp, balances = self._sell_wave_setup()
-        self._full(ctrl, mdp, 2002.0)
-        issued = self._creates(self._full(ctrl, mdp, 2008.0))
-        pinned = {a.executor_config.level_id: a.executor_config.amount for a in issued}
-
-        # Shrink the effective budget between attempts (the 2026-07-08 condition that made the
-        # old re-plan re-normalize the far rungs upward). The pinned amounts must not move.
-        seen_amounts = {lvl: set() for lvl in pinned}
-        t = 2009.0
-        for shrink in ("0.9", "0.8", "0.7"):
-            balances["XMR"] = [D(OWNED), D("7E-8")]            # still stale
-            actions = self._full(ctrl, mdp, t)
-            for a in self._creates(actions):
-                seen_amounts[a.executor_config.level_id].add(a.executor_config.amount)
-            # let the gate time out so the pinned heal actually emits
-            t += 16.0
-            actions = self._full(ctrl, mdp, t)
-            for a in self._creates(actions):
-                seen_amounts[a.executor_config.level_id].add(a.executor_config.amount)
-            t += 1.0
-
-        for lvl, amounts in seen_amounts.items():
-            self.assertTrue(amounts <= {pinned[lvl]},
-                            f"{lvl} re-proposed a non-pinned amount {amounts} vs {pinned[lvl]}")
-        # The pinned intent recorded on the wave equals the original issuance.
-        record = ctrl._refresh_wave["sell"]
-        self.assertEqual(pinned, dict(record["intended"]))
-
-
-# ================================ 4: fragment healing thresholds
-
-class TestFragmentHealing(_Harness):
-
-    def test_38_40_81_percent_stopped_95_left_alone(self):
-        ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0)
-        issued = self._creates(self._full(ctrl, mdp, 2002.0))
-        pinned = {a.executor_config.level_id: a.executor_config.amount for a in issued}
-
-        # Three rungs materialize as preflight fragments; make a fourth notion by reusing 95%.
-        frags = [
-            _resting("sell_350", TradeType.SELL, "350", str(pinned["sell_350"] * D("0.81")), "f350"),
-            _resting("sell_355", TradeType.SELL, "355", str(pinned["sell_355"] * D("0.40")), "f355"),
-            _resting("sell_360", TradeType.SELL, "360", str(pinned["sell_360"] * D("0.95")), "f360"),
-        ]
-        ctrl.executors_info = list(frags)
-
-        actions = self._full(ctrl, mdp, 2003.0)
-        stopped = {a.executor_id for a in self._stops(actions)}
-        self.assertEqual({"f350", "f355"}, stopped)            # 81% and 40% are under-sized
-        self.assertNotIn("f360", stopped)                      # 95% clears the 0.90 bar
-        dust_events = {e.kwargs["level_id"] for e in self._events(ctrl, "range_ladder_reconcile_dust_stop")}
-        self.assertEqual({"sell_350", "sell_355"}, dust_events)
-        # The two under-sized rungs stay owed; the 95% one is satisfied and pruned.
-        self.assertIn("sell_350", ctrl._refresh_wave["sell"]["intended"])
-        self.assertIn("sell_355", ctrl._refresh_wave["sell"]["intended"])
-        self.assertNotIn("sell_360", ctrl._refresh_wave["sell"]["intended"])
-
-        # Once the cancels settle and balance is present, the two rungs re-place at FULL size.
-        _terminate([frags[0], frags[1]], 2004.0)
-        ctrl.executors_info = [frags[2]]
+    def test_occupied_shares_are_neither_resized_nor_given_to_siblings(self):
+        ctrl, mdp, balances, issued = self._issue_then_stall()
         balances["XMR"] = [D(OWNED), D(OWNED)]
-        healed = self._creates(self._full(ctrl, mdp, 2005.0))
-        healed_amt = {a.executor_config.level_id: a.executor_config.amount for a in healed}
-        self.assertEqual({"sell_350", "sell_355"}, set(healed_amt))
-        self.assertEqual(pinned["sell_350"], healed_amt["sell_350"])
-        self.assertEqual(pinned["sell_355"], healed_amt["sell_355"])
+        ctrl.executors_info = _materialize(issued)
+        for executor, fraction in zip(ctrl.executors_info, ("0.38", "0.40", "0.81")):
+            executor.config.amount *= D(fraction)
+        self.assertEqual([], self._full(ctrl, mdp, 2009))
+        self.assertEqual(3, len(ctrl._resting_side_book(TradeType.SELL)))
+        self.assertIsNone(ctrl._refresh_wave["sell"])
 
-
-# ================================ 5: resize suppression during the stale window
-
-class TestResizeSuppression(_Harness):
-
-    def test_all_or_none_until_balance_confirmed_then_normal_ratio(self):
-        ctrl, mdp, balances = self._sell_wave_setup()          # gate = 5
-        # Cancels closed; the refresh fires and the gate is active -> stale suspected.
-        self._full(ctrl, mdp, 2002.0)
-        self.assertTrue(ctrl._wave_stale_suspected("sell"))
-        self.assertEqual(Decimal("1"), ctrl._action_min_fill_ratio("sell"))   # drop, don't resize
-
-        # The freed collateral appears; the gate confirms it and normal resize behavior resumes.
+    def test_no_resize_before_or_after_settlement(self):
+        ctrl, mdp, balances, issued = self._issue_then_stall()
         balances["XMR"] = [D(OWNED), D(OWNED)]
-        self._full(ctrl, mdp, 2003.0)
-        self.assertFalse(ctrl._wave_stale_suspected("sell"))
-        self.assertEqual(D("0.25"), ctrl._action_min_fill_ratio("sell"))
-
-    def test_gate_disabled_falls_back_to_normal_ratio(self):
-        ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0)
-        self._full(ctrl, mdp, 2002.0)
-        # Gate disabled: the operator opted out, so suppression is off (legacy 0.25 resize).
-        self.assertFalse(ctrl._wave_stale_suspected("sell"))
-        self.assertEqual(D("0.25"), ctrl._action_min_fill_ratio("sell"))
+        settled = self._full(ctrl, mdp, 2009)
+        self.assertEqual(3, len(settled))
+        for action in issued + settled:
+            self.assertTrue(action.executor_config.single_order)
+            self.assertIsNone(action.min_fill_ratio)
+            self.assertEqual(D("0.353453"), action.executor_config.amount)
 
 
 # ================================ 6: under-deployment watchdog backstop
@@ -280,86 +157,25 @@ class TestUnderdeployedWatchdog(_Harness):
         self.assertIsNone(ctrl._side_underdeployed_since["sell"])
 
 
-# ================================ 3 (clause): pins adjust downward for heal-window fills
-
-class TestFillAdjustment(_Harness):
-
-    def _stopped_fragment(self, fraction, filled_fraction):
-        """Issue the wave, materialize one sell_350 fragment at `fraction` of its pin, let the
-        reconcile dust-stop it, then close it having filled `filled_fraction` of the pin."""
-        ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0)
-        issued = self._creates(self._full(ctrl, mdp, 2002.0))
-        pinned = {a.executor_config.level_id: a.executor_config.amount for a in issued}
-        frag = _resting("sell_350", TradeType.SELL, "350",
-                        str(pinned["sell_350"] * D(fraction)), "frag0")
-        ctrl.executors_info = [frag]
-        actions = self._full(ctrl, mdp, 2003.0)                 # dust-stop queued
-        assert {"frag0"} == {a.executor_id for a in self._stops(actions)}
-        _terminate([frag], 2004.0)                              # closes DURING the heal window
-        frag.custom_info = {"filled_amount_base": pinned["sell_350"] * D(filled_fraction)}
-        balances["XMR"] = [D(OWNED), D(OWNED)]                  # settle so the heal can place
-        return ctrl, mdp, pinned
-
-    def test_partial_fill_trims_the_pin(self):
-        ctrl, mdp, pinned = self._stopped_fragment(fraction="0.38", filled_fraction="0.2")
-        healed = self._creates(self._full(ctrl, mdp, 2005.0))
-        healed_amt = {a.executor_config.level_id: a.executor_config.amount for a in healed}
-        expected_350 = (pinned["sell_350"] * D("0.8")).quantize(D("0.000001"), rounding=ROUND_DOWN)
-        self.assertEqual(expected_350, healed_amt["sell_350"])  # pin - filled, not the full pin
-        self.assertEqual(pinned["sell_355"], healed_amt["sell_355"])  # untouched pins unchanged
-        self.assertEqual(pinned["sell_360"], healed_amt["sell_360"])
-        adj = self._events(ctrl, "range_ladder_reconcile_fill_adjustment")
-        self.assertEqual(1, len(adj))
-        self.assertEqual("sell_350", adj[0].kwargs["level_id"])
-
-    def test_fully_filled_fragment_prunes_the_level(self):
-        ctrl, mdp, pinned = self._stopped_fragment(fraction="0.38", filled_fraction="1.0")
-        healed = self._creates(self._full(ctrl, mdp, 2005.0))
-        healed_levels = {a.executor_config.level_id for a in healed}
-        self.assertEqual({"sell_355", "sell_360"}, healed_levels)   # consumed pin = success
-        self.assertNotIn("sell_350", ctrl._refresh_wave["sell"]["intended"])
-
-    def test_original_wave_cancels_never_trim_the_pin(self):
-        # s0/s1 closed BEFORE issuance -- their fills funded the pins; no adjustment applies.
-        ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0)
-        for ex in ctrl.executors_info:
-            ex.custom_info = {"filled_amount_base": D("0.01")}
-        issued = self._creates(self._full(ctrl, mdp, 2002.0))
-        self.assertEqual(3, len(issued))
-        self._full(ctrl, mdp, 2003.0)
-        self.assertEqual([], self._events(ctrl, "range_ladder_reconcile_fill_adjustment"))
-
-
-# ================================ 6: the end-to-end backstop chain (cap -> TTL -> settle)
-
 class TestBackstopChain(_Harness):
-
-    def test_cap_then_ttl_then_settle_recovers_via_empty_side_watchdog(self):
+    def test_owed_levels_outlive_the_cancel_wave(self):
         ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0,
-                                                    reconcile_max_attempts=2)
-        issued = self._creates(self._full(ctrl, mdp, 2002.0))   # full plan, all dropped
-        self.assertEqual(3, len(issued))
-
-        self._full(ctrl, mdp, 2003.0)                           # heal attempt 1
-        self._full(ctrl, mdp, 2018.0)                           # heal attempt 2 -> cap reached
-        self._full(ctrl, mdp, 2035.0)                           # past next_retry -> cap warning
-        self.assertEqual(1, len(self._events(ctrl, "range_ladder_reconcile_retry_cap")))
-        self.assertIsNotNone(ctrl._refresh_wave["sell"])        # wave persists, watchdog yields
-        self.assertEqual([], self._events(ctrl, "range_ladder_empty_side_watchdog_fired"))
-
-        balances["XMR"] = [D(OWNED), D(OWNED)]                  # the exchange finally settles
-        self._full(ctrl, mdp, 2902.0)                           # > started_ts + 900 -> TTL drop
+                                                    reconcile_max_attempts=1)
+        actions = self._full(ctrl, mdp, 2002)
+        self.assertEqual(3, len(actions))
+        for action in actions:
+            ctrl.on_budget_preflight_result(action, "dropped")
+        balances["XMR"] = [D(OWNED), D(OWNED)]
+        ctrl.config.enable_sells = False
+        self.assertEqual([], self._full(ctrl, mdp, 2910))
         self.assertIsNone(ctrl._refresh_wave["sell"])
-
-        actions = self._full(ctrl, mdp, 2965.0)                 # 63s empty -> watchdog fires
-        self.assertEqual(1, len(self._events(ctrl, "range_ladder_empty_side_watchdog_fired")))
-        recovered = self._creates(actions)
-        self.assertEqual(3, len(recovered))                     # full re-center, no manual action
-        total = sum((a.executor_config.amount for a in recovered), D(0))
-        self.assertGreaterEqual(total, D(OWNED) - D("0.000003"))
-        ctrl.executors_info = _materialize(recovered)
-        self._full(ctrl, mdp, 2966.0)
-        self.assertIsNone(ctrl._refresh_wave["sell"])           # fully deployed, wave resolved
+        ctrl.config.enable_sells = True
+        rebuilt = self._full(ctrl, mdp, 2911)
+        self.assertEqual([(D(p), D("0.353453")) for p in (350, 355, 360)],
+                         [(a.executor_config.price, a.executor_config.amount) for a in rebuilt])
+        ctrl.executors_info = _materialize(rebuilt)
+        self.assertEqual([], self._full(ctrl, mdp, 2912))
+        self.assertIsNone(ctrl._refresh_wave["sell"])
 
     def test_stranded_fragment_recovers_via_underdeployed_watchdog(self):
         # The post-TTL 2026-07-08 shape reconstructed directly: fragments hold the side
@@ -403,39 +219,28 @@ class TestBackstopChain(_Harness):
         self.assertIsNone(ctrl._refresh_wave["sell"])           # full deployment, wave resolved
 
 
-# ================================ 7: cap semantics span the genuine retry window
-
 class TestCapWindow(_Harness):
-
-    def test_cap_warning_only_after_spanning_150s(self):
-        # Defaults: reconcile_retry_seconds=15, reconcile_max_attempts=10. Balance permanently
-        # stale; tick at 1s. The 10 attempts must span >= 135s and the cap warning must not
-        # fire before issue + 150s (attempt 10's own backoff must lapse first).
+    def test_warning_when_delay_doubles_and_placement_continues(self):
         ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0)
-        issued = self._creates(self._full(ctrl, mdp, 2002.0))
-        self.assertEqual(3, len(issued))
-        issue_time = 2002.0
-
-        cap_time = None
-        t = 2003.0
-        while t < 2300.0:
-            self._full(ctrl, mdp, t)
-            if self._events(ctrl, "range_ladder_reconcile_retry_cap"):
-                cap_time = t
-                break
-            t += 1.0
-
-        heals = self._events(ctrl, "range_ladder_intended_vs_live_heal")
-        self.assertEqual(10, len(heals))                        # the full cap was used
-        self.assertIsNotNone(cap_time)
-        self.assertGreaterEqual(cap_time - issue_time, 150.0)   # genuinely spans the window
+        balances["XMR"] = [D(OWNED), D(OWNED)]
+        with patch.object(ctrl.logger(), "warning") as warning:
+            for n in range(12):
+                t = 2002 + 15 * n if n <= 10 else 2182
+                issued = self._full(ctrl, mdp, t)
+                self.assertEqual(3, len(issued))
+                for action in issued:
+                    ctrl.on_budget_preflight_result(action, "dropped")
+                warnings = [call for call in warning.call_args_list if "doubling" in call.args[0]]
+                self.assertEqual(0 if n < 10 else 3, len(warnings))
+                self.assertEqual([], self._full(ctrl, mdp, t + (14 if n < 10 else 29)))
+        self.assertEqual(2242, ctrl._pace["sell_350"].next_try)
 
 
 # ================================ 8: fast path no-regression (NonKYC-style WS settle)
 
 class TestFastPathNoRegression(_Harness):
 
-    def test_settle_inside_gate_window_places_once_with_normal_ratio(self):
+    def test_settle_inside_gate_window_places_once_at_full_size(self):
         ctrl, mdp, balances = self._sell_wave_setup()           # gate = 5s
         balances["XMR"] = [D(OWNED), D(OWNED)]                  # WS push lands immediately
 
@@ -443,7 +248,9 @@ class TestFastPathNoRegression(_Harness):
         placed = self._creates(actions)
         self.assertEqual(3, len(placed))
         for action in placed:
-            self.assertEqual(D("0.25"), action.min_fill_ratio)  # normal ratio, not all-or-none
+            self.assertTrue(action.executor_config.single_order)
+            self.assertIsNone(action.min_fill_ratio)
+            self.assertEqual(D("0.353453"), action.executor_config.amount)
         self.assertEqual([], self._events(ctrl, "range_ladder_post_cancel_balance_gate_timeout"))
         ctrl.executors_info = _materialize(placed)
 

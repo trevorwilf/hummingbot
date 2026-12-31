@@ -3,10 +3,9 @@
 NonKYC holds notional + fee as collateral for a resting buy order (the connector's
 _place_order_and_process_update computes hold_amount = notional + fee). Deploying 100% of
 free_buy_budget_quote therefore over-commits the wallet by the sum of fees and the last
-rung(s) reject with insufficient funds. _compute_deploy_budgets now divides the buy budget
-by (1 + fee_rate) AFTER the ledger/wallet clamp and quota cap and BEFORE the deploy-ceiling
-throttle, in BOTH funding modes. The sell side is never haircut (sell fees are deducted from
-proceeds, not held as extra collateral).
+rung(s) reject with insufficient funds. Both funding modes apply the ceiling to collateral
+before converting it to principal. Here the configured fee sets the buy reserve. NonKYC
+sell fees come from proceeds. The real connector cases are in the together tests.
 
 Every test drives the REAL controller with mocked balances, mirroring the harness style of
 test_range_inventory_ladder_ledger_funded_budgets.py.
@@ -160,15 +159,15 @@ class TestFeeHaircutMath(_Harness):
         buy, _, _, _ = self._budgets(ctrl, avail_quote="500", owned_quote="500", owned_base="0")
         self.assertEqual(buy, D(30) / ONE_PLUS_FEE)
 
-    def test_haircut_applied_before_ceiling_throttle(self):
-        # Ceiling 100: desired = 500/1.002 (post-haircut) -> throttle scales THAT down to 100.
-        # If the haircut ran after the throttle, the result would be 100/1.002 instead.
+    def test_ceiling_includes_the_buy_fee(self):
+        # R9 applies the same cost at the ceiling as at the wallet.
         ctrl = self._ctrl(fee_rate=Decimal("0.002"))
         buy, _, scale, headroom = self._budgets(ctrl, avail_quote="500", owned_quote="500",
                                                 owned_base="0", ceiling="100")
         self.assertEqual(headroom, D(100))
-        self.assertEqual(buy, D(100))  # full headroom deployed, haircut already inside
-        self.assertLess(scale, D(1))
+        self.assertEqual(buy, D(100) / ONE_PLUS_FEE)
+        self.assertEqual(scale, D("0.2"))
+        self.assertLessEqual(buy * ONE_PLUS_FEE, headroom)
 
 
 # =================================================== full-cycle behavior

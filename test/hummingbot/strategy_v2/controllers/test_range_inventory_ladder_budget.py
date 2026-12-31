@@ -66,7 +66,7 @@ class TestFillAccountingFormula(unittest.TestCase):
 
     The real, controller-driving fill-accounting tests live in
     ``test_range_inventory_ladder_fill_ledger.py`` and exercise
-    ``RangeInventoryLadderController._update_ledger_from_completed_executors()``
+    ``RangeInventoryLadderController._book_fills_from_orders()``
     end-to-end with real ExecutorInfo objects.
     """
 
