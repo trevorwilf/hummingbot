@@ -28,7 +28,7 @@ class SingleOrderEnd(Enum):
     FILLED = "filled"
     CANCELLED = "cancelled"
     REFUSED = "refused"  # reported as failed: by the exchange, or by the connector before it has sent anything
-    DROPPED = "dropped"  # the connector had lost the order, and no longer follows it
+    DROPPED = "dropped"  # the tracker dropped a lost order or the connector ended it under its missing-order rule
     STOPPED = "stopped"  # before there was an order, or by force
     NOT_SENT = "not_sent"  # the executor itself has not asked for the order
 

@@ -21,9 +21,13 @@ from test.hummingbot.strategy_v2.executors.order_executor.test_terminal_exposure
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from hummingbot.connector.connector_base import ConnectorBase
+from hummingbot.connector.exchange.foxbit.foxbit_exchange import FoxbitExchange
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.gateway.gateway import Gateway
 from hummingbot.connector.markets_recorder import MarketsRecorder
+from hummingbot.connector.perpetual_derivative_py_base import PerpetualDerivativePyBase
+from hummingbot.connector.utilities.polled_exchange import polled_constants
 from hummingbot.connector.utilities.polled_exchange.polled_constants import UNKNOWN_EXCHANGE_ORDER_ID
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -151,12 +155,14 @@ class TestTheOneOrder(SingleOrderTestCase):
         self.assertEqual([True], noted)
 
     async def test_a_strategy_that_raises_is_not_asked_again(self):
-        self.strategy.buy.side_effect = RuntimeError("no such market")
+        self.strategy.buy.side_effect = ValueError("no such market")
         executor = self.a_single_order_executor()
 
-        with patch.object(executor.logger(), "error"):
+        with patch.object(executor.logger(), "error") as error:
             await self.poll(executor, MANY_POLLS)
 
+        error.assert_called_once_with(
+            f"Executor {executor.config.id} received no order ID from the strategy (ValueError).")
         self.strategy.buy.assert_called_once()
         await self.assert_ended(executor, "refused", CloseType.FAILED, order_id=None)
 
@@ -182,6 +188,19 @@ class TestTheOneOrder(SingleOrderTestCase):
         await self.assert_ended(
             executor, "not_sent", CloseType.INSUFFICIENT_BALANCE, order_id=None, was_sent=False)
 
+    async def test_a_smaller_nonzero_budget_at_start_cannot_resize_the_order(self):
+        self.connector.budget_checker.adjust_candidates.return_value = [SimpleNamespace(amount=Decimal("0.5"))]
+        executor = self.a_single_order_executor()
+
+        await executor.on_start()
+        await self.poll(executor)
+
+        self.assertEqual(Decimal("1"), executor.config.amount)
+        self.controller.may_send_order.assert_not_called()
+        self.strategy.buy.assert_not_called()
+        await self.assert_ended(
+            executor, "not_sent", CloseType.INSUFFICIENT_BALANCE, order_id=None, was_sent=False)
+
     async def test_an_executor_that_cannot_start_sends_nothing(self):
         executor = OrderExecutor(self.strategy, a_single_order_config(), update_interval=0)
         executor.validate_sufficient_balance = AsyncMock(side_effect=RuntimeError("no fee schema"))
@@ -191,7 +210,8 @@ class TestTheOneOrder(SingleOrderTestCase):
             for _ in range(10):
                 await asyncio.sleep(0)
 
-        error.assert_called_once()
+        error.assert_called_once_with(
+            f"Executor {executor.config.id} failed to start (RuntimeError). No order was sent.")
         await self.assert_ended(executor, "not_sent", CloseType.FAILED, order_id=None, was_sent=False)
 
     async def test_any_other_executor_that_cannot_start_ends_as_before(self):
@@ -216,8 +236,38 @@ class TestTheOneOrder(SingleOrderTestCase):
         self.controller.may_send_order.assert_not_called()
         await self.assert_ended(executor, "not_sent", CloseType.FAILED, order_id=None, was_sent=False)
 
+    async def test_unsupported_connectors_are_refused_even_under_a_spot_name(self):
+        for connector_class in (ConnectorBase, PerpetualDerivativePyBase, FoxbitExchange):
+            with self.subTest(connector=connector_class.__name__):
+                self.connect(connector_class)
+                executor = self.a_single_order_executor()
+
+                await self.poll(executor)
+
+                self.controller.may_send_order.assert_not_called()
+                self.strategy.buy.assert_not_called()
+                self.strategy.sell.assert_not_called()
+                await self.assert_ended(executor, "not_sent", CloseType.FAILED, order_id=None, was_sent=False)
+
 
 class TestTheLastLook(SingleOrderTestCase):
+    async def test_begin_stop_during_a_positive_last_look_prevents_placement(self):
+        executor = self.a_single_order_executor()
+        self.strategy.listen_to_executor_actions_task = None
+        self.strategy.executor_orchestrator = SimpleNamespace(active_executors={"main": [executor]})
+
+        def begin_stop(config):
+            StrategyV2Base.begin_stop(self.strategy)
+            return True
+
+        self.controller.may_send_order.side_effect = begin_stop
+        await self.poll(executor)
+
+        self.assertTrue(executor.is_paused)
+        self.controller.may_send_order.assert_called_once_with(executor.config)
+        self.strategy.buy.assert_not_called()
+        await self.assert_ended(executor, "not_sent", CloseType.EARLY_STOP, order_id=None, was_sent=False)
+
     async def test_a_stop_during_the_last_look_prevents_placement(self):
         executor = self.a_single_order_executor()
 
@@ -248,9 +298,15 @@ class TestTheLastLook(SingleOrderTestCase):
                 self.controller.may_send_order.side_effect = [answer]
                 executor = self.a_single_order_executor()
 
-                with patch.object(executor.logger(), "error"):
+                with patch.object(executor.logger(), "error") as error:
                     await self.poll(executor, MANY_POLLS)
 
+                if isinstance(answer, Exception):
+                    error.assert_called_once_with(
+                        f"Executor {executor.config.id} could not confirm the order with its controller "
+                        f"({type(answer).__name__}).")
+                else:
+                    error.assert_not_called()
                 self.controller.may_send_order.assert_called_once_with(executor.config)
                 await self.assert_ended(
                     executor, "not_sent", CloseType.EARLY_STOP, order_id=None, was_sent=False)
@@ -288,6 +344,21 @@ class TestTheLastLook(SingleOrderTestCase):
 
 
 class TestEachEnd(SingleOrderTestCase):
+    async def test_a_missed_creation_and_cancel_are_recovered_from_the_tracker(self):
+        executor = self.a_single_order_executor()
+        await self.poll(executor)
+        order = self.track(ORDER_ID)
+        executor.unregister_events()
+        await self.update(ORDER_ID, OrderState.OPEN)
+        await self.update(ORDER_ID, OrderState.CANCELED)
+        self.assertIsNone(executor._order.order)
+        executor.register_events()
+
+        await self.poll(executor)
+
+        self.assertIs(order, executor._order.order)
+        await self.assert_ended(executor, "cancelled", CloseType.EARLY_STOP)
+
     async def test_a_fill(self):
         executor = await self.with_an_open_order(filled="1")
 
@@ -682,27 +753,36 @@ class StepsOfTheConnector:
     steps change after the strategy was asked for it, and before the task of the connector has begun with it.
     """
 
-    def make_executor(self, single_order=True) -> OrderExecutor:
+    def make_executor(self, single_order=True, side=TradeType.BUY) -> OrderExecutor:
         connector = self.connector
         self.failures = []
         self.failure_listener = EventForwarder(self.failures.append)  # the connector alone would not keep it
         connector.add_listener(MarketEvent.OrderFailure, self.failure_listener)
-        strategy = SimpleNamespace(
-            connectors={connector.name: connector}, controllers={}, current_timestamp=connector.current_timestamp,
-            buy=lambda name, trading_pair, amount, order_type, price, position_action: connector.buy(
-                trading_pair, amount, order_type, price))
+        # Exercise the real strategy, including the Cython buy/sell calls and order tracking. No past runs to load.
+        with patch.object(ExecutorOrchestrator, "_initialize_cached_performance"):
+            strategy = StrategyV2Base({connector.name: connector})
+        strategy.listen_to_executor_actions_task.cancel()  # the test supplies the executor itself
+        self.addCleanup(strategy.remove_markets, [connector])
+        strategy._set_current_timestamp(connector.current_timestamp)
+        strategy.order_tracker._set_current_timestamp(connector.current_timestamp)
         config = a_single_order_config(
-            connector_name=connector.name, trading_pair=self.PAIR, price=Decimal("99"), single_order=single_order)
+            connector_name=connector.name, trading_pair=self.PAIR, side=side,
+            price=Decimal("99"), single_order=single_order)
         executor = OrderExecutor(strategy, config, update_interval=0)
         executor._status = RunnableStatus.RUNNING
         executor.register_events()
         self.addCleanup(executor.stop_awaiting_late_fills)
         return executor
 
-    async def start_executor(self, single_order=True, price_step="0.01", amount_step="0.0001") -> OrderExecutor:
+    async def start_executor(self, single_order=True, price_step="0.01", amount_step="0.0001",
+                             side=TradeType.BUY) -> OrderExecutor:
         connector = self.connector
-        executor = self.make_executor(single_order)
+        executor = self.make_executor(single_order, side)
         await executor.control_task()
+        [queued] = executor._strategy.get_active_orders(connector.name)
+        self.assertEqual(
+            (executor._order.order_id, side == TradeType.BUY, Decimal("99"), Decimal("1")),
+            (queued.client_order_id, queued.is_buy, queued.price, queued.quantity))
         self.assertNotIn(executor._order.order_id, connector.in_flight_orders)
         rule = connector._trading_rules[self.PAIR]
         rule.min_price_increment, rule.min_base_amount_increment = Decimal(price_step), Decimal(amount_step)
@@ -713,6 +793,17 @@ class StepsOfTheConnector:
 
     def placing_count(self):
         return len(self.stand_in.requests_for(self.PLACE))
+
+    async def assert_dropped_as_missing(self, executor, order_id):
+        await self.until(lambda: executor.is_closed)
+        await executor.control_task()
+        info = executor.get_custom_info()
+        self.assertEqual(
+            (CloseType.FAILED, order_id, "dropped", True),
+            (executor.close_type, info["order_id"], info["order_end"], info["order_was_sent"]))
+        self.assertEqual([order_id], [failure.order_id for failure in self.failures])
+        self.assertNotIn(order_id, self.connector.in_flight_orders)
+        self.assertNotIn(order_id, self.connector._order_tracker.lost_orders)
 
     async def assert_refused(self, executor) -> str:
         """It ends like after any other refusal, and nothing has left. Gives the text of the failure."""
@@ -745,6 +836,10 @@ class StepsOfTheConnector:
 
     async def test_changed_amount_step_refuses_the_order(self):
         executor = await self.start_executor(amount_step="0.3")
+        self.assertIn("may not be rounded", await self.assert_refused(executor))
+
+    async def test_changed_price_step_refuses_a_sale(self):
+        executor = await self.start_executor(side=TradeType.SELL, price_step="7")
         self.assertIn("may not be rounded", await self.assert_refused(executor))
 
     async def test_a_strategy_failure_after_queuing_cannot_leave_an_unowned_order(self):
@@ -794,6 +889,17 @@ class StepsOfTheConnector:
 
 
 class PolledConnectorOrders(StepsOfTheConnector):
+    async def test_a_sale_that_fits_reaches_the_exchange_once(self):
+        executor = await self.start_executor(side=TradeType.SELL)
+        await self.until(lambda: executor._order.order is not None)
+
+        [order] = self.stand_in.orders.values()
+        self.assertEqual(
+            (executor.get_custom_info()["order_id"], "SELL", Decimal("99"), Decimal("1")),
+            (order.client_order_id, order.side.upper(), order.price, order.amount))
+        self.assertEqual(1, self.placing_count())
+        self.assertEqual([], self.failures)
+
     async def test_lost_placing_answer_then_a_fill_before_the_first_read(self):
         self.stand_in.lose_next_answer(self.PLACE, is_closed=True)
         executor = await self.start_executor()
@@ -821,11 +927,39 @@ class TestTheStepsOfRobinhood(PolledConnectorOrders, RobinhoodOrdersTestCase):
     PAIR = "BTC-USD"
 
 
-class TestTheStepsOfWebull(PolledConnectorOrders, WebullOrdersTestCase):
+class PolledOrdersWithMissingRule(PolledConnectorOrders):
+    async def test_three_misses_after_a_dropped_request_end_the_order_as_dropped(self):
+        # Prove that a direct lookup works before asking about an order that never arrived.
+        known_id = self.connector.buy(self.PAIR, Decimal("0.1"), OrderType.LIMIT, Decimal("99"))
+        await self.outcome_of(known_id)
+        self.assertTrue(await self.read())
+        self.assertTrue(self.connector._has_found_an_order)
+        self.patch(polled_constants, "MISSING_ORDER_MIN_SECONDS", 0.0)
+        self.patch(polled_constants, "MISSING_ORDER_CHECK_INTERVAL", 0.0)
+        self.stand_in.drop_next_request(self.PLACE, is_closed=True)
+        executor = await self.start_executor()
+        order_id = executor.get_custom_info()["order_id"]
+        order = await self.outcome_of(order_id)
+        self.assertEqual(UNKNOWN_EXCHANGE_ORDER_ID, order.exchange_order_id)
+
+        for _ in range(2):
+            self.assertTrue(await self.read())
+            await executor.control_task()
+            self.assertEqual(RunnableStatus.RUNNING, executor.status)
+            self.assertIsNone(executor.get_custom_info()["order_end"])
+            self.assertIn(order_id, self.connector.in_flight_orders)
+        self.assertTrue(await self.read())
+
+        await self.assert_dropped_as_missing(executor, order_id)
+        self.assertEqual([known_id], list(self.stand_in.orders))
+        self.assertEqual(2, self.placing_count())  # one request for each order
+
+
+class TestTheStepsOfWebull(PolledOrdersWithMissingRule, WebullOrdersTestCase):
     PLACE = WEBULL_PLACE
 
 
-class TestTheStepsOfCryptoCom(PolledConnectorOrders, CryptoComOrdersTestCase):
+class TestTheStepsOfCryptoCom(PolledOrdersWithMissingRule, CryptoComOrdersTestCase):
     PLACE = CryptoComDialect.PLACE_PATH
 
 
@@ -847,6 +981,19 @@ class TestTheStepsOfNonkyc(StepsOfTheConnector, _UnknownOrdersTestCase):
     def placing_count(self):
         return len(self.exchange.creations)
 
+    async def test_a_rejection_after_creation_is_still_a_refusal(self):
+        executor = await self.start_executor()
+        order_id = executor.get_custom_info()["order_id"]
+        await self.let_the_tracker_finish()
+        self.set_order_status("Rejected", "0", client_id=order_id, amount="1")
+        self.exchange.orders[order_id]["price"] = "99"
+        await self.look()
+
+        self.assert_failed_once(order_id)
+        self.assertEqual(CloseType.FAILED, executor.close_type)
+        self.assertEqual("refused", executor.get_custom_info()["order_end"])
+        self.assertEqual(1, self.placing_count())
+
     async def test_an_order_whose_answer_was_lost_keeps_the_executor(self):
         """It has left, and nobody knows whether the exchange has it. That is no end, and there is no second one."""
         self.exchange.creation_answers.clear()
@@ -864,6 +1011,16 @@ class TestTheStepsOfNonkyc(StepsOfTheConnector, _UnknownOrdersTestCase):
         self.assertEqual([(Decimal("99"), Decimal("1"))], self.orders_at_the_exchange())
         self.assertIn(order_id, self.connector.in_flight_orders)
         self.assertEqual([], self.failures)
+
+        for after in (300, 150):
+            await self.look(after=after)
+            await executor.control_task()
+            self.assert_kept(order_id)
+            self.assertIsNone(executor.get_custom_info()["order_end"])
+        await self.look(after=150)
+
+        await self.assert_dropped_as_missing(executor, order_id)
+        self.assertEqual(1, self.placing_count())
 
 
 if __name__ == "__main__":

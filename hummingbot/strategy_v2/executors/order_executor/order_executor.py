@@ -4,9 +4,12 @@ from decimal import Decimal
 from typing import Dict, List, Optional, Tuple, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
+from hummingbot.connector.exchange.foxbit.foxbit_exchange import FoxbitExchange
+from hummingbot.connector.exchange.nonkyc import nonkyc_constants, nonkyc_web_utils
 from hummingbot.connector.exchange_py_base import ExactOrder, ExchangePyBase
 from hummingbot.connector.gateway.gateway_base import GatewayBase
 from hummingbot.connector.perpetual_derivative_py_base import PerpetualDerivativePyBase
+from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledOrderMissingError
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
@@ -85,10 +88,11 @@ class OrderExecutor(ExecutorBase):
             return
         try:
             await super().on_start()
-        except Exception:
+        except Exception as error:
             if not self.config.single_order:
                 raise
-            self.logger().error(f"Executor {self.config.id} failed to start. No order was sent.")
+            self.logger().error(
+                f"Executor {self.config.id} failed to start ({type(error).__name__}). No order was sent.")
             self._end_single_order(SingleOrderEnd.NOT_SENT, CloseType.FAILED)
 
     @property
@@ -389,7 +393,9 @@ class OrderExecutor(ExecutorBase):
         if self._last_look_taken or self.status != RunnableStatus.RUNNING:
             return
         connector = self.connectors.get(self.config.connector_name)
-        if not isinstance(connector, ExchangePyBase) or isinstance(connector, (GatewayBase, PerpetualDerivativePyBase)):
+        # Foxbit rounds and sends in its own _create_order, bypassing the exact order check in ExchangePyBase.
+        if (not isinstance(connector, ExchangePyBase)
+                or isinstance(connector, (GatewayBase, PerpetualDerivativePyBase, FoxbitExchange))):
             self.logger().error(
                 f"Executor {self.config.id} requires a spot connector that supports exact orders.")
             self._end_single_order(SingleOrderEnd.NOT_SENT, CloseType.FAILED)
@@ -419,9 +425,10 @@ class OrderExecutor(ExecutorBase):
                 self._order = TrackedOrder(order_id=order_id)
                 if not self.is_closed:
                     request.order_id = order_id
-        except Exception:
+        except Exception as error:
             # The connector cannot submit a queued order without the ID above.
-            self.logger().error(f"Executor {self.config.id} received no order ID from the strategy.")
+            self.logger().error(
+                f"Executor {self.config.id} received no order ID from the strategy ({type(error).__name__}).")
             self._end_single_order(SingleOrderEnd.REFUSED, CloseType.FAILED)
             return
         # The connector needs a moment to confirm a new order: no warning about it until then.
@@ -433,8 +440,9 @@ class OrderExecutor(ExecutorBase):
             controller = (getattr(self._strategy, "controllers", None) or {}).get(self.config.controller_id)
             may_send = getattr(controller, "may_send_order", None)
             return may_send is None or may_send(self.config) is True
-        except Exception:
-            self.logger().error(f"Executor {self.config.id} could not confirm the order with its controller.")
+        except Exception as error:
+            self.logger().error(
+                f"Executor {self.config.id} could not confirm the order with its controller ({type(error).__name__}).")
             return False
 
     def get_order_type(self) -> OrderType:
@@ -681,7 +689,7 @@ class OrderExecutor(ExecutorBase):
             if self._is_lost(event.order_id):
                 self._lost_order_id = event.order_id
             else:
-                self._record_failed_order()
+                self._record_failed_order(event)
 
     def _settle_dropped_order(self):
         """
@@ -715,10 +723,22 @@ class OrderExecutor(ExecutorBase):
         else:
             self._record_failed_order()
 
-    def _record_failed_order(self):
+    def _reported_missing(self, event: MarketOrderFailureEvent) -> bool:
+        """Only classify a failure the connector has already issued. A lookup alone never ends an order."""
+        if event.error_type == PolledOrderMissingError.__name__:
+            return True
+        # NonKYC forwards the last lookup error on a missing order. A rejected status carries no error,
+        # and the code for a missing order is distinct from the codes for a placing refusal.
+        if event.error_message and self.connectors[self.config.connector_name].name == nonkyc_constants.EXCHANGE_NAME:
+            code = nonkyc_web_utils.read_error_code(event.error_message.partition(" Error: ")[2])
+            return code == str(nonkyc_constants.ORDER_NOT_EXIST_ERROR_CODE)
+        return False
+
+    def _record_failed_order(self, event: Optional[MarketOrderFailureEvent] = None):
         order_id = self._order.order_id
         if self.config.single_order:
-            how = SingleOrderEnd.DROPPED if self._was_lost(order_id) else SingleOrderEnd.REFUSED
+            dropped = self._was_lost(order_id) or (event is not None and self._reported_missing(event))
+            how = SingleOrderEnd.DROPPED if dropped else SingleOrderEnd.REFUSED
             self._end_single_order(how, CloseType.FAILED)
             return
         self.logger().error(f"Order failed {order_id}. Retrying {self._current_retries}/{self._max_retries}")
