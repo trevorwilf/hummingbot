@@ -81,7 +81,13 @@ class OrderExecutor(ExecutorBase):
         # order itself stays in self._order until the executor is dropped, however it ends.
         self._was_order_sent: bool = False
         self._order_end: Optional[SingleOrderEnd] = None
+<<<<<<< HEAD
         self._last_look_taken = False
+||||||| parent of debaea361 (The ladder places by one plan (B1-P30))
+=======
+        self._cancel_was_accepted: bool = False
+        self._last_single_cancel: Optional[float] = None
+>>>>>>> debaea361 (The ladder places by one plan (B1-P30))
 
     async def on_start(self):
         """Report a failed start as an order that never reached the strategy."""
@@ -249,6 +255,11 @@ class OrderExecutor(ExecutorBase):
         """
         if self.is_closed:
             return
+        if how == SingleOrderEnd.CANCELLED and self._order is not None:
+            # Polled connectors forget accepted cancels as soon as this event
+            # returns. Keep the evidence for the controller's next cycle.
+            accepted = getattr(self.connectors.get(self.config.connector_name), "accepted_cancellations", None)
+            self._cancel_was_accepted = isinstance(accepted, (set, frozenset)) and self._order.order_id in accepted
         self._order_end = how
         if self._order and (close_type == CloseType.POSITION_HOLD or self._executed_base(self._order) > Decimal("0")):
             self._held_position_orders = [self._order_json_safe(self._order)]
@@ -510,6 +521,14 @@ class OrderExecutor(ExecutorBase):
         Cancel the current order.
         """
         if self._order and self._order.order and self._order.order.is_open:
+            if self.config.single_order:
+                controller = (getattr(self._strategy, "controllers", None) or {}).get(self.config.controller_id)
+                missing_since = getattr(controller, "_market_data_unavailable_since", None)
+                now = self._strategy.current_timestamp
+                if (missing_since is not None and self._last_single_cancel is not None
+                        and now - self._last_single_cancel < 60):
+                    return
+                self._last_single_cancel = now
             self._strategy.cancel(
                 connector_name=self.config.connector_name,
                 trading_pair=self.config.trading_pair,
@@ -929,6 +948,8 @@ class OrderExecutor(ExecutorBase):
             # True once the strategy was asked for the order, so also if the connector has refused it. order_id then
             # keeps the client order id, also after the end.
             info["order_was_sent"] = self._was_order_sent
+            if self._order_end == SingleOrderEnd.CANCELLED:
+                info["cancel_was_accepted"] = self._cancel_was_accepted
         return info
 
     def to_format_status(self, scale=1.0):

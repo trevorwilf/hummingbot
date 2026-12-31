@@ -7,11 +7,8 @@ dust and dropped the remaining 8 terminally. The dust order defeated the zero-le
 watchdog's emptiness check; 1.06 XMR sat idle for 23+ minutes.
 
 Under test:
-- Intended-vs-live reconciliation: per-level placement tracking with backoff
-  (reconcile_retry_seconds) and a cap (reconcile_max_attempts) per refresh generation;
-  heal rebuilds place ONLY the missing rungs, sized from the current effective budget.
-- Preflight feedback: on_budget_preflight_result() marks the wave for immediate retry;
-  live dust orders (below preflight_min_fill_ratio of intended) are stopped and retried.
+- A missing level is replanned with the current wallet and all eligible weights.
+- Actual preflight drops start independent retry clocks. A deferred action has not been tried.
 - Post-cancel balance refresh: one forced connector._update_balances() per wave once the
   cancels close, plus a placement gate until the freed collateral is visible in the cache
   or post_cancel_balance_timeout_seconds elapses.
@@ -245,11 +242,8 @@ class TestStaleBalanceRegression(_Harness):
         self.assertEqual(3, len(issued))
         intended_levels = {a.executor_config.level_id for a in issued}
         issued_amt = {a.executor_config.level_id: a.executor_config.amount for a in issued}
-        # ... and the budget preflight drops ALL of them on the stale snapshot
-        # (simulated: no executor ever materializes).
 
-        # Reconcile-spin fix: heal attempt 1 RE-ARMS the balance gate (re-requesting balances)
-        # and HOLDS placement instead of spinning a fragment against the still-stale cache.
+        # The missing actions prompt one balance refresh before another proposal.
         actions = self._full(ctrl, mdp, 2009.0)
         heals = self._events(ctrl, "range_ladder_intended_vs_live_heal")
         self.assertEqual(1, len(heals))
@@ -257,15 +251,14 @@ class TestStaleBalanceRegression(_Harness):
         self.assertEqual([], self._creates(actions))                 # gated, NOT a fragment
         self.assertGreaterEqual(connector._update_balances.call_count, 2)  # re-requested per attempt
 
-        # The cache catches up; the gate opens and the FULL pinned ladder places at once, at
-        # the PINNED (issuance) amounts -- never re-normalized from the shrunken budget.
+        # With the same balances and prices the new plan has the same sizes.
         balances["XMR"] = [D(OWNED), D(OWNED)]
         actions = self._full(ctrl, mdp, 2010.0)
         placed = self._creates(actions)
         self.assertEqual(intended_levels, {a.executor_config.level_id for a in placed})
         placed_amt = {a.executor_config.level_id: a.executor_config.amount for a in placed}
-        self.assertEqual(issued_amt, placed_amt)         # pinned intent immutability
-        self.assertLessEqual(ctrl._refresh_wave["sell"]["attempts"], 3)  # attempt count <= 3
+        self.assertEqual(issued_amt, placed_amt)  # unchanged purse and prices
+        self.assertEqual({}, {k: v.attempts for k, v in ctrl._pace.items() if v.attempts})
         ctrl.executors_info = _materialize(placed)
 
         actions = self._full(ctrl, mdp, 2011.0)
@@ -287,55 +280,20 @@ class TestStaleBalanceRegression(_Harness):
             self.assertEqual(ExecutionStrategy.LIMIT, action.executor_config.execution_strategy)
 
 
-# ================================ 2: dust-resize handling (controller backstop)
-
-class TestDustResizeBackstop(_Harness):
-
-    def test_live_dust_order_is_stopped_and_retried_at_full_size(self):
-        ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0)
-        actions = self._full(ctrl, mdp, 2002.0)
-        issued = self._creates(actions)
-        self.assertEqual(3, len(issued))
-        intended_350 = next(a.executor_config.amount for a in issued
-                            if a.executor_config.level_id == "sell_350")
-
-        # The preflight resized the first order to dust (the 0.0154-of-0.0512 case) and
-        # dropped the rest: only a dust-sized sell_350 materializes.
-        dust = _resting("sell_350", TradeType.SELL, "350", str(intended_350 * D("0.1")), "dust0")
-        ctrl.executors_info = [dust]
-
-        actions = self._full(ctrl, mdp, 2003.0)
-        dust_events = self._events(ctrl, "range_ladder_reconcile_dust_stop")
-        self.assertEqual(1, len(dust_events))
-        self.assertEqual("sell_350", dust_events[0].kwargs["level_id"])
-        self.assertEqual({"dust0"}, {a.executor_id for a in self._stops(actions)})
-        self.assertEqual([], self._creates(actions))     # its cancel must settle first
-        self.assertIn("sell_350", ctrl._refresh_wave["sell"]["intended"])  # still owed
-
-        _terminate([dust], 2004.0)
-        balances["XMR"] = [D(OWNED), D(OWNED)]
-        actions = self._full(ctrl, mdp, 2005.0)          # heal: all 3 at full size
-        healed = self._creates(actions)
-        self.assertEqual({"sell_350", "sell_355", "sell_360"},
-                         {a.executor_config.level_id for a in healed})
-        healed_350 = next(a.executor_config.amount for a in healed
-                          if a.executor_config.level_id == "sell_350")
-        self.assertGreaterEqual(healed_350, intended_350 * D("0.25"))
-
-    def test_adequately_sized_order_is_satisfied_not_stopped(self):
+class TestOccupiedShare(_Harness):
+    def test_small_resting_order_keeps_its_rung_and_its_share(self):
         ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0)
         issued = self._creates(self._full(ctrl, mdp, 2002.0))
-        keep = next(a for a in issued if a.executor_config.level_id == "sell_350")
-        # Reconcile-spin fix (bug 4): the satisfaction bar is now reconcile_satisfied_ratio
-        # (0.90). A 95%-of-intended order clears it -> satisfied, never stopped.
-        ok_order = _resting("sell_350", TradeType.SELL, "350",
-                            str(keep.executor_config.amount * D("0.95")), "ok0")
-        ctrl.executors_info = [ok_order]
-
-        actions = self._full(ctrl, mdp, 2003.0)
-        self.assertEqual([], self._events(ctrl, "range_ladder_reconcile_dust_stop"))
-        self.assertEqual([], self._stops(actions))
-        self.assertNotIn("sell_350", ctrl._refresh_wave["sell"]["intended"])
+        self.assertEqual(3, len(issued))
+        for fraction in ("0.10", "0.95"):
+            with self.subTest(fraction=fraction):
+                amount = issued[0].executor_config.amount * D(fraction)
+                ctrl.executors_info = [_resting("sell_350", TradeType.SELL, "350", amount, "resting")]
+                balances["XMR"] = [D(OWNED), D(OWNED) - amount]
+                actions = self._full(ctrl, mdp, 2003.0)
+                self.assertEqual([], self._stops(actions))
+                self.assertEqual([(D(355), D("0.353453")), (D(360), D("0.353453"))],
+                                 [(a.executor_config.price, a.executor_config.amount) for a in actions])
 
 
 # ================================ 3: intended-vs-live over arbitrary subsets
@@ -385,81 +343,23 @@ class TestReconciliationSubsets(_Harness):
         self.assertIsNone(ctrl._refresh_wave["sell"])
 
 
-# ================================ 4 + 8: retry cap, no preflight weakening
-
-class TestRetryCap(_Harness):
-
-    def test_retries_stop_at_cap_with_warning_and_reset_on_new_generation(self):
+class TestRetryAcrossRefreshes(_Harness):
+    def test_drops_slow_down_across_refreshes_and_keep_their_share(self):
         ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0,
-                                                    reconcile_retry_seconds=15,
-                                                    reconcile_max_attempts=3)
-        self._full(ctrl, mdp, 2002.0)                    # issuance; balance never recovers
-
-        t = 2003.0
-        for expected_attempt in (1, 2, 3):
+                                                    reconcile_retry_seconds=15, reconcile_max_attempts=2)
+        for t, delay in [(2002, 15), (2017, 15), (2032, 30), (2062, 60)]:
             actions = self._full(ctrl, mdp, t)
-            heals = self._events(ctrl, "range_ladder_intended_vs_live_heal")
-            self.assertEqual(expected_attempt, len(heals))
-            self.assertEqual(expected_attempt, heals[-1].kwargs["attempt"])
-            self.assertEqual(3, len(self._creates(actions)))
-            t += 16.0
+            self.assertEqual([D(350), D(355), D(360)], [a.executor_config.price for a in actions])
+            for action in actions:
+                self.assertTrue(action.executor_config.single_order)
+                self.assertEqual(D("0.353453"), action.executor_config.amount)
+                ctrl.on_budget_preflight_result(action, "dropped")
+            ctrl._mark_side_dirty("sell", "global_timer")
+            self.assertEqual([], self._full(ctrl, mdp, t + delay - 1))
+        balances["XMR"] = [D("0.6"), D("0.6")]
+        ctrl._state["owned_base"] = "0.6"
+        self.assertEqual([D("0.2")] * 3, [a.executor_config.amount for a in self._full(ctrl, mdp, 2122)])
 
-        # Cap reached: exactly one WARNING event, then silence -- no unbounded order spam,
-        # and (genuinely insufficient balance) the orders stay dropped: the preflight was
-        # never bypassed, the controller simply stops re-proposing.
-        for _ in range(4):
-            actions = self._full(ctrl, mdp, t)
-            self.assertEqual([], self._creates(actions))
-            t += 20.0
-        cap_events = self._events(ctrl, "range_ladder_reconcile_retry_cap")
-        self.assertEqual(1, len(cap_events))
-        self.assertEqual(3, cap_events[0].kwargs["attempts"])
-        # The zero-level watchdog yields to the capped wave: no watchdog-driven spam either.
-        self.assertEqual([], self._events(ctrl, "range_ladder_empty_side_watchdog_fired"))
-
-        # A newer refresh generation resets the retry state and healing resumes.
-        mdp.time.return_value = t
-        asyncio.run(ctrl.update_processed_data())
-        ctrl._mark_side_dirty("sell", "buy_fill")
-        actions = ctrl.determine_executor_actions()
-        self.assertEqual(3, len(self._creates(actions)))
-        record = ctrl._refresh_wave["sell"]
-        self.assertEqual(0, record["attempts"])
-        self.assertFalse(record["cap_warned"])
-        actions = self._full(ctrl, mdp, t + 1.0)         # dropped again -> healing resumed
-        self.assertEqual(3, len(self._creates(actions)))
-        self.assertEqual(4, len(self._events(ctrl, "range_ladder_intended_vs_live_heal")))
-
-
-# ================================ 5: supersession
-
-class TestSupersession(_Harness):
-
-    def test_newer_refresh_replaces_pending_intent(self):
-        ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0)
-        self._full(ctrl, mdp, 2002.0)                    # issuance, dropped
-        self._full(ctrl, mdp, 2003.0)                    # heal attempt 1, dropped again
-        self.assertEqual(1, ctrl._refresh_wave["sell"]["attempts"])
-
-        # A newer refresh trigger owns the side before the next retry.
-        mdp.time.return_value = 2010.0
-        asyncio.run(ctrl.update_processed_data())
-        ctrl._mark_side_dirty("sell", "sell_cooldown_lapsed")
-        actions = ctrl.determine_executor_actions()
-        newest = self._creates(actions)
-        self.assertEqual(3, len(newest))
-        level_ids = [a.executor_config.level_id for a in newest]
-        self.assertEqual(len(level_ids), len(set(level_ids)))          # no duplicates
-        record = ctrl._refresh_wave["sell"]
-        self.assertEqual(set(level_ids), set(record["intended"].keys()))  # intent REPLACED
-        self.assertEqual(0, record["attempts"])                        # retry state reset
-
-        ctrl.executors_info = _materialize(newest)
-        self._full(ctrl, mdp, 2011.0)
-        self.assertIsNone(ctrl._refresh_wave["sell"])                  # only the newest placed
-
-
-# ================================ 6: post-cancel balance refresh + gate
 
 class TestPostCancelBalanceRefresh(_Harness):
 
@@ -531,43 +431,32 @@ class TestPartialFillDuringRetry(_Harness):
 
 class TestPreflightFeedback(_Harness):
 
-    def test_feedback_records_drop_but_never_shortens_backoff(self):
-        # Reconcile-spin fix (bug 1): a preflight drop right after placement means the balance
-        # is still stale, so retrying sooner is guaranteed to fail and only fragments the
-        # ladder + floods the log. Feedback must record the drop but NEVER reset next_retry_ts.
+    def test_feedback_starts_only_the_dropped_levels_clock(self):
         ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0)
         issued = self._creates(self._full(ctrl, mdp, 2002.0))
-        self._full(ctrl, mdp, 2003.0)                    # heal attempt 1 -> backoff to 2018
-        record = ctrl._refresh_wave["sell"]
-        backoff_before = record["next_retry_ts"]
-        self.assertGreater(backoff_before, 2003.0)
+        ctrl.on_budget_preflight_result(issued[0], "dropped", reason="insufficient_balance")
+        self.assertEqual(2017, ctrl._pace["sell_350"].next_try)
+        feedback, = self._events(ctrl, "range_ladder_preflight_feedback")
+        self.assertEqual(("sell", "sell_350"), (feedback.kwargs["side"], feedback.kwargs["level_id"]))
+        self.assertEqual(1, ctrl._refresh_wave["sell"]["preflight_drops"])
+        siblings = self._full(ctrl, mdp, 2003)
+        self.assertEqual([D(355), D(360)], [a.executor_config.price for a in siblings])
+        ctrl.executors_info = _materialize(siblings)
+        self.assertEqual([], self._full(ctrl, mdp, 2016))
+        retry, = self._full(ctrl, mdp, 2017)
+        self.assertEqual((D(350), D("0.353453")), (retry.executor_config.price, retry.executor_config.amount))
 
-        ctrl.on_budget_preflight_result(
-            action=issued[0], result="dropped",
-            original_amount=issued[0].executor_config.amount,
-            adjusted_amount=Decimal("0"), reason="insufficient_balance")
-
-        self.assertEqual(backoff_before, record["next_retry_ts"])   # backoff UNCHANGED
-        self.assertEqual(1, record["preflight_drops"])
-        feedback = self._events(ctrl, "range_ladder_preflight_feedback")
-        self.assertEqual(1, len(feedback))
-        self.assertEqual("sell", feedback[0].kwargs["side"])
-
-        actions = self._full(ctrl, mdp, 2004.0)          # still inside the backoff -> no retry
-        self.assertEqual([], self._creates(actions))
-
-    def test_actions_carry_min_fill_ratio(self):
-        ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0)
-        issued = self._creates(self._full(ctrl, mdp, 2002.0))
-        for action in issued:
-            self.assertEqual(D("0.25"), action.min_fill_ratio)
-
-    def test_ratio_zero_disables_the_hint(self):
-        ctrl, mdp, balances = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0,
-                                                    preflight_min_fill_ratio=Decimal("0"))
-        issued = self._creates(self._full(ctrl, mdp, 2002.0))
-        for action in issued:
-            self.assertIsNone(action.min_fill_ratio)
+    def test_legacy_ratio_never_allows_a_resize(self):
+        for ratio in ("0", "0.25", "0.99"):
+            with self.subTest(ratio=ratio):
+                ctrl, mdp, _ = self._sell_wave_setup(post_cancel_balance_timeout_seconds=0,
+                                                      preflight_min_fill_ratio=D(ratio))
+                actions = self._full(ctrl, mdp, 2002)
+                self.assertEqual(3, len(actions))
+                for action in actions:
+                    self.assertTrue(action.executor_config.single_order)
+                    self.assertIsNone(action.min_fill_ratio)
+                    self.assertEqual(D("0.353453"), action.executor_config.amount)
 
 
 # ================================ plan/budget invariant (2026-07-08 addendum)
@@ -670,12 +559,23 @@ class TestJuly8SessionReplay(_Harness):
         # ... the preflight (stale snapshot) lets only the first N through; the rest drop.
         survivors = _materialize(issued[:materialize_first_n], prefix=f"{released_asset}m")
         ctrl.executors_info = [e for e in ctrl.executors_info] + survivors
+        dropped = issued[materialize_first_n:]
+        self.assertTrue(dropped)
+        for action in dropped:
+            ctrl.on_budget_preflight_result(action, "dropped", reason="insufficient_balance")
+        retry_at = t0 + 8.0 + ctrl.config.reconcile_retry_seconds
+        for action in dropped:
+            pace = ctrl._pace[action.executor_config.level_id]
+            self.assertEqual((1, retry_at), (pace.attempts, pace.next_try))
 
         heal_t = t0 + 9.0
         for _ in range(12):                               # within the retry window
             actions = self._full(ctrl, mdp, heal_t)
             healed = [a for a in self._creates(actions) if a.executor_config.side == side]
             if healed:
+                self.assertGreaterEqual(heal_t, retry_at)
+                self.assertEqual([a.executor_config.level_id for a in dropped],
+                                 [a.executor_config.level_id for a in healed])
                 survivors += _materialize(healed, prefix=f"{released_asset}h{int(heal_t)}")
                 ctrl.executors_info = [e for e in ctrl.executors_info] + survivors[-len(healed):]
                 # balances settle while the retries run
@@ -723,10 +623,9 @@ class TestJuly8SessionReplay(_Harness):
         self.assertLessEqual(sell_reserved, self.OWNED_BASE)
         self.assertIsNone(ctrl._refresh_wave["sell"])     # sell wave resolved
 
-        # The retracted over-planning bug: the invariant must have stayed silent throughout,
-        # and no side hit the retry cap.
+        # The replay reports exactly one preflight drop for each missing rung.
+        self.assertEqual(11, sum(pace.attempts for pace in ctrl._pace.values()))
         self.assertEqual([], self._events(ctrl, "range_ladder_plan_budget_invariant_violation"))
-        self.assertEqual([], self._events(ctrl, "range_ladder_reconcile_retry_cap"))
 
 
 if __name__ == "__main__":

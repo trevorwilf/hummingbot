@@ -51,7 +51,6 @@ def _make_buy_controller(buy_prices, blocked=None, best_bid="340"):
     # Refresh-wave gates: no wave in flight for these filter-event tests.
     controller._wave_cancels_in_flight = MagicMock(return_value=False)
     controller._wave_balance_gate_active = MagicMock(return_value=False)
-    controller._heal_scope_levels = MagicMock(return_value=None)
     controller._price_level_token = RangeInventoryLadderController._price_level_token
     for name in ("_create_buy_actions", "_buy_level_id", "_can_place_buy_level"):
         setattr(
@@ -89,7 +88,6 @@ def _make_sell_controller(sell_prices, blocked=None, best_ask="330"):
     # Refresh-wave gates: no wave in flight for these filter-event tests.
     controller._wave_cancels_in_flight = MagicMock(return_value=False)
     controller._wave_balance_gate_active = MagicMock(return_value=False)
-    controller._heal_scope_levels = MagicMock(return_value=None)
     controller._price_level_token = RangeInventoryLadderController._price_level_token
     for name in ("_create_sell_actions", "_sell_level_id", "_can_place_sell_level"):
         setattr(

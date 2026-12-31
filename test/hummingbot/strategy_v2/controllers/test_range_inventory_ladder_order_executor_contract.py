@@ -145,29 +145,25 @@ class TestTheLadderReadsARealOrderExecutor(ExecutorOnAConnectorTestCase):
         self.assert_sampled(executor, "0.4", "40", "0.04", from_live_order=False)
         self.assert_booked(executor, "0.4", quote_spent="40.04")
 
-    async def test_a_cancel_after_a_partial_fill_and_the_completion_of_the_replacement(self):
-        executor = await self.a_rung()
+    async def test_a_cancel_after_a_partial_fill_ends_the_single_order(self):
+        config = a_config(id="rung", execution_strategy=ExecutionStrategy.LIMIT, price=Decimal("100"),
+                          level_id="buy_100", single_order=True)
+        executor = OrderExecutor(self.strategy, config, update_interval=0)
+        executor._status = RunnableStatus.RUNNING
+        executor.register_events()
+        await self.poll(executor)
+        self.track("OID-BUY-1")
+        await self.update("OID-BUY-1", OrderState.OPEN)
         self.fill("OID-BUY-1", Decimal("0.4"))
         self.assert_booked(executor, "0.4", quote_spent="40.04")
         await self.update("OID-BUY-1", OrderState.CANCELED)
-        await self.poll(executor)
-        self.assertEqual({"OID-BUY-1": Decimal("1"), "OID-BUY-2": Decimal("0.6")}, self.placed)
-        self.assert_sampled(executor, "0.4", "40", "0.04", from_live_order=False)
-
-        # The ladder prefers the live order, which is now the replacement. Without the fills of the
-        # first order its sample is too low, never too high, and what is booked stays booked. Only
-        # the fee is complete: a live order without one sends the ladder to custom_info for it.
-        self.track("OID-BUY-2")
-        self.assert_sampled(executor, "0", "0", "0.04", from_live_order=True)
-        self.assert_booked(executor, "0.4", quote_spent="40.04")
-
-        self.fill("OID-BUY-2", Decimal("0.6"))
-        self.assert_sampled(executor, "0.6", "60", "0.04", from_live_order=True)
-        await self.update("OID-BUY-2", OrderState.FILLED)
-
+        await executor.control_task()
+        self.assertEqual({"OID-BUY-1": Decimal("1")}, self.placed)
+        self.assertEqual("OID-BUY-1", executor.get_custom_info()["order_id"])
+        self.assertEqual("cancelled", executor.get_custom_info()["order_end"])
         self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
-        self.assert_sampled(executor, "1", "100", "0.08", from_live_order=False)
-        self.assert_booked(executor, "1", quote_spent="100.08")
+        self.assert_sampled(executor, "0.4", "40", "0.04", from_live_order=False)
+        self.assert_booked(executor, "0.4", quote_spent="40.04")
 
     async def test_a_forced_stop_with_the_order_still_open(self):
         executor = await self.a_rung()
