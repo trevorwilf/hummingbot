@@ -1,7 +1,8 @@
 # Robinhood, Webull and Crypto.com: notes for the owner
 
-These notes describe the bot and the exchanges' documentation. Section 12 also covers a read-only check of Webull's
-linked buying power on a real account.
+**Placing and cancelling orders, fills and fees remain unverified on real accounts for all three connectors.**
+The only real-account check described here was a read-only check of Webull's linked buying power (section 12).
+The other guidance comes from the bot and the exchanges' documentation.
 
 For each situation there are three things: how it shows, what it means, and what to do. A `…` in a line of the log stands for
 an order id or for another text that is different each time. The pairs and numbers in these lines are examples. Crypto.com always
@@ -415,8 +416,14 @@ A positive limit needs a date, time and time zone. It caps all USD the bot can u
 
 **If Webull definitely refuses a buy with linked money**, the bot warns once and makes the linked USD unavailable
 for ten minutes. Check buying power and orders in the Webull app. The pause leaves sells, cancels and order lookups
-alone. It lasts through a reconnect, but restarting the bot clears the timer. An unknown answer keeps the order open
-and its money set aside as described in section 1. The bot looks it up and never sends it again.
+alone. It lasts through a reconnect, but restarting the bot clears the timer. If Webull reports a saved linked buy
+as `FAILED` without fills after a restart, that report starts a new pause.
+
+**An unknown answer** keeps the order open and its money set aside. This includes HTTP 417 with
+`OPENAPI_DAY_BUYING_POWER_INSUFFICIENT` when placing a buy. The log says `Nobody can say whether the exchange has order …`.
+That answer alone triggers no linked-money warning or pause. The bot looks up the order and never sends it again.
+It can still place other buys with the rest of the limit. Check the order in the app. Its hold can last longer
+than ten minutes (section 1).
 
 Every purchase in this crypto account since the configured start counts, including other coins and orders placed by hand. Fees
 count too. A missing fee is estimated at 1 percent. The bot counts the fills it has recorded in time order, sales first

@@ -13,6 +13,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from hummingbot.connector.exchange.webull import webull_constants as CONSTANTS, webull_exchange
+from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.utilities.polled_exchange.polled_errors import PolledAnswerIncompleteError
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -63,7 +64,7 @@ class TestSpendingBalances(WebullConnectorTestCase):
     async def test_positive_limit_caps_cash_less_frozen_or_buying_power_whichever_is_higher(self):
         for cash, free, power, expected in (
             (0, 0, "9876.54", 10), (0, 0, "4.25", "4.25"), (9, 7, "5", 7), (12, 11, "11", 10),
-            (9, 7, "0", 7), (9, 0, "0", 0), (0, 0, "-1", 0), (0, 0, "0", 10),
+            (9, 7, "0", 7), (9, 0, "0", 0), (0, 0, "-1", 0), (-6, -6, "0", 0), (0, 0, "0", 10),
         ):
             self.stand_in.set_balance("USD", cash, free)
             self.dialect.buying_power = Decimal(power)
@@ -910,6 +911,86 @@ class TestLinkedBuyingPower(SpendingOrdersTestCase):
         self.assertEqual(OrderState.OPEN, (await self.place(amount="0.02")).current_state)
         self.assertEqual(["BUY", "SELL", "BUY"], [order["side"] for order in self.sent_orders()])
 
+    async def test_reconnect_keeps_the_original_deadline_for_linked_buys(self):
+        now = 1000.0
+        self.patch(webull_exchange, "time", SimpleNamespace(monotonic=lambda: now))
+        self.stand_in.refuse_next(PLACE, 417, "TRADING_SESSION_MUST_BE_CORE")
+        self.assertEqual(OrderState.FAILED, (await self.place(amount="0.03")).current_state)
+        await self.check_after_balance(10, 0)
+        reads = self.number_of_requests(HISTORY)
+        await self.connector.stop_network()
+        now += 120
+        await self.connector.start_network()
+        await self.one_status_pass()
+        await self.until(lambda: self.connector.ready and not self.connector.is_balance_settling)
+        self.assertGreater(self.number_of_requests(HISTORY), reads)
+        self.assertEqual(10, self.connector.get_balance("USD"))
+        self.assertEqual(0, self.connector.get_available_balance("USD"))
+        now += 479
+        self.assertIn("available balance", await self.refused_locally(amount="0.02"))
+        self.assertEqual(1, len(self.sent_orders()))
+        now += 1
+        self.assertEqual(10, self.connector.get_available_balance("USD"))
+        self.assertEqual(OrderState.OPEN, (await self.place(amount="0.02")).current_state)
+        self.assertEqual(2, len(self.sent_orders()))
+
+    async def test_first_lookup_after_restart_can_refuse_a_linked_buy_and_start_the_pause(self):
+        buy = await self.place(amount="0.03")
+        self.assertEqual(OrderState.OPEN, buy.current_state)
+        key = buy.client_order_id
+        await self.check_after_balance(10, "6.97")
+        await self.connector.stop_network()
+        self.stand_in.end_order(key, self.dialect.FAILED)
+        await self.start_anew()
+        restored = self.connector.in_flight_orders[key]
+        self.assertEqual(buy.exchange_order_id, restored.exchange_order_id)
+        await self.check_after_balance(10, "6.97")
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            self.assertTrue(await self.read())
+        self.assertEqual(OrderState.FAILED, restored.current_state)
+        self.assertEqual(1, sum("linked money" in line for line in logs.output))
+        await self.check_after_balance(10, 0)
+        self.assertIn("available balance", await self.refused_locally(amount="0.02"))
+        self.assertEqual(1, self.number_of_requests(ORDER))
+        self.assertEqual(1, len(self.sent_orders()))
+
+    async def test_restored_buy_that_switched_to_cash_before_sending_cannot_pause_linked_buys(self):
+        waiting, release = self.hold_back_the_placing()
+        key = self.start_order(amount="0.03")
+        await asyncio.wait_for(waiting.wait(), 5)
+        try:
+            self.stand_in.set_balance("USD", 10, 10)
+            await self.check_after_balance(10, "6.97")
+        finally:
+            release.set()
+        self.assertEqual(OrderState.OPEN, (await self.outcome_of(key)).current_state)
+        await self.connector.stop_network()
+        self.stand_in.end_order(key, self.dialect.FAILED)
+        await self.start_anew()  # two zeroes again
+        restored = self.connector.in_flight_orders[key]
+        self.assertTrue(await self.read())
+        self.assertEqual(OrderState.FAILED, restored.current_state)
+        await self.check_after_balance(10)
+        self.assertEqual(1, len(self.sent_orders()))
+
+    async def test_a_change_to_linked_money_must_be_saved_before_sending(self):
+        self.stand_in.set_balance("USD", 10, 10)
+        await self.check_after_balance(10)
+        waiting, release = self.hold_back_the_placing()
+        key = self.start_order(amount="0.03")
+        await asyncio.wait_for(waiting.wait(), 5)
+        try:
+            self.stand_in.set_balance("USD", 0, 0)
+            await self.check_after_balance(10, "6.97")
+            with patch.object(MarketsRecorder, "_shared_instance", None):
+                release.set()
+                self.assertEqual(OrderState.FAILED, (await self.outcome_of(key)).current_state)
+        finally:
+            release.set()
+        self.assertEqual("OrderNotSentError", self.failure_of(key)[0])
+        self.assertEqual([], self.sent_orders())
+        await self.check_after_balance(10)
+
     async def test_refusals_after_acceptance_stop_a_queued_buy_and_warn_once(self):
         orders = [await self.place(amount="0.02") for _ in range(2)]
         await self.check_after_balance(10, "5.96")
@@ -956,7 +1037,10 @@ class TestLinkedBuyingPower(SpendingOrdersTestCase):
 
     async def test_unknown_answer_keeps_just_the_order_hold_until_lookup(self):
         self.stand_in.refuse_next(PLACE, 417, "OPENAPI_DAY_BUYING_POWER_INSUFFICIENT", is_carried_out=True)
-        order = await self.place(amount="0.06")
+        with self.assertLogs(self.connector.logger(), level="WARNING") as logs:
+            order = await self.place(amount="0.06")
+        self.assertTrue(any("Nobody can say whether the exchange has order" in line for line in logs.output))
+        self.assertFalse(any("linked money" in line for line in logs.output))
         key = order.client_order_id
         await self.check_after_balance(10, "3.94")
         self.assertEqual((OrderState.OPEN, "UNKNOWN"), (order.current_state, order.exchange_order_id))

@@ -155,6 +155,7 @@ class WebullExchange(PolledExchangeBase):
     CAN_CANCEL_BY_CLIENT_ORDER_ID = True
     ONLY_NOT_FOUND_LOSES_AN_ORDER = True
     RECOGNIZES_NOT_FOUND_ORDERS = True
+    _LINKED_BUY_STATE_KEY = "webull_linked_buy"
 
     web_utils = webull_web_utils
 
@@ -295,6 +296,7 @@ class WebullExchange(PolledExchangeBase):
             if self._history_task is not None:
                 self._history_task.cancel()
                 self._history_task = None
+            # Refresh balances and history on reconnect, but keep the deadline of any linked buy pause.
             self._history_complete, self._history_read_at = False, -math.inf
             self._usable_usd = None
             self._update_limited_usd()
@@ -842,6 +844,21 @@ class WebullExchange(PolledExchangeBase):
         if usd in self._available_on_exchange:
             self._account_balances[usd], self._available_on_exchange[usd] = self._limited_usd(self._usable_usd)
 
+    def _to_save(self, order_id: str, order: Dict[str, Any], hold: Optional[Tuple[str, Decimal]],
+                 report=None) -> Dict[str, Any]:
+        # Include the funding source in the order fingerprint. The balance at restart can be different.
+        if order_id in self._linked_buys:
+            order = {**order, self._LINKED_BUY_STATE_KEY: True}
+        return super()._to_save(order_id, order, hold, report)
+
+    def _bring_back(self, order_id: str, saved_order: Any) -> bool:
+        if not super()._bring_back(order_id, saved_order):
+            return False
+        order = self._order_tracker.fetch_tracked_order(order_id)
+        if order is not None and order.trade_type is TradeType.BUY and saved_order.get(self._LINKED_BUY_STATE_KEY):
+            self._linked_buys.add(order_id)
+        return True
+
     def _register_order(self, order: InFlightOrder):
         # The recorder's last write can include an ended order. Its fills still count while history catches up,
         # even though the base never puts that order back into the active tracker.
@@ -1008,11 +1025,18 @@ class WebullExchange(PolledExchangeBase):
             if not self._history_complete:
                 raise OrderNotSentError("A complete Webull order history is needed before buying.")
         super()._check_funds(order_id, hold, not_counted)
-        # The balance can change while waiting for the placing budget or for the answer.
-        # Remember the source only at the final check, immediately before the request leaves.
-        if (order_id in self._waiting_to_be_sent and hold[0] == CONSTANTS.WEBULL_CURRENCY
-                and self._usable_usd is not None and self._usable_usd.linked):
+        # The first check precedes the normal save. If the source changes while the order waits
+        # for the placing budget, save the new source before the request leaves.
+        if hold[0] != CONSTANTS.WEBULL_CURRENCY or self._usable_usd is None:
+            return
+        if self._usable_usd.linked == (order_id in self._linked_buys):
+            return
+        if self._usable_usd.linked:
             self._linked_buys.add(order_id)
+        else:
+            self._linked_buys.discard(order_id)
+        if order_id in self._waiting_to_be_sent and not self._commit_tracking_states():
+            raise OrderNotSentError("The change in funding for the Webull buy could not be saved.")
 
     def _pause_linked_buys(self):
         now = time.monotonic()

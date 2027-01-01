@@ -195,8 +195,14 @@ limit, two explicit zeroes and a complete order history, the connector uses the 
 That allowance cannot prove that funds are available. A missing or unreadable figure never qualifies.
 
 **If Webull refuses.** A definite refusal under W-6, including a later confirmed `FAILED` without fills, pauses
-linked buys for ten minutes and prompts the owner to check the app. Sells, cancels and lookups continue. An unknown
-answer leaves the order tracked and the money reserved. The connector never resubmits it.
+linked buys for ten minutes and prompts the owner to check the app. The connector saves whether a buy used linked
+money so a refusal confirmed after a restart also starts the pause. Sells, cancels and lookups continue.
+
+**An unknown answer** includes HTTP 417 with `OPENAPI_DAY_BUYING_POWER_INSUFFICIENT` at placement. That code alone
+does not prove whether Webull placed the order. The connector logs the uncertainty without issuing the linked-money
+warning or pausing buys. The order stays `OPEN` with exchange id `UNKNOWN` and its money reserved. The connector
+looks it up and never resubmits it. Other buys can use the remaining allowance. The hold can last longer than ten
+minutes, for example if the lookup has found no other order since startup (W-8).
 
 **How to check.** When live checks are authorized, confirm linked buying power in the app and use the single limit
 buy in W-6 with a spending limit that covers its fee. Verify that the order is working in the app and by the W-7
