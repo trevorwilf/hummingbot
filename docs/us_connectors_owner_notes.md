@@ -1,7 +1,8 @@
 # Robinhood, Webull and Crypto.com: notes for the owner
 
-**Placing and cancelling orders, fills and fees remain unverified on real accounts for all three connectors.**
-The only real-account check described here was a read-only check of Webull's linked buying power (section 12).
+**Only Crypto.com has had real orders so far.** On 2026-12-31 one small limit buy was placed and cancelled there, and one was
+filled. Selling there is still unproven. At Webull and Robinhood the bot has only read the account: placing and cancelling
+orders, fills and fees remain unverified. What the check of Webull showed about linked buying power is in section 12.
 The other guidance comes from the bot and the exchanges' documentation.
 
 For each situation there are three things: how it shows, what it means, and what to do. A `…` in a line of the log stands for

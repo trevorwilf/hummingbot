@@ -1,8 +1,11 @@
 # Crypto.com: what nobody has proven yet
 
-The connector `crypto_com` is built from the documentation of the Crypto.com Exchange. Nobody has called this interface with a
-real account. All tests run against a stand-in on the same computer, which answers as the documentation says, and where that
-says nothing, as we have assumed.
+The connector `crypto_com` is built from the documentation of the Crypto.com Exchange. All automated tests run against a
+stand-in on the same computer, which answers as the documentation says, and where that says nothing, as we have assumed.
+
+**Seen on a real account on 2026-12-31, with two small limit buys.** The first was accepted, found by its `client_oid`,
+cancelled, and then shown as cancelled. The second was filled at once. Its fee was the 0.50 % for a taker of C-3, taken in the
+coin that was bought. Everything else below is still open: selling, partial fills, the maker fee, refusals and lost answers.
 
 Open before anything else:
 

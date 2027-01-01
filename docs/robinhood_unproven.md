@@ -1,11 +1,12 @@
 # Robinhood: what only a real account can prove
 
 The connector `robinhood` was built from the official documentation of the Crypto Trading API, version 2, as it was read on
-2026-12-26 from https://docs.robinhood.com/crypto/trading/. Nobody has called this interface with an account yet. This file
-lists what was assumed, what happens if an assumption is wrong, and how to check it with a key.
+2026-12-26 from https://docs.robinhood.com/crypto/trading/. On 2026-12-31 a key was accepted
+and the account was read. No order has been sent yet. This file lists what was assumed, what happens if an assumption is wrong,
+and how to check it with a key.
 
-The exchange is off. The programs of the stack without a VPN know it, but it is not on the owner's list of allowed exchanges.
-Only the owner puts it there, with `us_gate.py allow robinhood`.
+The exchange works only in the stack without a VPN, and only while it is on the owner's list of allowed exchanges. Only the
+owner puts it there, with `us_gate.py allow robinhood`.
 
 Rules for the checks:
 

@@ -1,4 +1,6 @@
-"""The Exchange of Crypto.com, as docs/crypto_com/common_reference.md describes it. Nobody has called this interface yet.
+"""The Exchange of Crypto.com, as docs/crypto_com/common_reference.md describes it.
+
+What a real account has shown so far, and what is still open, is in docs/crypto_com_unproven.md.
 
 The address below is the only one in this file. A test looks for others.
 """
