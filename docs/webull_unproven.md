@@ -1,6 +1,6 @@
 # Webull: what only a real account can prove
 
-The connector `webull` was written from the public documentation (https://developer.webull.com/apis/docs/, read on 2026-12-26). Nobody has called the interface with it yet. Its tests talk to a stand-in on the same computer that says what the documentation says, so a mistake in the documentation is a mistake in both.
+The connector `webull` was written from the public documentation (https://developer.webull.com/apis/docs/, read on 2026-12-26). W-16 includes a read-only observation from a real account. Automated tests use a local stand-in, which can share mistakes in the documentation.
 
 This file lists what is assumed, what happens if it is wrong, and how the owner can check it.
 
@@ -186,14 +186,27 @@ These checks cover the balance, order refusals and the optional spending limit.
 
 ### W-16 Linked buying power
 
-The limit assumes the crypto account's USD `buying_power` is spendable for spot crypto without borrowing. With a positive
-limit the connector takes the higher of that figure and `cash_balance` less `frozen_amount`, capped by the remaining limit.
-It assumes Webull already deducts confirmed open buys from spendable funds. The connector also reserves their open part
-against the limit.
+**Confirmed by a read-only check.** With linked buying power visible in the app, the crypto balance API consistently
+reported zero for both `cash_balance` and `buying_power` and omitted `frozen_amount`. The money stays in the investment
+account. The connector never requests that account's balance.
 
-If those meanings differ, the bot could overstate usable money or refuse a possible buy. Before enabling a limit, compare
-the app's cash available for spot crypto with the balance read in W-14, including while the W-6 order is open and after it
-ends. Check the yes or no in the first balance log against the app. Verify the source of the buying power with Webull.
+**Still open.** Will Webull accept a spot crypto buy through the API using linked money? With a positive spending
+limit, two explicit zeroes and a complete order history, the connector uses the remaining limit as its USD balance.
+That allowance cannot prove that funds are available. A missing or unreadable figure never qualifies.
+
+**If Webull refuses.** A definite refusal under W-6, including a later confirmed `FAILED` without fills, pauses
+linked buys for ten minutes and prompts the owner to check the app. The connector saves whether a buy used linked
+money so a refusal confirmed after a restart also starts the pause. Sells, cancels and lookups continue.
+
+**An unknown answer** includes HTTP 417 with `OPENAPI_DAY_BUYING_POWER_INSUFFICIENT` at placement. That code alone
+does not prove whether Webull placed the order. The connector logs the uncertainty without issuing the linked-money
+warning or pausing buys. The order stays `OPEN` with exchange id `UNKNOWN` and its money reserved. The connector
+looks it up and never resubmits it. Other buys can use the remaining allowance. The hold can last longer than ten
+minutes, for example if the lookup has found no other order since startup (W-8).
+
+**How to check.** When live checks are authorized, confirm linked buying power in the app and use the single limit
+buy in W-6 with a spending limit that covers its fee. Verify that the order is working in the app and by the W-7
+lookup, then cancel it and verify the cancellation. An initial acknowledgement alone cannot establish acceptance.
 
 ### W-17 Order history for the spending limit
 

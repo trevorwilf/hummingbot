@@ -1,7 +1,8 @@
 # Robinhood, Webull and Crypto.com: notes for the owner
 
-Nobody has used these three with a real account yet. These notes say what the bot does by its program, and what the exchanges
-say in their documentation.
+**Placing and cancelling orders, fills and fees remain unverified on real accounts for all three connectors.**
+The only real-account check described here was a read-only check of Webull's linked buying power (section 12).
+The other guidance comes from the bot and the exchanges' documentation.
 
 For each situation there are three things: how it shows, what it means, and what to do. A `…` in a line of the log stands for
 an order id or for another text that is different each time. The pairs and numbers in these lines are examples. Crypto.com always
@@ -19,6 +20,7 @@ means the Exchange of Crypto.com here, and "the app" is the place where you see 
 | Paper trading | 8 |
 | Fees, and what to set in the ladder | 9 |
 | Two entries in `conf_client.yml` | 10 |
+| Webull when the crypto account shares buying power | 12 |
 
 ## 1. The exchange does not show an order
 
@@ -382,13 +384,14 @@ and kept the run marker. An unreadable marker gets a new review id and an unknow
 
 ## 12. Webull when the crypto account shares buying power
 
-Webull can let the crypto account spend money from the investment account. At the first balance read the log says whether
-crypto buying power is greater than cash. It gives only a yes or a no. If cash is zero, the bot shows zero USD and buys
-nothing unless you choose a limit.
+With linked buying power, the money stays in the investment account. A read-only check confirmed that the app can show
+buying power for crypto while the crypto API reports zero for both `cash_balance` and `buying_power`. The first balance
+log compares only those two fields. A “no” there tells you nothing about linked money. The bot never reads the balance
+of the investment account.
 
 The two settings go in the Webull connector file `webull.yml`. Neither is secret. Leave the encrypted entries alone.
-Older files still work. With `webull_spending_limit_usd` at zero, the bot uses the usual cash rules and skips the history
-check. **Zero still allows spending cash held in the crypto account.**
+Older files still work. With `webull_spending_limit_usd` at zero, the bot skips the history check and uses no linked
+money. **Zero still allows spending cash held in the crypto account.**
 
 When setting up Webull with `hbot connect webull`, enter the start time first and the limit next. To keep the usual cash
 rules, leave the time blank and enter `0`. If you use `--keys-stdin`, include both fields even when using those defaults.
@@ -403,10 +406,26 @@ webull_spending_limit_usd: 10
 ```
 
 A positive limit needs a date, time and time zone. It caps all USD the bot can use, even if the account has cash of its own.
-The bot takes the higher of buying power and cash left after Webull freezes money. It shows at most what remains of the
-limit. Open buys also set money aside.
 
-Every purchase in this crypto account since that instant counts, including other coins and orders placed by hand. Fees
+- When `cash_balance` and `buying_power` are both exactly zero, the bot shows the unused limit as total and available USD before
+  order holds. **This is your spending allowance. Only Webull can confirm whether it will accept an API buy with
+  linked money.** Check the app before setting a limit, since an empty account can also report two zeroes.
+- If either figure is positive, the bot takes the higher of buying power and cash left after Webull freezes money,
+  capped by what remains of the limit. Open buys set money aside in either case.
+- If either figure is missing or unreadable, the bot blocks buys until a complete balance arrives.
+
+**If Webull definitely refuses a buy with linked money**, the bot warns once and makes the linked USD unavailable
+for ten minutes. Check buying power and orders in the Webull app. The pause leaves sells, cancels and order lookups
+alone. It lasts through a reconnect, but restarting the bot clears the timer. If Webull reports a saved linked buy
+as `FAILED` without fills after a restart, that report starts a new pause.
+
+**An unknown answer** keeps the order open and its money set aside. This includes HTTP 417 with
+`OPENAPI_DAY_BUYING_POWER_INSUFFICIENT` when placing a buy. The log says `Nobody can say whether the exchange has order …`.
+That answer alone triggers no linked-money warning or pause. The bot looks up the order and never sends it again.
+It can still place other buys with the rest of the limit. Check the order in the app. Its hold can last longer
+than ten minutes (section 1).
+
+Every purchase in this crypto account since the configured start counts, including other coins and orders placed by hand. Fees
 count too. A missing fee is estimated at 1 percent. The bot counts the fills it has recorded in time order, sales first
 if times match.
 Selling restores only what you have used so far. If you spend 6 USD including fees and get 5 USD back, a 10 USD limit
